@@ -3,7 +3,15 @@
 All notable changes to Aivyx are recorded here. This project adheres to
 [Semantic Versioning](https://semver.org). Dates are ISO-8601.
 
-## [Unreleased]
+## [2.1.2] - 2026-11-30
+
+### Security
+
+- curve25519-dalek 5.1.0 for the copy under the Matrix channel
+  (RUSTSEC-2026-0620, a wrong-result bug in its AVX-512 backend). The 4.1.3
+  copy under federation and pack signing stays: that version reaches the
+  AVX-512 backend only when built with a nightly compiler, and aivyx-pa
+  builds on stable. Noted in `deny.toml`.
 
 ### Fixed
 
