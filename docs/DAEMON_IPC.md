@@ -546,7 +546,7 @@ field; `clear_heartbeat` / `clear_reports_to` clear it; `agent.name` renames),
 the daemon starts it in the background and answers at once with
 `started: 0`. `reports_to` and `Owner::Agent { id }` carry ids; the agent
 queries find agents by name. `BoardWakeAgent` answers `board_unavailable` when
-the daemon runs no heartbeat.
+the daemon runs no heartbeat, and `board_not_allowed` for a paused agent.
 
 Coder workspaces: **`BoardWorkspaces`** → `BoardWorkspaces { workspaces }`
 (the snapshot carries them too); **`BoardAddWorkspace { name, path }`** →

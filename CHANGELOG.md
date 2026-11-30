@@ -12,6 +12,26 @@ All notable changes to Aivyx are recorded here. This project adheres to
   then the `[[tool_process]]` lines to add to the new instance's config, which
   it names. It used to point at `docs/INSTALL.md`, whose Toolkit section
   builds from source.
+- Board (preview): a role or coder run that crashes no longer leaves its
+  task Running until a restart or a cancel. Its mission closes as failed
+  and the task goes back to To do with the note "the run crashed".
+- Board: turning off an agent's "wake when a task is assigned" drops the
+  wake an earlier assignment had set, so it no longer fires once more.
+- Board: waking a paused agent is refused with "the agent is paused;
+  resume it to wake it" (`board_not_allowed`), so Studio's **Wake now**
+  says so instead of "Wake requested". A wake that errors is now audited as
+  `wake_failed` (actor `agent`), not only printed to the daemon's stderr.
+- Board: removing an agent clears the `reports_to` of the agents under it
+  before deleting it, so a failure part way leaves nothing pointing at an
+  agent that's gone.
+- Board: at startup, the daemon removes coder run folders
+  (`aivyx-pa-coder-<pid>-…` in the temp directory) that a daemon killed
+  outright left behind. Folders of another running instance, or of another
+  user, are left alone.
+- Amendment A24 (`docs/amendments/2026-11-30-board-wake-and-crash-fixes.md`)
+  records the board changes above.
+- Studio: a task owned by a removed agent shows "agent <id> (removed)" in
+  the owner picker, not "unassigned".
 
 ## [2.1.1] - 2026-11-24
 

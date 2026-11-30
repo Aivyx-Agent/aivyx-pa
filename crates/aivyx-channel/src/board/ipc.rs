@@ -138,6 +138,12 @@ pub async fn handle_board_query(
                 Ok(a) => a,
                 Err(e) => return Some(board_error(&e)),
             };
+            // Say so, rather than accept a wake that will start nothing.
+            if agent.paused {
+                return Some(board_error(&BoardError::NotAllowed(
+                    "the agent is paused; resume it to wake it",
+                )));
+            }
             // A wake runs the agent's tasks one after another and can take
             // hours: start it and answer, never hold the connection loop.
             let hb = hb.clone();

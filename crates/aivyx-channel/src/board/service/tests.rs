@@ -641,6 +641,28 @@ async fn a_panicking_run_still_unregisters_its_session() {
     assert_eq!(fx.board.run_binding(&session), None);
 }
 
+#[tokio::test]
+async fn a_panicking_run_returns_its_task_to_todo_with_a_note() {
+    let fx = fixture(Arc::new(ScriptedAgent::new(Reply::Panic))).await;
+    let t = seed(&fx, writer()).await;
+    fx.board.start(&t).await.unwrap();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let task = loop {
+        let task = fx.board.task(&t).await.unwrap();
+        if task.state != TaskState::Running {
+            break task;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "still Running");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(task.state, TaskState::Todo);
+    assert!(
+        format!("{:?}", task.thread).contains("the run crashed"),
+        "{:?}",
+        task.thread
+    );
+}
+
 // ---- 7. restart sweep ---------------------------------------------------
 
 #[tokio::test]
@@ -1963,6 +1985,73 @@ async fn a_pause_drops_the_pending_wake_and_a_resume_sets_a_fresh_one() {
     assert!(due >= before + fast().assign_delay.as_millis() as u64);
     // Not `wake_on_assign`: a resume sets no wake.
     assert_eq!(hb.pending_wake(&quiet), None);
+}
+
+#[tokio::test]
+async fn waking_a_paused_agent_over_ipc_says_it_is_paused() {
+    use aivyx_ipc::protocol::{QueryPayload, QueryResponsePayload};
+    let fx = plain_fx().await;
+    fx.board.create_agent(writer_agent("ann")).await.unwrap();
+    fx.board.set_agent_paused("ann", true).await.unwrap();
+    let hb = BoardHeartbeat::with_durations(fx.board.clone(), fast());
+    let q = QueryPayload::BoardWakeAgent { name: "ann".into() };
+    let reply = crate::board::ipc::handle_board_query(&q, Some(&fx.board), Some(&hb))
+        .await
+        .unwrap();
+    match reply {
+        QueryResponsePayload::QueryError { code, message } => {
+            assert_eq!(code, "board_not_allowed");
+            assert!(message.contains("paused"), "{message}");
+        }
+        other => panic!("expected an error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_failed_wake_is_audited() {
+    let fx = plain_fx().await;
+    let hb = BoardHeartbeat::with_durations(fx.board.clone(), fast());
+    assert_eq!(
+        hb.wake_now("a-gone").await,
+        Err(BoardError::NotFound("agent"))
+    );
+    assert!(
+        ops(&fx.audit).contains(&("wake_failed".into(), "agent".into())),
+        "{:?}",
+        ops(&fx.audit)
+    );
+}
+
+#[tokio::test]
+async fn turning_off_wake_on_assign_drops_the_pending_wake() {
+    let fx = plain_fx().await;
+    let mut w = writer_agent("eager");
+    w.wake_on_assign = Some(true);
+    let id = fx.board.create_agent(w).await.unwrap();
+    let hb = BoardHeartbeat::with_durations(fx.board.clone(), fast());
+    hb.wake_after(&id, Duration::from_secs(60));
+    let off = NewAgent {
+        wake_on_assign: Some(false),
+        ..Default::default()
+    };
+    fx.board.edit_agent("eager", off).await.unwrap();
+    assert_eq!(hb.pending_wake(&id), None);
+}
+
+#[tokio::test]
+async fn editing_other_fields_keeps_the_pending_wake() {
+    let fx = plain_fx().await;
+    let mut w = writer_agent("eager");
+    w.wake_on_assign = Some(true);
+    let id = fx.board.create_agent(w).await.unwrap();
+    let hb = BoardHeartbeat::with_durations(fx.board.clone(), fast());
+    hb.wake_after(&id, Duration::from_secs(60));
+    let retitle = NewAgent {
+        title: Some("Writer".into()),
+        ..Default::default()
+    };
+    fx.board.edit_agent("eager", retitle).await.unwrap();
+    assert!(hb.pending_wake(&id).is_some());
 }
 
 #[tokio::test]

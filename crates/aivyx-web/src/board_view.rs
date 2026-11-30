@@ -83,6 +83,14 @@ pub fn gone_workspace<'a>(choice: &'a str, workspaces: &[Workspace]) -> Option<&
         .filter(|id| !id.is_empty() && !workspaces.iter().any(|w| w.id == *id))
 }
 
+/// The agent id an `agent:<id>` choice names when no such agent is listed
+/// any more, so the picker shows "(removed)" instead of "unassigned".
+pub fn gone_agent<'a>(choice: &'a str, agents: &[Agent]) -> Option<&'a str> {
+    choice
+        .strip_prefix("agent:")
+        .filter(|id| !id.is_empty() && !agents.iter().any(|a| a.id == *id))
+}
+
 /// "busy" or "idle".
 pub fn busy_label(busy: bool) -> &'static str {
     if busy { "busy" } else { "idle" }
@@ -644,6 +652,9 @@ fn TaskPanel(task: Task) -> Element {
                         if let Some(gone) = gone_workspace(&c, &workspaces) {
                             option { value: "coder:{gone}", selected: true, "coder {gone}" }
                         }
+                        if let Some(gone) = gone_agent(&c, &agents) {
+                            option { value: "agent:{gone}", selected: true, "agent {gone} (removed)" }
+                        }
                     }
                     if c == "role" {
                         input {
@@ -786,6 +797,9 @@ fn NewTaskForm() -> Element {
                     }
                     if let Some(gone) = gone_workspace(&c, &workspaces) {
                         option { value: "coder:{gone}", selected: true, "coder {gone}" }
+                    }
+                    if let Some(gone) = gone_agent(&c, &agents) {
+                        option { value: "agent:{gone}", selected: true, "agent {gone} (removed)" }
                     }
             }
             if c == "role" {
@@ -1306,6 +1320,15 @@ mod tests {
         assert_eq!(gone_workspace("coder:w-1", &list), None);
         assert_eq!(gone_workspace("coder:w-9", &list), Some("w-9"));
         assert_eq!(gone_workspace("team", &list), None);
+    }
+
+    #[test]
+    fn a_removed_agent_owner_survives_the_picker() {
+        let list = [agent("a-1", "ann", None)];
+        assert_eq!(gone_agent("agent:a-1", &list), None);
+        assert_eq!(gone_agent("agent:a-9", &list), Some("a-9"));
+        assert_eq!(gone_agent("agent:", &list), None);
+        assert_eq!(gone_agent("team", &list), None);
     }
 
     #[test]

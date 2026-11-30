@@ -232,6 +232,52 @@ impl Drop for RunDir {
     }
 }
 
+/// Remove the run folders a daemon killed outright (SIGKILL, power loss)
+/// left in `tmp`: `aivyx-pa-coder-<pid>-…` directories, owned by this
+/// user, whose pid is no longer running. Another live instance's folders
+/// stay. Returns how many it removed. Run at startup.
+#[cfg(unix)]
+pub fn sweep_stale_run_dirs(tmp: &std::path::Path) -> usize {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = std::fs::read_dir(tmp) else {
+        return 0;
+    };
+    // SAFETY: geteuid has no preconditions and can't fail.
+    let me = unsafe { libc::geteuid() };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("aivyx-pa-coder-"))
+            .and_then(|rest| rest.split_once('-'))
+            .and_then(|(pid, _)| pid.parse::<i32>().ok())
+            .filter(|p| *p > 0)
+        else {
+            continue;
+        };
+        // A real directory of ours, not a symlink someone planted.
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if !meta.is_dir() || meta.uid() != me {
+            continue;
+        }
+        // SAFETY: signal 0 only checks whether `pid` exists; nothing is sent.
+        let alive = unsafe { libc::kill(pid, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        if !alive && std::fs::remove_dir_all(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+#[cfg(not(unix))]
+pub fn sweep_stale_run_dirs(_tmp: &std::path::Path) -> usize {
+    0
+}
+
 /// Keep the last [`TAIL_CAP`] bytes `r` produces.
 async fn drain(r: Option<impl AsyncRead + Unpin>) -> Vec<u8> {
     let mut out = Vec::new();
@@ -623,6 +669,26 @@ pub(crate) mod tests {
         let r: CoderReport = serde_json::from_str(r#"{"notice":"only"}"#).unwrap();
         assert_eq!(r.notice, "only");
         assert_eq!(r.changed_files, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_sweep_removes_only_run_dirs_of_dead_daemons() {
+        let tmp = tempfile::tempdir().unwrap();
+        // No process has this pid (above the kernel's maximum).
+        let dead = tmp.path().join("aivyx-pa-coder-999999999-0a1b");
+        let ours = tmp
+            .path()
+            .join(format!("aivyx-pa-coder-{}-2c3d", std::process::id()));
+        let unrelated = tmp.path().join("aivyx-pa-coder-notapid-4e5f");
+        let other = tmp.path().join("someone-else");
+        for d in [&dead, &ours, &unrelated, &other] {
+            std::fs::create_dir(d).unwrap();
+            std::fs::write(d.join("report.json"), "{}").unwrap();
+        }
+        assert_eq!(sweep_stale_run_dirs(tmp.path()), 1);
+        assert!(!dead.exists());
+        assert!(ours.exists() && unrelated.exists() && other.exists());
     }
 
     #[cfg(unix)]

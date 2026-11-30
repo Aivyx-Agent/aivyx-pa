@@ -147,6 +147,15 @@ impl BoardHeartbeat {
     }
 
     async fn wake_claimed(&self, guard: WakeGuard) -> Result<usize, BoardError> {
+        let agent_id = guard.agent_id.clone();
+        let result = self.wake_inner(guard).await;
+        if result.is_err() {
+            self.board.record_wake_failed(&agent_id);
+        }
+        result
+    }
+
+    async fn wake_inner(&self, guard: WakeGuard) -> Result<usize, BoardError> {
         let agent_id = guard.agent_id.as_str();
         let agent = self
             .board

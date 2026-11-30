@@ -570,6 +570,7 @@ impl BoardService {
         if let Some(w) = &a.works_as {
             self.check_works_as(w).await?;
         }
+        let mut wake_turned_off = None;
         self.change_agent(name, "agent_edited", |agent, all, now| {
             if let Some(n) = &a.name {
                 Self::check_name(n, Some(&agent.id), all)?;
@@ -600,12 +601,24 @@ impl BoardService {
                 agent.reports_to = a.reports_to;
             }
             if let Some(w) = a.wake_on_assign {
+                if agent.wake_on_assign && !w {
+                    wake_turned_off = Some(agent.id.clone());
+                }
                 agent.wake_on_assign = w;
             }
             agent.updated_at = now;
             Ok(())
         })
-        .await
+        .await?;
+        // A wake set by an assignment no longer applies: drop it, the way a
+        // pause does.
+        if let Some(id) = wake_turned_off {
+            let hook = self.inner.pause_hook.read().unwrap().clone();
+            if let Some(hook) = hook {
+                hook(&id, false);
+            }
+        }
+        Ok(())
     }
 
     pub async fn set_agent_paused(&self, name: &str, paused: bool) -> Result<(), BoardError> {
@@ -658,8 +671,10 @@ impl BoardService {
                 "reassign the agent's open tasks first",
             ));
         }
-        store::delete_agent(&self.deps().store, &agent.id).await?;
-        // Agents that reported to it now report to no one.
+        // Agents that reported to it now report to no one. Cleared before
+        // the delete: the store has no multi-key write, so a failure part
+        // way leaves the agent in place (a retry finishes the job) rather
+        // than reports pointing at an agent that's gone.
         let now = now_ms();
         for mut other in all.into_values() {
             if other.reports_to.as_deref() == Some(agent.id.as_str()) {
@@ -668,6 +683,7 @@ impl BoardService {
                 store::put_agent(&self.deps().store, &other).await?;
             }
         }
+        store::delete_agent(&self.deps().store, &agent.id).await?;
         self.record("agent_removed", &agent.id, "operator");
         Ok(())
     }
@@ -683,6 +699,12 @@ impl BoardService {
         store::put_agent(&self.deps().store, &agent).await?;
         self.record("woke", agent_id, "operator");
         Ok(agent)
+    }
+
+    /// A wake failed: audited `wake_failed`, so it shows beside the board's
+    /// other changes instead of only in the daemon's stderr.
+    pub(crate) fn record_wake_failed(&self, agent_id: &str) {
+        self.record("wake_failed", agent_id, "agent");
     }
 
     /// The owner a run executes as: a role or team as is; an agent as its
@@ -864,11 +886,40 @@ impl BoardService {
 
         let this = self.clone();
         let mid = mission_id.clone();
-        tokio::spawn(async move {
+        self.spawn_run(task.id.clone(), mission_id.clone(), async move {
             this.run_role(task.id, mid, session, ceiling, cancel, text)
                 .await;
         });
         Ok(mission_id)
+    }
+
+    /// Spawn a run. If it panics before finishing, its mission is closed
+    /// failed and its task leaves Running (back to To do with a note),
+    /// instead of waiting for a restart or a cancel.
+    fn spawn_run(
+        &self,
+        task_id: String,
+        mission_id: String,
+        run: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        let handle = tokio::spawn(run);
+        let this = self.clone();
+        tokio::spawn(async move {
+            let Err(e) = handle.await else {
+                return;
+            };
+            if !e.is_panic() {
+                return;
+            }
+            eprintln!("aivyx-pa board: the run of task {task_id} crashed");
+            if let Err(e) = this.close_mission(&mission_id, false).await {
+                eprintln!("aivyx-pa board: mission {mission_id}: {e}");
+            }
+            let outcome = RunOutcome::Failed {
+                reason: "the run crashed".into(),
+            };
+            this.finish(&task_id, outcome, String::new(), 0, None).await;
+        });
     }
 
     async fn run_role(
@@ -1036,7 +1087,8 @@ impl BoardService {
 
         let this = self.clone();
         let mid = mission_id.clone();
-        tokio::spawn(async move {
+        let tid = registration.task_id.clone();
+        self.spawn_run(tid, mission_id.clone(), async move {
             let outcome = coder_run::run(spec, cancel).await;
             let (run_outcome, answer, tokens) = coder_run::to_run_result(&outcome);
             let task_id = registration.task_id.clone();
@@ -1329,6 +1381,11 @@ impl BoardService {
     /// how many tasks it moved.
     pub async fn reconcile_at_startup(&self) -> Result<usize, BoardError> {
         let _w = self.inner.write_lock.lock().await;
+        // Report folders a killed daemon's coder runs left behind.
+        let swept = coder_run::sweep_stale_run_dirs(&std::env::temp_dir());
+        if swept > 0 {
+            eprintln!("aivyx-pa board: removed {swept} stale coder run folder(s)");
+        }
         let mut moved = 0;
         for mut task in store::list_tasks(&self.deps().store).await? {
             let Some(run) = model::interrupt(&mut task, now_ms()) else {

@@ -190,7 +190,8 @@ An agent has:
 - **Heartbeat:** the agent wakes when its cron pattern fires. There is **no
   catch-up**: after downtime, or a pause, only the most recent firing since
   the last wake counts, so it wakes once, not once per missed firing.
-- **`board agent wake <name>`** wakes it now.
+- **`board agent wake <name>`** wakes it now (a paused agent is refused:
+  resume it first).
 
 A wake starts the agent's To-do tasks **oldest first**, **one at a time**
 (it waits for each run to end before starting the next), **at most 5** per
@@ -394,7 +395,8 @@ Every change writes one `BoardChanged { op, object, actor }` event:
 `op` is a fixed word (`created`, `assigned`, `started`, `finished`,
 `approved`, `sent_back`, `cancelled`, `commented`, `subtask_added`,
 `interrupted`, for agents `agent_created`, `agent_edited`,
-`agent_paused`, `agent_resumed`, `agent_removed` and `woke`, and for
+`agent_paused`, `agent_resumed`, `agent_removed`, `woke` and
+`wake_failed` (a wake that errored, actor `agent`), and for
 workspaces `workspace_added` and `workspace_removed`), `object` is an id and
 `actor` is `operator` or `agent`. A workspace event's object is the
 workspace id: no path or name goes into the log. A coder run writes
