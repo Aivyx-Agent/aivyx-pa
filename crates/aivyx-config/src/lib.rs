@@ -1473,9 +1473,9 @@ pub struct AivyxConfig {
     /// still applies; a server that refuses a larger value says so as a
     /// provider error.
     pub max_reply_tokens: u32,
-    /// `[agent] cycle_detection` — arm the loop's small-cycle breaker
-    /// (`A,B,A,B,…`). `None`/`Some(false)` → off (byte-identical loop). The
-    /// binary maps `Some(true)` to `ConcreteAgent::with_cycle_detection`.
+    /// `[agent] cycle_detection` — the loop's small-cycle breaker
+    /// (`A,B,A,B,…`). `None`/`Some(true)` → on (the default since 2.1.3);
+    /// `Some(false)` → off. Mapped by `TurnSafety::interactive`.
     pub cycle_detection: Option<bool>,
     /// Chapter Thread — `[agent] conversation_history_messages`: the number
     /// of the session's most recent prior **messages** (user and
@@ -5293,10 +5293,10 @@ struct RawAgent {
     /// backends where a legitimate turn exceeds two minutes.
     #[serde(default)]
     turn_timeout_secs: Option<u64>,
-    /// Small-cycle breaker switch. `true` arms the loop's repeating-cycle
-    /// detector (catches `A,B,A,B,…` that the consecutive-identical breaker
-    /// misses) with the built-in defaults. Unset / `false` → off (the loop is
-    /// byte-identical). See `ConcreteAgent::with_cycle_detection`.
+    /// Small-cycle breaker switch. On by default (since 2.1.3): the loop's
+    /// repeating-cycle detector catches `A,B,A,B,…` that the
+    /// consecutive-identical breaker misses. `false` turns it off. See
+    /// `ConcreteAgent::with_cycle_detection`.
     #[serde(default)]
     cycle_detection: Option<bool>,
     /// Chapter Thread — conversation-history replay depth in messages

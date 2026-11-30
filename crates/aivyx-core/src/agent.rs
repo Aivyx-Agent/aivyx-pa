@@ -794,7 +794,10 @@ impl ConcreteAgent {
                 break;
             }
 
-            match step {
+            // Audit refinement (2026-11-30) — one path for every tool step:
+            // a single call runs as a batch of one, so escalation,
+            // approval and the breakers live in one place.
+            let batch = match step {
                 NextStep::FinalMessage(msg) => {
                     final_message = msg;
                     loop_outcome = LoopOutcome::Completed;
@@ -813,243 +816,154 @@ impl ConcreteAgent {
                     input,
                     auto_corrected_from,
                     extracted_from_text,
-                } => {
-                    // Chapter Bridle (BR.2) — repeated-call breaker.
-                    // Check *before* dispatch so a runaway loop never
-                    // executes the tripping call: 2 identical calls run,
-                    // the 3rd (at the default limit) stops the turn.
-                    let sig = call_signature(tool_id, &input);
-                    if note_repeat(sig, &mut last_call_sig, &mut repeat_count, repeat_limit) {
-                        loop_outcome = LoopOutcome::Looping {
-                            final_message: looping_message(repeat_limit),
-                            repeat_limit,
-                        };
-                        break;
-                    }
-                    // Small-cycle breaker (period ≥ 2). No-op when disabled.
-                    if let Some(cs) = cycle_state.as_mut()
-                        && let Some(period) = cs.note(sig)
-                    {
-                        loop_outcome = LoopOutcome::Looping {
-                            final_message: cycle_message(period, cs.cfg.min_repeats),
-                            repeat_limit: cs.cfg.min_repeats,
-                        };
-                        break;
-                    }
-                    tool_calls_made += 1;
-                    let env = TurnCallEnv {
-                        turn_id,
-                        channel,
-                        cancellation: &cancellation,
-                        effective: &effective,
-                        message_origin: message.origin,
-                    };
-                    let input_for_approval = input.clone();
-                    let req = crate::planner::ToolCallRequest {
-                        tool_id,
-                        input,
-                        auto_corrected_from,
-                        extracted_from_text,
-                        operator_approved: false,
-                    };
-                    // A19 — a tool waiting on another party with its own
-                    // bound pauses the turn deadline while it runs.
-                    let pause = self.pauses_deadline(tool_id);
-                    if pause {
-                        deadline.pause();
-                    }
-                    let (mut observation, mut outcome, mut injection_reason) =
-                        self.run_tool_call(&env, req).await;
-                    if pause {
-                        deadline.resume();
-                    }
-                    if let ToolOutcome::RequiresEscalation { reason, .. } = &outcome
-                        && injection_reason.is_none()
-                    {
-                        let reason = reason.clone();
-                        if let Some(resolved) = self
-                            .seek_approval(&env, &mut deadline, tool_id, input_for_approval, &reason)
-                            .await
-                        {
-                            (observation, outcome, injection_reason) = resolved;
-                        }
-                    }
-                    observed.push(observation);
+                } => vec![crate::planner::ToolCallRequest {
+                    tool_id,
+                    input,
+                    auto_corrected_from,
+                    extracted_from_text,
+                    operator_approved: false,
+                }],
+                NextStep::ToolCalls(batch) => batch,
+            };
+            // Phase 40: parallel dispatch via join_all.
+            //
+            // Audit M2 — known limitation: cancellation
+            // fired mid-batch (deadline task or `/cancel`)
+            // does not interrupt the batch; the loop's
+            // top-of-iteration check only re-evaluates
+            // after every tool in the batch has resolved.
+            // We deliberately wait for `join_all` rather
+            // than racing it against `cancellation.cancelled()`
+            // because aborting in-flight tool futures
+            // drops their `run_tool_call` body before the
+            // `AuditTag::ToolCall` emit fires — which
+            // would violate D1's "every tool call appears
+            // in the audit chain" invariant. Well-behaved
+            // tools that honour `ToolContext::cancellation`
+            // shorten this window cooperatively; the
+            // deadline task's `token.cancel()` is visible
+            // to every tool in the batch. A future phase
+            // could pre-emit a "dispatched" audit entry
+            // and then race-then-cancel safely, at the
+            // cost of two audit events per call.
+            // Chapter Bridle (BR.2) — the breaker also covers an
+            // identical *batch* repeated in a row (rarer than
+            // the single-call loop, but the same failure shape).
+            // The signature folds every call in the batch.
+            let sig = batch_signature(&batch);
+            if note_repeat(sig, &mut last_call_sig, &mut repeat_count, repeat_limit) {
+                loop_outcome = LoopOutcome::Looping {
+                    final_message: looping_message(repeat_limit),
+                    repeat_limit,
+                };
+                break;
+            }
+            // Small-cycle breaker also covers an alternating run of
+            // distinct *batches*. No-op when disabled.
+            if let Some(cs) = cycle_state.as_mut()
+                && let Some(period) = cs.note(sig)
+            {
+                loop_outcome = LoopOutcome::Looping {
+                    final_message: cycle_message(period, cs.cfg.min_repeats),
+                    repeat_limit: cs.cfg.min_repeats,
+                };
+                break;
+            }
+            let env = TurnCallEnv {
+                turn_id,
+                channel,
+                cancellation: &cancellation,
+                effective: &effective,
+                message_origin: message.origin,
+            };
+            // Audit AL2 — run at most MAX_BATCH_CALLS; the rest
+            // come back to the model as failed, below.
+            let mut batch = batch;
+            let over: Vec<ToolId> = if batch.len() > MAX_BATCH_CALLS {
+                batch.split_off(MAX_BATCH_CALLS).iter().map(|r| r.tool_id).collect()
+            } else {
+                Vec::new()
+            };
+            let inputs: Vec<(ToolId, serde_json::Value)> =
+                batch.iter().map(|r| (r.tool_id, r.input.clone())).collect();
+            let pause = batch.iter().any(|r| self.pauses_deadline(r.tool_id));
+            if pause {
+                deadline.pause();
+            }
+            let results = self.run_batch(&env, batch).await;
+            if pause {
+                deadline.resume();
+            }
 
-                    // Phase 35: escalation breaks the loop instead of
-                    // feeding the error back to the LLM. The daemon's
-                    // gate-creation handler (daemon_server.rs) picks up
-                    // the TurnOutcome::Escalated and creates an approval
-                    // gate on the active mission.
+            tool_calls_made += results.len();
+            let mut escalated: Option<(String, ToolId, Option<Scope>)> = None;
+
+            for ((observation, outcome, injection_reason), (call_id, call_input)) in
+                results.into_iter().zip(inputs)
+            {
+                let (mut observation, mut outcome, mut injection_reason) =
+                    (observation, outcome, injection_reason);
+                if let ToolOutcome::RequiresEscalation { reason, .. } = &outcome
+                    && injection_reason.is_none()
+                {
+                    let reason = reason.clone();
+                    if let Some(resolved) = self
+                        .seek_approval(&env, &mut deadline, call_id, call_input, &reason)
+                        .await
+                    {
+                        (observation, outcome, injection_reason) = resolved;
+                    }
+                }
+                let obs_tool_id = observation.tool_id;
+                observed.push(observation);
+                // Audit M3 fix — first-fire wins for the
+                // `TurnOutcome::Escalated` payload. The
+                // earlier `last-write-wins` behaviour silently
+                // dropped every escalation but the final one
+                // in iteration order, even though their audit
+                // entries still landed. Iteration order
+                // matches `join_all`'s batch order, so this is
+                // also the natural reading order for the
+                // operator inspecting the audit chain.
+                //
+                // Chapter Picket — a single result can carry a
+                // capability RequiresEscalation OR an injection
+                // signal, never both (the scan only runs when
+                // outcome is Completed), so this else-if is not a
+                // priority assumption between the two kinds.
+                if escalated.is_none() {
                     if let ToolOutcome::RequiresEscalation { reason, scope } = &outcome {
-                        let escalated_scope = scope.clone();
-                        planner.observe_tool_outcome(tool_id, &outcome).await;
-                        loop_outcome = LoopOutcome::Escalated {
-                            reason: reason.clone(),
-                            pending_tool: tool_id,
-                            scope: escalated_scope,
-                        };
-                        break;
-                    }
-
-                    planner.observe_tool_outcome(tool_id, &outcome).await;
-
-                    // Chapter Picket — the real ToolOutcome was already
-                    // recorded above (audit + model context both reflect
-                    // what actually happened), so breaking here for the
-                    // *next* step is safe even when the tool call itself
-                    // had real side effects.
-                    if let Some(reason) = injection_reason {
-                        loop_outcome = LoopOutcome::Escalated {
-                            reason,
-                            pending_tool: tool_id,
-                            scope: None,
-                        };
-                        break;
+                        escalated = Some((reason.clone(), obs_tool_id, scope.clone()));
+                    } else if let Some(reason) = injection_reason {
+                        escalated = Some((reason, obs_tool_id, None));
                     }
                 }
-                NextStep::ToolCalls(batch) => {
-                    // Phase 40: parallel dispatch via join_all.
-                    //
-                    // Audit M2 — known limitation: cancellation
-                    // fired mid-batch (deadline task or `/cancel`)
-                    // does not interrupt the batch; the loop's
-                    // top-of-iteration check only re-evaluates
-                    // after every tool in the batch has resolved.
-                    // We deliberately wait for `join_all` rather
-                    // than racing it against `cancellation.cancelled()`
-                    // because aborting in-flight tool futures
-                    // drops their `run_tool_call` body before the
-                    // `AuditTag::ToolCall` emit fires — which
-                    // would violate D1's "every tool call appears
-                    // in the audit chain" invariant. Well-behaved
-                    // tools that honour `ToolContext::cancellation`
-                    // shorten this window cooperatively; the
-                    // deadline task's `token.cancel()` is visible
-                    // to every tool in the batch. A future phase
-                    // could pre-emit a "dispatched" audit entry
-                    // and then race-then-cancel safely, at the
-                    // cost of two audit events per call.
-                    // Chapter Bridle (BR.2) — the breaker also covers an
-                    // identical *batch* repeated in a row (rarer than
-                    // the single-call loop, but the same failure shape).
-                    // The signature folds every call in the batch.
-                    let sig = batch_signature(&batch);
-                    if note_repeat(sig, &mut last_call_sig, &mut repeat_count, repeat_limit) {
-                        loop_outcome = LoopOutcome::Looping {
-                            final_message: looping_message(repeat_limit),
-                            repeat_limit,
-                        };
-                        break;
-                    }
-                    // Small-cycle breaker also covers an alternating run of
-                    // distinct *batches*. No-op when disabled.
-                    if let Some(cs) = cycle_state.as_mut()
-                        && let Some(period) = cs.note(sig)
-                    {
-                        loop_outcome = LoopOutcome::Looping {
-                            final_message: cycle_message(period, cs.cfg.min_repeats),
-                            repeat_limit: cs.cfg.min_repeats,
-                        };
-                        break;
-                    }
-                    let env = TurnCallEnv {
-                        turn_id,
-                        channel,
-                        cancellation: &cancellation,
-                        effective: &effective,
-                        message_origin: message.origin,
-                    };
-                    // Audit AL2 — run at most MAX_BATCH_CALLS; the rest
-                    // come back to the model as failed, below.
-                    let mut batch = batch;
-                    let over: Vec<ToolId> = if batch.len() > MAX_BATCH_CALLS {
-                        batch.split_off(MAX_BATCH_CALLS).iter().map(|r| r.tool_id).collect()
-                    } else {
-                        Vec::new()
-                    };
-                    let inputs: Vec<(ToolId, serde_json::Value)> =
-                        batch.iter().map(|r| (r.tool_id, r.input.clone())).collect();
-                    let pause = batch.iter().any(|r| self.pauses_deadline(r.tool_id));
-                    if pause {
-                        deadline.pause();
-                    }
-                    let results = self.run_batch(&env, batch).await;
-                    if pause {
-                        deadline.resume();
-                    }
+                planner.observe_tool_outcome(obs_tool_id, &outcome).await;
+            }
+            // AL2 — the calls past the cap, in order, so every call
+            // the model made gets an answer.
+            for tool_id in over {
+                let outcome = ToolOutcome::Failed(AivyxError::Tool {
+                    tool: tool_id,
+                    detail: format!(
+                        "not run: at most {MAX_BATCH_CALLS} tool calls run per step; \
+                         call it again in your next step"
+                    ),
+                });
+                observed.push(StepObservation {
+                    tool_id,
+                    summary: ToolOutcomeSummary::Failed,
+                });
+                planner.observe_tool_outcome(tool_id, &outcome).await;
+            }
 
-                    tool_calls_made += results.len();
-                    let mut escalated: Option<(String, ToolId, Option<Scope>)> = None;
-
-                    for ((observation, outcome, injection_reason), (call_id, call_input)) in
-                        results.into_iter().zip(inputs)
-                    {
-                        let (mut observation, mut outcome, mut injection_reason) =
-                            (observation, outcome, injection_reason);
-                        if let ToolOutcome::RequiresEscalation { reason, .. } = &outcome
-                            && injection_reason.is_none()
-                        {
-                            let reason = reason.clone();
-                            if let Some(resolved) = self
-                                .seek_approval(&env, &mut deadline, call_id, call_input, &reason)
-                                .await
-                            {
-                                (observation, outcome, injection_reason) = resolved;
-                            }
-                        }
-                        let obs_tool_id = observation.tool_id;
-                        observed.push(observation);
-                        // Audit M3 fix — first-fire wins for the
-                        // `TurnOutcome::Escalated` payload. The
-                        // earlier `last-write-wins` behaviour silently
-                        // dropped every escalation but the final one
-                        // in iteration order, even though their audit
-                        // entries still landed. Iteration order
-                        // matches `join_all`'s batch order, so this is
-                        // also the natural reading order for the
-                        // operator inspecting the audit chain.
-                        //
-                        // Chapter Picket — a single result can carry a
-                        // capability RequiresEscalation OR an injection
-                        // signal, never both (the scan only runs when
-                        // outcome is Completed), so this else-if is not a
-                        // priority assumption between the two kinds.
-                        if escalated.is_none() {
-                            if let ToolOutcome::RequiresEscalation { reason, scope } = &outcome {
-                                escalated = Some((reason.clone(), obs_tool_id, scope.clone()));
-                            } else if let Some(reason) = injection_reason {
-                                escalated = Some((reason, obs_tool_id, None));
-                            }
-                        }
-                        planner.observe_tool_outcome(obs_tool_id, &outcome).await;
-                    }
-                    // AL2 — the calls past the cap, in order, so every call
-                    // the model made gets an answer.
-                    for tool_id in over {
-                        let outcome = ToolOutcome::Failed(AivyxError::Tool {
-                            tool: tool_id,
-                            detail: format!(
-                                "not run: at most {MAX_BATCH_CALLS} tool calls run per step; \
-                                 call it again in your next step"
-                            ),
-                        });
-                        observed.push(StepObservation {
-                            tool_id,
-                            summary: ToolOutcomeSummary::Failed,
-                        });
-                        planner.observe_tool_outcome(tool_id, &outcome).await;
-                    }
-
-                    if let Some((reason, pending_tool, scope)) = escalated {
-                        loop_outcome = LoopOutcome::Escalated {
-                            reason,
-                            pending_tool,
-                            scope,
-                        };
-                        break;
-                    }
-                }
+            if let Some((reason, pending_tool, scope)) = escalated {
+                loop_outcome = LoopOutcome::Escalated {
+                    reason,
+                    pending_tool,
+                    scope,
+                };
+                break;
             }
         }
 
@@ -1393,6 +1307,11 @@ fn call_signature(tool_id: ToolId, input: &serde_json::Value) -> u64 {
 /// dispatch order, so an identical batch repeated in a row matches.
 fn batch_signature(batch: &[crate::planner::ToolCallRequest]) -> u64 {
     use std::hash::{Hash, Hasher};
+    // A single call keeps its own signature (the breakers see the same
+    // values as when single calls had their own path).
+    if let [one] = batch {
+        return call_signature(one.tool_id, &one.input);
+    }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for req in batch {
         call_signature(req.tool_id, &req.input).hash(&mut h);
@@ -1555,8 +1474,10 @@ impl TurnSafety {
     ) -> Self {
         Self {
             turn_timeout: turn_timeout_secs.map(Duration::from_secs),
+            // On unless the operator turned it off: it only trips on a
+            // true repeating cycle, so it can't change a healthy turn.
             cycle_config: cycle_detection
-                .unwrap_or(false)
+                .unwrap_or(true)
                 .then(CycleConfig::default_enabled),
             injection_scan_enabled,
             injection_scan_exempt,
@@ -4619,10 +4540,12 @@ mod tests {
 
     #[test]
     fn turn_safety_interactive_maps_config() {
-        // Unset → built-in defaults (no override, no breaker) = bare agent.
-        let off = TurnSafety::interactive(None, None, true, std::collections::BTreeSet::new());
-        assert_eq!(off.turn_timeout, None);
-        assert_eq!(off.cycle_config, None);
+        // Unset → built-in defaults: no timeout override; the small-cycle
+        // breaker on (audit refinement 2026-11-30: it only trips on a true
+        // repeating cycle, so it can't change a healthy turn).
+        let unset = TurnSafety::interactive(None, None, true, std::collections::BTreeSet::new());
+        assert_eq!(unset.turn_timeout, None);
+        assert_eq!(unset.cycle_config, Some(CycleConfig::default_enabled()));
         // default() agrees — the no-op posture used by paths without config.
         assert_eq!(TurnSafety::default().turn_timeout, None);
         assert_eq!(TurnSafety::default().cycle_config, None);
@@ -4635,7 +4558,7 @@ mod tests {
         );
         assert_eq!(on.turn_timeout, Some(Duration::from_secs(300)));
         assert_eq!(on.cycle_config, Some(CycleConfig::default_enabled()));
-        // cycle_detection = Some(false) is off, like None.
+        // cycle_detection = Some(false) turns it off.
         assert_eq!(
             TurnSafety::interactive(None, Some(false), true, std::collections::BTreeSet::new())
                 .cycle_config,

@@ -45,7 +45,7 @@ The model the agent uses and how a turn behaves. Pairs with one provider section
 | `system_prompt` | string |  | Extra instructions added to the agent's system prompt. |
 | `provider` | `openai` \| `ollama` \| `llamacpp` \| `jan` \| `mistralrs` \| `broker` \| `lemonade` | `"llamacpp"` | Which backend serves the model. |
 | `turn_timeout_secs` | integer |  | Per-turn wall-clock deadline override (seconds). Unset → the built-in 120s default. |
-| `cycle_detection` | bool |  | Small-cycle breaker switch. `true` arms the loop's repeating-cycle detector (catches `A,B,A,B,…` that the consecutive-identical breaker misses) with the built-in defaults. |
+| `cycle_detection` | bool |  | Small-cycle breaker switch. On by default (since 2.1.3): the loop's repeating-cycle detector catches `A,B,A,B,…` that the consecutive-identical breaker misses. |
 | `conversation_history_messages` | integer |  | Conversation-history replay depth in messages (user and assistant lines each count as one). Unset → `8`; `0` disables. |
 | `injection_scan_enabled` | bool |  | Global on/off for the active injection scan. Unset → `true` (fail-closed, matching `[sandbox] require_enforcement`'s posture). |
 | `injection_scan_exempt` | list of string |  | Tool names exempted from the active injection scan even when `injection_scan_enabled` is `true`. Matched exactly against `Tool::name()`. |

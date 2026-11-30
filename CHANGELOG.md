@@ -27,6 +27,15 @@ All notable changes to Aivyx are recorded here. This project adheres to
   - The refusal ledger no longer forgets everything after 1024 sessions,
     which could lose a refusal you were about to approve.
 
+### Changed
+
+- The small-cycle loop breaker (`[agent] cycle_detection`) is now on by
+  default for the interactive agent too. It stops a turn only when the
+  model repeats the same short cycle of calls (`A,B,A,B,…`) three times;
+  set `cycle_detection = false` to turn it off.
+- A single tool call and a parallel batch now go through one code path in
+  the turn loop (no behaviour change).
+
 ## [2.1.2] - 2026-11-30
 
 ### Security

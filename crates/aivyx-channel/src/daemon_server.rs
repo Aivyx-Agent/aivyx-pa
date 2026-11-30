@@ -7727,7 +7727,7 @@ fn settings_snapshot(
             alert_at: b.alert_at,
         },
         embeddings_available,
-        cycle_detection: cfg.cycle_detection.unwrap_or(false),
+        cycle_detection: cfg.cycle_detection.unwrap_or(true),
         autonomy_level: cfg.autonomy_level.value.as_str().to_string(),
         autonomy_overrides: cfg
             .autonomy_overrides

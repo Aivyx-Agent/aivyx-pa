@@ -7317,8 +7317,8 @@ fn SettingsPanel() -> Element {
                     }
                 }
                 p { class: "help sub",
-                    "Off by default for the interactive agent; autonomous team agents always \
-                     have it on. Takes effect on the next restart."
+                    "On by default; autonomous team agents always have it on, whatever this \
+                     says. Takes effect on the next restart."
                 }
             }
 

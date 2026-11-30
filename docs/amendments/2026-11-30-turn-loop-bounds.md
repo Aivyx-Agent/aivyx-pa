@@ -59,6 +59,13 @@ during it, leaves a record. `ApprovalResolved` gains the outcome
 `unavailable`: the channel meant to ask but couldn't. A channel that
 doesn't say it asks is audited as before.
 
+## Small-cycle breaker on by default
+
+`[agent] cycle_detection` unset now means on, for the interactive agent as
+it already was for autonomous ones. It trips only when the tail of a turn
+is the same block of 2–3 calls three times over, so a healthy turn never
+sees it; `false` turns it off.
+
 ## Refusal ledger
 
 The ledger of refused calls keeps at most 1024 sessions by dropping the
