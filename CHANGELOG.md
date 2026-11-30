@@ -3,7 +3,7 @@
 All notable changes to Aivyx are recorded here. This project adheres to
 [Semantic Versioning](https://semver.org). Dates are ISO-8601.
 
-## [Unreleased]
+## [2.1.3] - 2026-12-01
 
 ### Fixed
 

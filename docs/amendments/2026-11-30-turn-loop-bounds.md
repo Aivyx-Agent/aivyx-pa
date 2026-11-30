@@ -1,7 +1,7 @@
 # Amendment A25 — Turn Loop Bounds and Crash Handling
 
 **Date:** 2026-11-30
-**Phase:** Agent-loop audit fixes (after aivyx-pa 2.1.2).
+**Phase:** Agent-loop audit fixes (aivyx-pa 2.1.3).
 **Amends:** **D1** (the turn loop contract): two new bounds beside
 `MAX_STEPS_PER_TURN`, how a parallel batch runs, and what a tool that
 panics produces. The chat-approval audit events (2026-10-01 design): when
