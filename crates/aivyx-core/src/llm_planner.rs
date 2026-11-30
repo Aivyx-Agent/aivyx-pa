@@ -598,6 +598,12 @@ struct KvCacheConfig {
 /// this runs inside `begin_turn`, before `ConcreteAgent::turn()`'s own
 /// wall-clock deadline task is even spawned, and the production
 /// transport has no HTTP timeout by design.
+/// Audit AL1 — how many model rounds in one step may name only tools that
+/// don't exist before the planner gives up on the step. Unknown names don't
+/// spend `repair_rounds` (that bounds invalid input), so without this a
+/// confused model is asked again and again until the turn deadline.
+pub(crate) const MAX_UNKNOWN_TOOL_ROUNDS: usize = 3;
+
 const KVCACHE_WARM_UP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// POLISH_WAVES.md sub-project 4, item A — after this many CONSECUTIVE
@@ -1610,6 +1616,8 @@ impl TurnPlanner for LlmPlanner {
         // bounds the latter: after two `invalid_input` repair results
         // the call dispatches as-is (PHASE_101.md Q3).
         let mut repair_rounds = 0usize;
+        // Audit AL1 — rounds whose every call named a tool that doesn't exist.
+        let mut unknown_rounds = 0usize;
         loop {
             let (terminal, step_truncated) = match self.one_step(channel).await {
                 Ok(t) => t,
@@ -1738,7 +1746,15 @@ impl TurnPlanner for LlmPlanner {
                         if batch.is_empty() {
                             // Every extracted call failed (unknown or
                             // invalid). Loop to retry LLM with error
-                            // results in history.
+                            // results in history — a bounded number of
+                            // times when they were all unknown (AL1).
+                            if !had_invalid_input {
+                                unknown_rounds += 1;
+                                if unknown_rounds >= MAX_UNKNOWN_TOOL_ROUNDS {
+                                    self.turn_repair_exhausted = true;
+                                    return NextStep::FinalMessage(unknown_tools_message());
+                                }
+                            }
                             continue;
                         }
                         if batch.len() == 1 {
@@ -1830,7 +1846,15 @@ impl TurnPlanner for LlmPlanner {
                     if batch.is_empty() {
                         // Every call was unknown or failed validation —
                         // loop to retry the LLM with the error results
-                        // in history.
+                        // in history, a bounded number of times when they
+                        // were all unknown (AL1).
+                        if !had_invalid_input {
+                            unknown_rounds += 1;
+                            if unknown_rounds >= MAX_UNKNOWN_TOOL_ROUNDS {
+                                self.turn_repair_exhausted = true;
+                                return NextStep::FinalMessage(unknown_tools_message());
+                            }
+                        }
                         continue;
                     }
 
@@ -2265,6 +2289,15 @@ fn top_n_similar_tools(
     scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     scored.truncate(n);
     scored
+}
+
+/// Audit AL1 — the reply when the model kept calling tools that don't
+/// exist: say so, rather than run to the turn deadline in silence.
+fn unknown_tools_message() -> String {
+    format!(
+        "I stopped: I tried {MAX_UNKNOWN_TOOL_ROUNDS} times to use tools that don't exist \
+         here. Please rephrase, or check which tools are enabled."
+    )
 }
 
 /// Phase 120 Task 6 — operator-style synthetic message for the
@@ -3809,6 +3842,47 @@ mod tests {
             _ => false,
         });
         assert!(has_unknown, "expected a synthetic unknown_tool entry");
+    }
+
+    /// Audit AL1 — a model that keeps naming tools that don't exist gets a
+    /// bounded number of retries, not one model call after another until
+    /// the turn deadline.
+    #[tokio::test]
+    async fn unknown_tool_retries_are_bounded() {
+        let known = Arc::new(FakeTool::new("memory.read"));
+        let unknown = |i: usize| FakeStep {
+            events: vec![],
+            terminal: LlmStepEnd::ToolCalls {
+                calls: vec![ToolCallEnd {
+                    call_id: format!("toolu_bad{i}"),
+                    tool_name: "does.not.exist".to_string(),
+                    input: json!({}),
+                    name_resolution: aivyx_llm::NameResolution::Known,
+                }],
+                text_so_far: String::new(),
+                usage: zero_usage(),
+            },
+        };
+        let provider = FakeLlmProvider::new((0..10).map(unknown).collect());
+        let registry = Arc::new(ToolRegistry::new(vec![known]));
+        let mut planner = LlmPlanner::new(
+            provider.clone(),
+            registry,
+            LlmPlannerConfig::new("m"),
+        );
+        let channel = RecChannel::new();
+        planner
+            .begin_turn(&Message::text(channel.session, "help"), TurnId::new())
+            .await;
+        let step = tokio::time::timeout(std::time::Duration::from_secs(5), planner.next_step(&[], &channel))
+            .await
+            .expect("next_step must return, not loop");
+        match step {
+            NextStep::FinalMessage(m) => assert!(m.contains("don't exist"), "{m}"),
+            other => panic!("expected a FinalMessage, got {other:?}"),
+        }
+        assert_eq!(provider.routes.lock().unwrap().len(), MAX_UNKNOWN_TOOL_ROUNDS);
+        assert!(planner.repair_exhausted());
     }
 
     // ----- Phase 120 — Tool-name fuzzy recovery + auto-correction audit -----

@@ -66,6 +66,12 @@ pub const MAX_STEPS_PER_TURN: usize = 32;
 /// behavior).
 pub const DEFAULT_REPEAT_CALL_LIMIT: usize = 3;
 
+/// Audit AL2 — the most tool calls one planner step may run. A model reply
+/// can ask for any number of calls at once and `MAX_STEPS_PER_TURN` counts
+/// steps, not calls; calls past this cap are not run and come back to the
+/// model as failed, so it can ask again in a later step.
+pub const MAX_BATCH_CALLS: usize = 8;
+
 /// Wall-clock deadline for a single turn. Phase 3 task 4 adds the first
 /// code path that emits `TurnOutcome::TimedOut`. A background task
 /// spawned by the turn loop cancels the channel's cancellation token
@@ -954,17 +960,21 @@ impl ConcreteAgent {
                         effective: &effective,
                         message_origin: message.origin,
                     };
+                    // Audit AL2 — run at most MAX_BATCH_CALLS; the rest
+                    // come back to the model as failed, below.
+                    let mut batch = batch;
+                    let over: Vec<ToolId> = if batch.len() > MAX_BATCH_CALLS {
+                        batch.split_off(MAX_BATCH_CALLS).iter().map(|r| r.tool_id).collect()
+                    } else {
+                        Vec::new()
+                    };
                     let inputs: Vec<(ToolId, serde_json::Value)> =
                         batch.iter().map(|r| (r.tool_id, r.input.clone())).collect();
                     let pause = batch.iter().any(|r| self.pauses_deadline(r.tool_id));
-                    let futures: Vec<_> = batch
-                        .into_iter()
-                        .map(|req| self.run_tool_call(&env, req))
-                        .collect();
                     if pause {
                         deadline.pause();
                     }
-                    let results = join_all(futures).await;
+                    let results = self.run_batch(&env, batch).await;
                     if pause {
                         deadline.resume();
                     }
@@ -1013,6 +1023,22 @@ impl ConcreteAgent {
                             }
                         }
                         planner.observe_tool_outcome(obs_tool_id, &outcome).await;
+                    }
+                    // AL2 — the calls past the cap, in order, so every call
+                    // the model made gets an answer.
+                    for tool_id in over {
+                        let outcome = ToolOutcome::Failed(AivyxError::Tool {
+                            tool: tool_id,
+                            detail: format!(
+                                "not run: at most {MAX_BATCH_CALLS} tool calls run per step; \
+                                 call it again in your next step"
+                            ),
+                        });
+                        observed.push(StepObservation {
+                            tool_id,
+                            summary: ToolOutcomeSummary::Failed,
+                        });
+                        planner.observe_tool_outcome(tool_id, &outcome).await;
                     }
 
                     if let Some((reason, pending_tool, scope)) = escalated {
@@ -1308,6 +1334,14 @@ impl TurnDeadline {
         if let Some(t) = self.task.take() {
             t.abort();
         }
+    }
+}
+
+/// Audit AL5 — a turn that never reaches `stop` (its future dropped by a
+/// caller's timeout, or a panic) still stops its timer.
+impl Drop for TurnDeadline {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -1670,6 +1704,37 @@ impl ConcreteAgent {
         self.tools.get(tool_id).is_some_and(|t| t.pauses_turn_deadline())
     }
 
+    /// Run one step's batch (audits AL3): calls that change files under
+    /// `fs_root` run one after another, so their checkpoints and writes never
+    /// overlap; every other call runs in parallel alongside them. Results
+    /// come back in batch order.
+    async fn run_batch(
+        &self,
+        env: &TurnCallEnv<'_>,
+        batch: Vec<crate::planner::ToolCallRequest>,
+    ) -> Vec<(StepObservation, ToolOutcome, Option<String>)> {
+        let (serial, parallel): (Vec<_>, Vec<_>) =
+            batch.into_iter().enumerate().partition(|(_, r)| {
+                self.tools.get(r.tool_id).is_some_and(|t| t.mutates_fs_root())
+            });
+        let parallel = join_all(
+            parallel
+                .into_iter()
+                .map(|(i, req)| async move { (i, self.run_tool_call(env, req).await) }),
+        );
+        let serial = async {
+            let mut out = Vec::with_capacity(serial.len());
+            for (i, req) in serial {
+                out.push((i, self.run_tool_call(env, req).await));
+            }
+            out
+        };
+        let (a, b) = tokio::join!(parallel, serial);
+        let mut all: Vec<_> = a.into_iter().chain(b).collect();
+        all.sort_by_key(|(i, _)| *i);
+        all.into_iter().map(|(_, r)| r).collect()
+    }
+
     /// A call came back `RequiresEscalation`: ask the operator through the
     /// channel. `Some(result)` replaces the escalation (approved re-run, or a
     /// "declined" / "no answer" tool result the model sees); `None` keeps it
@@ -1697,6 +1762,19 @@ impl ConcreteAgent {
             scope_base: tool.required_scope(&shown).base().to_string(),
             trust_tier: env.channel.trust_tier(),
         };
+        // Audit AL6 — on the chain before the wait when the channel will
+        // really ask, so a prompt still open (or a daemon that dies
+        // meanwhile) leaves a record that it asked.
+        let asks = env.channel.asks_for_approval(&request);
+        let requested = AuditTag::ApprovalRequested {
+            turn_id: env.turn_id,
+            tool: tool_name.clone(),
+            summary: request.summary.clone(),
+        };
+        let mut requested = Some(requested);
+        if asks && let Some(r) = requested.take() {
+            self.audit.on_event(r);
+        }
         deadline.pause();
         let answer = env.channel.request_approval(&request).await;
         deadline.resume();
@@ -1705,23 +1783,33 @@ impl ConcreteAgent {
             crate::Approval::Denied => "denied",
             crate::Approval::TimedOut => "timed_out",
             crate::Approval::Parked { .. } => "parked",
-            crate::Approval::Unavailable => return None,
+            crate::Approval::Unavailable => "unavailable",
         };
+        if answer == crate::Approval::Unavailable && !asks {
+            // The channel can't ask: nothing to audit; the turn ends
+            // escalated and the refusal ledger lets the operator's next
+            // message approve.
+            return None;
+        }
+        // A channel that didn't say it would ask is audited after the fact.
+        if let Some(r) = requested {
+            self.audit.on_event(r);
+        }
+        self.audit.on_event(AuditTag::ApprovalResolved {
+            turn_id: env.turn_id,
+            tool: tool_name.clone(),
+            outcome: outcome_label.to_string(),
+        });
+        if answer == crate::Approval::Unavailable {
+            // It meant to ask but couldn't (e.g. the review queue refused):
+            // the turn ends escalated, as for a channel that can't ask.
+            return None;
+        }
         // The operator was asked in-line and answered: whatever the refusal
         // recorded for this call must not approve a later one (a "no" never
         // pre-approves, a used "yes" is spent).
         self.confirms
             .forget_turn(env.channel.session_id(), env.turn_id, &tool_name);
-        self.audit.on_event(AuditTag::ApprovalRequested {
-            turn_id: env.turn_id,
-            tool: tool_name.clone(),
-            summary: request.summary.clone(),
-        });
-        self.audit.on_event(AuditTag::ApprovalResolved {
-            turn_id: env.turn_id,
-            tool: tool_name,
-            outcome: outcome_label.to_string(),
-        });
         match answer {
             crate::Approval::Approved => {
                 let pause = self.pauses_deadline(tool_id);
@@ -1747,9 +1835,7 @@ impl ConcreteAgent {
             }
             _ => {
                 let detail = match &answer {
-                    crate::Approval::TimedOut => {
-                        "No answer within 10 minutes, so this action was not taken.".to_string()
-                    }
+                    crate::Approval::TimedOut => approval_timed_out_detail(),
                     crate::Approval::Parked { id } => crate::parked_message(id),
                     _ => "The operator declined this action.".to_string(),
                 };
@@ -2128,17 +2214,6 @@ impl ConcreteAgent {
             })
             .await;
 
-        // aivyx-checkpoint — snapshot fs_root before anything that can
-        // mutate it, so a bad fs.write/fs.delete/shell.exec is always
-        // recoverable via GitCheckpointer::restore_to. Best-effort: a
-        // failed checkpoint logs and the call proceeds (see
-        // GitCheckpointer::checkpoint's own contract).
-        if tool.mutates_fs_root()
-            && let Some(checkpointer) = &self.checkpointer
-        {
-            checkpointer.checkpoint(tool.name(), cancellation).await;
-        }
-
         // Task 4 (HIGH, 2026-09-16 audit) — pre-dispatch confirm gate
         // for third-party-integration write/send/delete/archive scopes.
         // Placed here (after the capability grant above already passed,
@@ -2170,6 +2245,19 @@ impl ConcreteAgent {
         // after the refusal on a channel that can't ask).
         let ask_reason = ask_reason.filter(|_| !operator_approved && !ledger_hit);
 
+        // aivyx-checkpoint — snapshot fs_root before anything that can
+        // mutate it, so a bad fs.write/fs.delete/shell.exec is always
+        // recoverable via GitCheckpointer::restore_to. Best-effort: a
+        // failed checkpoint logs and the call proceeds (see
+        // GitCheckpointer::checkpoint's own contract). Audit AL7 — only for
+        // a call about to run: one that stops to ask first changes nothing.
+        if ask_reason.is_none()
+            && tool.mutates_fs_root()
+            && let Some(checkpointer) = &self.checkpointer
+        {
+            checkpointer.checkpoint(tool.name(), cancellation).await;
+        }
+
         let step_start = Instant::now();
         let mut outcome = if let Some(reason) = ask_reason {
             ToolOutcome::RequiresEscalation {
@@ -2178,7 +2266,20 @@ impl ConcreteAgent {
                 scope: None,
             }
         } else {
-            tool.execute(input, &ctx).await
+            // Audit AL4 — a tool that panics fails its own call instead of
+            // tearing down the turn: the call is still audited, the turn
+            // still ends (TurnEnded, finalize) and the model sees a failure.
+            use futures_util::FutureExt;
+            match std::panic::AssertUnwindSafe(tool.execute(input, &ctx))
+                .catch_unwind()
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(_) => ToolOutcome::Failed(AivyxError::Tool {
+                    tool: tool_id,
+                    detail: "the tool crashed".to_string(),
+                }),
+            }
         };
         let step_duration = step_start.elapsed();
 
@@ -2367,6 +2468,12 @@ fn fence_untrusted_output(data: serde_json::Value, tool_name: &str) -> serde_jso
 /// independent fix). Returns `None` when `final_message` looks like a
 /// normal reply, including one that merely *mentions* JSON inline —
 /// only a message that is ENTIRELY a JSON object floors.
+/// The tool result the model sees when an approval prompt got no answer
+/// in time (audit AL8: the channel decides how long that is).
+fn approval_timed_out_detail() -> String {
+    "No answer came in time, so this action was not taken.".to_string()
+}
+
 fn floor_unusable_final_message(msg: &str) -> Option<&'static str> {
     const FLOOR: &str = "I wasn't able to produce a usable reply this turn — please try again.";
     let trimmed = msg.trim();
@@ -3755,6 +3862,198 @@ mod tests {
         }
     }
 
+    /// Audit AL4 — a tool whose `execute` panics.
+    struct CrashTool {
+        id: ToolId,
+        schema: Value,
+    }
+
+    #[async_trait]
+    impl Tool for CrashTool {
+        fn id(&self) -> ToolId {
+            self.id
+        }
+        fn name(&self) -> &str {
+            "crash.now"
+        }
+        fn description(&self) -> &str {
+            "panics"
+        }
+        fn input_schema(&self) -> &Value {
+            &self.schema
+        }
+        fn required_scope(&self, _input: &Value) -> Scope {
+            Scope::parse("memory.read").unwrap()
+        }
+        async fn execute(&self, _input: Value, _ctx: &ToolContext<'_>) -> ToolOutcome {
+            panic!("the tool blew up");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panicking_tool_fails_its_call_and_the_turn_still_ends() {
+        let audit = RecordingAudit::new();
+        let tool = Arc::new(CrashTool { id: ToolId::new(), schema: json!({}) });
+        let tool_id = tool.id;
+        let plan = vec![
+            NextStep::ToolCall {
+                tool_id,
+                input: json!({}),
+                auto_corrected_from: None,
+                extracted_from_text: None,
+            },
+            NextStep::FinalMessage("after the crash".to_string()),
+        ];
+        let caps = CapabilitySet::from_scopes([Scope::parse("memory.read").unwrap()]);
+        let agent = make_agent(caps, vec![tool], audit.clone(), plan);
+        let channel = FakeChannel::new(ChannelPlatform::Local, TrustTier::Trusted);
+        let outcome = agent
+            .turn(Message::text(channel.session, "go"), &channel)
+            .await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }), "{outcome:?}");
+        let events = audit.snapshot();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AuditTag::ToolCall { outcome: ToolOutcomeSummary::Failed, .. }
+        )));
+        assert!(matches!(events.last(), Some(AuditTag::TurnEnded { .. })));
+        assert!(channel.finalized.lock().unwrap().is_some());
+    }
+
+    /// Audits AL2/AL3 — counts runs and the most calls of its kind running
+    /// at once.
+    struct OverlapTool {
+        id: ToolId,
+        name: &'static str,
+        mutates: bool,
+        schema: Value,
+        active: Arc<std::sync::atomic::AtomicUsize>,
+        peak: Arc<std::sync::atomic::AtomicUsize>,
+        runs: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl OverlapTool {
+        fn new(name: &'static str, mutates: bool) -> Self {
+            OverlapTool {
+                id: ToolId::new(),
+                name,
+                mutates,
+                schema: json!({}),
+                active: Default::default(),
+                peak: Default::default(),
+                runs: Default::default(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Tool for OverlapTool {
+        fn id(&self) -> ToolId {
+            self.id
+        }
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            "overlap probe"
+        }
+        fn input_schema(&self) -> &Value {
+            &self.schema
+        }
+        fn required_scope(&self, _input: &Value) -> Scope {
+            Scope::parse("memory.read").unwrap()
+        }
+        fn mutates_fs_root(&self) -> bool {
+            self.mutates
+        }
+        async fn execute(&self, _input: Value, _ctx: &ToolContext<'_>) -> ToolOutcome {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            ToolOutcome::Completed { output: json!("ok"), verified: Verification::NotApplicable }
+        }
+    }
+
+    fn batch_of(tool_id: ToolId, n: usize) -> Vec<crate::planner::ToolCallRequest> {
+        (0..n)
+            .map(|i| crate::planner::ToolCallRequest {
+                tool_id,
+                input: json!({ "n": i }),
+                auto_corrected_from: None,
+                extracted_from_text: None,
+                operator_approved: false,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_batch_runs_at_most_the_cap_and_fails_the_rest() {
+        let audit = RecordingAudit::new();
+        let tool = Arc::new(OverlapTool::new("probe.read", false));
+        let runs = Arc::clone(&tool.runs);
+        let plan = vec![
+            NextStep::ToolCalls(batch_of(tool.id, MAX_BATCH_CALLS + 4)),
+            NextStep::FinalMessage("done".to_string()),
+        ];
+        let caps = CapabilitySet::from_scopes([Scope::parse("memory.read").unwrap()]);
+        let agent = make_agent(caps, vec![tool], audit.clone(), plan);
+        let channel = FakeChannel::new(ChannelPlatform::Local, TrustTier::Trusted);
+        let outcome = agent
+            .turn(Message::text(channel.session, "go"), &channel)
+            .await;
+        match outcome {
+            TurnOutcome::Completed { tool_calls_made, .. } => {
+                assert_eq!(tool_calls_made, MAX_BATCH_CALLS)
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), MAX_BATCH_CALLS);
+    }
+
+    #[tokio::test]
+    async fn file_changing_calls_in_a_batch_run_one_at_a_time() {
+        let audit = RecordingAudit::new();
+        let writer = Arc::new(OverlapTool::new("probe.write", true));
+        let reader = Arc::new(OverlapTool::new("probe.read", false));
+        let (w_peak, w_runs) = (Arc::clone(&writer.peak), Arc::clone(&writer.runs));
+        let r_peak = Arc::clone(&reader.peak);
+        let mut batch = batch_of(writer.id, 3);
+        batch.extend(batch_of(reader.id, 3));
+        let plan = vec![NextStep::ToolCalls(batch), NextStep::FinalMessage("done".into())];
+        let caps = CapabilitySet::from_scopes([Scope::parse("memory.read").unwrap()]);
+        let agent = make_agent(caps, vec![writer, reader], audit.clone(), plan);
+        let channel = FakeChannel::new(ChannelPlatform::Local, TrustTier::Trusted);
+        let outcome = agent
+            .turn(Message::text(channel.session, "go"), &channel)
+            .await;
+        assert!(matches!(outcome, TurnOutcome::Completed { tool_calls_made: 6, .. }), "{outcome:?}");
+        assert_eq!(w_runs.load(Ordering::SeqCst), 3);
+        assert_eq!(w_peak.load(Ordering::SeqCst), 1, "writes overlapped");
+        assert!(r_peak.load(Ordering::SeqCst) > 1, "reads should still run in parallel");
+    }
+
+    /// Audit AL5 — a turn future dropped mid-turn (a caller's timeout, a
+    /// panic) must not leave its deadline timer to cancel the token later.
+    #[tokio::test]
+    async fn a_dropped_deadline_never_fires() {
+        let token = CancellationToken::new();
+        let deadline = TurnDeadline::start(Duration::from_millis(20), token.clone());
+        drop(deadline);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!token.is_cancelled());
+    }
+
+    /// Audit AL8 — the channel sets the approval timeout (a federation
+    /// request gets what's left of its deadline), so the message names none.
+    #[test]
+    fn the_timed_out_approval_message_names_no_fixed_duration() {
+        let text = approval_timed_out_detail();
+        assert!(!text.contains("minute"), "{text}");
+        assert!(text.contains("not taken"), "{text}");
+    }
+
     async fn run_slow(pauses: bool) -> TurnOutcome {
         let tool = Arc::new(SlowTool { id: ToolId::new(), pauses, schema: json!({}) });
         let tool_id = tool.id;
@@ -5100,6 +5399,55 @@ mod tests {
             ref_count, 1,
             "exactly one checkpoint (before fs.write), none for the unrelated tool: {refs}"
         );
+    }
+
+    /// Audit AL7 — a call that stops to ask (here the `manual` autonomy
+    /// level) never runs, so it takes no checkpoint.
+    #[tokio::test]
+    async fn a_call_that_asks_first_takes_no_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        aivyx_checkpoint::test_support::init_repo(dir.path()).await;
+        let fs_root = dir.path().to_path_buf();
+        let write_tool: Arc<dyn Tool> = Arc::new(
+            crate::tools::fs::FsWriteToolConfig::new(fs_root.clone())
+                .build()
+                .expect("fs_root must be canonicalizable"),
+        );
+        let write_id = write_tool.id();
+        let checkpointer = Arc::new(
+            aivyx_checkpoint::GitCheckpointer::detect(&fs_root, vec![])
+                .await
+                .expect("fs_root is a real git repo"),
+        );
+        let caps = CapabilitySet::from_scopes([Scope::parse(&format!(
+            "fs.write:{}/**",
+            fs_root.display()
+        ))
+        .unwrap()]);
+        let registry = Arc::new(ToolRegistry::new(vec![write_tool]));
+        let plan = Arc::new(vec![
+            NextStep::ToolCall {
+                tool_id: write_id,
+                input: json!({ "path": "new.txt", "content": "hello" }),
+                auto_corrected_from: None,
+                extracted_from_text: None,
+            },
+            NextStep::FinalMessage("done".to_string()),
+        ]);
+        let agent = ConcreteAgent::new(AgentId::new(), caps, registry, RecordingAudit::new(), move || {
+            Box::new(crate::planner::VecPlanner::new((*plan).clone()))
+        })
+        .with_checkpointer(Some(checkpointer))
+        .with_confirm_all(true);
+        let channel = FakeChannel::new(ChannelPlatform::Local, TrustTier::Trusted);
+        let out = agent.turn(Message::text(channel.session, "write"), &channel).await;
+        assert!(matches!(out, TurnOutcome::Escalated { .. }), "{out:?}");
+        let refs = aivyx_checkpoint::test_support::git(
+            dir.path(),
+            &["for-each-ref", "refs/aivyx/checkpoints/"],
+        )
+        .await;
+        assert_eq!(refs.lines().filter(|l| !l.is_empty()).count(), 0, "{refs}");
     }
 
     #[tokio::test]
@@ -6769,6 +7117,10 @@ mod tests {
         inner: FakeChannel,
         answers: Mutex<std::collections::VecDeque<crate::Approval>>,
         asked: Mutex<Vec<crate::ApprovalRequest>>,
+        /// AL6 — when set, records whether `ApprovalRequested` was already
+        /// on the chain at the moment the channel was asked.
+        audit: Option<Arc<RecordingAudit>>,
+        requested_before_answer: Mutex<Option<bool>>,
     }
     impl ApprovingChannel {
         fn new(answers: &[crate::Approval]) -> Self {
@@ -6776,6 +7128,8 @@ mod tests {
                 inner: FakeChannel::new(ChannelPlatform::Local, TrustTier::Trusted),
                 answers: Mutex::new(answers.iter().cloned().collect()),
                 asked: Mutex::new(Vec::new()),
+                audit: None,
+                requested_before_answer: Mutex::new(None),
             }
         }
     }
@@ -6802,7 +7156,17 @@ mod tests {
         fn cancellation_token(&self) -> CancellationToken {
             self.inner.cancellation_token()
         }
+        fn asks_for_approval(&self, _r: &crate::ApprovalRequest) -> bool {
+            true
+        }
         async fn request_approval(&self, r: &crate::ApprovalRequest) -> crate::Approval {
+            if let Some(audit) = &self.audit {
+                let seen = audit
+                    .snapshot()
+                    .iter()
+                    .any(|e| matches!(e, AuditTag::ApprovalRequested { .. }));
+                *self.requested_before_answer.lock().unwrap() = Some(seen);
+            }
             self.asked.lock().unwrap().push(r.clone());
             self.answers
                 .lock()
@@ -6951,6 +7315,43 @@ mod tests {
             .any(|e| matches!(e, AuditTag::ApprovalRequested { .. })));
         assert!(events.iter().any(|e| matches!(e,
             AuditTag::ApprovalResolved { outcome, .. } if outcome == "timed_out")));
+    }
+
+    #[tokio::test]
+    async fn the_approval_request_is_audited_before_the_answer() {
+        let tool = ConfirmFirstTool::new();
+        let audit = RecordingAudit::new();
+        let agent = make_agent(
+            fs_read_caps(),
+            vec![tool.clone()],
+            audit.clone(),
+            delete_plan(tool.id, json!({"path": "todo.md"})),
+        );
+        let mut channel = ApprovingChannel::new(&[crate::Approval::Denied]);
+        channel.audit = Some(audit.clone());
+        agent
+            .turn(Message::text(channel.session_id(), "delete"), &channel)
+            .await;
+        assert_eq!(*channel.requested_before_answer.lock().unwrap(), Some(true));
+    }
+
+    #[tokio::test]
+    async fn an_approval_the_channel_cannot_ask_is_audited_unavailable() {
+        let tool = ConfirmFirstTool::new();
+        let audit = RecordingAudit::new();
+        let agent = make_agent(
+            fs_read_caps(),
+            vec![tool.clone()],
+            audit.clone(),
+            delete_plan(tool.id, json!({"path": "todo.md"})),
+        );
+        let channel = ApprovingChannel::new(&[crate::Approval::Unavailable]);
+        let out = agent
+            .turn(Message::text(channel.session_id(), "delete"), &channel)
+            .await;
+        assert!(matches!(out, TurnOutcome::Escalated { .. }), "{out:?}");
+        assert!(audit.snapshot().iter().any(|e| matches!(e,
+            AuditTag::ApprovalResolved { outcome, .. } if outcome == "unavailable")));
     }
 
     #[tokio::test]

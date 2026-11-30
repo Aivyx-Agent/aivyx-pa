@@ -216,6 +216,10 @@ impl<W: Write + Send + 'static> ChannelContext for LocalChannel<W> {
     /// Ask through the installed approver (a terminal prompt in the
     /// binary), on a blocking thread; no answer in `APPROVAL_TIMEOUT` →
     /// `TimedOut`. No approver → the channel can't ask.
+    fn asks_for_approval(&self, _request: &aivyx_core::ApprovalRequest) -> bool {
+        self.approver.is_some()
+    }
+
     async fn request_approval(
         &self,
         request: &aivyx_core::ApprovalRequest,

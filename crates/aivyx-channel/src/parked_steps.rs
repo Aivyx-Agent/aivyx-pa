@@ -692,6 +692,10 @@ impl ChannelContext for ParkingChannel {
         self.inner.cancellation_token()
     }
 
+    fn asks_for_approval(&self, request: &ApprovalRequest) -> bool {
+        self.parker.parks(&request.scope_base) || self.inner.asks_for_approval(request)
+    }
+
     async fn request_approval(&self, request: &ApprovalRequest) -> Approval {
         if self.parker.parks(&request.scope_base) {
             self.parker.park(request, &self.origin).await

@@ -25,6 +25,10 @@ pub const ASK_THEN_END_TURN: &str = "Ask the operator and END YOUR TURN; only if
      turn as the refusal is not accepted.";
 
 /// How long a remembered refusal stays approvable, whatever happens.
+/// Audit AL9 — the most sessions the ledger tracks; past it the ones seen
+/// longest ago (no pending refusal) are dropped first.
+const MAX_SESSIONS: usize = 1024;
+
 pub const APPROVAL_WINDOW: Duration = Duration::from_secs(10 * 60);
 
 /// What a refused call is remembered by: the session, the tool, and a digest
@@ -43,7 +47,8 @@ struct Pending {
 #[derive(Debug, Default)]
 struct Inner {
     /// Per session: the latest turn seen and how many turns have begun.
-    epochs: HashMap<SessionId, (TurnId, u64)>,
+    /// Per session: its current turn, turn count and when it was last seen.
+    epochs: HashMap<SessionId, (TurnId, u64, Instant)>,
     refused: HashMap<CallKey, Pending>,
 }
 
@@ -120,28 +125,48 @@ impl OperatorConfirmations {
         if !approves {
             inner.refused.retain(|(s, _, _), _| *s != session);
         }
-        if inner.epochs.len() > 1024 {
-            // Forget everything: the cost is one more "please confirm".
-            inner.epochs.clear();
-            inner.refused.clear();
-        }
-        let e = inner.epochs.entry(session).or_insert((turn, 0));
+        let now = Instant::now();
+        let e = inner.epochs.entry(session).or_insert((turn, 0, now));
         if e.0 != turn {
-            *e = (turn, e.1 + 1);
+            *e = (turn, e.1 + 1, now);
+        }
+        e.2 = now;
+        if inner.epochs.len() > MAX_SESSIONS {
+            Self::evict(&mut inner, session);
         }
         let epochs = inner.epochs.clone();
         inner.refused.retain(|(s, _, _), p| {
-            epochs.get(s).is_some_and(|(_, now)| *now <= p.epoch + 1)
+            epochs.get(s).is_some_and(|(_, now, _)| *now <= p.epoch + 1)
         });
     }
 
     fn epoch(inner: &Inner, session: SessionId, turn: TurnId) -> u64 {
         match inner.epochs.get(&session) {
-            Some((t, n)) if *t == turn => *n,
+            Some((t, n, _)) if *t == turn => *n,
             // A turn that never called `begin_turn` (a resumed approved
             // call): it is not a reply to anything.
-            Some((_, n)) => n + 1,
+            Some((_, n, _)) => n + 1,
             None => 0,
+        }
+    }
+
+    /// Audit AL9 — over [`MAX_SESSIONS`], drop the sessions seen longest ago
+    /// (down to three quarters, so this doesn't run every turn), never one
+    /// with a pending refusal and never `current`. It used to clear the
+    /// whole ledger, losing a refusal the operator was about to approve.
+    fn evict(inner: &mut Inner, current: SessionId) {
+        let pending: std::collections::HashSet<SessionId> =
+            inner.refused.keys().map(|(s, _, _)| *s).collect();
+        let mut by_age: Vec<(SessionId, Instant)> = inner
+            .epochs
+            .iter()
+            .filter(|(s, _)| **s != current && !pending.contains(s))
+            .map(|(s, (_, _, at))| (*s, *at))
+            .collect();
+        by_age.sort_by_key(|(_, at)| *at);
+        let excess = inner.epochs.len().saturating_sub(MAX_SESSIONS * 3 / 4);
+        for (s, _) in by_age.into_iter().take(excess) {
+            inner.epochs.remove(&s);
         }
     }
 
@@ -249,6 +274,30 @@ mod tests {
         let t = TurnId::new();
         l.begin_turn(s, t, true);
         t
+    }
+
+    #[test]
+    fn many_other_sessions_do_not_drop_a_pending_refusal() {
+        // Audit AL9: cron and webhook turns each open a fresh session; past
+        // 1024 of them the ledger used to forget everything at once.
+        let l = OperatorConfirmations::default();
+        let s = SessionId::new();
+        let t1 = turn(&l, s);
+        l.record_refusal(s, t1, "fs.delete", d(json!({"path": "a"})));
+        for _ in 0..1100 {
+            turn(&l, SessionId::new());
+        }
+        let t2 = turn(&l, s);
+        assert!(l.take_refusal(s, t2, "fs.delete", d(json!({"path": "a"}))));
+    }
+
+    #[test]
+    fn the_ledger_stays_bounded() {
+        let l = OperatorConfirmations::default();
+        for _ in 0..5000 {
+            turn(&l, SessionId::new());
+        }
+        assert!(l.0.lock().unwrap().epochs.len() <= MAX_SESSIONS);
     }
 
     #[test]

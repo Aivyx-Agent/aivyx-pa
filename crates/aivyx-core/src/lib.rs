@@ -401,6 +401,16 @@ pub trait ChannelContext: Send + Sync {
         Approval::Unavailable
     }
 
+    /// Whether [`request_approval`](Self::request_approval) would put
+    /// `request` in front of the operator (audit AL6): the turn loop then
+    /// audits `ApprovalRequested` *before* waiting, so a prompt still open
+    /// leaves a record. Default `false`: a channel that doesn't say so is
+    /// audited as before, both events after the answer, and an `Unavailable`
+    /// answer leaves none. A wrapper delegates, like `request_approval`.
+    fn asks_for_approval(&self, _request: &ApprovalRequest) -> bool {
+        false
+    }
+
     /// Stable, per-channel-instance partition identifier used by the
     /// turn loop to namespace session-scoped state (currently: memory
     /// tool topics). Returns `None` for single-partition channels

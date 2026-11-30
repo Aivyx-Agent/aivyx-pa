@@ -127,8 +127,9 @@ pub enum AuditEvent {
         summary: String,
     },
 
-    /// The operator's answer to an approval prompt: `approved`, `denied`
-    /// or `timed_out`. Additive.
+    /// The operator's answer to an approval prompt: `approved`, `denied`,
+    /// `timed_out`, `parked` (sent to the review queue) or `unavailable`
+    /// (the channel meant to ask but couldn't). Additive.
     ApprovalResolved {
         turn_id: TurnId,
         tool: String,

@@ -9344,6 +9344,10 @@ struct IpcChannelBridge {
 
 #[async_trait::async_trait]
 impl ChannelContext for IpcChannelBridge {
+    fn asks_for_approval(&self, _request: &aivyx_core::ApprovalRequest) -> bool {
+        self.approvals.is_some()
+    }
+
     async fn request_approval(
         &self,
         request: &aivyx_core::ApprovalRequest,

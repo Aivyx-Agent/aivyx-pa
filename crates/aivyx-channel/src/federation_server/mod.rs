@@ -654,6 +654,10 @@ impl ChannelContext for FederationContext {
 
     /// Park a waiting step in the operator's review queue and wait for the
     /// decision, for at most what is left of the request's deadline.
+    fn asks_for_approval(&self, _request: &ApprovalRequest) -> bool {
+        true
+    }
+
     async fn request_approval(&self, request: &ApprovalRequest) -> Approval {
         if self.cancel.is_cancelled() {
             return Approval::Denied;

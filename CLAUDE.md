@@ -138,7 +138,10 @@ frontend crate outside `default-members`.
   exceptional path. Bounded by `MAX_STEPS_PER_TURN = 32` and a 120s
   wall-clock timeout, plus two loop breakers: a repeated-call breaker (3
   identical consecutive tool calls trips `TurnOutcome::Looping`, Chapter
-  Bridle) and a small-cycle breaker for `A,B,A,B,…` patterns.
+  Bridle) and a small-cycle breaker for `A,B,A,B,…` patterns. Since A25:
+  at most `MAX_BATCH_CALLS = 8` calls per step (file-changing ones in a
+  batch run one at a time), at most 3 model retries per step on unknown
+  tool names, and a panicking tool becomes a failed call, not a lost turn.
 - **D3 Agent trait + outcome types** — `Verification` / `ToolOutcome` /
   `TurnOutcome` model every possible turn result explicitly.
 - **D4 Capability Taxonomy** — `Scope` (`aivyx-capability/src/lib.rs`) is a

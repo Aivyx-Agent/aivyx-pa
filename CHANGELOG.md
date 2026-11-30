@@ -3,6 +3,30 @@
 All notable changes to Aivyx are recorded here. This project adheres to
 [Semantic Versioning](https://semver.org). Dates are ISO-8601.
 
+## [Unreleased]
+
+### Fixed
+
+- The turn loop (agent-loop audit, Amendment A25,
+  `docs/amendments/2026-11-30-turn-loop-bounds.md`):
+  - A model that keeps calling tools that don't exist is retried at most
+    3 times per step, then the turn says so, instead of asking the model
+    again and again until the turn's deadline.
+  - One step runs at most 8 tool calls; the model hears that the rest
+    weren't run.
+  - File-changing calls in one parallel batch run one after another, so
+    each gets its own checkpoint and two writes can't race.
+  - A tool that crashes fails its own call ("the tool crashed") instead of
+    ending the turn without an audit record or a reply.
+  - A call that stops to ask the operator no longer takes a git checkpoint
+    first.
+  - The approval prompt is recorded in the audit log when it's shown, not
+    only once it's answered.
+  - "No answer in time" no longer claims 10 minutes (a federation request
+    waits for what's left of its own deadline).
+  - The refusal ledger no longer forgets everything after 1024 sessions,
+    which could lose a refusal you were about to approve.
+
 ## [2.1.2] - 2026-11-30
 
 ### Security
