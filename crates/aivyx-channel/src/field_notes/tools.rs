@@ -112,6 +112,8 @@ pub struct FieldNotesProposeTool {
     store: Arc<dyn NotesStore>,
     log: Arc<CitationLog>,
     secrets: Arc<dyn aivyx_secrets::SecretStore>,
+    /// Refreshed after a proposal that re-confirms an approved fact.
+    catalog: Option<super::NotesCatalog>,
     schema: Value,
 }
 
@@ -134,8 +136,16 @@ impl FieldNotesProposeTool {
             store,
             log,
             secrets,
+            catalog: None,
             schema: propose_schema(),
         }
+    }
+
+    /// Keep this prompt-index catalog current when a proposal refreshes an
+    /// approved fact. Queued proposals never change the index.
+    pub fn with_catalog(mut self, catalog: super::NotesCatalog) -> Self {
+        self.catalog = Some(catalog);
+        self
     }
 }
 
@@ -202,6 +212,11 @@ impl Tool for FieldNotesProposeTool {
             },
             Err(_) => "refused",
         };
+        if outcome == "refreshed"
+            && let Some(catalog) = &self.catalog
+        {
+            catalog.refresh(self.store.as_ref()).await;
+        }
         // Secret handles are substituted before `execute`, so a name field may
         // hold a secret's value; audit it only when it is a valid name that the
         // scrubber leaves unchanged (a name-shaped secret is scrubbed).
@@ -557,6 +572,40 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_refreshed_proposal_refreshes_the_catalog_and_a_queued_one_does_not() {
+        let mut r = rig().await;
+        let catalog = super::super::NotesCatalog::default();
+        r.propose = FieldNotesProposeTool::new(
+            r.store.clone(),
+            r.log.clone(),
+            Arc::new(aivyx_secrets::MemoryStore::default()),
+        )
+        .with_catalog(catalog.clone());
+        // A new value is queued; the index (approved facts only) is untouched.
+        let out = r
+            .propose
+            .execute(
+                json!({"target": "vm", "key": "address", "value": "10.0.0.9", "reason": "x"}),
+                &r.ctx(MessageOrigin::Operator),
+            )
+            .await;
+        assert!(text(&out).starts_with("queued"), "{}", text(&out));
+        assert!(catalog.prompt_block().is_none());
+        // Re-confirming the approved value refreshes it, and the catalog.
+        r.log.record(&r.session(), "shell.exec", "inet 10.0.0.5/24", 5);
+        let out = r
+            .propose
+            .execute(
+                json!({"target": "vm", "key": "address", "value": "10.0.0.5", "reason": "ip a"}),
+                &r.ctx(MessageOrigin::Operator),
+            )
+            .await;
+        assert!(text(&out).starts_with("refreshed"), "{}", text(&out));
+        let block = catalog.prompt_block().expect("catalog refreshed");
+        assert!(block.contains("vm"), "{block}");
     }
 
     #[test]

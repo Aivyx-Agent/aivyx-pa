@@ -9457,6 +9457,10 @@ async fn run_async(
         aivyx_channel::field_notes::PaNotesStore::new(storage.domain(KeyDomain::FieldNotes)),
     );
     let citation_log: Arc<aivyx_fieldnotes::CitationLog> = Arc::default();
+    // The prompt index, rendered from approved facts; refreshed now and when a
+    // proposal refreshes a fact (and, from the operator surfaces, after ops).
+    let notes_catalog = aivyx_channel::field_notes::NotesCatalog::default();
+    notes_catalog.refresh(field_notes_store.as_ref()).await;
     let memory_read = MemoryReadTool::new(Arc::clone(&memory));
     // Phase 7 task 5 — per-topic GC tripwire. Phase 9 Task 3 moved
     // resolution into `aivyx-config`; the cap arrives pre-parsed
@@ -9540,7 +9544,8 @@ async fn run_async(
             Arc::clone(&field_notes_store),
             Arc::clone(&citation_log),
             Arc::clone(&user_secrets),
-        )) as Arc<dyn Tool>,
+        )
+        .with_catalog(notes_catalog.clone())) as Arc<dyn Tool>,
     ];
     let shell_exec_scope: Option<Scope> = match build_shell_exec_for_channel(
         channel_kind,
@@ -10916,6 +10921,7 @@ async fn run_async(
     let secret_catalog = aivyx_channel::user_secrets::SecretCatalog::default();
     secret_catalog.refresh(user_secrets.as_ref()).await;
     let child_secret_catalog = secret_catalog.clone();
+    let child_notes_catalog = notes_catalog.clone();
     let child_user_secrets = Arc::clone(&user_secrets);
     let child_citation_log = Arc::clone(&citation_log);
     let provider_for_factory = Arc::clone(&provider);
@@ -11104,10 +11110,12 @@ async fn run_async(
         // own clone of the rendered `## Default skills` section.
         let child_refresher_default_skills_section = default_skills_section_for_factory.clone();
         let child_catalog = child_secret_catalog.clone();
+        let child_notes = child_notes_catalog.clone();
         let child_planner_factory = move || {
             let mut cfg = planner_config
                 .clone()
-                .with_secret_block(child_catalog.prompt_block());
+                .with_secret_block(child_catalog.prompt_block())
+                .with_notes_block(child_notes.prompt_block());
             let snap = child_refresher_shared
                 .read()
                 .expect("persona lock not poisoned at child turn build");
@@ -11486,10 +11494,12 @@ async fn run_async(
         // own clone of the rendered `## Default skills` section.
         let daemon_refresher_default_skills_section = default_skills_section.clone();
         let daemon_secret_catalog = secret_catalog.clone();
+        let daemon_notes_catalog = notes_catalog.clone();
         let planner_factory = move || {
             let mut cfg = planner_config
                 .clone()
-                .with_secret_block(daemon_secret_catalog.prompt_block());
+                .with_secret_block(daemon_secret_catalog.prompt_block())
+                .with_notes_block(daemon_notes_catalog.prompt_block());
             // Per-turn rebuild from current Persona state.
             let snap = daemon_refresher_shared
                 .read()
@@ -13521,6 +13531,7 @@ async fn run_async(
                     confirm_integration_writes,
                     conversation_seeder: None,
                     secrets: Some((Arc::clone(&user_secrets), secret_catalog.clone())),
+                    field_notes: Some((Arc::clone(&citation_log), notes_catalog.clone())),
                 };
                 let agent = aivyx_channel::build_agent_stack(
                     Arc::clone(&provider),

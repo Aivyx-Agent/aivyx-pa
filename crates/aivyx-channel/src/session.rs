@@ -267,6 +267,13 @@ pub struct AgentStackSpec {
         Arc<dyn aivyx_secrets::SecretStore>,
         crate::user_secrets::SecretCatalog,
     )>,
+    /// Field notes — the session's citation log and the catalog behind the
+    /// planner's notes index. `None` leaves proposals uncited and the prompt
+    /// without an index. Set it only where `secrets` is set.
+    pub field_notes: Option<(
+        Arc<aivyx_fieldnotes::CitationLog>,
+        crate::field_notes::NotesCatalog,
+    )>,
 }
 
 impl AgentStackSpec {
@@ -296,6 +303,7 @@ impl AgentStackSpec {
             confirm_integration_writes: c.confirm_integration_writes,
             conversation_seeder: None,
             secrets: None,
+            field_notes: None,
         }
     }
 }
@@ -344,9 +352,15 @@ pub fn build_agent_stack(
         confirm_integration_writes,
         conversation_seeder,
         secrets,
+        field_notes,
     } = spec;
     let (secret_store, secret_catalog) = match secrets {
         Some((store, catalog)) => (Some(store), Some(catalog)),
+        None => (None, None),
+    };
+
+    let (citation_log, notes_catalog) = match field_notes {
+        Some((log, catalog)) => (Some(log), Some(catalog)),
         None => (None, None),
     };
 
@@ -384,6 +398,9 @@ pub fn build_agent_stack(
             if let Some(ref catalog) = secret_catalog {
                 cfg = cfg.with_secret_block(catalog.prompt_block());
             }
+            if let Some(ref catalog) = notes_catalog {
+                cfg = cfg.with_notes_block(catalog.prompt_block());
+            }
             if let Some(ref refresher) = prompt_refresher_for_factory {
                 cfg.system_prompt = Some(refresher());
             }
@@ -406,6 +423,7 @@ pub fn build_agent_stack(
     .with_rate_gate(rate_gate)
     .with_checkpointer(checkpointer)
     .with_secrets(secret_store)
+    .with_citations(citation_log)
     // Task 4 fix round 1 — same `[access] confirm_destructive` posture as
     // the tool-level fs.write/fs.delete/git.commit gate; without this the
     // agent-level confirm-destructive gate in `run_tool_call` (D1) never
@@ -1014,5 +1032,183 @@ mod tests {
     fn parse_image_command_empty_is_error() {
         assert!(parse_image_command("").is_err());
         assert!(parse_image_command("   ").is_err());
+    }
+
+    // ---- Field notes wiring in build_agent_stack ----
+
+    use aivyx_core::{CancellationToken, Tool, ToolContext, ToolId, ToolOutcome, Verification};
+    use aivyx_llm::{
+        LlmError, LlmRequest, LlmStepEnd, LlmStream, LlmStreamEvent, LlmUsage, ToolCallEnd,
+    };
+    use serde_json::{Value, json};
+    use std::sync::Mutex;
+
+    struct ProbeTool(ToolId);
+
+    #[async_trait::async_trait]
+    impl Tool for ProbeTool {
+        fn id(&self) -> ToolId {
+            self.0
+        }
+        fn name(&self) -> &str {
+            "net.probe"
+        }
+        fn description(&self) -> &str {
+            "test"
+        }
+        fn input_schema(&self) -> &Value {
+            static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+            SCHEMA.get_or_init(|| json!({"type": "object"}))
+        }
+        fn required_scope(&self, _input: &Value) -> aivyx_capability::Scope {
+            aivyx_capability::Scope::parse("memory.read").unwrap()
+        }
+        async fn execute(&self, _input: Value, _ctx: &ToolContext<'_>) -> ToolOutcome {
+            ToolOutcome::Completed {
+                output: json!("inet 10.9.8.7/24"),
+                verified: Verification::NotApplicable,
+            }
+        }
+    }
+
+    /// Step one calls `net.probe`; step two answers. Records each request's
+    /// system prompt.
+    struct ProbeProvider {
+        systems: Mutex<Vec<Option<String>>>,
+    }
+
+    struct EndOnly(Option<LlmStepEnd>);
+
+    #[async_trait::async_trait]
+    impl LlmStream for EndOnly {
+        async fn next_event(&mut self) -> Result<Option<LlmStreamEvent>, LlmError> {
+            Ok(None)
+        }
+        async fn finish(mut self: Box<Self>) -> Result<LlmStepEnd, LlmError> {
+            Ok(self.0.take().unwrap())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for ProbeProvider {
+        async fn chat_stream(
+            &self,
+            request: LlmRequest<'_>,
+            _cancel: &CancellationToken,
+        ) -> Result<Box<dyn LlmStream>, LlmError> {
+            let mut systems = self.systems.lock().unwrap();
+            systems.push(request.system.map(str::to_string));
+            let end = if systems.len() == 1 {
+                LlmStepEnd::ToolCalls {
+                    calls: vec![ToolCallEnd {
+                        call_id: "c1".into(),
+                        tool_name: "net.probe".into(),
+                        input: json!({}),
+                        name_resolution: aivyx_llm::NameResolution::Known,
+                    }],
+                    text_so_far: String::new(),
+                    usage: LlmUsage::default(),
+                }
+            } else {
+                LlmStepEnd::FinalMessage {
+                    text: "done".into(),
+                    usage: LlmUsage::default(),
+                }
+            };
+            Ok(Box::new(EndOnly(Some(end))))
+        }
+    }
+
+    fn probe_spec(
+        field_notes: Option<(
+            Arc<aivyx_fieldnotes::CitationLog>,
+            crate::field_notes::NotesCatalog,
+        )>,
+    ) -> AgentStackSpec {
+        AgentStackSpec {
+            model: "m".into(),
+            system_prompt: "base".into(),
+            max_tokens: 64,
+            capabilities: CapabilitySet::from_scopes([
+                aivyx_capability::Scope::parse("memory.read").unwrap(),
+            ]),
+            tools: Arc::new(ToolRegistry::new(vec![Arc::new(ProbeTool(ToolId::new()))])),
+            tool_allowlist: None,
+            memory_topic_prefix: None,
+            role_overrides: None,
+            context_window_tokens: None,
+            prune_sink: None,
+            context_provider: None,
+            system_prompt_refiner: None,
+            prompt_refresher: None,
+            budget_gate: None,
+            rate_gate: None,
+            turn_safety: aivyx_core::TurnSafety::default(),
+            checkpointer: None,
+            confirm_integration_writes: false,
+            conversation_seeder: None,
+            secrets: None,
+            field_notes,
+        }
+    }
+
+    /// One turn through a real `build_agent_stack`; returns the system prompt
+    /// of the first request and the session id.
+    async fn run_probe_turn(spec: AgentStackSpec) -> (Option<String>, String) {
+        let provider = Arc::new(ProbeProvider {
+            systems: Mutex::new(Vec::new()),
+        });
+        let agent = build_agent_stack(
+            provider.clone(),
+            Arc::new(aivyx_core::NullAuditHook),
+            spec,
+        );
+        let channel = LocalChannel::new("t", Vec::<u8>::new());
+        let session = channel.session_id();
+        agent
+            .turn(aivyx_core::Message::text(session, "go"), &channel)
+            .await;
+        let first = provider.systems.lock().unwrap()[0].clone();
+        (first, session.to_string())
+    }
+
+    #[tokio::test]
+    async fn a_stack_with_field_notes_gets_the_index_and_records_citations() {
+        use aivyx_fieldnotes::{NotesStore, Op, TargetKind};
+        let store = aivyx_fieldnotes::MemoryStore::default();
+        let scrubber = aivyx_secrets::Scrubber::default();
+        let now = aivyx_fieldnotes::now_secs();
+        store
+            .apply(
+                Op::UpsertTarget {
+                    name: "web-1".into(),
+                    kind: TargetKind::Host,
+                    description: None,
+                    default_ttl_days: None,
+                },
+                &scrubber,
+                now,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let catalog = crate::field_notes::NotesCatalog::default();
+        catalog.refresh(&store).await;
+        let block = catalog.prompt_block().expect("index rendered");
+        let log = Arc::new(aivyx_fieldnotes::CitationLog::default());
+
+        let (system, session) = run_probe_turn(probe_spec(Some((log.clone(), catalog)))).await;
+        let system = system.unwrap();
+        assert!(system.starts_with("base"), "{system}");
+        assert!(system.ends_with(&block), "{system}");
+        // The probe's output was recorded for this session, so a proposal
+        // quoting it is cited.
+        assert!(log.cite(&session, "10.9.8.7").is_some());
+    }
+
+    #[tokio::test]
+    async fn a_stack_without_field_notes_has_no_index_and_no_citations() {
+        let (system, _) = run_probe_turn(probe_spec(None)).await;
+        assert_eq!(system.as_deref(), Some("base"));
     }
 }

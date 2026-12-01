@@ -4,11 +4,46 @@
 mod tools;
 pub use tools::{FieldNotesProposeTool, FieldNotesReadTool};
 
-use aivyx_fieldnotes::{Notebook, NotesStore, Op, OpResult, Refusal, StoreError, decode, encode};
+use std::sync::{Arc, RwLock};
+
+use aivyx_fieldnotes::{
+    Notebook, NotesStore, Op, OpResult, Refusal, StoreError, Visibility, decode, encode,
+};
 use aivyx_secrets::Scrubber;
 use aivyx_storage::DomainHandle;
 
 const RECORD: &[u8] = b"notebook";
+
+/// The rendered prompt index (target names, kinds, fact counts — never
+/// values), read by the synchronous planner factories and refreshed at
+/// start-up, after an operator op, and after a proposal refreshes a fact.
+/// Clones share one block.
+#[derive(Clone, Default)]
+pub struct NotesCatalog(Arc<RwLock<Option<String>>>);
+
+impl NotesCatalog {
+    pub async fn refresh(&self, store: &dyn NotesStore) {
+        let block = match store.load().await {
+            Ok(nb) => aivyx_fieldnotes::prompt_index(
+                &nb,
+                &Visibility::All,
+                ("field_notes.read", "field_notes.propose"),
+                aivyx_fieldnotes::now_secs(),
+            ),
+            // The error text is not logged: a store error can carry detail
+            // we don't want in a log, and the block is simply absent.
+            Err(_) => {
+                eprintln!("aivyx-pa field notes: couldn't load the notebook for the prompt index");
+                None
+            }
+        };
+        *self.0.write().unwrap() = block;
+    }
+
+    pub fn prompt_block(&self) -> Option<String> {
+        self.0.read().unwrap().clone()
+    }
+}
 
 pub struct PaNotesStore {
     handle: DomainHandle,
@@ -100,6 +135,51 @@ mod tests {
             },
             citation: None,
         }
+    }
+
+    #[tokio::test]
+    async fn the_catalog_follows_the_store_and_clones_share_one_block() {
+        let store = aivyx_fieldnotes::MemoryStore::default();
+        let scrub = Scrubber::default();
+        let catalog = NotesCatalog::default();
+        let clone = catalog.clone();
+        catalog.refresh(&store).await;
+        assert!(clone.prompt_block().is_none());
+        store
+            .apply(
+                Op::UpsertTarget {
+                    name: "vm".into(),
+                    kind: aivyx_fieldnotes::TargetKind::Host,
+                    description: None,
+                    default_ttl_days: None,
+                },
+                &scrub,
+                1,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        catalog.refresh(&store).await;
+        let before = clone.prompt_block().expect("a target is indexed");
+        assert!(before.contains("vm") && before.contains("0 facts"), "{before}");
+        store
+            .apply(
+                Op::SetFact {
+                    target: "vm".into(),
+                    key: "address".into(),
+                    value: "10.0.0.5".into(),
+                },
+                &scrub,
+                2,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        clone.refresh(&store).await;
+        let after = catalog.prompt_block().unwrap();
+        assert_ne!(before, after);
+        assert!(after.contains("1 fact"), "{after}");
+        assert!(!after.contains("10.0.0.5"), "values never enter the index");
     }
 
     #[tokio::test]

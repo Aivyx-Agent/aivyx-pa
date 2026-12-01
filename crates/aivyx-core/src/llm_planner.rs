@@ -371,6 +371,9 @@ pub struct LlmPlannerConfig {
     /// blank line between it and the base prompt. `None` leaves the prompt
     /// unchanged.
     pub secret_block: Option<String>,
+    /// Field-notes index — target names, kinds and fact counts (never
+    /// values). Appended right after the secrets block, by the same rules.
+    pub notes_block: Option<String>,
 }
 
 impl std::fmt::Debug for LlmPlannerConfig {
@@ -416,6 +419,7 @@ impl LlmPlannerConfig {
             // const used at Task 4. Operators override via TOML.
             tool_name_auto_correct_threshold: FUZZY_TOOL_NAME_THRESHOLD,
             secret_block: None,
+            notes_block: None,
         }
     }
 
@@ -423,6 +427,13 @@ impl LlmPlannerConfig {
     /// at the start of each turn.
     pub fn with_secret_block(mut self, block: Option<String>) -> Self {
         self.secret_block = block;
+        self
+    }
+
+    /// Set (or clear) the field-notes index appended to the system prompt
+    /// after the secrets block at the start of each turn.
+    pub fn with_notes_block(mut self, block: Option<String>) -> Self {
+        self.notes_block = block;
         self
     }
 
@@ -598,6 +609,9 @@ pub struct LlmPlanner {
     secret_block_suffix: Option<String>,
     /// Set once this turn has applied the secrets block. Reset in `begin_turn`.
     turn_secret_block_applied: bool,
+    /// Same as `secret_block_suffix`, for the field-notes index. It sits at
+    /// the very end of the prompt, so it is stripped before the secrets one.
+    notes_block_suffix: Option<String>,
 }
 
 struct KvCacheConfig {
@@ -728,30 +742,55 @@ fn warn_save_timed_out() {
     });
 }
 
-impl LlmPlanner {
-    /// Removes the secrets block the previous turn appended, when the prompt
-    /// still ends with exactly that text. A refiner that replaced the prompt
-    /// leaves nothing to strip.
-    fn strip_secret_block(&mut self) {
-        let Some(suffix) = self.secret_block_suffix.take() else {
-            return;
-        };
-        let stripped = match self.config.system_prompt.as_mut() {
-            Some(prompt) if prompt.ends_with(&suffix) => {
-                let keep = prompt.len() - suffix.len();
-                prompt.truncate(keep);
-                true
-            }
-            _ => false,
-        };
-        if stripped && self.config.system_prompt.as_deref() == Some("") {
-            self.config.system_prompt = None;
+/// Appends `block` to the prompt (after a blank line when there is a base)
+/// and returns the exact text appended.
+fn append_prompt_block(prompt: &mut Option<String>, block: String) -> String {
+    let suffix = match prompt.as_deref() {
+        Some(base) if !base.is_empty() => format!("\n\n{block}"),
+        _ => block,
+    };
+    let base = prompt.take().unwrap_or_default();
+    *prompt = Some(format!("{base}{suffix}"));
+    suffix
+}
+
+/// Removes `suffix` from the end of the prompt when it is still there.
+fn strip_prompt_suffix(prompt: &mut Option<String>, suffix: Option<String>) {
+    let Some(suffix) = suffix else {
+        return;
+    };
+    let stripped = match prompt.as_mut() {
+        Some(p) if p.ends_with(&suffix) => {
+            let keep = p.len() - suffix.len();
+            p.truncate(keep);
+            true
         }
+        _ => false,
+    };
+    if stripped && prompt.as_deref() == Some("") {
+        *prompt = None;
+    }
+}
+
+impl LlmPlanner {
+    /// Removes the blocks the previous turn appended (notes first: it is the
+    /// last thing in the prompt), when the prompt still ends with exactly
+    /// that text. A refiner that replaced the prompt leaves nothing to strip.
+    fn strip_secret_block(&mut self) {
+        strip_prompt_suffix(
+            &mut self.config.system_prompt,
+            self.notes_block_suffix.take(),
+        );
+        strip_prompt_suffix(
+            &mut self.config.system_prompt,
+            self.secret_block_suffix.take(),
+        );
     }
 
-    /// Appends the secrets block to the system prompt, once per turn. Peer
-    /// turns get none. With a base prompt the block follows a blank line;
-    /// without one the block is the whole prompt.
+    /// Appends the secrets block, then the field-notes index, to the system
+    /// prompt, once per turn. Peer turns get neither. With a base prompt a
+    /// block follows a blank line; without one the first block is the whole
+    /// prompt.
     fn apply_secret_block(&mut self, is_peer: bool) {
         if std::mem::replace(&mut self.turn_secret_block_applied, true) {
             return;
@@ -759,16 +798,14 @@ impl LlmPlanner {
         if is_peer {
             return;
         }
-        let Some(block) = self.config.secret_block.clone() else {
-            return;
-        };
-        let suffix = match self.config.system_prompt.as_deref() {
-            Some(base) if !base.is_empty() => format!("\n\n{block}"),
-            _ => block,
-        };
-        let base = self.config.system_prompt.take().unwrap_or_default();
-        self.config.system_prompt = Some(format!("{base}{suffix}"));
-        self.secret_block_suffix = Some(suffix);
+        if let Some(block) = self.config.secret_block.clone() {
+            self.secret_block_suffix =
+                Some(append_prompt_block(&mut self.config.system_prompt, block));
+        }
+        if let Some(block) = self.config.notes_block.clone() {
+            self.notes_block_suffix =
+                Some(append_prompt_block(&mut self.config.system_prompt, block));
+        }
     }
 
     pub fn new(
@@ -827,6 +864,7 @@ impl LlmPlanner {
             turn_reply_truncated: false,
             secret_block_suffix: None,
             turn_secret_block_applied: false,
+            notes_block_suffix: None,
         }
     }
 
@@ -3470,6 +3508,124 @@ mod tests {
             .begin_turn(&Message::text(channel.session, "hi"), TurnId::new())
             .await;
         assert_eq!(planner.config.system_prompt.as_deref(), Some("base\n\nSecrets: x"));
+    }
+
+    #[tokio::test]
+    async fn the_notes_block_follows_the_secret_block() {
+        let mut planner = bare_planner(
+            LlmPlannerConfig::new("m")
+                .with_system_prompt("base")
+                .with_secret_block(Some("Secrets: x".into()))
+                .with_notes_block(Some("Notes: n".into())),
+        );
+        let channel = RecChannel::new();
+        planner
+            .begin_turn(&Message::text(channel.session, "hi"), TurnId::new())
+            .await;
+        assert_eq!(
+            planner.config.system_prompt.as_deref(),
+            Some("base\n\nSecrets: x\n\nNotes: n")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_notes_block_alone_becomes_the_prompt_when_there_is_no_base() {
+        let mut planner =
+            bare_planner(LlmPlannerConfig::new("m").with_notes_block(Some("Notes: n".into())));
+        let channel = RecChannel::new();
+        planner
+            .begin_turn(&Message::text(channel.session, "hi"), TurnId::new())
+            .await;
+        assert_eq!(planner.config.system_prompt.as_deref(), Some("Notes: n"));
+    }
+
+    #[tokio::test]
+    async fn the_notes_block_does_not_grow_across_turns() {
+        let mut planner = bare_planner(
+            LlmPlannerConfig::new("m")
+                .with_system_prompt("base")
+                .with_secret_block(Some("Secrets: x".into()))
+                .with_notes_block(Some("Notes: n".into())),
+        );
+        let channel = RecChannel::new();
+        for _ in 0..3 {
+            planner
+                .begin_turn(&Message::text(channel.session, "hi"), TurnId::new())
+                .await;
+        }
+        assert_eq!(
+            planner.config.system_prompt.as_deref(),
+            Some("base\n\nSecrets: x\n\nNotes: n")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_notes_block_survives_a_refiner_and_follows_the_secret_block() {
+        let refiner = FakeRefiner::new(Some("REFINED"));
+        let mut planner = bare_planner(
+            LlmPlannerConfig::new("m")
+                .with_system_prompt("base")
+                .with_secret_block(Some("Secrets: x".into()))
+                .with_notes_block(Some("Notes: n".into()))
+                .with_system_prompt_refiner(refiner),
+        );
+        let channel = RecChannel::new();
+        planner
+            .begin_turn(&Message::text(channel.session, "help me"), TurnId::new())
+            .await;
+        assert_eq!(
+            planner.config.system_prompt.as_deref(),
+            Some("REFINED\n\nSecrets: x\n\nNotes: n")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_notes_block_is_not_sent_on_a_peer_turn() {
+        let mut planner = bare_planner(
+            LlmPlannerConfig::new("m")
+                .with_system_prompt("base")
+                .with_notes_block(Some("Notes: n".into())),
+        );
+        let channel = RecChannel::new();
+        planner
+            .begin_turn(
+                &Message::text(channel.session, "hi").from_peer(),
+                TurnId::new(),
+            )
+            .await;
+        assert_eq!(
+            planner.config.system_prompt.as_deref(),
+            Some(PEER_SYSTEM_PROMPT)
+        );
+        // The operator's next turn gets it back.
+        planner
+            .begin_turn(&Message::text(channel.session, "hi"), TurnId::new())
+            .await;
+        assert!(
+            planner
+                .config
+                .system_prompt
+                .as_deref()
+                .is_some_and(|p| p.ends_with("Notes: n"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_changed_notes_block_replaces_the_old_one_next_turn() {
+        let mut planner = bare_planner(
+            LlmPlannerConfig::new("m")
+                .with_system_prompt("base")
+                .with_notes_block(Some("Notes: n".into())),
+        );
+        let channel = RecChannel::new();
+        planner
+            .begin_turn(&Message::text(channel.session, "hi"), TurnId::new())
+            .await;
+        planner.config.notes_block = Some("Notes: m".into());
+        planner
+            .begin_turn(&Message::text(channel.session, "hi"), TurnId::new())
+            .await;
+        assert_eq!(planner.config.system_prompt.as_deref(), Some("base\n\nNotes: m"));
     }
 
     #[tokio::test]
