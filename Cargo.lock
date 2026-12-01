@@ -227,7 +227,7 @@ dependencies = [
  "aivyx-memory",
  "aivyx-proton",
  "aivyx-route",
- "aivyx-secrets",
+ "aivyx-secrets 0.1.1",
  "aivyx-signal",
  "aivyx-slack",
  "aivyx-storage",
@@ -304,7 +304,7 @@ dependencies = [
  "aivyx-pack",
  "aivyx-proton",
  "aivyx-route",
- "aivyx-secrets",
+ "aivyx-secrets 0.1.1",
  "aivyx-signal",
  "aivyx-skills",
  "aivyx-slack",
@@ -409,7 +409,7 @@ dependencies = [
  "aivyx-kvcache",
  "aivyx-llm",
  "aivyx-route",
- "aivyx-secrets",
+ "aivyx-secrets 0.1.1",
  "aivyx-skills",
  "aivyx-storage",
  "async-trait",
@@ -803,7 +803,7 @@ name = "aivyx-pack"
 version = "0.1.0"
 source = "git+https://github.com/Aivyx-Agent/aivyx-pack?rev=5c1866c327ae7c673c8102e890fa5024e869bf2f#5c1866c327ae7c673c8102e890fa5024e869bf2f"
 dependencies = [
- "aivyx-secrets",
+ "aivyx-secrets 0.1.0",
  "base64 0.22.1",
  "ed25519-dalek 2.2.0",
  "flate2",
@@ -865,6 +865,23 @@ dependencies = [
 name = "aivyx-secrets"
 version = "0.1.0"
 source = "git+https://github.com/Aivyx-Agent/aivyx-secrets?rev=32a8852e33e0d55715f4d353a7f39dcd52112219#32a8852e33e0d55715f4d353a7f39dcd52112219"
+dependencies = [
+ "aho-corasick",
+ "async-trait",
+ "base64 0.22.1",
+ "globset",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "url",
+ "zeroize",
+]
+
+[[package]]
+name = "aivyx-secrets"
+version = "0.1.1"
+source = "git+https://github.com/Aivyx-Agent/aivyx-secrets?rev=5b871c32999c6d281f0bda5fae4faa684449b9df#5b871c32999c6d281f0bda5fae4faa684449b9df"
 dependencies = [
  "aho-corasick",
  "async-trait",

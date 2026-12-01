@@ -245,6 +245,8 @@ impl Tool for ToolProxy {
                                 .await;
                         }
                         Some(ToolEventPayload::Log { level, message }) => {
+                            // A26 — a secret-using call's channel scrubs the line.
+                            let message = channel.scrub_tool_log(&message);
                             eprintln!(
                                 "aivyx-pa tool {tool_name:?} [{level}]: {message}"
                             );

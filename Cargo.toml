@@ -318,7 +318,7 @@ aivyx-checkpoint = { git = "https://github.com/Aivyx-Agent/aivyx-checkpoint", re
 
 # The operator's secret handles (`{{secret:NAME}}`): handle syntax, bindings,
 # scrubber, resolver. Pinned by commit SHA (v0.1.0); public repo.
-aivyx-secrets = { git = "https://github.com/Aivyx-Agent/aivyx-secrets", rev = "32a8852e33e0d55715f4d353a7f39dcd52112219" }
+aivyx-secrets = { git = "https://github.com/Aivyx-Agent/aivyx-secrets", rev = "5b871c32999c6d281f0bda5fae4faa684449b9df" }
 
 # KV-cache persistence against a llama-server backend (LlmPlanner/
 # SpecialistFactory `with_kv_cache`), adopted from the sibling aivyx-coder

@@ -39,6 +39,7 @@ pub mod llm_planner;
 pub mod planner;
 pub mod relevance;
 pub mod schema;
+pub mod secret_guard;
 pub mod sensitive_paths;
 pub mod skill_proposer;
 pub mod textual_tool_call;
@@ -492,6 +493,14 @@ pub trait ChannelContext: Send + Sync {
     /// daemon's `CancelTurn` IPC message has no effect — the
     /// C1 finding in the Agent Loop review.
     fn cancel_inflight(&self) {}
+
+    /// A26 — a tool-process log line, as the daemon may print it. Identity by
+    /// default; the guarded channel a secret-using call runs on scrubs the
+    /// values out. A wrapper that delegates to an inner channel must forward
+    /// this.
+    fn scrub_tool_log(&self, line: &str) -> String {
+        line.to_string()
+    }
 }
 
 /// Events the agent pushes to the channel during a turn. Borrowed so the

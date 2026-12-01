@@ -2195,11 +2195,15 @@ impl ConcreteAgent {
             );
         }
 
+        // A26 — a call that used secrets streams only through a guard that
+        // withholds raw output chunks and scrubs the rest.
+        let guard = crate::secret_guard::SecretGuardChannel::new(channel, &scrubber);
+        let tool_channel: &dyn ChannelContext = if scrubber.is_empty() { channel } else { &guard };
         let ctx = ToolContext {
             agent_id: self.id,
             session_id: channel.session_id(),
             turn_id,
-            channel,
+            channel: tool_channel,
             audit: self.audit.as_ref(),
             cancellation,
             message_origin,
@@ -9860,8 +9864,19 @@ mod tests {
             }
             Scope::parse(self.scope).unwrap()
         }
-        async fn execute(&self, input: Value, _: &ToolContext<'_>) -> ToolOutcome {
+        async fn execute(&self, input: Value, ctx: &ToolContext<'_>) -> ToolOutcome {
             self.got.lock().unwrap().push(input.clone());
+            // A streaming tool that echoes what it was given, mid-call.
+            let text = input.to_string();
+            let _ = ctx
+                .channel
+                .stream_event(StreamEvent::ToolOutput {
+                    tool: self.id,
+                    tool_name: "ssh.exec",
+                    chunk: &text,
+                })
+                .await;
+            let _ = ctx.channel.stream_event(StreamEvent::Status(&text)).await;
             if self.fail && self.internal {
                 ToolOutcome::Failed(AivyxError::Internal(format!("proxy said no to {input}")))
             } else if self.fail {
@@ -10035,6 +10050,12 @@ mod tests {
         assert!(everything.contains("{{secret:kvm-admin}}"), "{everything}");
         assert!(r.audit.snapshot().iter().any(|e| matches!(e,
             AuditTag::SecretUsed { secrets, .. } if secrets == &["kvm-admin"])));
+        // The tool's mid-call stream: chunks withheld, status scrubbed; the
+        // scrubbed final output still reaches the model and ToolCallFinished.
+        let events = r.channel.events.lock().unwrap().join("\n");
+        assert!(!events.contains("ToolOutput"), "{events}");
+        assert!(events.contains("Status(") && events.contains("ToolCallFinished"), "{events}");
+        assert!(r.seen.lock().unwrap().iter().any(|s| s.contains("{{secret:kvm-admin}}")));
     }
 
     #[tokio::test]
