@@ -11,7 +11,8 @@ Design: Amendment A26, `docs/amendments/2026-12-01-secret-handles.md`.
 
     aivyx-pa secret set github --tools web.fetch,web.post --host api.github.com
 
-The command asks for the value. It is stored encrypted, apart from pa's
+The command reads the value from a hidden prompt, or from stdin. It is
+never an argument. It is stored encrypted, apart from pa's
 own config secrets. A value must be at least 6 characters.
 
 A secret is useless until it is bound. A binding says where it may go:
@@ -22,8 +23,11 @@ A secret is useless until it is bound. A binding says where it may go:
 - `--path`: absolute file paths. `*` is one path segment, `**` is many.
   No `.` or `..`.
 
-A call is allowed only if its tool matches and, for a target the tool
-reports, the target matches too.
+The rules:
+
+- A binding with only `--tools` allows the call whatever its target.
+- A binding with any host, URL prefix or path list needs a target that
+  matches every list given. A tool that reports no target is refused.
 
 ## Manage secrets
 
@@ -42,7 +46,7 @@ Studio has a Secrets page with the same actions. It never shows a value.
 Tell the agent the name. It sees a short list of names and where each may
 be used, and writes the handle itself:
 
-    web.fetch https://api.github.com/user  with header  {{secret:github}}
+    web.fetch  {"url": "https://api.github.com/user?token={{secret:github}}"}
 
 ## What is refused
 
@@ -80,9 +84,10 @@ Bind a secret to the fewest tools and targets you can.
 
 ## Audit events
 
-- `secret_used`: a handle was resolved (name, tool, target).
-- `secret_refused`: a handle was refused (name, tool, reason).
-- `secret_changed`: you set, bound, or removed a secret.
+- `secret_used`: handles were resolved (turn, tool, secret names).
+- `secret_refused`: a handle was refused (turn, tool, secret name or
+  none, reason).
+- `secret_changed`: you changed the store (op, name).
 
 None of them holds a value. Export them with
 `aivyx-pa audit export --event-type secret_used`.

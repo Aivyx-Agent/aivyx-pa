@@ -33,7 +33,7 @@ session and role injections, and before `required_scope`:
 2. The capability check (`required_scope`) judges the **resolved** input,
    so a secret can never widen what a call may reach.
 3. The tool runs on the resolved input. A successful resolve writes
-   `SecretUsed` (name, tool, target; never the value).
+   `SecretUsed` (turn, tool, secret names; never a value).
 
 ## D1: recording over handles
 
@@ -81,9 +81,9 @@ from 29 to 30. The change is additive.
 
 | Event | When |
 |---|---|
-| `SecretUsed` | a handle was resolved for a call (name, tool, target) |
-| `SecretRefused` | a handle was refused (name, tool, reason) |
-| `SecretChanged` | the operator set, bound, or removed a secret |
+| `SecretUsed` | handles were resolved for a call (turn, tool, secret names) |
+| `SecretRefused` | a handle was refused (turn, tool, secret name or none, reason) |
+| `SecretChanged` | the operator changed the store (op, name) |
 
 No event ever holds a value.
 

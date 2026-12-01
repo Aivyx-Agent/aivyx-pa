@@ -85,7 +85,8 @@ last moment and scrubbed from what comes back. See
 [SECRETS.md](SECRETS.md). A secret can be bound to a target, so these
 tools report one: `web.fetch`, `web.extract`, `web.post` (the URL) and
 `fs.read`, `fs.write`, `fs.delete`, `fs.metadata` (the path). Other tools
-have no target, so only a tool binding applies.
+report no target. A secret bound by tool only works with them. A secret
+bound with a host, URL prefix or path is refused on them.
 
 ## Shell (substrate)
 
