@@ -1165,6 +1165,14 @@ pub trait Tool: Send + Sync {
         false
     }
 
+    /// Where this call is aimed, for secret bindings (A26). `None`: the tool
+    /// has no target, so only bindings without narrowing apply. Return the
+    /// call's target as given (absolute, not normalised); the binding check
+    /// refuses non-canonical paths.
+    fn secret_target(&self, _input: &serde_json::Value) -> Option<aivyx_secrets::SecretTarget> {
+        None
+    }
+
     /// Whether this tool's required scope may be auto-granted to the
     /// default, floor-only role via the operator's backcompat floor.
     /// Default `false`: a tool must explicitly opt in. Most tools should

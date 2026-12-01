@@ -407,6 +407,7 @@ dependencies = [
  "aivyx-kvcache",
  "aivyx-llm",
  "aivyx-route",
+ "aivyx-secrets",
  "aivyx-skills",
  "aivyx-storage",
  "async-trait",

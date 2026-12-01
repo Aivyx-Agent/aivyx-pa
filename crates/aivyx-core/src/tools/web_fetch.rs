@@ -509,6 +509,12 @@ impl Tool for WebFetchTool {
         "web.fetch"
     }
 
+    fn secret_target(&self, input: &serde_json::Value) -> Option<aivyx_secrets::SecretTarget> {
+        input["url"]
+            .as_str()
+            .map(|u| aivyx_secrets::SecretTarget::Url(u.into()))
+    }
+
     // Chapter Bulwark — fetched web content is untrusted.
     fn output_is_untrusted(&self) -> bool {
         true
@@ -776,6 +782,12 @@ impl Tool for WebExtractTool {
 
     fn name(&self) -> &str {
         "web.extract"
+    }
+
+    fn secret_target(&self, input: &serde_json::Value) -> Option<aivyx_secrets::SecretTarget> {
+        input["url"]
+            .as_str()
+            .map(|u| aivyx_secrets::SecretTarget::Url(u.into()))
     }
 
     // Chapter Bulwark — extracted article text is untrusted.
@@ -1343,6 +1355,20 @@ mod tests {
     };
     use aivyx_capability::CapabilitySet;
     use std::sync::Mutex;
+
+    #[test]
+    fn web_fetch_reports_its_url_as_the_secret_target() {
+        let tool = WebFetchToolConfig::new().build().unwrap();
+        assert_eq!(
+            tool.secret_target(&serde_json::json!({"url": "https://api.lan/x"})),
+            Some(aivyx_secrets::SecretTarget::Url("https://api.lan/x".into()))
+        );
+        let ex = WebExtractToolConfig::new().build().unwrap();
+        assert_eq!(
+            ex.secret_target(&serde_json::json!({"url": "https://api.lan/y"})),
+            Some(aivyx_secrets::SecretTarget::Url("https://api.lan/y".into()))
+        );
+    }
 
     // ---- Channel fake that captures streamed ToolOutput chunks ----
 

@@ -196,6 +196,15 @@ impl FsReadTool {
 // Chapter Z — promoted to `pub` so the daemon's read-only Documents browser
 // (`aivyx-channel::document_browse`) reuses the exact same lexical-resolve
 // guard the fs tools use, rather than reimplementing escape protection.
+/// The secret-binding target for an fs call: the input `path` joined onto
+/// the tool's canonical root (absolute inputs replace it, as in
+/// [`lexical_resolve`]), deliberately **not** normalised and not touching
+/// the filesystem — the binding check refuses non-canonical paths.
+fn secret_path_target(root: &Path, input: &Value) -> Option<aivyx_secrets::SecretTarget> {
+    let p = input.get("path")?.as_str()?;
+    Some(aivyx_secrets::SecretTarget::Path(root.join(p)))
+}
+
 pub fn lexical_resolve(sandbox_root: &Path, input_path: &Path) -> Option<PathBuf> {
     // Join semantics: if `input_path` is absolute, `PathBuf::push`
     // *replaces* the current path. That's the right thing for an
@@ -290,6 +299,10 @@ impl Tool for FsReadTool {
 
     fn name(&self) -> &str {
         "fs.read"
+    }
+
+    fn secret_target(&self, input: &Value) -> Option<aivyx_secrets::SecretTarget> {
+        secret_path_target(&self.sandbox_root, input)
     }
 
     // Chapter Bulwark — a file's contents are untrusted: it may be attacker-
@@ -716,6 +729,10 @@ impl Tool for FsWriteTool {
 
     fn name(&self) -> &str {
         "fs.write"
+    }
+
+    fn secret_target(&self, input: &Value) -> Option<aivyx_secrets::SecretTarget> {
+        secret_path_target(&self.sandbox_root, input)
     }
 
     /// Writes land on disk under fs_root — checkpoint before every call.
@@ -1214,6 +1231,10 @@ impl Tool for FsDeleteTool {
         "fs.delete"
     }
 
+    fn secret_target(&self, input: &Value) -> Option<aivyx_secrets::SecretTarget> {
+        secret_path_target(&self.sandbox_root, input)
+    }
+
     /// Deletes remove content from fs_root — checkpoint before every call.
     fn mutates_fs_root(&self) -> bool {
         true
@@ -1558,6 +1579,10 @@ impl Tool for FsMetadataTool {
 
     fn name(&self) -> &str {
         "fs.metadata"
+    }
+
+    fn secret_target(&self, input: &Value) -> Option<aivyx_secrets::SecretTarget> {
+        secret_path_target(&self.sandbox_root, input)
     }
 
     fn description(&self) -> &str {
@@ -2325,6 +2350,37 @@ mod tests {
             }
             other => panic!("intra-sandbox symlink must succeed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn fs_write_reports_its_resolved_path_as_the_secret_target() {
+        let sandbox = SandboxDir::new();
+        let tool = build_write_tool(&sandbox);
+        let t = tool.secret_target(&json!({"path": "a/.env", "content": "x"}));
+        assert_eq!(
+            t,
+            Some(aivyx_secrets::SecretTarget::Path(
+                sandbox.root.canonicalize().unwrap().join("a/.env")
+            ))
+        );
+    }
+
+    #[test]
+    fn fs_secret_target_passes_dotdot_through_unnormalised() {
+        let sandbox = SandboxDir::new();
+        let tool = build_tool(&sandbox);
+        let t = tool.secret_target(&json!({"path": "a/../b.txt"}));
+        assert_eq!(
+            t,
+            Some(aivyx_secrets::SecretTarget::Path(
+                sandbox.root.canonicalize().unwrap().join("a/../b.txt")
+            ))
+        );
+        let abs = tool.secret_target(&json!({"path": "/etc/hosts"}));
+        assert_eq!(
+            abs,
+            Some(aivyx_secrets::SecretTarget::Path("/etc/hosts".into()))
+        );
     }
 
     // ---- FsWriteTool =================================================
