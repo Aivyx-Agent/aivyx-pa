@@ -196,6 +196,18 @@ const BOARD_USAGE: &[&str] = &[
     "aivyx-pa board comment <task> \"<text>\"",
 ];
 
+/// `secret`'s usage lines.
+const SECRET_USAGE: &[&str] = &[
+    "aivyx-pa secret set <name> --tools <t>[,<t>...] [--host <h>]...",
+    "    [--url-prefix <u>]... [--path <p>]...",
+    "aivyx-pa secret list",
+    "aivyx-pa secret bind <name> --tools <t>[,<t>...] [--host <h>]...",
+    "    [--url-prefix <u>]... [--path <p>]...",
+    "aivyx-pa secret remove <name>",
+    "aivyx-pa secret import --from-env-file <file> --tools <t>[,<t>...]",
+    "    [--host <h>]... [--url-prefix <u>]... [--path <p>]...",
+];
+
 pub const COMMANDS: &[CommandHelp] = &[
     // ---- Chat and front ends ----------------------------------------
     CommandHelp {
@@ -393,6 +405,12 @@ pub const COMMANDS: &[CommandHelp] = &[
         group: Group::Agent,
         summary: "The work board: goals, projects and tasks your agents work",
         usage: BOARD_USAGE,
+    },
+    CommandHelp {
+        name: "secret",
+        group: Group::Agent,
+        summary: "Secret handles: credentials tools use, the model never sees",
+        usage: SECRET_USAGE,
     },
     CommandHelp {
         name: "memory",

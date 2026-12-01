@@ -339,6 +339,7 @@ dependencies = [
  "toml 0.8.23",
  "toml_edit 0.22.27",
  "uuid 1.28.0",
+ "zeroize",
 ]
 
 [[package]]

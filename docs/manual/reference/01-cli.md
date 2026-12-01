@@ -408,6 +408,29 @@ the exact call once; `deny` drops it. Unreviewed steps lapse after
 lists the same steps under "Needs you". See
 [Autonomy and routines](../../guide/15-autonomy-and-routines.md#reviewing-parked-steps).
 
+### `aivyx-pa secret`
+
+Secret handles: store a credential once, and let tools use it as
+`{{secret:NAME}}` without the model ever seeing the value. Each secret is
+bound to the tools (and optionally hosts, URL prefixes or paths) allowed to
+use it. The value is read from a hidden prompt, or the first line of stdin;
+it is never an argument and never printed. Needs a running daemon.
+
+```
+aivyx-pa secret set <name> --tools <t>[,<t>...] [--host <h>]...
+    [--url-prefix <u>]... [--path <p>]...
+aivyx-pa secret list
+aivyx-pa secret bind <name> --tools <t>[,<t>...] [--host <h>]...
+    [--url-prefix <u>]... [--path <p>]...
+aivyx-pa secret remove <name>
+aivyx-pa secret import --from-env-file <file> --tools <t>[,<t>...]
+    [--host <h>]... [--url-prefix <u>]... [--path <p>]...
+```
+
+`import` turns each `KEY=value` line into a secret named `key` (lowercased),
+then offers to delete the file. `list` shows names, bindings and last use,
+never values.
+
 ### `aivyx-pa board`
 
 The work board (preview): goals hold projects, projects hold tasks. You
