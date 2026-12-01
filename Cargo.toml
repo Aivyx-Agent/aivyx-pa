@@ -259,7 +259,8 @@ crossterm = "0.29"
 # Shared Landlock+seccomp process confinement for shell.exec/git.rs,
 # adopted from the sibling aivyx-coder repo rather than reimplemented here.
 # Not on crates.io (see aivyx-confine's own README) — pinned by commit SHA.
-# MUST stay a public repo: aivyx-confine, aivyx-checkpoint, and aivyx-kvcache
+# MUST stay a public repo: aivyx-confine, aivyx-checkpoint, aivyx-kvcache,
+# and aivyx-secrets
 # were all created 2026-08-16/2026-08-17 as private GitHub repos and adopted
 # as git dependencies here shortly after. Their privacy went undiscovered as
 # a problem until it broke the v0.9.0 release workflow on 2026-09-02 (CI's
@@ -314,6 +315,10 @@ aivyx-confine = { git = "https://github.com/Aivyx-Agent/aivyx-confine", rev = "e
 # Defense in depth alongside the tool-level `.git`-write block in
 # `aivyx-core::tools::fs::touches_git_metadata`.
 aivyx-checkpoint = { git = "https://github.com/Aivyx-Agent/aivyx-checkpoint", rev = "55f4c93ee87c593f58b5e0ca206263cead98f20d" }
+
+# The operator's secret handles (`{{secret:NAME}}`): handle syntax, bindings,
+# scrubber, resolver. Pinned by commit SHA (v0.1.0); public repo.
+aivyx-secrets = { git = "https://github.com/Aivyx-Agent/aivyx-secrets", rev = "32a8852e33e0d55715f4d353a7f39dcd52112219" }
 
 # KV-cache persistence against a llama-server backend (LlmPlanner/
 # SpecialistFactory `with_kv_cache`), adopted from the sibling aivyx-coder

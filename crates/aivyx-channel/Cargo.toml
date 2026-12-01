@@ -83,6 +83,7 @@ serde = { workspace = true }
 # the lib target.
 aivyx-crypto = { path = "../aivyx-crypto" }
 aivyx-storage = { path = "../aivyx-storage" }
+aivyx-secrets = { workspace = true }
 thiserror = { workspace = true }
 
 # Zeroize the transient passphrase buffer between "passphrase sourced"
