@@ -2437,9 +2437,12 @@ impl ConcreteAgent {
 
         // Field notes — remember what the tool said (already scrubbed), so a
         // proposed fact can be checked against it. A peer's calls and failed
-        // calls are never recorded.
+        // calls are never recorded, nor are the field-notes tools' own: a
+        // fact read back from the notebook is not evidence for it, and citing
+        // it would let a read-then-propose refresh a stale fact unseen.
         if let Some(log) = &self.citations
             && message_origin != MessageOrigin::Peer
+            && !tool_name_str.starts_with("field_notes.")
             && let ToolOutcome::Completed { output, .. } = &outcome
         {
             let text = match output {
@@ -10391,10 +10394,11 @@ mod tests {
 
     // ---- Field notes: citation recording ----
 
-    /// Prints a fixed line, or fails with it.
+    /// Prints a fixed line, or fails with it, under `name`.
     struct PrintTool {
         id: ToolId,
         fail: bool,
+        name: &'static str,
     }
     #[async_trait]
     impl Tool for PrintTool {
@@ -10402,7 +10406,7 @@ mod tests {
             self.id
         }
         fn name(&self) -> &str {
-            "shell.exec"
+            self.name
         }
         fn description(&self) -> &str {
             "test"
@@ -10434,7 +10438,16 @@ mod tests {
         fail: bool,
         peer: bool,
     ) -> (Arc<aivyx_fieldnotes::CitationLog>, String) {
-        let tool = Arc::new(PrintTool { id: ToolId::new(), fail });
+        citation_turn_as("shell.exec", fail, peer).await
+    }
+
+    /// `citation_turn` with the tool named `name`.
+    async fn citation_turn_as(
+        name: &'static str,
+        fail: bool,
+        peer: bool,
+    ) -> (Arc<aivyx_fieldnotes::CitationLog>, String) {
+        let tool = Arc::new(PrintTool { id: ToolId::new(), fail, name });
         let plan = vec![
             NextStep::ToolCall {
                 tool_id: tool.id,
@@ -10472,6 +10485,13 @@ mod tests {
     #[tokio::test]
     async fn a_failed_tool_output_is_not_recorded() {
         let (log, session) = citation_turn(true, false).await;
+        assert!(log.cite(&session, "10.9.8.7").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_field_notes_tools_own_output_is_not_recorded() {
+        // A fact read back from the notebook is not evidence for it.
+        let (log, session) = citation_turn_as("field_notes.read", false, false).await;
         assert!(log.cite(&session, "10.9.8.7").is_none());
     }
 

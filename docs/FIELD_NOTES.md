@@ -51,6 +51,8 @@ it is **cited**.
 - **Cited**: the value appears in a recent tool output of that session (the
   last 50 outputs, each up to 64 KiB, after secret scrubbing) as a
   standalone word, not inside a longer word or number.
+  The field-notes tools' own output never counts: a fact read back
+  from the notebook is not evidence for it.
 - **Uncited**: it doesn't. The agent may have guessed.
 - **Flags**: the text looks like a prompt injection.
 

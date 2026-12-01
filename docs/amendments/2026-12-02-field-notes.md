@@ -39,7 +39,9 @@ read them and can propose a new one. It can never write one.
 After scrubbing (D1, A26), each **successful** tool output is recorded in a
 per-session log: the last 50 outputs, each at most 64 KiB, and at most 32
 sessions held. Failed calls are not recorded (an error can echo model
-input). A proposal is **cited** when its value appears in a recent output as
+input), nor are the `field_notes.*` tools' own outputs (a fact read back is
+not evidence for it, and would let a read-then-propose refresh a stale fact
+without the operator). A proposal is **cited** when its value appears in a recent output as
 a standalone token: not inside a longer word or number, and with the parts
 around `{{secret:NAME}}` handles in order.
 
