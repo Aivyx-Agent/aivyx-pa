@@ -365,6 +365,12 @@ pub struct LlmPlannerConfig {
     /// `1.0` → only exact-token-set matches (preserves the
     /// pre-Phase-120 unknown-tool error path).
     pub tool_name_auto_correct_threshold: f32,
+    /// Secrets block — the prompt section describing the operator's
+    /// `{{secret:NAME}}` handles (names and bindings only, never values).
+    /// When `Some`, `begin_turn` appends it to the system prompt, with a
+    /// blank line between it and the base prompt. `None` leaves the prompt
+    /// unchanged.
+    pub secret_block: Option<String>,
 }
 
 impl std::fmt::Debug for LlmPlannerConfig {
@@ -409,7 +415,15 @@ impl LlmPlannerConfig {
             // Phase 120 — same default as the FUZZY_TOOL_NAME_THRESHOLD
             // const used at Task 4. Operators override via TOML.
             tool_name_auto_correct_threshold: FUZZY_TOOL_NAME_THRESHOLD,
+            secret_block: None,
         }
+    }
+
+    /// Set (or clear) the secrets block appended to the system prompt
+    /// at the start of each turn.
+    pub fn with_secret_block(mut self, block: Option<String>) -> Self {
+        self.secret_block = block;
+        self
     }
 
     /// Phase 120 — override the tool-name fuzzy-match threshold.
@@ -1388,6 +1402,21 @@ impl TurnPlanner for LlmPlanner {
         let is_peer = message.origin == crate::MessageOrigin::Peer;
         if is_peer {
             self.config.system_prompt = Some(PEER_SYSTEM_PROMPT.to_string());
+        }
+        // Secrets block — appended once per prompt. The suffix check keeps a
+        // second `begin_turn` on the same planner from stacking the block.
+        if let Some(block) = self.config.secret_block.clone() {
+            let already_appended = self
+                .config
+                .system_prompt
+                .as_deref()
+                .is_some_and(|prompt| prompt.ends_with(block.as_str()));
+            if !already_appended {
+                self.config.system_prompt = Some(match self.config.system_prompt.take() {
+                    Some(base) if !base.is_empty() => format!("{base}\n\n{block}"),
+                    _ => block,
+                });
+            }
         }
         let conversation = self.conversation.unwrap_or(message.session_id);
         self.route_session = Some(conversation.to_string());
@@ -3272,6 +3301,70 @@ mod tests {
         // Consulted, returned None → base byte-identical.
         assert_eq!(refiner.seen.lock().unwrap().len(), 1);
         assert_eq!(planner.config.system_prompt.as_deref(), Some("BASE PROMPT"));
+    }
+
+    #[tokio::test]
+    async fn the_secret_block_is_appended_to_the_system_prompt() {
+        let provider = FakeLlmProvider::new(vec![final_step(1, 1)]);
+        let mut planner = LlmPlanner::new(
+            provider.clone(),
+            Arc::new(ToolRegistry::new(vec![])),
+            LlmPlannerConfig::new("m")
+                .with_system_prompt("base")
+                .with_secret_block(Some("Secrets: x".into())),
+        );
+        let channel = RecChannel::new();
+        planner
+            .begin_turn(&Message::text(channel.session, "hi"), TurnId::new())
+            .await;
+        assert_eq!(
+            planner.config.system_prompt.as_deref(),
+            Some("base\n\nSecrets: x")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_secret_block_alone_becomes_the_prompt_when_there_is_no_base() {
+        let mut planner =
+            bare_planner(LlmPlannerConfig::new("m").with_secret_block(Some("Secrets: x".into())));
+        let channel = RecChannel::new();
+        planner
+            .begin_turn(&Message::text(channel.session, "hi"), TurnId::new())
+            .await;
+        assert_eq!(planner.config.system_prompt.as_deref(), Some("Secrets: x"));
+    }
+
+    #[tokio::test]
+    async fn the_secret_block_is_appended_once_across_repeated_begin_turn_calls() {
+        let mut planner = bare_planner(
+            LlmPlannerConfig::new("m")
+                .with_system_prompt("base")
+                .with_secret_block(Some("Secrets: x".into())),
+        );
+        let channel = RecChannel::new();
+        for _ in 0..2 {
+            planner
+                .begin_turn(&Message::text(channel.session, "hi"), TurnId::new())
+                .await;
+        }
+        assert_eq!(
+            planner.config.system_prompt.as_deref(),
+            Some("base\n\nSecrets: x")
+        );
+    }
+
+    #[tokio::test]
+    async fn no_secret_block_leaves_the_prompt_unchanged() {
+        let mut planner = bare_planner(
+            LlmPlannerConfig::new("m")
+                .with_system_prompt("base")
+                .with_secret_block(None),
+        );
+        let channel = RecChannel::new();
+        planner
+            .begin_turn(&Message::text(channel.session, "hi"), TurnId::new())
+            .await;
+        assert_eq!(planner.config.system_prompt.as_deref(), Some("base"));
     }
 
     #[tokio::test]
