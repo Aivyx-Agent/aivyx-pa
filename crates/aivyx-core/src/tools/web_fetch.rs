@@ -1054,6 +1054,12 @@ impl Tool for WebPostTool {
         "web.post"
     }
 
+    fn secret_target(&self, input: &serde_json::Value) -> Option<aivyx_secrets::SecretTarget> {
+        input["url"]
+            .as_str()
+            .map(|u| aivyx_secrets::SecretTarget::Url(u.into()))
+    }
+
     // Chapter Bulwark — a POST response body is untrusted external content.
     fn output_is_untrusted(&self) -> bool {
         true
@@ -1362,6 +1368,11 @@ mod tests {
         assert_eq!(
             tool.secret_target(&serde_json::json!({"url": "https://api.lan/x"})),
             Some(aivyx_secrets::SecretTarget::Url("https://api.lan/x".into()))
+        );
+        let post = WebPostToolConfig::new().build().unwrap();
+        assert_eq!(
+            post.secret_target(&serde_json::json!({"url": "https://api.lan/p", "method": "POST"})),
+            Some(aivyx_secrets::SecretTarget::Url("https://api.lan/p".into()))
         );
         let ex = WebExtractToolConfig::new().build().unwrap();
         assert_eq!(
