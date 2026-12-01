@@ -997,6 +997,19 @@ pub enum AuditTag {
         tool: String,
         outcome: String,
     },
+    /// A tool call had secret handles resolved. Additive. Never carries a secret value.
+    SecretUsed {
+        turn_id: TurnId,
+        tool: String,
+        secrets: Vec<String>,
+    },
+    /// A tool call's secret handle was refused. Additive. Never carries a secret value.
+    SecretRefused {
+        turn_id: TurnId,
+        tool: String,
+        secret: Option<String>,
+        reason: String,
+    },
     /// Phase 117 — fires when `skills.invoke` runs successfully.
     /// Distinct from the `ToolCall` entry the planner emits for
     /// the same call so audit forensics can answer "which skill

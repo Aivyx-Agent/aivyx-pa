@@ -136,6 +136,28 @@ pub enum AuditEvent {
         outcome: String,
     },
 
+    /// A tool call had secret handles resolved. Additive. Never carries a secret value.
+    SecretUsed {
+        turn_id: TurnId,
+        tool: String,
+        secrets: Vec<String>,
+    },
+
+    /// A tool call's secret handle was refused. Additive. Never carries a secret value.
+    SecretRefused {
+        turn_id: TurnId,
+        tool: String,
+        secret: Option<String>,
+        reason: String,
+    },
+
+    /// An operator changed the secret store (`set`, `bind`, `remove`...).
+    /// Additive. Never carries a secret value.
+    SecretChanged {
+        op: String,
+        name: String,
+    },
+
     /// Supervised batching — an unattended run parked a needs-approval call
     /// for the operator's review instead of refusing it. Additive.
     StepParked {
@@ -1330,6 +1352,12 @@ impl From<aivyx_core::AuditTag> for AuditEvent {
             }
             AuditTag::ApprovalResolved { turn_id, tool, outcome } => {
                 AuditEvent::ApprovalResolved { turn_id, tool, outcome }
+            }
+            AuditTag::SecretUsed { turn_id, tool, secrets } => {
+                AuditEvent::SecretUsed { turn_id, tool, secrets }
+            }
+            AuditTag::SecretRefused { turn_id, tool, secret, reason } => {
+                AuditEvent::SecretRefused { turn_id, tool, secret, reason }
             }
             AuditTag::MemoryAccess {
                 turn_id,
@@ -3269,6 +3297,18 @@ mod tests {
         log.append(sample_crossing()).unwrap();
         log.verify().unwrap();
         assert_eq!(AuditLog::len(&log), 2);
+    }
+
+    #[test]
+    fn secret_events_carry_names_only() {
+        use aivyx_core::AuditTag;
+        let t = TurnId::new();
+        let e: AuditEvent = AuditTag::SecretUsed { turn_id: t, tool: "ssh.exec".into(), secrets: vec!["kvm-admin".into()] }.into();
+        assert!(matches!(&e, AuditEvent::SecretUsed { tool, secrets, .. } if tool == "ssh.exec" && secrets == &["kvm-admin"]));
+        let r: AuditEvent = AuditTag::SecretRefused { turn_id: t, tool: "web.fetch".into(), secret: Some("tok".into()), reason: "tool".into() }.into();
+        assert!(matches!(r, AuditEvent::SecretRefused { .. }));
+        let json = serde_json::to_string(&AuditEvent::SecretChanged { op: "set".into(), name: "tok".into() }).unwrap();
+        assert!(json.contains("SecretChanged") && json.contains("tok"));
     }
 
     // ---- A20 — BoardChanged variant ----

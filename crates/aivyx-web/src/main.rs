@@ -2612,6 +2612,9 @@ fn audit_event_label(event_type: &str) -> &str {
         "RateLimited" => "Rate limited",
         "ApprovalRequested" => "Approval asked",
         "ApprovalResolved" => "Approval answered",
+        "SecretUsed" => "Secret used",
+        "SecretRefused" => "Secret refused",
+        "SecretChanged" => "Secret changed",
         "TurnStarted" => "Reply started",
         "TurnEnded" => "Reply finished",
         "LlmCost" => "Model usage",
@@ -2649,7 +2652,7 @@ mod audit_event_label_tests {
         // Keep in step with `aivyx_audit::AuditEvent`.
         for v in [
             "ToolCall", "ScopeDenied", "RateLimited", "ApprovalRequested",
-            "ApprovalResolved", "TurnStarted", "TurnEnded",
+            "ApprovalResolved", "SecretUsed", "SecretRefused", "SecretChanged", "TurnStarted", "TurnEnded",
             "LlmCost", "ModelRouted", "ConversationTainted", "CloudEscalation",
             "CloudConsentGranted", "EscalationArmed", "MemoryAccess", "SkillInvocation",
             "AutoNotifyDispatched", "SkillAutoProposal", "ProfileHintApplied",

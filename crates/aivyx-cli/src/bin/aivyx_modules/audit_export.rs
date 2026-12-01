@@ -228,6 +228,9 @@ pub const EVENT_TYPE_FILTERS: &[(&str, &str)] = &[
     ("store_unlocked", "StoreUnlocked"),
     ("federation_crossing", "FederationCrossing"),
     ("board_changed", "BoardChanged"),
+    ("secret_used", "SecretUsed"),
+    ("secret_refused", "SecretRefused"),
+    ("secret_changed", "SecretChanged"),
 ];
 
 /// The event label an `--event-type` value selects, from either spelling.
@@ -252,6 +255,9 @@ pub fn event_type_label(event: &aivyx_audit::AuditEvent) -> &'static str {
         AuditEvent::RateLimited { .. } => "RateLimited",
         AuditEvent::ApprovalRequested { .. } => "ApprovalRequested",
         AuditEvent::ApprovalResolved { .. } => "ApprovalResolved",
+        AuditEvent::SecretUsed { .. } => "SecretUsed",
+        AuditEvent::SecretRefused { .. } => "SecretRefused",
+        AuditEvent::SecretChanged { .. } => "SecretChanged",
         AuditEvent::TurnStarted { .. } => "TurnStarted",
         AuditEvent::TurnEnded { .. } => "TurnEnded",
         AuditEvent::LlmCost { .. } => "LlmCost",
