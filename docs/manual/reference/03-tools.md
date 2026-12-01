@@ -96,6 +96,8 @@ Missions, routines, reminders, skills, reflection and the like — the agent man
 |---|---|
 | `board.comment` | Add a note to the board task you are working on, for the operator to read. Only works while you are running a task from the operator's board. |
 | `board.subtask` | Add a subtask under the board task you are working on. The operator assigns and starts it. |
+| `field_notes.propose` | Propose a fact about a target for the operator to approve. Give the value exactly as a tool output in this session showed it. |
+| `field_notes.read` | Read the operator-approved field notes (facts such as addresses, users and paths) for one target listed under Field notes in your instructions. |
 | `file_watch.create` | Create a new file-watch trigger. The watch fires when files at the specified path are modified. |
 | `file_watch.delete` | Delete a file-watch trigger by ID. The watch will no longer fire. |
 | `file_watch.list` | List all file-watch triggers. |

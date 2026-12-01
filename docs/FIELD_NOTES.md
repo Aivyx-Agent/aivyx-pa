@@ -28,7 +28,7 @@ refused. Store a handle instead, such as `{{secret:proxmox_token}}`; see
     aivyx-pa notes rm docker-vm address
     aivyx-pa notes rm docker-vm
 
-`rm` asks first; `--yes` skips that.
+`rm <target>` (a whole target) asks first; `--yes` skips that. `rm <target> <key>` removes the one fact without asking.
 
 ## What the agent does
 

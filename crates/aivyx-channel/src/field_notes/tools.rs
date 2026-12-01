@@ -9,12 +9,16 @@ use aivyx_capability::Scope;
 use aivyx_core::{
     AivyxError, AuditTag, MessageOrigin, Tool, ToolContext, ToolId, ToolOutcome, Verification,
 };
-use aivyx_fieldnotes::tool::{
-    PROPOSE_DESCRIPTION, READ_DESCRIPTION, propose_schema, read_schema, run_propose, run_read,
-};
+use aivyx_fieldnotes::tool::{propose_schema, read_schema, run_propose, run_read};
 use aivyx_fieldnotes::{CitationLog, NotesStore, Visibility, now_secs, scrubber_from, validate};
 use async_trait::async_trait;
 use serde_json::Value;
+
+// The descriptions the model reads. Literal copies of the crate's text so
+// `scripts/gen-tools-reference.py` can render them into the tools reference;
+// `descriptions_match_the_crate` keeps them in step.
+const READ_DESCRIPTION: &str = "Read the operator-approved field notes (facts such as addresses, users and paths) for one target listed under Field notes in your instructions.";
+const PROPOSE_DESCRIPTION: &str = "Propose a fact about a target for the operator to approve. Give the value exactly as a tool output in this session showed it. It is not a fact until the operator approves it. Proposing a fact's current value, as a tool output just showed it, refreshes its check date. Never put a secret value here; use its {{secret:NAME}} handle.";
 
 const PEER_REFUSAL: &str = "field notes aren't available to another pa instance";
 const UNAVAILABLE: &str = "field notes are not available here";
@@ -245,6 +249,13 @@ impl Tool for FieldNotesProposeTool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn descriptions_match_the_crate() {
+        assert_eq!(super::READ_DESCRIPTION, aivyx_fieldnotes::tool::READ_DESCRIPTION);
+        assert_eq!(super::PROPOSE_DESCRIPTION, aivyx_fieldnotes::tool::PROPOSE_DESCRIPTION);
+    }
+
     use super::*;
     use aivyx_core::{
         AgentId, CancellationToken, ChannelContext, ChannelError, ChannelPlatform, SessionId,
