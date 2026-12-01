@@ -9829,6 +9829,8 @@ mod tests {
         internal: bool,
         /// Embed `input.url` in the required scope, like the web tools.
         embed_url: bool,
+        /// Report `input.url` as a file-path secret target.
+        path_target: bool,
         got: Mutex<Vec<Value>>,
     }
     impl SecretTool {
@@ -9839,6 +9841,7 @@ mod tests {
                 fail,
                 internal: false,
                 embed_url: false,
+                path_target: false,
                 got: Mutex::new(Vec::new()),
             })
         }
@@ -9865,6 +9868,12 @@ mod tests {
                 return Scope::parse(&format!("{}:{url}", self.scope)).unwrap();
             }
             Scope::parse(self.scope).unwrap()
+        }
+        fn secret_target(&self, input: &Value) -> Option<aivyx_secrets::SecretTarget> {
+            if !self.path_target {
+                return None;
+            }
+            Some(aivyx_secrets::SecretTarget::Path(input["url"].as_str()?.into()))
         }
         async fn execute(&self, input: Value, ctx: &ToolContext<'_>) -> ToolOutcome {
             self.got.lock().unwrap().push(input.clone());
@@ -9969,7 +9978,7 @@ mod tests {
     }
 
     async fn secret_rig(bound_to: &[&str], scope: &'static str, fail: bool, confirm: bool) -> SecretRig {
-        secret_rig_with(bound_to, scope, scope, fail, false, false, confirm, &[crate::Approval::Denied]).await
+        secret_rig_with(bound_to, scope, scope, fail, false, false, confirm, &[crate::Approval::Denied], false).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9982,6 +9991,7 @@ mod tests {
         embed_url: bool,
         confirm: bool,
         answers: &[crate::Approval],
+        path_target: bool,
     ) -> SecretRig {
         let store = aivyx_secrets::MemoryStore::default();
         store
@@ -9998,6 +10008,7 @@ mod tests {
         let tool = Arc::new(SecretTool {
             internal,
             embed_url,
+            path_target,
             ..Arc::try_unwrap(SecretTool::new(scope, fail)).ok().unwrap()
         });
         let audit = RecordingAudit::new();
@@ -10139,13 +10150,13 @@ mod tests {
     #[tokio::test]
     async fn a_scope_that_embeds_the_value_is_recorded_without_it() {
         // Held: the grant covers the resolved scope, the call runs.
-        let r = secret_rig_with(&["ssh.exec"], "net.fetch", "net.fetch", false, false, true, false, &[]).await;
+        let r = secret_rig_with(&["ssh.exec"], "net.fetch", "net.fetch", false, false, true, false, &[], false).await;
         r.agent.turn(Message::text(r.channel.session_id(), "go"), &r.channel).await;
         assert_eq!(r.tool.got.lock().unwrap().len(), 1);
         let all = everything_recorded(&r);
         assert!(!all.contains(SECRET_VALUE), "held: {all}");
         // Not held: the denial (audit + the model's observation) is scrubbed too.
-        let r = secret_rig_with(&["ssh.exec"], "net.fetch", "memory.read", false, false, true, false, &[]).await;
+        let r = secret_rig_with(&["ssh.exec"], "net.fetch", "memory.read", false, false, true, false, &[], false).await;
         r.agent.turn(Message::text(r.channel.session_id(), "go"), &r.channel).await;
         assert!(r.tool.got.lock().unwrap().is_empty());
         assert!(r.audit.snapshot().iter().any(|e| matches!(e, AuditTag::ScopeDenied { .. })));
@@ -10155,16 +10166,28 @@ mod tests {
 
     #[tokio::test]
     async fn an_internal_error_cannot_leak_the_value() {
-        let r = secret_rig_with(&["ssh.exec"], "memory.read", "memory.read", true, true, false, false, &[]).await;
+        let r = secret_rig_with(&["ssh.exec"], "memory.read", "memory.read", true, true, false, false, &[], false).await;
         r.agent.turn(Message::text(r.channel.session_id(), "go"), &r.channel).await;
         assert_eq!(r.tool.got.lock().unwrap().len(), 1);
         let all = everything_recorded(&r);
         assert!(!all.contains(SECRET_VALUE), "{all}");
     }
 
+    /// P4 — a value in a file path is refused (reason `path`), never run.
+    #[tokio::test]
+    async fn a_secret_in_a_file_path_is_refused() {
+        let r = secret_rig_with(&["ssh.exec"], "memory.read", "memory.read", false, false, false, false, &[], true).await;
+        r.agent.turn(Message::text(r.channel.session_id(), "go"), &r.channel).await;
+        assert!(r.tool.got.lock().unwrap().is_empty());
+        let events = r.audit.snapshot();
+        assert!(events.iter().any(|e| matches!(e,
+            AuditTag::SecretRefused { reason, secret: Some(n), .. } if reason == "path" && n == "kvm-admin")), "{events:?}");
+        assert!(!everything_recorded(&r).contains(SECRET_VALUE));
+    }
+
     #[tokio::test]
     async fn an_approved_rerun_gets_the_value_and_records_the_handle() {
-        let r = secret_rig_with(&["ssh.exec"], "fs.write", "fs.write", false, false, false, true, &[crate::Approval::Approved]).await;
+        let r = secret_rig_with(&["ssh.exec"], "fs.write", "fs.write", false, false, false, true, &[crate::Approval::Approved], false).await;
         let out = r.agent.turn(Message::text(r.channel.session_id(), "go"), &r.channel).await;
         assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
         assert_eq!(r.tool.got.lock().unwrap()[0]["password"], SECRET_VALUE);
