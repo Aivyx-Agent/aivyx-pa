@@ -203,10 +203,11 @@ impl Tool for FieldNotesProposeTool {
             Err(_) => "refused",
         };
         // Secret handles are substituted before `execute`, so a name field may
-        // hold a secret's value; audit it only when it is a valid name.
+        // hold a secret's value; audit it only when it is a valid name that the
+        // scrubber leaves unchanged (a name-shaped secret is scrubbed).
         let audited = |field: &'static str| {
             let v = str_of(&input, field);
-            if validate::check_name(field, v).is_ok() {
+            if validate::check_name(field, v).is_ok() && scrubber.scrub_str(v) == v {
                 v.to_string()
             } else {
                 "<invalid>".to_string()
@@ -498,6 +499,21 @@ mod tests {
         assert!(!r.events().contains(raw), "{}", r.events());
         assert!(r.events().contains("<invalid>"), "{}", r.events());
         assert!(r.events().contains("outcome: \"refused\""), "{}", r.events());
+    }
+
+    #[tokio::test]
+    async fn a_name_shaped_secret_as_key_is_not_audited() {
+        let r = rig().await;
+        assert!(validate::check_name("key", SECRET).is_ok());
+        let _ = r
+            .propose
+            .execute(
+                json!({"target": "vm", "key": SECRET, "value": "1.2.3.4", "reason": "x"}),
+                &r.ctx(MessageOrigin::Operator),
+            )
+            .await;
+        assert!(!r.events().contains(SECRET), "{}", r.events());
+        assert!(r.events().contains("<invalid>"), "{}", r.events());
     }
 
     #[tokio::test]
