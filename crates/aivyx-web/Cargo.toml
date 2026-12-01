@@ -13,6 +13,7 @@ readme.workspace = true
 [dependencies]
 # The single source of wire truth — shared with the daemon, no JS mirror.
 aivyx-ipc = { path = "../aivyx-ipc" }
+aivyx-fieldnotes = { workspace = true }
 # Keep Dioxus's default features (macro / signals / hooks / launch) and add the
 # web renderer; the defaults are renderer-agnostic, so no native deps leak.
 dioxus = { version = "0.6", features = ["web"] }

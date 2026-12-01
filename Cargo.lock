@@ -1192,6 +1192,7 @@ dependencies = [
 name = "aivyx-web"
 version = "2.2.0"
 dependencies = [
+ "aivyx-fieldnotes",
  "aivyx-ipc",
  "console_error_panic_hook",
  "dioxus",

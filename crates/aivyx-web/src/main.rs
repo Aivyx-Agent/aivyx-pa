@@ -37,6 +37,7 @@ use aivyx_ipc::graph::{GraphEntity, GraphTriple};
 use std::collections::{HashMap, HashSet};
 
 mod board_view;
+mod field_notes_view;
 mod secrets_view;
 /// The Command Center home screen: a logbook rendered from the daemon's `Briefing`.
 mod command_center;
@@ -148,6 +149,8 @@ enum View {
     Board,
     /// Secret handles: names and bindings, never values.
     Secrets,
+    /// Field notes — operator-approved facts about named targets.
+    FieldNotes,
     Chat,
     Memory,
     /// Chapter Codex — the knowledge-wiki: synthesized per-topic pages.
@@ -196,7 +199,7 @@ impl View {
     /// `groups`) — reordering this array is a bigger, riskier change than
     /// this comment fix, since other code (e.g. Tab-cycling) may depend on
     /// this exact order.
-    const ALL: [View; 27] = [
+    const ALL: [View; 28] = [
         View::Command,
         View::Chat,
         View::Missions,
@@ -224,6 +227,7 @@ impl View {
         View::Models,
         View::Board,
         View::Secrets,
+        View::FieldNotes,
     ];
 
     /// The URL-hash slug for this view (deep-linking: `…/#memory`).
@@ -256,6 +260,7 @@ impl View {
             View::Reminders => "reminders",
             View::Board => "board",
             View::Secrets => "secrets",
+            View::FieldNotes => "field-notes",
         }
     }
 
@@ -294,6 +299,7 @@ impl View {
             View::Reminders => "Reminders",
             View::Board => "Board",
             View::Secrets => "Secrets",
+            View::FieldNotes => "Field notes",
         }
     }
 }
@@ -1110,6 +1116,7 @@ fn App() -> Element {
     let reminders_ui = use_signal(RemindersState::default);
     let board_ui = use_signal(board_view::BoardUi::default);
     let secrets_ui = use_signal(secrets_view::SecretsUi::default);
+    let field_notes_ui = use_signal(field_notes_view::FieldNotesUi::default);
     let notify_config_ui = use_signal(NotifyConfigUi::default);
     let mut audit_page = use_signal(AuditState::default);
     let sessions_page = use_signal(SessionsState::default);
@@ -1147,7 +1154,7 @@ fn App() -> Element {
         ws_task(
             rx, missions, running_overlay, dashboard, memory, memory_ui, wiki, lattice, settings, agents,
             teams, documents, voice, skills, skills_ui, mcp, mcp_config_ui, tools, gallery, schedules_ui,
-            notifications, loop_ui, reminders_ui, board_ui, secrets_ui, notify_config_ui, audit_page, sessions_page, connected, session, transcript, streaming,
+            notifications, loop_ui, reminders_ui, board_ui, secrets_ui, field_notes_ui, notify_config_ui, audit_page, sessions_page, connected, session, transcript, streaming,
             gate, mission_ui, server_info, routing, briefing,
         )
     });
@@ -1178,6 +1185,7 @@ fn App() -> Element {
     // missing provider panics at runtime.
     use_context_provider(|| board_ui);
     use_context_provider(|| secrets_ui);
+    use_context_provider(|| field_notes_ui);
     use_context_provider(|| notify_config_ui);
     use_context_provider(|| audit_page);
     use_context_provider(|| sessions_page);
@@ -1322,6 +1330,10 @@ fn App() -> Element {
             if connected() && (view() == View::Board || tick % 6 == 0) {
                 ws.send(board_view::snapshot_query());
             }
+            // Field notes: the sidebar badge and the chat banner read the queue.
+            if connected() && (view() == View::FieldNotes || tick % 6 == 0) {
+                ws.send(field_notes_view::list_query());
+            }
             tick = tick.wrapping_add(1);
             TimeoutFuture::new(5_000).await;
         }
@@ -1393,6 +1405,7 @@ fn App() -> Element {
         View::Reminders => "Reminders",
         View::Board => "Board",
         View::Secrets => "Secrets",
+        View::FieldNotes => "Field notes",
     };
 
     rsx! {
@@ -1479,6 +1492,7 @@ fn App() -> Element {
                         View::Reminders => rsx! { RemindersPanel {} },
                         View::Board => rsx! { board_view::BoardPanel {} },
                         View::Secrets => rsx! { secrets_view::SecretsPanel {} },
+                        View::FieldNotes => rsx! { field_notes_view::FieldNotesPanel {} },
                         View::Settings => rsx! { SettingsPanel {} },
                         View::Agents => rsx! { AgentsPanel {} },
                         View::Teams => rsx! { TeamsPanel {} },
@@ -1624,6 +1638,7 @@ fn Sidebar(view: Signal<View>, nav_open: Signal<bool>) -> Element {
     let mut open_groups = use_signal(nav_state::load);
     // A20 — tasks waiting for review, shown on the Board entry.
     let review_badge = board_view::review_count(&use_context::<Signal<board_view::BoardUi>>()().snapshot);
+    let notes_badge = field_notes_view::queue_count(&use_context::<Signal<field_notes_view::FieldNotesUi>>()().notebook);
 
     // Landing on a nested screen (from the palette, a link or the URL)
     // opens its group, so the active item is always visible.
@@ -1715,6 +1730,7 @@ fn Sidebar(view: Signal<View>, nav_open: Signal<bool>) -> Element {
         (ICON_GUIDE, "Guide", View::Guide),
         (ICON_SETTINGS, "Settings", View::Settings),
         (ICON_SECURITY, "Secrets", View::Secrets),
+        (ICON_DOCUMENTS, "Field notes", View::FieldNotes),
     ];
     let more_open = open_groups().contains(nav_state::MORE);
     let mut toggle = move |key: &'static str| {
@@ -1790,6 +1806,7 @@ fn Sidebar(view: Signal<View>, nav_open: Signal<bool>) -> Element {
             div { class: "sidebar-pinned",
                 for (icon, label, v) in pinned {
                     NavItem { icon, label, active: view() == v,
+                        badge: if v == View::FieldNotes { notes_badge } else { 0 },
                         onclick: move |_| { view.set(v); nav_open.set(false); } }
                 }
             }
@@ -1963,6 +1980,7 @@ fn guide_page_for(v: View) -> usize {
         View::Chat | View::Missions => "chat-and-missions",
         View::Board => "board",
         View::Secrets => "access-and-settings",
+        View::FieldNotes => "access-and-settings",
         View::Memory | View::Wiki | View::Lattice => "memory",
         View::Skills | View::Agents => "skills-and-persona",
         View::Teams => "teams",
@@ -4443,12 +4461,20 @@ fn ChatPanel() -> Element {
     let mut input = use_signal(String::new);
     let ready = session().is_some();
     let live_card = routing().consent_line;
+    let notes_waiting = field_notes_view::queue_count(&use_context::<Signal<field_notes_view::FieldNotesUi>>()().notebook);
+    let mut chat_view = use_context::<Signal<View>>();
     let assistant_name = use_context::<Signal<Dashboard>>()()
         .assistant_name
         .unwrap_or_else(|| "your assistant".to_string());
 
     rsx! {
         div { class: "chat",
+            if let Some(banner) = field_notes_view::banner_text(notes_waiting) {
+                div { class: "notice info", role: "status",
+                    "{banner} — "
+                    button { class: "btn-ghost", onclick: move |_| chat_view.set(View::FieldNotes), "review" }
+                }
+            }
             div { class: "transcript",
                 for (i, line) in transcript().iter().enumerate() {
                     if let Some(info) = line.consent.clone() {
@@ -10591,6 +10617,7 @@ async fn ws_task(
     reminders_ui: Signal<RemindersState>,
     board_ui: Signal<board_view::BoardUi>,
     secrets_ui: Signal<secrets_view::SecretsUi>,
+    field_notes_ui: Signal<field_notes_view::FieldNotesUi>,
     notify_config_ui: Signal<NotifyConfigUi>,
     audit_page: Signal<AuditState>,
     sessions_page: Signal<SessionsState>,
@@ -10636,7 +10663,7 @@ async fn ws_task(
         spawn(read_task(
             read, missions, running_overlay, dashboard, memory, memory_ui, wiki, lattice, settings, agents,
             teams, documents, voice, skills, skills_ui, mcp, mcp_config_ui, tools, gallery, schedules_ui,
-            notifications, loop_ui, reminders_ui, board_ui, secrets_ui, notify_config_ui, audit_page, sessions_page, connected, session, transcript, streaming,
+            notifications, loop_ui, reminders_ui, board_ui, secrets_ui, field_notes_ui, notify_config_ui, audit_page, sessions_page, connected, session, transcript, streaming,
             gate, mission_ui, server_info, routing, briefing,
         ));
 
@@ -10743,6 +10770,7 @@ async fn read_task(
     mut reminders_ui: Signal<RemindersState>,
     mut board_ui: Signal<board_view::BoardUi>,
     mut secrets_ui: Signal<secrets_view::SecretsUi>,
+    mut field_notes_ui: Signal<field_notes_view::FieldNotesUi>,
     mut notify_config_ui: Signal<NotifyConfigUi>,
     mut audit_page: Signal<AuditState>,
     mut sessions_page: Signal<SessionsState>,
@@ -11186,6 +11214,37 @@ async fn read_task(
                     payload: QueryResponsePayload::QueryError { message, .. },
                 } if id.starts_with("secret-") => {
                     secrets_ui.write().on_error(message);
+                }
+                DaemonEnvelope::QueryResponse {
+                    payload: QueryResponsePayload::Notes { notebook },
+                    ..
+                } => {
+                    field_notes_ui.write().on_notes(notebook);
+                }
+                DaemonEnvelope::QueryResponse {
+                    id,
+                    payload: QueryResponsePayload::NotesOpResult { result },
+                } => {
+                    field_notes_ui.write().on_op_result(&id, result);
+                    ws.send(field_notes_view::list_query());
+                }
+                DaemonEnvelope::QueryResponse {
+                    payload: QueryResponsePayload::NotesImportDiff { added, changed, unchanged, new_targets },
+                    ..
+                } => {
+                    field_notes_ui.write().on_diff(field_notes_view::ImportDiff { added, changed, unchanged, new_targets });
+                }
+                DaemonEnvelope::QueryResponse {
+                    payload: QueryResponsePayload::NotesExported { toml },
+                    ..
+                } => {
+                    field_notes_ui.write().on_exported(toml);
+                }
+                DaemonEnvelope::QueryResponse {
+                    id,
+                    payload: QueryResponsePayload::QueryError { message, .. },
+                } if id.starts_with("notes-") => {
+                    field_notes_ui.write().on_error(message);
                 }
                 DaemonEnvelope::QueryResponse {
                     payload: QueryResponsePayload::Reminders { reminders },
