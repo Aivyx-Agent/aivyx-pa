@@ -801,8 +801,9 @@ dependencies = [
 [[package]]
 name = "aivyx-pack"
 version = "0.1.0"
-source = "git+https://github.com/Aivyx-Agent/aivyx-pack?rev=5865f02211c96293c2c713f13b84ab5dccfb71a9#5865f02211c96293c2c713f13b84ab5dccfb71a9"
+source = "git+https://github.com/Aivyx-Agent/aivyx-pack?rev=5c1866c327ae7c673c8102e890fa5024e869bf2f#5c1866c327ae7c673c8102e890fa5024e869bf2f"
 dependencies = [
+ "aivyx-secrets",
  "base64 0.22.1",
  "ed25519-dalek 2.2.0",
  "flate2",

@@ -414,6 +414,28 @@ fn install_trust_config(dirs: &BaseDirs) -> Option<PathBuf> {
     InstancePaths::new(InstanceName::default_instance(), dirs.clone()).config_file()
 }
 
+/// The note about secrets a pack's pa part needs (`requires_secrets`) that
+/// aren't set yet; `None` when nothing is missing. Names that aren't valid
+/// secret names are skipped. `instance` goes into the suggested command
+/// when the secret belongs to a named (non-default) agent.
+pub fn missing_secrets_note(
+    instance: Option<&InstanceName>,
+    required: &[String],
+    existing: &[String],
+) -> Option<String> {
+    let missing: Vec<&str> = required
+        .iter()
+        .map(String::as_str)
+        .filter(|n| aivyx_secrets::is_valid_name(n) && !existing.iter().any(|e| e == n))
+        .collect();
+    let first = missing.first()?;
+    let inst = instance.map(|i| format!(" --instance {i}")).unwrap_or_default();
+    Some(format!(
+        "This pack uses secrets you haven't set: {} \u{2014} `aivyx-pa{inst} secret set {first} --tools \u{2026}`",
+        missing.join(", ")
+    ))
+}
+
 /// What to do after a config pack installs. `config` is the new
 /// instance's `aivyx-pa.toml`, named in the steps for a required tool
 /// `connect` can't set up (the Toolkit).
@@ -455,6 +477,10 @@ pub fn next_steps(
     }
     if !pa.optional.is_empty() {
         out.push_str(&format!("  optional: {}\n", pa.optional.join(", ")));
+    }
+    // The instance was just created, so none of the pack's secrets exist yet.
+    if let Some(note) = missing_secrets_note(Some(instance), &pa.requires_secrets, &[]) {
+        out.push_str(&format!("  {note}\n"));
     }
     out.push_str(&format!(
         "Start it with `aivyx-pa --instance {instance} daemon run` \
@@ -893,6 +919,37 @@ mod tests {
         assert!(text.contains("aivyx-pa --instance shop connect gmail\n"), "{text}");
         assert!(text.contains("optional: notion"), "{text}");
         assert!(text.contains("aivyx-pa --instance shop daemon run"), "{text}");
+    }
+
+    #[test]
+    fn the_secrets_note_lists_only_the_missing_names() {
+        let req = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let note =
+            missing_secrets_note(None, &req(&["registry-token", "db-pass", "api-key"]), &req(&["db-pass"])).unwrap();
+        assert!(note.starts_with("This pack uses secrets you haven't set: registry-token, api-key"), "{note}");
+        assert!(note.contains("`aivyx-pa secret set registry-token --tools \u{2026}`"), "{note}");
+        assert!(!note.contains("db-pass"), "{note}");
+        let with = missing_secrets_note(Some(&name("shop")), &req(&["a-key"]), &[]).unwrap();
+        assert!(with.contains("`aivyx-pa --instance shop secret set a-key"), "{with}");
+        assert_eq!(missing_secrets_note(None, &req(&["a-key"]), &req(&["a-key"])), None);
+        assert_eq!(missing_secrets_note(None, &[], &req(&["a-key"])), None);
+        assert_eq!(missing_secrets_note(None, &req(&["Bad Name"]), &[]), None);
+    }
+
+    /// A pack with `requires_secrets` needs aivyx-pa 2.2.0, so the install
+    /// gate refuses one until the bump; the note still shows in the next
+    /// steps of a summary that carries the names.
+    #[test]
+    fn next_steps_name_the_secrets_the_new_agent_needs() {
+        let mut summary = check_pa_part(&good_pack("next-secrets")).unwrap();
+        let text = next_steps(&name("shop"), &summary, 7845, None);
+        assert!(!text.contains("secrets you haven't set"), "{text}");
+        summary.manifest.pa.as_mut().unwrap().requires_secrets = vec!["registry-token".into()];
+        let text = next_steps(&name("shop"), &summary, 7845, None);
+        assert!(
+            text.contains("  This pack uses secrets you haven't set: registry-token \u{2014} `aivyx-pa --instance shop secret set registry-token --tools \u{2026}`\n"),
+            "{text}"
+        );
     }
 
     /// A required tool `connect` can't set up (the Toolkit) gets the two real
