@@ -192,6 +192,8 @@ impl Tool for FieldNotesProposeTool {
         )
         .await;
 
+        // Depends on the reply prefixes of `aivyx_fieldnotes::tool::run_propose`
+        // ("queued ..." / "refreshed: ..."); keep in step with it.
         let outcome = match &result {
             Ok(reply) => match reply.split_whitespace().next().map(|w| w.trim_end_matches(':')) {
                 Some("queued") => "queued",
@@ -200,10 +202,20 @@ impl Tool for FieldNotesProposeTool {
             },
             Err(_) => "refused",
         };
+        // Secret handles are substituted before `execute`, so a name field may
+        // hold a secret's value; audit it only when it is a valid name.
+        let audited = |field: &'static str| {
+            let v = str_of(&input, field);
+            if validate::check_name(field, v).is_ok() {
+                v.to_string()
+            } else {
+                "<invalid>".to_string()
+            }
+        };
         ctx.audit.on_event(AuditTag::FieldNoteProposed {
             turn_id: ctx.turn_id,
-            target: str_of(&input, "target").to_string(),
-            key: str_of(&input, "key").to_string(),
+            target: audited("target"),
+            key: audited("key"),
             outcome: outcome.to_string(),
             cited,
             flagged,
@@ -455,6 +467,80 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(!r.events().contains("10.0.0.7"), "{}", r.events());
+    }
+
+    #[tokio::test]
+    async fn an_invalid_key_that_holds_a_secret_value_is_not_audited() {
+        let r = rig().await;
+        // Simulates handle substitution: the key arrives as the raw secret.
+        let raw = "Hunter2 Correct!Horse";
+        r.propose
+            .secrets
+            .set(
+                "raw",
+                aivyx_secrets::SecretValue::new(raw.into()).unwrap(),
+                aivyx_secrets::Binding {
+                    tools: vec!["field_notes.propose".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let out = r
+            .propose
+            .execute(
+                json!({"target": "vm", "key": raw, "value": "1.2.3.4", "reason": "x"}),
+                &r.ctx(MessageOrigin::Operator),
+            )
+            .await;
+        assert!(matches!(out, ToolOutcome::Failed(_)), "{out:?}");
+        assert!(!text(&out).contains(raw), "{}", text(&out));
+        assert!(!r.events().contains(raw), "{}", r.events());
+        assert!(r.events().contains("<invalid>"), "{}", r.events());
+        assert!(r.events().contains("outcome: \"refused\""), "{}", r.events());
+    }
+
+    #[tokio::test]
+    async fn an_invalid_target_is_audited_as_a_placeholder() {
+        let r = rig().await;
+        let out = r
+            .propose
+            .execute(
+                json!({"target": "Bad Target!", "key": "address", "value": "1.2.3.4"}),
+                &r.ctx(MessageOrigin::Operator),
+            )
+            .await;
+        assert!(matches!(out, ToolOutcome::Failed(_)), "{out:?}");
+        let evs = r.audit.0.lock().unwrap().clone();
+        match &evs[0] {
+            AuditTag::FieldNoteProposed { target, key, outcome, .. } => {
+                assert_eq!((target.as_str(), key.as_str(), outcome.as_str()), ("<invalid>", "address", "refused"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(!r.events().contains("Bad Target"), "{}", r.events());
+    }
+
+    #[tokio::test]
+    async fn re_proposing_a_cited_current_value_audits_refreshed() {
+        let r = rig().await;
+        r.log.record(&r.session(), "shell.exec", "inet 10.0.0.5/24", 5);
+        let out = r
+            .propose
+            .execute(
+                json!({"target": "vm", "key": "address", "value": "10.0.0.5", "reason": "ip a"}),
+                &r.ctx(MessageOrigin::Operator),
+            )
+            .await;
+        assert!(text(&out).starts_with("refreshed"), "{}", text(&out));
+        let evs = r.audit.0.lock().unwrap().clone();
+        match &evs[0] {
+            AuditTag::FieldNoteProposed { outcome, cited, .. } => {
+                assert_eq!(outcome, "refreshed");
+                assert!(*cited);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

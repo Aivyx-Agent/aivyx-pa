@@ -10389,7 +10389,6 @@ mod tests {
         }
     }
 
-
     // ---- Field notes: citation recording ----
 
     /// Prints a fixed line, or fails with it.
