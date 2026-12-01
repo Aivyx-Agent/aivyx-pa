@@ -17,7 +17,10 @@ All notable changes to Aivyx are recorded here. This project adheres to
   peers can never use your secrets. New: `aivyx-pa secret
   set|list|bind|remove|import`, a Studio Secrets page, the audit events
   `secret_used`, `secret_refused` and `secret_changed`, and a 30th
-  encrypted storage domain.
+  encrypted storage domain. Caveats: a value in a file path is refused;
+  never bind a secret to a file-writing tool (it lands in the file and a
+  later call can read it back); a streaming call's raw output is withheld
+  while it runs; zeroizing the resolved input is a follow-up.
 
 ## [2.1.3] - 2026-12-01
 

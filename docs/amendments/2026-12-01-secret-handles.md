@@ -32,8 +32,12 @@ session and role injections, and before `required_scope`:
    log gets `SecretRefused`.
 2. The capability check (`required_scope`) judges the **resolved** input,
    so a secret can never widen what a call may reach.
-3. The tool runs on the resolved input. A successful resolve writes
-   `SecretUsed` (turn, tool, secret names; never a value).
+3. The tool runs on the resolved input. `SecretUsed` (turn, tool, secret
+   names; never a value) is written only when the tool actually ran, not
+   when the call stopped to ask for approval.
+4. A value that would land in a file path is refused (reason `path`).
+   A handle in an unbound (prose) tool is refused, and the secrets block
+   says which tools each secret works in.
 
 ## D1: recording over handles
 
@@ -46,14 +50,23 @@ error that carries a value is re-wrapped as a tool error after scrubbing.
 ## D1: scrubbing
 
 Tool output and errors are scrubbed in one pass: the plain value, base64
-(four alignments), and percent-encoded forms (all-encoded, RFC 3986,
+(standard and URL-safe, padded and unpadded), and percent-encoded forms (all-encoded, RFC 3986,
 `encodeURIComponent`, `+` for space, lowercase hex). Overlapping matches
 merge into one span. Object keys are scrubbed as well as values. Each hit
 becomes the handle again.
 
+A call that carries a secret streams through a guarded channel: raw output
+chunks are withheld, status lines are scrubbed, and tool-process log lines
+are scrubbed. `shell.exec` scrubs before its 1 MiB cap.
+
 Known limits: a value the tool transforms (hashed, reversed, split);
 base64 inside a larger blob (HTTP Basic `user:pass`); JSON-escaped text;
-and a secret bound to a file-writing tool, which lands in the file.
+a secret bound to a file-writing tool, which lands in the file and can be
+read back by a later call (values are forgotten after each call); a path
+reached through a symlink (the binding checks the path as written); images
+and other binary output; panic messages (daemon log); and third-party tool
+processes' own logs and files. Zeroizing the resolved input and the
+scrubber after a call is a follow-up; only the stored value is wiped.
 
 ## Federation peers
 

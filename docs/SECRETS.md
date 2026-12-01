@@ -44,15 +44,28 @@ Studio has a Secrets page with the same actions. It never shows a value.
 ## Use a secret
 
 Tell the agent the name. It sees a short list of names and where each may
-be used, and writes the handle itself:
+be used, and writes the handle itself. Prefer a request body (or a header
+the tool lets you set) over a URL query, because a query string lands in
+the server's logs:
 
-    web.fetch  {"url": "https://api.github.com/user?token={{secret:github}}"}
+    web.post  {"url": "https://api.example.com/login",
+               "body": {"token": "{{secret:example}}"}}
+
+Handles only work in the tools listed for each secret. Don't copy one into
+a task list, a note or memory: stored text keeps the handle, and it is
+refused anywhere it isn't bound.
 
 ## What is refused
 
 A handle is refused when the name is unknown, the secret is not bound to
-this tool, not bound to this target, or the handle is malformed. The
-model hears the name only. The audit log records `SecretRefused`.
+this tool, not bound to this target, the handle is malformed, or the value
+would land in a file path (reason `path`: a path is shown and logged as
+plain text, so it can't carry a secret). A handle in a tool that has no
+binding for it (a prose-only tool such as a note or a message) is refused
+the same way; the secrets block tells the model which tools each secret
+works in. The model hears the name only. The audit log records
+`SecretRefused`. A store that can't be read refuses the call with a
+generic "secret store" message.
 
 ## Where handles work
 
@@ -73,12 +86,30 @@ the reason `peer`. A remote peer never spends your credentials.
 ## Limits
 
 Aivyx removes the value from tool output and errors, in plain form,
-base64, and percent-encoded forms. It cannot catch:
+base64 (standard and URL-safe, padded and unpadded), and percent-encoded
+forms. While a call that carries a secret runs, its streamed output is
+withheld (you see a status line, not the text) and the final output is
+scrubbed before it reaches the model. It cannot catch:
 
 - a value the tool changes (a hash, a reversal, a split);
 - base64 inside a bigger blob, such as HTTP Basic `user:pass`;
 - JSON-escaped text;
-- a secret bound to a file-writing tool: it lands in the file.
+- a secret bound to a file-writing tool: it lands in the file, and a
+  later call can read it back. Never bind a secret to a tool that writes
+  files;
+- a later call: values are forgotten after each call, but whatever a tool
+  stored somewhere (a file, a service) can be read by a later call, which
+  is scrubbed only if it carries the same secret;
+- a path through a symlink: a path binding is checked on the path as
+  written, not on where a symlink leads;
+- an image or other binary output: it is not scrubbed;
+- a third-party tool process (an MCP or external tool): its own logs and
+  files are its own, though its output and log lines pa sees are scrubbed;
+- a panic message: it goes to the daemon log, not the model.
+
+A value is held in memory only for the call, but the resolved input and
+the scrubber are not wiped when the call ends (the stored copy is); that
+is a known follow-up.
 
 Bind a secret to the fewest tools and targets you can.
 

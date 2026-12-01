@@ -427,9 +427,10 @@ aivyx-pa secret import --from-env-file <file> --tools <t>[,<t>...]
     [--host <h>]... [--url-prefix <u>]... [--path <p>]...
 ```
 
-`import` turns each `KEY=value` line into a secret named `key` (lowercased),
-then offers to delete the file. `list` shows names, bindings and last use,
-never values.
+A value must be at least 6 characters. `import` turns each `KEY=value` line
+into a secret named `key` (lowercased) and stops at the first bad line,
+importing nothing; it then offers to delete the file, on a terminal only.
+`list` shows names, bindings and last use, never values.
 
 ### `aivyx-pa board`
 
