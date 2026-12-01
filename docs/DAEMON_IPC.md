@@ -580,6 +580,41 @@ store failed). Every successful change appends `SecretChanged { op, name }`
 to the audit chain (the name, never the value) and refreshes the catalog the
 planner's system-prompt block reads, so a change shows up on the next turn.
 
+### Field notes
+
+The operator's approved facts about named targets (`KeyDomain::FieldNotes`),
+proposed by the model through `field_notes.propose` and approved here. Four
+queries, answered by the connection loop before `handle_query`, and
+**operator-only**: no tool can reach them. Values are shown to the operator
+(they own them) but never appear in an audit record or log line.
+
+- **`NotesList`** -> `Notes { notebook }`: the whole `aivyx_fieldnotes::
+  Notebook`, targets, facts and the pending proposal queue included.
+- **`NotesOp { op }`** -> `NotesOpResult { result }`. `op` is an
+  `aivyx_fieldnotes::Op` (tagged `"op"`): `approve`, `reject`, `set_fact`,
+  `remove_fact`, `set_expiry`, `upsert_target`, `remove_target`, `import`.
+  `propose` is refused (`Err("the operator channel doesn't propose")`):
+  proposals come only from the model's tool. `result` is `Ok(OpResult)` or an
+  `Err` string with the refusal text. A conflict (the fact changed after the
+  proposal was queued) reads `changed: current value is <current>`; approving
+  again then goes through. Every success refreshes the prompt index the
+  planner reads.
+- **`NotesImportPreview { toml }`** -> `NotesImportDiff { added, changed,
+  unchanged, new_targets }`: what importing an export would do against the
+  current notebook; changes nothing. `new_targets` is `NewTargetWire { name,
+  kind, description, default_ttl_days }`. Apply with `NotesOp` and
+  `Op::Import { toml, file }`.
+- **`NotesExport`** -> `NotesExported { toml }`.
+
+Errors are `QueryError` with `code` `notes_unavailable` (no store, or the
+store failed; the message is generic) or `notes_refused` (a bad import file).
+`NotesOp` counts as **operator activity**. Audit events (names only, never a
+value): `FieldNoteApproved { target, key, edited }`, `FieldNoteRejected
+{ target, key }` and `FieldNoteChanged { op, target, key }` (`op` is `set`,
+`remove`, `expiry`, `target`, `remove_target` or `import`; an import's
+`target` is the file name). The model-side events `FieldNoteProposed` and
+`FieldNoteRead` sit beside them, next to `SecretChanged`.
+
 ### Operator activity
 
 The daemon tracks one clock per process (`aivyx-channel::activity::
@@ -593,7 +628,8 @@ decisions `BoardStart`, `BoardApprove`, `BoardSendBack` and `BoardCancel`,
 and its agent changes `BoardCreateAgent`, `BoardEditAgent`, `BoardPauseAgent`,
 `BoardResumeAgent`, `BoardRemoveAgent` and `BoardWakeAgent`, and its
 workspace changes `BoardAddWorkspace` and `BoardRemoveWorkspace`, and the
-secret changes `SecretSet`, `SecretBind` and `SecretRemove`.
+secret changes `SecretSet`, `SecretBind` and `SecretRemove`, and the field-note
+changes `NotesOp`.
 Everything else, `GetBriefing`, `GetReminders`, the board's reads and its
 task creates, assigns and comments included, never touches the clock.
 
