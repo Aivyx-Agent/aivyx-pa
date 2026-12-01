@@ -106,6 +106,7 @@ socket is the operator").
 | `aivyx-cost` | LLM token pricing, a priced ledger over the audit chain, `[budget]` caps (Chapter K) |
 | `aivyx-federation` | Cross-boundary agent identity/trust — Ed25519 keypairs + signed envelopes (Chapter Passport) |
 | `aivyx-pack` *(own repo, `Aivyx-Agent/aivyx-pack`, pinned git dep)* | Signed pack-bundle format (build/sign/verify/unpack) underlying vertical packs (Chapter Freight); shared with aivyx-coder |
+| `aivyx-fieldnotes` *(own repo, `Aivyx-Agent/aivyx-fieldnotes`, pinned git dep)* | Field notes: operator-approved keyed facts, proposal queue, citations, export/import (A27) |
 | `aivyx-secrets` *(own repo, `Aivyx-Agent/aivyx-secrets`, pinned git dep)* | Secret handles: catalog, bindings, resolve and scrub (A26) |
 | `aivyx-dataread` | Structured-data readers (csv/xlsx/pdf) layered over `fs.read`'s sandbox (Chapter Sheaf) |
 | `aivyx-apps` | Opt-in desktop-app control (Linux/X11 via `xdotool`), a sandboxed tool subprocess (Chapter Deckhand) |
@@ -145,7 +146,12 @@ frontend crate outside `default-members`.
   tool names, and a panicking tool becomes a failed call, not a lost turn. Since A26:
   `{{secret:name}}` handles are resolved after the allowlist and before
   `required_scope`, everything recorded keeps the handle, and tool output
-  is scrubbed (`aivyx-secrets`, own repo; see `docs/SECRETS.md`).
+  is scrubbed (`aivyx-secrets`, own repo; see `docs/SECRETS.md`). Since A27:
+  every successful, scrubbed tool output is recorded in a per-session
+  citation log (last 50, 64 KiB each), which labels `field_notes.propose`
+  proposals cited or uncited; the model reads and proposes field notes,
+  only the operator approves (`aivyx-fieldnotes`, own repo; see
+  `docs/FIELD_NOTES.md`).
 - **D3 Agent trait + outcome types** — `Verification` / `ToolOutcome` /
   `TurnOutcome` model every possible turn result explicitly.
 - **D4 Capability Taxonomy** — `Scope` (`aivyx-capability/src/lib.rs`) is a
@@ -161,7 +167,8 @@ frontend crate outside `default-members`.
   independent of what the operator configures.
 - **D6 Error Contract** — a fixed `AivyxError` enum surface; use `thiserror`,
   don't invent ad hoc error shapes in new crates.
-- **D7 Storage** — redb, encrypted at rest, key-domain separated.
+- **D7 Storage** — redb, encrypted at rest, key-domain separated (31 domains
+  since A27: `UserSecrets` in A26, `FieldNotes` in A27).
 
 ### Operator-facing dials (own the semantics carefully when touching them)
 

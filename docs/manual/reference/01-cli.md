@@ -432,6 +432,36 @@ into a secret named `key` (lowercased) and stops at the first bad line,
 importing nothing; it then offers to delete the file, on a terminal only.
 `list` shows names, bindings and last use, never values.
 
+### `aivyx-pa notes`
+
+Field notes (preview): facts about named targets that you approve. The
+agent can read them and propose new ones; only you approve, reject, set,
+remove, expire, import or export. Needs a running daemon.
+
+```
+aivyx-pa notes list
+aivyx-pa notes show <target>
+aivyx-pa notes add <target> --kind <host|service|repo|api|device|other>
+    [--description <text>] [--ttl-days <N>]
+aivyx-pa notes set <target> <key> <value>
+aivyx-pa notes rm <target> [<key>] [--yes]
+aivyx-pa notes expiry <target> <key> (--days <N> | --never)
+aivyx-pa notes queue
+aivyx-pa notes approve <id> [--value <v>] [--force] [--yes]
+aivyx-pa notes reject <id>
+aivyx-pa notes export [--target <t>]...
+aivyx-pa notes import <file> [--yes]
+```
+
+`queue` shows each proposal with whether it is cited (its value appeared in
+a recent tool output) and any injection flags; neither proves a value true.
+If the fact changed after the proposal was queued, `approve` is refused;
+review the current value, then use `--force`. `export` prints TOML to
+stdout; `import` previews the added facts, changed facts and new targets,
+and never changes an existing target's metadata. Values containing a stored
+secret are refused: use a `{{secret:NAME}}` handle. See
+[Field notes](../../guide/21-field-notes.md).
+
 ### `aivyx-pa board`
 
 The work board (preview): goals hold projects, projects hold tasks. You

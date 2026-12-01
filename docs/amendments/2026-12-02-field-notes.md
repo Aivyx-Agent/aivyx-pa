@@ -1,0 +1,111 @@
+# Amendment A27 — Field Notes
+
+**Date:** 2026-12-02
+**Phase:** Field notes (preview; spec `2026-12-01-field-notes-design.md` in
+`aivyx-ecosystem`; crate `aivyx-fieldnotes` v0.1.2, own repo).
+**Amends:** **D1** (the turn loop contract): every successful tool output,
+after secret scrubbing, is recorded into a per-session citation log, and two
+tools read and propose notes. **D7** (encrypted storage): one new key
+domain, `KeyDomain::FieldNotes`.
+**Leaves unchanged:** D2–D6, the outcome types, and the other amendments.
+Adds five audit events. The capability taxonomy grows 103 -> 105 (see the
+A27 line in `2026-04-17-capability-taxonomy-growth.md`).
+
+---
+
+## Why
+
+An agent working on a machine, service or repo keeps rediscovering the
+same facts (an address, a port, which user owns what). Field notes are
+facts about named targets that the **operator** has approved. The model can
+read them and can propose a new one. It can never write one.
+
+## D1: tools and the approval rule
+
+- `field_notes.read` (scope `field_notes.read`, Trusted, read-only) returns
+  the approved facts for one target.
+- `field_notes.propose` (scope `field_notes.propose`, Trusted) queues a
+  proposal. The reply says only queued, refreshed or refused. No tool builds
+  any operation except `Op::Propose`.
+- Approve, reject, set, remove, set expiry, edit targets, import and export
+  are operator-only: CLI `aivyx-pa notes ...`, the daemon IPC, Studio.
+- Pending proposals are never shown to the model.
+- Approving a proposal whose fact changed or was removed after it was queued
+  is refused as a conflict. The operator reviews the current value and then
+  forces it (`approve --force`, or "Approve anyway" in Studio).
+
+## D1: the citation log
+
+After scrubbing (D1, A26), each **successful** tool output is recorded in a
+per-session log: the last 50 outputs, each at most 64 KiB, and at most 32
+sessions held. Failed calls are not recorded (an error can echo model
+input). A proposal is **cited** when its value appears in a recent output as
+a standalone token: not inside a longer word or number, and with the parts
+around `{{secret:NAME}}` handles in order.
+
+Cited does not mean true, and uncited does not mean false. A cited value
+can come from attacker-controlled output (a web page, a file). Injection
+flags on a proposal are hints. The operator decides.
+
+A cited re-proposal of a fact's current value refreshes its check date
+without approval.
+
+## Expiry
+
+A fact expires after 90 days (`DEFAULT_TTL_DAYS`) or its target's own TTL.
+Expired facts are still shown to the model, marked STALE. The operator sets
+a fact's expiry with `aivyx-pa notes expiry` (`--days N` or `--never`).
+
+## Secrets
+
+A value, description, target name, key or evidence tool name that the
+scrubber would change (it holds a stored secret value) is refused and never
+echoed. Store a `{{secret:NAME}}` handle instead.
+
+## Limits
+
+Names (targets, keys, evidence): `[a-z0-9][a-z0-9._-]{0,63}`. Value: one
+line, at most 512 characters. Reason and description: at most 200
+characters. At most 50 pending proposals.
+
+## D7: storage
+
+New key domain `KeyDomain::FieldNotes`. Encrypted storage domains go from
+30 to 31. The change is additive. A corrupt store is an error; it is never
+replaced by an empty one.
+
+## Surfaces
+
+- IPC: `NotesList`, `NotesOp`, `NotesImportPreview`, `NotesExport`.
+  Operator-only (`docs/DAEMON_IPC.md`).
+- CLI: `aivyx-pa notes list|show|add|set|rm|expiry|queue|approve|reject|export|import`.
+- Studio: a Field notes page.
+- System prompt: a field-notes index (target names and keys, never pending
+  proposals), added once per turn, never for peers.
+- Export/import moves notes to and from aivyx-coder. Import never changes
+  an existing target's metadata; imported facts keep their exported check
+  and expiry dates.
+
+## Audit events
+
+| Event | When |
+|---|---|
+| `FieldNoteProposed` | the model queued or refreshed a proposal (target, key) |
+| `FieldNoteRead` | the model read a target (target) |
+| `FieldNoteApproved` | the operator approved (target, key, edited) |
+| `FieldNoteRejected` | the operator rejected (target, key) |
+| `FieldNoteChanged` | the operator changed the store (op, target, key) |
+
+No event holds a value. A name that is not valid is audited as `<invalid>`.
+
+## Where field notes work
+
+The same sessions that are wired for secrets: main chat, the autonomous
+loop, standing agents and board work run by pa itself, and voice.
+
+Not available: federation peers (refused, and no index), spawned
+aivyx-coder workers, and sessions not wired for secrets (the local REPL,
+channel sessions for Telegram, Discord, Matrix, Signal, Proton and Slack,
+and remote adapters). Their scopes are Trusted-only, so a semi-trusted
+channel cannot use the tools. Team specialists get the tools only when
+their role's tool allowlist names them.

@@ -1,0 +1,121 @@
+# Field notes
+
+Field notes are facts about named things (a host, a service, a repo) that
+you have approved. Your agent reads them so it stops rediscovering the same
+things, and it can propose new ones. It can never write one: you approve
+every fact.
+
+Design: Amendment A27, `docs/amendments/2026-12-02-field-notes.md`.
+This feature is a preview.
+
+## What to put in notes
+
+A note has a **target** (a name such as `docker-vm`), a **kind** (`host`,
+`service`, `repo`, `api`, `device` or `other`), and facts, each a **key** and
+a **value**: `address = 192.0.2.10`. Names use lowercase letters, digits,
+`.`, `_` and `-`, up to 64 characters. A value is one line of at most 512
+characters.
+
+Good facts: addresses, ports, which user to log in as, where a config
+lives. Don't store a credential. A value that holds a stored secret is
+refused. Store a handle instead, such as `{{secret:proxmox_token}}`; see
+`docs/SECRETS.md`.
+
+    aivyx-pa notes add docker-vm --kind host --description "build host" --ttl-days 30
+    aivyx-pa notes set docker-vm address 192.0.2.10
+    aivyx-pa notes show docker-vm
+    aivyx-pa notes list
+    aivyx-pa notes rm docker-vm address
+    aivyx-pa notes rm docker-vm
+
+`rm` asks first; `--yes` skips that.
+
+## What the agent does
+
+- `field_notes.read` returns the approved facts for one target.
+- `field_notes.propose` queues a fact for you. The agent is told only
+  "queued", "refreshed" or "refused". It never sees the queue.
+
+It sees a short index of target names and keys in its prompt.
+
+## The queue
+
+    aivyx-pa notes queue
+    aivyx-pa notes approve <id>
+    aivyx-pa notes approve <id> --value <edited value>
+    aivyx-pa notes reject <id>
+
+Each proposal shows the target, key, value, the agent's reason, and whether
+it is **cited**.
+
+- **Cited**: the value appears in a recent tool output of that session (the
+  last 50 outputs, each up to 64 KiB, after secret scrubbing) as a
+  standalone word, not inside a longer word or number.
+- **Uncited**: it doesn't. The agent may have guessed.
+- **Flags**: the text looks like a prompt injection.
+
+Cited does not mean true, and uncited does not mean false. A cited value can
+come from output an attacker wrote, such as a web page or a file. Read the
+value and judge it yourself.
+
+If the agent proposes a fact's current value again and it is cited, the
+fact's check date is refreshed without asking you.
+
+### Conflicts
+
+If the fact changed, or was removed, after the proposal was queued,
+`approve` is refused. Look at the current value first. If you still want the
+proposal, run `approve <id> --force` (the CLI asks `[y/N]`; `--yes` answers
+for you). Studio shows "Approve anyway".
+
+## Expiry
+
+A fact expires after 90 days, or after the target's own `--ttl-days`. An
+expired fact is still shown to the agent, marked STALE, so it knows to
+check it.
+
+    aivyx-pa notes expiry docker-vm address --days 365
+    aivyx-pa notes expiry docker-vm address --never
+
+## Studio
+
+Open **Field notes** in the Studio sidebar. It has the same actions: the
+queue with cited and flag marks, facts and targets, expiry, and import and
+export. The import preview shows the facts it adds and changes, and each
+new target with its kind, description and TTL, before you apply it.
+
+## Export and import (aivyx-coder)
+
+    aivyx-pa notes export --target docker-vm > notes.toml
+    aivyx-pa notes import notes.toml
+
+The same file format moves notes to and from aivyx-coder. Import shows the
+added facts, the changed facts and the new targets, then asks (`--yes`
+skips). It never changes an existing target's kind, description or TTL.
+Imported facts keep the check and expiry dates they were exported with.
+
+## Where it works
+
+Main chat, the autonomous loop, standing agents and board work run by pa
+itself, and voice. These are the sessions wired for secrets.
+
+Not available:
+
+- federation peers: no index, and both tools refuse;
+- spawned aivyx-coder workers;
+- sessions not wired for secrets: the local REPL, channel sessions
+  (Telegram, Discord, Matrix, Signal, Proton, Slack) and remote adapters.
+  Their scopes are Trusted-only, so a semi-trusted channel can't use the
+  tools.
+
+Team specialists get the tools only if their role's tool allowlist names
+`field_notes.read` or `field_notes.propose`.
+
+## Audit
+
+`field_note_proposed`, `field_note_read`, `field_note_approved`,
+`field_note_rejected` and `field_note_changed` carry the target and key,
+never a value. A name that isn't valid is recorded as `<invalid>`.
+
+Storage is the encrypted `KeyDomain::FieldNotes` domain. A corrupt store is
+an error; it is never replaced by an empty one.

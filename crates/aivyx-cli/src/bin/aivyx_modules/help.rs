@@ -431,7 +431,7 @@ pub const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "notes",
         group: Group::Agent,
-        summary: "Field notes: approve the facts your agent proposes, and set, expire, import, export",
+        summary: "Field notes: approve, set, expire, import, export facts",
         usage: NOTES_USAGE,
     },
     CommandHelp {

@@ -33,6 +33,7 @@ Task-by-task, for everyday use. These pages are also built into the Studio
 18. [Backups, upgrades and moving](../guide/18-backups-upgrades-and-moving.md)
 19. [Packs](../guide/19-packs.md)
 20. [The board](../guide/20-board.md)
+21. [Field notes](../guide/21-field-notes.md)
 
 ## Part 2 — Reference
 

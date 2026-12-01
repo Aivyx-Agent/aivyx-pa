@@ -144,6 +144,12 @@ pub const PAGES: &[Page] = &[
         body: include_str!("../../../docs/guide/20-board.md"),
     },
     Page {
+        id: "field-notes",
+        file: "21-field-notes.md",
+        title: "Field notes",
+        body: include_str!("../../../docs/guide/21-field-notes.md"),
+    },
+    Page {
         id: "troubleshooting",
         file: "10-troubleshooting.md",
         title: "Troubleshooting",

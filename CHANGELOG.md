@@ -3,6 +3,28 @@
 All notable changes to Aivyx are recorded here. This project adheres to
 [Semantic Versioning](https://semver.org). Dates are ISO-8601.
 
+## [Unreleased]
+
+### Added
+
+- Field notes, a preview (Amendment A27, `docs/amendments/2026-12-02-field-notes.md`,
+  guide in `docs/FIELD_NOTES.md`). Keep operator-approved facts about named
+  targets (a host's address, a service's port). The agent reads them with
+  `field_notes.read` and can only propose new ones with
+  `field_notes.propose`; you approve, reject, set, expire, import and
+  export them with `aivyx-pa notes ...`, or in a new Studio Field notes
+  page. A proposal is marked cited when its value appeared in a recent tool
+  output of the session (recorded after secret scrubbing), but cited does
+  not mean true: the value may come from a web page. Facts expire after 90
+  days or the target's own limit and are shown as STALE, not hidden. A
+  value that holds a stored secret is refused. Not available to federation
+  peers, aivyx-coder workers, or sessions not wired for secrets (the local
+  REPL, chat-app channels). Notes can be exported to and imported from
+  aivyx-coder. New: the audit events `field_note_proposed`,
+  `field_note_read`, `field_note_approved`, `field_note_rejected` and
+  `field_note_changed` (target and key, never a value), and a 31st
+  encrypted storage domain.
+
 ## [2.2.0] - 2026-12-01
 
 ### Added
