@@ -2069,6 +2069,28 @@ impl ConcreteAgent {
         let mut scrubber = aivyx_secrets::Scrubber::default();
         let mut secrets_used: Vec<String> = Vec::new();
         if aivyx_secrets::contains_handle(&input) {
+            // A peer's request never reaches the vault: a handle from another
+            // pa instance could otherwise name this instance's secrets.
+            if message_origin == MessageOrigin::Peer {
+                let detail = "secret handles can't be used in a request from another pa instance";
+                self.audit.on_event(AuditTag::SecretRefused {
+                    turn_id,
+                    tool: tool_name_str.clone(),
+                    secret: None,
+                    reason: "peer".into(),
+                });
+                return (
+                    StepObservation {
+                        tool_id,
+                        summary: ToolOutcomeSummary::Failed,
+                    },
+                    ToolOutcome::Failed(AivyxError::Tool {
+                        tool: tool_id,
+                        detail: detail.into(),
+                    }),
+                    None,
+                );
+            }
             match self.resolve_secrets(tool.as_ref(), &input).await {
                 Ok(Some(resolved)) => {
                     input = resolved.input;
@@ -10036,6 +10058,20 @@ mod tests {
         let events = r.audit.snapshot();
         assert!(events.iter().any(|e| matches!(e,
             AuditTag::SecretRefused { reason, .. } if reason == "tool")));
+        assert!(!events.iter().any(|e| matches!(e, AuditTag::ToolCall { .. })));
+        let everything = format!("{events:?} {:?}", r.seen.lock().unwrap());
+        assert!(!everything.contains(SECRET_VALUE), "{everything}");
+    }
+
+    #[tokio::test]
+    async fn a_peer_turn_cannot_use_a_secret_handle() {
+        let r = secret_rig(&["ssh.exec"], "memory.read", false, false).await;
+        let msg = Message::text(r.channel.session_id(), "go").from_peer();
+        r.agent.turn(msg, &r.channel).await;
+        assert!(r.tool.got.lock().unwrap().is_empty());
+        let events = r.audit.snapshot();
+        assert!(events.iter().any(|e| matches!(e,
+            AuditTag::SecretRefused { secret: None, reason, .. } if reason == "peer")));
         assert!(!events.iter().any(|e| matches!(e, AuditTag::ToolCall { .. })));
         let everything = format!("{events:?} {:?}", r.seen.lock().unwrap());
         assert!(!everything.contains(SECRET_VALUE), "{everything}");

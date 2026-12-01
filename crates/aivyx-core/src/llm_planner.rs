@@ -592,6 +592,12 @@ pub struct LlmPlanner {
     /// (`LlmStreamEvent::Truncated`). Reset in `begin_turn`; read through
     /// `TurnPlanner::reply_truncated`.
     turn_reply_truncated: bool,
+    /// The exact text the last turn appended to `config.system_prompt` for
+    /// the secrets block. The next turn strips it before rebuilding, so
+    /// the block never stacks across turns.
+    secret_block_suffix: Option<String>,
+    /// Set once this turn has applied the secrets block. Reset in `begin_turn`.
+    turn_secret_block_applied: bool,
 }
 
 struct KvCacheConfig {
@@ -723,6 +729,48 @@ fn warn_save_timed_out() {
 }
 
 impl LlmPlanner {
+    /// Removes the secrets block the previous turn appended, when the prompt
+    /// still ends with exactly that text. A refiner that replaced the prompt
+    /// leaves nothing to strip.
+    fn strip_secret_block(&mut self) {
+        let Some(suffix) = self.secret_block_suffix.take() else {
+            return;
+        };
+        let stripped = match self.config.system_prompt.as_mut() {
+            Some(prompt) if prompt.ends_with(&suffix) => {
+                let keep = prompt.len() - suffix.len();
+                prompt.truncate(keep);
+                true
+            }
+            _ => false,
+        };
+        if stripped && self.config.system_prompt.as_deref() == Some("") {
+            self.config.system_prompt = None;
+        }
+    }
+
+    /// Appends the secrets block to the system prompt, once per turn. Peer
+    /// turns get none. With a base prompt the block follows a blank line;
+    /// without one the block is the whole prompt.
+    fn apply_secret_block(&mut self, is_peer: bool) {
+        if std::mem::replace(&mut self.turn_secret_block_applied, true) {
+            return;
+        }
+        if is_peer {
+            return;
+        }
+        let Some(block) = self.config.secret_block.clone() else {
+            return;
+        };
+        let suffix = match self.config.system_prompt.as_deref() {
+            Some(base) if !base.is_empty() => format!("\n\n{block}"),
+            _ => block,
+        };
+        let base = self.config.system_prompt.take().unwrap_or_default();
+        self.config.system_prompt = Some(format!("{base}{suffix}"));
+        self.secret_block_suffix = Some(suffix);
+    }
+
     pub fn new(
         provider: Arc<dyn LlmProvider>,
         registry: Arc<ToolRegistry>,
@@ -777,6 +825,8 @@ impl LlmPlanner {
             taint: None,
             turn_repair_exhausted: false,
             turn_reply_truncated: false,
+            secret_block_suffix: None,
+            turn_secret_block_applied: false,
         }
     }
 
@@ -1399,24 +1449,18 @@ impl TurnPlanner for LlmPlanner {
         // (memory recall, skill-trigger injection) or persona refiner runs
         // for it. Set before the KV-cache checkout so the cache is keyed on
         // the prompt the turn actually sends.
+        self.turn_secret_block_applied = false;
+        self.strip_secret_block();
         let is_peer = message.origin == crate::MessageOrigin::Peer;
         if is_peer {
             self.config.system_prompt = Some(PEER_SYSTEM_PROMPT.to_string());
         }
-        // Secrets block — appended once per prompt. The suffix check keeps a
-        // second `begin_turn` on the same planner from stacking the block.
-        if let Some(block) = self.config.secret_block.clone() {
-            let already_appended = self
-                .config
-                .system_prompt
-                .as_deref()
-                .is_some_and(|prompt| prompt.ends_with(block.as_str()));
-            if !already_appended {
-                self.config.system_prompt = Some(match self.config.system_prompt.take() {
-                    Some(base) if !base.is_empty() => format!("{base}\n\n{block}"),
-                    _ => block,
-                });
-            }
+        // Secrets block. Without a refiner the KV-cache checkout below hashes
+        // the prompt, so the block must be in place before it. A refiner
+        // replaces the prompt, so the block goes in after the refiner runs
+        // (see below); the flag makes that second call a no-op here.
+        if self.config.system_prompt_refiner.is_none() {
+            self.apply_secret_block(is_peer);
         }
         let conversation = self.conversation.unwrap_or(message.session_id);
         self.route_session = Some(conversation.to_string());
@@ -1528,6 +1572,8 @@ impl TurnPlanner for LlmPlanner {
                 }
             }
         }
+
+        self.apply_secret_block(is_peer);
 
         // Chapter Thread — seed the session's prior conversation as
         // real User/Assistant messages ahead of the current one, so
@@ -3350,6 +3396,45 @@ mod tests {
         assert_eq!(
             planner.config.system_prompt.as_deref(),
             Some("base\n\nSecrets: x")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_secret_block_survives_a_refiner_that_replaces_the_prompt() {
+        let refiner = FakeRefiner::new(Some("REFINED"));
+        let mut planner = bare_planner(
+            LlmPlannerConfig::new("m")
+                .with_system_prompt("base")
+                .with_secret_block(Some("Secrets: x".into()))
+                .with_system_prompt_refiner(refiner.clone()),
+        );
+        let channel = RecChannel::new();
+        planner
+            .begin_turn(&Message::text(channel.session, "help me"), TurnId::new())
+            .await;
+        assert_eq!(
+            planner.config.system_prompt.as_deref(),
+            Some("REFINED\n\nSecrets: x")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_secret_block_is_not_sent_on_a_peer_turn() {
+        let mut planner = bare_planner(
+            LlmPlannerConfig::new("m")
+                .with_system_prompt("base")
+                .with_secret_block(Some("Secrets: x".into())),
+        );
+        let channel = RecChannel::new();
+        planner
+            .begin_turn(
+                &Message::text(channel.session, "hi").from_peer(),
+                TurnId::new(),
+            )
+            .await;
+        assert_eq!(
+            planner.config.system_prompt.as_deref(),
+            Some(PEER_SYSTEM_PROMPT)
         );
     }
 
