@@ -2112,8 +2112,10 @@ impl ConcreteAgent {
                 needed.clone()
             } else {
                 Scope::parse(&scrubbed)
+                    // Base-only scopes always parse, and the base comes from
+                    // KNOWN_BASES, so it carries no value.
                     .or_else(|| Scope::parse(needed.base()))
-                    .unwrap_or_else(|| Scope::parse("secret.scrubbed").expect("static scope"))
+                    .unwrap_or_else(|| needed.clone())
             }
         };
 
@@ -2369,11 +2371,10 @@ impl ConcreteAgent {
             self.confirms.record_refusal(ctx.session_id, turn_id, tool_name, call_digest);
         }
 
-        // Chapter Reins (RN.3) — stamp an escalation with the authoritative
-        // capability scope the gate just checked (`needed`), so the daemon's
-        // gate point can classify it. The tool's own `scope` (if it set one) is
-        // overwritten: `needed` is the scope actually enforced. `needed` is
-        // moved into the audit event below, so clone here.
+        // Chapter Reins (RN.3) — stamp an escalation with `recorded_scope`, so
+        // the daemon's gate point can classify it: the same base as the scope
+        // the gate enforced (`needed`), its qualifier scrubbed of any secret
+        // value. The tool's own `scope` (if it set one) is overwritten.
         if let ToolOutcome::RequiresEscalation { scope, .. } = &mut outcome {
             *scope = Some(recorded_scope.clone());
         }
