@@ -44,6 +44,24 @@ use crate::{
     TurnOutcome, TurnOutcomeSummary, VerificationSummary,
 };
 
+/// Why a call's secret handles stopped it: the model-facing text (already
+/// scrubbed), and what the audit records.
+struct SecretStop {
+    text: String,
+    reason: String,
+    secret: Option<String>,
+}
+
+impl SecretStop {
+    fn from_refusal(refusal: &aivyx_secrets::Refusal, scrubber: &aivyx_secrets::Scrubber) -> Self {
+        SecretStop {
+            text: scrubber.scrub_str(&refusal.to_string()),
+            reason: refusal.reason().to_string(),
+            secret: refusal.secret().map(str::to_string),
+        }
+    }
+}
+
 /// Hard upper bound on steps per turn. The LLM-backed planner added in
 /// Phase 2 is the first planner that *can* loop indefinitely
 /// (`VecPlanner` is bounded by its script length), so the loop now
@@ -357,35 +375,44 @@ impl ConcreteAgent {
     }
 
     /// Fetch every handle's secret, then `aivyx_secrets::resolve`. On refusal
-    /// also returns a scrubber over the fetched values, for the refusal text.
+    /// the model-facing text is already scrubbed of the fetched values.
     async fn resolve_secrets(
         &self,
         tool: &dyn crate::Tool,
         input: &serde_json::Value,
-    ) -> Result<
-        Option<aivyx_secrets::Resolved>,
-        Box<(aivyx_secrets::Refusal, aivyx_secrets::Scrubber)>,
-    > {
+    ) -> Result<Option<aivyx_secrets::Resolved>, Box<SecretStop>> {
         let names = aivyx_secrets::find_handles(input).map_err(|e| {
-            Box::new((
-                aivyx_secrets::Refusal::Malformed(e.to_string()),
-                aivyx_secrets::Scrubber::default(),
+            Box::new(SecretStop::from_refusal(
+                &aivyx_secrets::Refusal::Malformed(e.to_string()),
+                &aivyx_secrets::Scrubber::default(),
             ))
         })?;
+        // A store that can't be read fails the call, in words that name no
+        // cause (Audit P5): never "no secret named", which would mislead.
+        let store_stop = |text: String| {
+            Box::new(SecretStop {
+                text,
+                reason: "store".into(),
+                secret: None,
+            })
+        };
         let mut fetched = std::collections::HashMap::new();
         let mut all_infos = Vec::new();
         if let Some(store) = &self.secrets {
-            all_infos = store.list().await.unwrap_or_else(|e| {
+            all_infos = store.list().await.map_err(|e| {
                 eprintln!("secret store: listing failed: {e}");
-                Vec::new()
-            });
+                store_stop("secret store: listing failed".into())
+            })?;
             for n in &names {
                 match store.get(n).await {
                     Ok(Some(entry)) => {
                         fetched.insert(n.clone(), entry);
                     }
                     Ok(None) => {}
-                    Err(e) => eprintln!("secret store: reading `{n}` failed: {e}"),
+                    Err(e) => {
+                        eprintln!("secret store: reading `{n}` failed: {e}");
+                        return Err(store_stop(format!("secret store: reading {n} failed")));
+                    }
                 }
             }
         }
@@ -397,23 +424,27 @@ impl ConcreteAgent {
         let tool_name = tool.name().to_string();
         match aivyx_secrets::resolve(input, &tool_name, &fetched, |v| tool.secret_target(v)) {
             Ok(r) => Ok(r),
-            Err(aivyx_secrets::Refusal::Unknown { name, tool, .. }) => Err(Box::new((
-                aivyx_secrets::Refusal::Unknown {
-                    bound_here: aivyx_secrets::substitute::bound_here(&all_infos, &tool),
-                    name,
-                    tool,
-                },
-                refusal_scrub,
-            ))),
-            Err(aivyx_secrets::Refusal::Tool { name, tool, .. }) => Err(Box::new((
-                aivyx_secrets::Refusal::Tool {
-                    bound_here: aivyx_secrets::substitute::bound_here(&all_infos, &tool),
-                    name,
-                    tool,
-                },
-                refusal_scrub,
-            ))),
-            Err(other) => Err(Box::new((other, refusal_scrub))),
+            Err(aivyx_secrets::Refusal::Unknown { name, tool, .. }) => {
+                Err(Box::new(SecretStop::from_refusal(
+                    &aivyx_secrets::Refusal::Unknown {
+                        bound_here: aivyx_secrets::substitute::bound_here(&all_infos, &tool),
+                        name,
+                        tool,
+                    },
+                    &refusal_scrub,
+                )))
+            }
+            Err(aivyx_secrets::Refusal::Tool { name, tool, .. }) => {
+                Err(Box::new(SecretStop::from_refusal(
+                    &aivyx_secrets::Refusal::Tool {
+                        bound_here: aivyx_secrets::substitute::bound_here(&all_infos, &tool),
+                        name,
+                        tool,
+                    },
+                    &refusal_scrub,
+                )))
+            }
+            Err(other) => Err(Box::new(SecretStop::from_refusal(&other, &refusal_scrub))),
         }
     }
 
@@ -2099,13 +2130,12 @@ impl ConcreteAgent {
                 }
                 Ok(None) => {}
                 Err(boxed) => {
-                    let (refusal, fetched) = *boxed;
-                    let text = fetched.scrub_str(&refusal.to_string());
+                    let SecretStop { text, reason, secret } = *boxed;
                     self.audit.on_event(AuditTag::SecretRefused {
                         turn_id,
                         tool: tool_name_str.clone(),
-                        secret: refusal.secret().map(str::to_string),
-                        reason: refusal.reason().to_string(),
+                        secret,
+                        reason,
                     });
                     return (
                         StepObservation {
@@ -10247,4 +10277,85 @@ mod tests {
         assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
         assert_eq!(tool.got.lock().unwrap()[0]["password"], "plain");
     }
+    /// A store whose reads fail (or only its listing fails).
+    struct BrokenStore {
+        list_fails: bool,
+        inner: aivyx_secrets::MemoryStore,
+    }
+    #[async_trait]
+    impl aivyx_secrets::SecretStore for BrokenStore {
+        async fn list(&self) -> Result<Vec<aivyx_secrets::SecretInfo>, aivyx_secrets::StoreError> {
+            if self.list_fails {
+                Err(aivyx_secrets::StoreError::Backend("disk on fire".into()))
+            } else {
+                self.inner.list().await
+            }
+        }
+        async fn get(
+            &self,
+            _: &str,
+        ) -> Result<Option<(aivyx_secrets::SecretInfo, aivyx_secrets::SecretValue)>, aivyx_secrets::StoreError>
+        {
+            Err(aivyx_secrets::StoreError::Backend("disk on fire".into()))
+        }
+        async fn set(
+            &self,
+            n: &str,
+            v: aivyx_secrets::SecretValue,
+            b: aivyx_secrets::Binding,
+        ) -> Result<(), aivyx_secrets::StoreError> {
+            self.inner.set(n, v, b).await
+        }
+        async fn bind(&self, n: &str, b: aivyx_secrets::Binding) -> Result<(), aivyx_secrets::StoreError> {
+            self.inner.bind(n, b).await
+        }
+        async fn remove(&self, n: &str) -> Result<bool, aivyx_secrets::StoreError> {
+            self.inner.remove(n).await
+        }
+        async fn touch(&self, n: &str) -> Result<(), aivyx_secrets::StoreError> {
+            self.inner.touch(n).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_store_that_cannot_be_read_gives_a_generic_refusal() {
+        for (list_fails, expected) in [
+            (true, "secret store: listing failed"),
+            (false, "secret store: reading kvm-admin failed"),
+        ] {
+            let inner = aivyx_secrets::MemoryStore::default();
+            inner
+                .set(
+                    "kvm-admin",
+                    aivyx_secrets::SecretValue::new(SECRET_VALUE.into()).unwrap(),
+                    aivyx_secrets::Binding { tools: vec!["ssh.exec".into()], ..Default::default() },
+                )
+                .await
+                .unwrap();
+            let tool = SecretTool::new("memory.read", false);
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let seen2 = seen.clone();
+            let plan = delete_plan(tool.id, json!({"password": "{{secret:kvm-admin}}"}));
+            let agent = ConcreteAgent::new(
+                AgentId::new(),
+                CapabilitySet::from_scopes([Scope::parse("memory.read").unwrap()]),
+                Arc::new(ToolRegistry::new(vec![tool.clone()])),
+                RecordingAudit::new(),
+                move || {
+                    Box::new(ObservingPlanner {
+                        inner: crate::planner::VecPlanner::new(plan.clone()),
+                        seen: seen2.clone(),
+                    })
+                },
+            )
+            .with_secrets(Some(Arc::new(BrokenStore { list_fails, inner })));
+            let channel = FakeChannel::new(ChannelPlatform::Local, TrustTier::Trusted);
+            agent.turn(Message::text(channel.session, "go"), &channel).await;
+            assert!(tool.got.lock().unwrap().is_empty());
+            let seen = seen.lock().unwrap().join("\n");
+            assert!(seen.contains(expected), "{seen}");
+            assert!(!seen.contains("no secret named") && !seen.contains("disk on fire"), "{seen}");
+        }
+    }
+
 }
