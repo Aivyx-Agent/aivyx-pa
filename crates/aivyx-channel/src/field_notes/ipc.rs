@@ -48,6 +48,15 @@ async fn scrubber(secrets: Option<&Arc<dyn SecretStore>>) -> Result<Scrubber, St
     }
 }
 
+/// An import's label ends up in the audit chain, so another IPC client
+/// can't choose it freely: the file's basename, at most 200 characters.
+fn import_label(file: &str) -> String {
+    let base = std::path::Path::new(file)
+        .file_name()
+        .map_or_else(|| "import".to_string(), |n| n.to_string_lossy().into_owned());
+    base.chars().take(200).collect()
+}
+
 /// What to audit once `op` succeeded with `result`. Names only, never values.
 fn audit_event(op: &Op, result: &OpResult) -> Option<AuditEvent> {
     let changed = |op: &str, target: &str, key: Option<&str>| AuditEvent::FieldNoteChanged {
@@ -151,6 +160,11 @@ pub async fn handle_notes_query(
                 Ok(s) => s,
                 Err(e) => return Some(store_error(&e)),
             };
+            let mut op = op.clone();
+            if let Op::Import { file, .. } = &mut op {
+                *file = import_label(file);
+            }
+            let op = &op;
             match store.apply(op.clone(), &scrub, now_secs()).await {
                 Err(e) => store_error(&e),
                 Ok(Err(r)) => QueryResponsePayload::NotesOpResult {
@@ -250,7 +264,7 @@ mod tests {
         s.apply(proposal("os", "debian"), &scrub, 2).await.unwrap().unwrap();
         let r = done(
             handle_notes_query(
-                &op(Op::Approve { id: 1, value: Some("debian 12".into()) }),
+                &op(Op::Approve { id: 1, value: Some("debian 12".into()), force: false }),
                 Some(&s),
                 None,
                 &cat,
@@ -336,9 +350,88 @@ mod tests {
         .unwrap()
         .unwrap();
         let r = done(
-            handle_notes_query(&op(Op::Approve { id: 1, value: None }), Some(&s), None, &cat, None).await,
+            handle_notes_query(&op(Op::Approve { id: 1, value: None, force: false }), Some(&s), None, &cat, None).await,
         );
         assert_eq!(r.unwrap_err(), "changed: current value is alpine");
+    }
+
+    #[tokio::test]
+    async fn approving_over_a_changed_fact_needs_force() {
+        let s = store();
+        let cat = NotesCatalog::default();
+        let scrub = Scrubber::default();
+        let (log, _d) = audit_log().await;
+        let set = |v: &str| Op::SetFact { target: "web01".into(), key: "os".into(), value: v.into() };
+        s.apply(upsert("web01"), &scrub, 1).await.unwrap().unwrap();
+        s.apply(set("debian"), &scrub, 1).await.unwrap().unwrap();
+        s.apply(proposal("os", "ubuntu"), &scrub, 2).await.unwrap().unwrap();
+        s.apply(set("alpine"), &scrub, 3).await.unwrap().unwrap();
+        for _ in 0..2 {
+            let r = done(
+                handle_notes_query(
+                    &op(Op::Approve { id: 1, value: None, force: false }),
+                    Some(&s),
+                    None,
+                    &cat,
+                    Some(&log),
+                )
+                .await,
+            );
+            assert_eq!(r.unwrap_err(), "changed: current value is alpine");
+        }
+        assert!(!log.entries().unwrap().iter().any(|e| matches!(e.event, AuditEvent::FieldNoteApproved { .. })));
+        let r = done(
+            handle_notes_query(
+                &op(Op::Approve { id: 1, value: None, force: true }),
+                Some(&s),
+                None,
+                &cat,
+                Some(&log),
+            )
+            .await,
+        );
+        assert_eq!(r.unwrap(), OpResult::Approved { target: "web01".into(), key: "os".into() });
+        assert!(log.entries().unwrap().iter().any(|e| matches!(&e.event,
+            AuditEvent::FieldNoteApproved { target, key, edited } if target == "web01" && key == "os" && !*edited)));
+        assert_eq!(s.load().await.unwrap().targets["web01"].facts["os"].value, "ubuntu");
+    }
+
+    #[tokio::test]
+    async fn the_import_label_is_a_capped_basename() {
+        let cat = NotesCatalog::default();
+        let (log, _d) = audit_log().await;
+        let src = store();
+        let scrub = Scrubber::default();
+        src.apply(upsert("web01"), &scrub, 1).await.unwrap().unwrap();
+        let toml = aivyx_fieldnotes::export(&src.load().await.unwrap(), &Visibility::All);
+        let long = format!("/etc/../{}", "a".repeat(500));
+        for file in [long.as_str(), "/home/me/secrets/notes.toml"] {
+            // A fresh store each time, so the second import isn't a no-op.
+            let s = store();
+            done(
+                handle_notes_query(
+                    &op(Op::Import { toml: toml.clone(), file: file.into() }),
+                    Some(&s),
+                    None,
+                    &cat,
+                    Some(&log),
+                )
+                .await,
+            )
+            .unwrap();
+        }
+        let labels: Vec<String> = log
+            .entries()
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.event {
+                AuditEvent::FieldNoteChanged { op, target, .. } if op == "import" => Some(target),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(labels.len(), 2, "{labels:?}");
+        assert_eq!(labels[0].len(), 200);
+        assert_eq!(labels[1], "notes.toml");
     }
 
     #[tokio::test]

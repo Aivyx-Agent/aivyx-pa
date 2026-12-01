@@ -576,8 +576,8 @@ dependencies = [
 
 [[package]]
 name = "aivyx-fieldnotes"
-version = "0.1.1"
-source = "git+https://github.com/Aivyx-Agent/aivyx-fieldnotes?rev=5c666ada333a0618e428ae35ec9665eff542afc4#5c666ada333a0618e428ae35ec9665eff542afc4"
+version = "0.1.2"
+source = "git+https://github.com/Aivyx-Agent/aivyx-fieldnotes?rev=d0efb8398aa6ff9ccb40feff7cad3e9471b92aa3#d0efb8398aa6ff9ccb40feff7cad3e9471b92aa3"
 dependencies = [
  "aivyx-injection-guard",
  "aivyx-secrets 0.1.1",

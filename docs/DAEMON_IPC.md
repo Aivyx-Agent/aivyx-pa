@@ -596,8 +596,10 @@ queries, answered by the connection loop before `handle_query`, and
   `propose` is refused (`Err("the operator channel doesn't propose")`):
   proposals come only from the model's tool. `result` is `Ok(OpResult)` or an
   `Err` string with the refusal text. A conflict (the fact changed after the
-  proposal was queued) reads `changed: current value is <current>`; approving
-  again then goes through. Every success refreshes the prompt index the
+  proposal was queued) reads `changed: current value is <current>` and changes
+  nothing; send `approve` with `"force": true` to approve over the changed
+  fact (`force` defaults to false). An `import` label is reduced to the file's
+  basename, at most 200 characters, before it is applied and audited. Every success refreshes the prompt index the
   planner reads.
 - **`NotesImportPreview { toml }`** -> `NotesImportDiff { added, changed,
   unchanged, new_targets }`: what importing an export would do against the

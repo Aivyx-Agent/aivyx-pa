@@ -27,7 +27,7 @@ pub const USAGE: &str = "usage:
   aivyx-pa notes rm <target> [<key>] [--yes]
   aivyx-pa notes expiry <target> <key> (--days <N> | --never)
   aivyx-pa notes queue
-  aivyx-pa notes approve <id> [--value <v>]
+  aivyx-pa notes approve <id> [--value <v>] [--force] [--yes]
   aivyx-pa notes reject <id>
   aivyx-pa notes export [--target <t>]...      (TOML on stdout)
   aivyx-pa notes import <file> [--yes]";
@@ -47,7 +47,7 @@ pub enum NotesCommand {
     /// `days: None` is `--never`.
     Expiry { target: String, key: String, days: Option<u32> },
     Queue,
-    Approve { id: u64, value: Option<String> },
+    Approve { id: u64, value: Option<String>, force: bool },
     Reject { id: u64 },
     Export { targets: Vec<String> },
     Import { file: String, yes: bool },
@@ -62,6 +62,7 @@ struct Parsed {
     days: Option<String>,
     never: bool,
     yes: bool,
+    force: bool,
     value: Option<String>,
     targets: Vec<String>,
 }
@@ -73,6 +74,7 @@ fn split(args: &[String]) -> Result<Parsed, String> {
         let flag = a.as_str();
         match flag {
             "--yes" => p.yes = true,
+            "--force" => p.force = true,
             "--never" => p.never = true,
             "--kind" | "--description" | "--ttl-days" | "--days" | "--value" | "--target" => {
                 let v = it
@@ -120,6 +122,7 @@ pub(crate) fn parse(args: &[String]) -> Result<NotesCommand, String> {
             ("--days", p.days.is_some()),
             ("--never", p.never),
             ("--yes", p.yes),
+            ("--force", p.force),
             ("--value", p.value.is_some()),
             ("--target", !p.targets.is_empty()),
         ];
@@ -198,10 +201,12 @@ pub(crate) fn parse(args: &[String]) -> Result<NotesCommand, String> {
             Ok(NotesCommand::Expiry { target: target.clone(), key: key.clone(), days })
         }
         ("approve", [id]) => {
-            only(&["--value"])?;
+            only(&["--value", "--force", "--yes"])?;
             Ok(NotesCommand::Approve {
                 id: number::<u64>("<id>", id)?,
                 value: p.value.clone(),
+                // `--yes` answers the conflict prompt the same way `--force` does.
+                force: p.force || p.yes,
             })
         }
         ("reject", [id]) => {
@@ -367,6 +372,17 @@ fn expiry_op(target: String, key: String, days: Option<u32>, now: u64) -> Op {
     }
 }
 
+/// The current value out of the daemon's conflict error, if it is one.
+fn conflict_current(err: &str) -> Option<&str> {
+    err.split_once("changed: current value is ").map(|(_, c)| c)
+}
+
+/// Whether to re-send an approve over a changed fact: `--force`/`--yes`
+/// already did, so only the operator's answer is left to decide.
+fn retry_with_force(forced: bool, answered_yes: bool) -> bool {
+    !forced && answered_yes
+}
+
 /// Ask on stderr, read the answer from stdin.
 fn confirm(question: &str) -> bool {
     eprint!("{question} [y/N] ");
@@ -473,12 +489,35 @@ pub async fn run_notes(cmd: NotesCommand) -> Result<(), String> {
             let nb = notes_list(&socket).await.map_err(e)?;
             print!("{}", render_queue(&nb));
         }
-        NotesCommand::Approve { id, value } => {
-            match notes_op(&socket, Op::Approve { id, value }).await.map_err(e)? {
+        NotesCommand::Approve { id, value, force } => {
+            let first =
+                notes_op(&socket, Op::Approve { id, value: value.clone(), force }).await;
+            let result = match first {
+                Err(err) if !force && conflict_current(&err.to_string()).is_some() => {
+                    let text = err.to_string();
+                    let current = conflict_current(&text).unwrap_or_default();
+                    let nb = notes_list(&socket).await.map_err(e)?;
+                    let proposed = value.clone().or_else(|| {
+                        nb.queue.iter().find(|q| q.id == id).map(|q| q.value.clone())
+                    });
+                    println!(
+                        "#{id} has changed since it was proposed.\n  proposal: {}\n  current:  {}",
+                        neutralise(proposed.as_deref().unwrap_or("(unknown)")),
+                        neutralise(current),
+                    );
+                    if !retry_with_force(false, confirm("Approve anyway?")) {
+                        println!("Left #{id} in the queue.");
+                        return Ok(());
+                    }
+                    notes_op(&socket, Op::Approve { id, value, force: true }).await.map_err(e)?
+                }
+                other => other.map_err(e)?,
+            };
+            match result {
                 OpResult::Approved { target, key } => {
                     println!("Approved #{id}: {}.{}", neutralise(&target), neutralise(&key));
                 }
-                other => println!("Approved #{id} ({other:?})"),
+                _ => println!("Approved #{id}"),
             }
         }
         NotesCommand::Reject { id } => {
@@ -486,7 +525,7 @@ pub async fn run_notes(cmd: NotesCommand) -> Result<(), String> {
                 OpResult::Rejected { target, key } => {
                     println!("Rejected #{id}: {}.{}", neutralise(&target), neutralise(&key));
                 }
-                other => println!("Rejected #{id} ({other:?})"),
+                _ => println!("Rejected #{id}"),
             }
         }
         NotesCommand::Export { targets } => {
@@ -578,11 +617,19 @@ mod tests {
         );
         assert_eq!(
             parse(&s(&["approve", "3", "--value", "x"])).unwrap(),
-            NotesCommand::Approve { id: 3, value: Some("x".into()) }
+            NotesCommand::Approve { id: 3, value: Some("x".into()), force: false }
         );
         assert_eq!(
             parse(&s(&["approve", "3"])).unwrap(),
-            NotesCommand::Approve { id: 3, value: None }
+            NotesCommand::Approve { id: 3, value: None, force: false }
+        );
+        assert_eq!(
+            parse(&s(&["approve", "3", "--force"])).unwrap(),
+            NotesCommand::Approve { id: 3, value: None, force: true }
+        );
+        assert_eq!(
+            parse(&s(&["approve", "3", "--yes"])).unwrap(),
+            NotesCommand::Approve { id: 3, value: None, force: true }
         );
         assert_eq!(parse(&s(&["reject", "3"])).unwrap(), NotesCommand::Reject { id: 3 });
         assert_eq!(
@@ -597,7 +644,17 @@ mod tests {
     }
 
     #[test]
+    fn the_conflict_prompt_decision() {
+        assert_eq!(conflict_current("changed: current value is alpine"), Some("alpine"));
+        assert_eq!(conflict_current("no such proposal"), None);
+        assert!(retry_with_force(false, true));
+        assert!(!retry_with_force(false, false));
+        assert!(!retry_with_force(true, true));
+    }
+
+    #[test]
     fn bad_input_is_refused() {
+        assert!(parse(&s(&["reject", "1", "--force"])).is_err());
         assert!(parse(&[]).is_err());
         assert!(parse(&s(&["bogus"])).is_err());
         assert!(parse(&s(&["add", "web01"])).is_err()); // --kind is required
