@@ -375,10 +375,17 @@ impl ConcreteAgent {
         let mut fetched = std::collections::HashMap::new();
         let mut all_infos = Vec::new();
         if let Some(store) = &self.secrets {
-            all_infos = store.list().await.unwrap_or_default();
+            all_infos = store.list().await.unwrap_or_else(|e| {
+                eprintln!("secret store: listing failed: {e}");
+                Vec::new()
+            });
             for n in &names {
-                if let Ok(Some(entry)) = store.get(n).await {
-                    fetched.insert(n.clone(), entry);
+                match store.get(n).await {
+                    Ok(Some(entry)) => {
+                        fetched.insert(n.clone(), entry);
+                    }
+                    Ok(None) => {}
+                    Err(e) => eprintln!("secret store: reading `{n}` failed: {e}"),
                 }
             }
         }
@@ -2094,6 +2101,21 @@ impl ConcreteAgent {
         }
 
         let needed: Scope = tool.required_scope(&input);
+        // `needed` (resolved) decides authority; only `recorded_scope` is ever
+        // recorded or shown, since a scope can embed a value (`net.fetch:{url}`).
+        let recorded_scope: Scope = if scrubber.is_empty() {
+            needed.clone()
+        } else {
+            let text = needed.to_string();
+            let scrubbed = scrubber.scrub_str(&text);
+            if scrubbed == text {
+                needed.clone()
+            } else {
+                Scope::parse(&scrubbed)
+                    .or_else(|| Scope::parse(needed.base()))
+                    .unwrap_or_else(|| Scope::parse("secret.scrubbed").expect("static scope"))
+            }
+        };
 
         if !effective.grants(&needed) {
             // D4: scope denial emits a `ScopeDenied` audit event carrying
@@ -2103,11 +2125,11 @@ impl ConcreteAgent {
             self.audit.on_event(AuditTag::ScopeDenied {
                 turn_id,
                 tool_attempted: tool_id,
-                scope_requested: needed.clone(),
+                scope_requested: recorded_scope.clone(),
                 held_capabilities: effective.clone(),
             });
             let outcome = ToolOutcome::Denied {
-                scope: needed,
+                scope: recorded_scope,
                 held: effective.clone(),
             };
             return (
@@ -2168,11 +2190,11 @@ impl ConcreteAgent {
         let confirm_first = crate::confirm::declares_confirmed(tool.input_schema());
         // The digest is over the handle form, never the values.
         let call_digest = if scrubber.is_empty() {
-            crate::confirm::call_digest(tool.name(), &input, &needed.to_string())
+            crate::confirm::call_digest(tool.name(), &input, &recorded_scope.to_string())
         } else {
             let mut shown = input.clone();
             scrubber.scrub_value(&mut shown);
-            crate::confirm::call_digest(tool.name(), &shown, &needed.to_string())
+            crate::confirm::call_digest(tool.name(), &shown, &recorded_scope.to_string())
         };
 
         // Why this call must ask first, if it must: a withheld integration
@@ -2322,6 +2344,18 @@ impl ConcreteAgent {
                 ToolOutcome::Failed(AivyxError::Tool { detail, .. }) => {
                     *detail = scrubber.scrub_str(detail)
                 }
+                // Any other error form carries strings too (e.g. `Internal`
+                // from a tool process): re-wrap if scrubbing changes it.
+                ToolOutcome::Failed(err) => {
+                    let text = err.to_string();
+                    let scrubbed = scrubber.scrub_str(&text);
+                    if scrubbed != text {
+                        *err = AivyxError::Tool {
+                            tool: tool_id,
+                            detail: scrubbed,
+                        };
+                    }
+                }
                 ToolOutcome::RequiresEscalation { reason, .. } => {
                     *reason = scrubber.scrub_str(reason)
                 }
@@ -2341,7 +2375,7 @@ impl ConcreteAgent {
         // overwritten: `needed` is the scope actually enforced. `needed` is
         // moved into the audit event below, so clone here.
         if let ToolOutcome::RequiresEscalation { scope, .. } = &mut outcome {
-            *scope = Some(needed.clone());
+            *scope = Some(recorded_scope.clone());
         }
 
         // Chapter Bulwark — fence untrusted external content (a fetched page,
@@ -2400,7 +2434,7 @@ impl ConcreteAgent {
         self.audit.on_event(AuditTag::ToolCall {
             turn_id,
             tool_id,
-            scope_used: needed,
+            scope_used: recorded_scope,
             input_hash,
             outcome: summary.clone(),
             duration: step_duration,
@@ -9762,6 +9796,10 @@ mod tests {
         id: ToolId,
         scope: &'static str,
         fail: bool,
+        /// Fail with `AivyxError::Internal` instead of `AivyxError::Tool`.
+        internal: bool,
+        /// Embed `input.url` in the required scope, like the web tools.
+        embed_url: bool,
         got: Mutex<Vec<Value>>,
     }
     impl SecretTool {
@@ -9770,6 +9808,8 @@ mod tests {
                 id: ToolId::new(),
                 scope,
                 fail,
+                internal: false,
+                embed_url: false,
                 got: Mutex::new(Vec::new()),
             })
         }
@@ -9789,12 +9829,19 @@ mod tests {
             static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
             SCHEMA.get_or_init(|| json!({}))
         }
-        fn required_scope(&self, _: &Value) -> Scope {
+        fn required_scope(&self, input: &Value) -> Scope {
+            if self.embed_url
+                && let Some(url) = input["url"].as_str()
+            {
+                return Scope::parse(&format!("{}:{url}", self.scope)).unwrap();
+            }
             Scope::parse(self.scope).unwrap()
         }
         async fn execute(&self, input: Value, _: &ToolContext<'_>) -> ToolOutcome {
             self.got.lock().unwrap().push(input.clone());
-            if self.fail {
+            if self.fail && self.internal {
+                ToolOutcome::Failed(AivyxError::Internal(format!("proxy said no to {input}")))
+            } else if self.fail {
                 ToolOutcome::Failed(AivyxError::Tool {
                     tool: self.id,
                     detail: format!("auth failed for {input}"),
@@ -9882,6 +9929,20 @@ mod tests {
     }
 
     async fn secret_rig(bound_to: &[&str], scope: &'static str, fail: bool, confirm: bool) -> SecretRig {
+        secret_rig_with(bound_to, scope, scope, fail, false, false, confirm, &[crate::Approval::Denied]).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn secret_rig_with(
+        bound_to: &[&str],
+        scope: &'static str,
+        granted: &'static str,
+        fail: bool,
+        internal: bool,
+        embed_url: bool,
+        confirm: bool,
+        answers: &[crate::Approval],
+    ) -> SecretRig {
         let store = aivyx_secrets::MemoryStore::default();
         store
             .set(
@@ -9894,13 +9955,17 @@ mod tests {
             )
             .await
             .unwrap();
-        let tool = SecretTool::new(scope, fail);
+        let tool = Arc::new(SecretTool {
+            internal,
+            embed_url,
+            ..Arc::try_unwrap(SecretTool::new(scope, fail)).ok().unwrap()
+        });
         let audit = RecordingAudit::new();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let plan = vec![
             NextStep::ToolCall {
                 tool_id: tool.id,
-                input: json!({"password": "{{secret:kvm-admin}}"}),
+                input: json!({"password": "{{secret:kvm-admin}}", "url": "{{secret:kvm-admin}}"}),
                 auto_corrected_from: None,
                 extracted_from_text: None,
             },
@@ -9910,7 +9975,7 @@ mod tests {
         let registry = Arc::new(ToolRegistry::new(vec![tool.clone()]));
         let agent = ConcreteAgent::new(
             AgentId::new(),
-            CapabilitySet::from_scopes([Scope::parse(scope).unwrap()]),
+            CapabilitySet::from_scopes([Scope::parse(granted).unwrap()]),
             registry,
             audit.clone(),
             move || {
@@ -9926,7 +9991,7 @@ mod tests {
             agent,
             tool,
             audit,
-            channel: EventChannel::new(&[crate::Approval::Denied]),
+            channel: EventChannel::new(answers),
             seen,
         }
     }
@@ -9979,7 +10044,7 @@ mod tests {
     async fn the_input_hash_covers_the_handle_not_the_value() {
         let r = secret_rig(&["ssh.exec"], "memory.read", false, false).await;
         r.agent.turn(Message::text(r.channel.session_id(), "go"), &r.channel).await;
-        let handle_input = json!({"password": "{{secret:kvm-admin}}"});
+        let handle_input = json!({"password": "{{secret:kvm-admin}}", "url": "{{secret:kvm-admin}}"});
         let expected = sha256_array(&serde_json::to_vec(&handle_input).unwrap());
         assert!(r.audit.snapshot().iter().any(|e| matches!(e,
             AuditTag::ToolCall { input_hash, .. } if *input_hash == expected)));
@@ -9995,6 +10060,53 @@ mod tests {
         assert!(shown.contains("{{secret:kvm-admin}}"), "{shown}");
         assert!(!shown.contains(SECRET_VALUE), "{shown}");
         assert!(r.tool.got.lock().unwrap().is_empty());
+    }
+
+    fn everything_recorded(r: &SecretRig) -> String {
+        format!(
+            "{:?} {:?} {:?}",
+            r.audit.snapshot(),
+            r.channel.events.lock().unwrap(),
+            r.seen.lock().unwrap()
+        )
+    }
+
+    #[tokio::test]
+    async fn a_scope_that_embeds_the_value_is_recorded_without_it() {
+        // Held: the grant covers the resolved scope, the call runs.
+        let r = secret_rig_with(&["ssh.exec"], "net.fetch", "net.fetch", false, false, true, false, &[]).await;
+        r.agent.turn(Message::text(r.channel.session_id(), "go"), &r.channel).await;
+        assert_eq!(r.tool.got.lock().unwrap().len(), 1);
+        let all = everything_recorded(&r);
+        assert!(!all.contains(SECRET_VALUE), "held: {all}");
+        // Not held: the denial (audit + the model's observation) is scrubbed too.
+        let r = secret_rig_with(&["ssh.exec"], "net.fetch", "memory.read", false, false, true, false, &[]).await;
+        r.agent.turn(Message::text(r.channel.session_id(), "go"), &r.channel).await;
+        assert!(r.tool.got.lock().unwrap().is_empty());
+        assert!(r.audit.snapshot().iter().any(|e| matches!(e, AuditTag::ScopeDenied { .. })));
+        let all = everything_recorded(&r);
+        assert!(!all.contains(SECRET_VALUE), "denied: {all}");
+    }
+
+    #[tokio::test]
+    async fn an_internal_error_cannot_leak_the_value() {
+        let r = secret_rig_with(&["ssh.exec"], "memory.read", "memory.read", true, true, false, false, &[]).await;
+        r.agent.turn(Message::text(r.channel.session_id(), "go"), &r.channel).await;
+        assert_eq!(r.tool.got.lock().unwrap().len(), 1);
+        let all = everything_recorded(&r);
+        assert!(!all.contains(SECRET_VALUE), "{all}");
+    }
+
+    #[tokio::test]
+    async fn an_approved_rerun_gets_the_value_and_records_the_handle() {
+        let r = secret_rig_with(&["ssh.exec"], "fs.write", "fs.write", false, false, false, true, &[crate::Approval::Approved]).await;
+        let out = r.agent.turn(Message::text(r.channel.session_id(), "go"), &r.channel).await;
+        assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+        assert_eq!(r.tool.got.lock().unwrap()[0]["password"], SECRET_VALUE);
+        let asked = r.channel.inner.asked.lock().unwrap().clone();
+        let all = format!("{} {asked:?}", everything_recorded(&r));
+        assert!(!all.contains(SECRET_VALUE), "{all}");
+        assert!(all.contains("{{secret:kvm-admin}}"), "{all}");
     }
 
     /// A store that fails the test if anything reads it.
