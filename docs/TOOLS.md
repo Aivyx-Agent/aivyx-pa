@@ -78,6 +78,15 @@ reach): they only parse/produce bytes the agent could already `fs.read` /
 | `web.extract` | `net.fetch` | SemiTrusted | GET a URL and return its readable article text (title + clean body), not raw HTML |
 | `net.dns` | `net.dns` | SemiTrusted | resolve a hostname |
 
+## Secret handles
+
+Any tool input may carry `{{secret:name}}`; the value is put in at the
+last moment and scrubbed from what comes back. See
+[SECRETS.md](SECRETS.md). A secret can be bound to a target, so these
+tools report one: `web.fetch`, `web.extract`, `web.post` (the URL) and
+`fs.read`, `fs.write`, `fs.delete`, `fs.metadata` (the path). Other tools
+have no target, so only a tool binding applies.
+
 ## Shell (substrate)
 
 | Tool | Scope | Min tier | Notes |

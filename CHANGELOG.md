@@ -3,6 +3,22 @@
 All notable changes to Aivyx are recorded here. This project adheres to
 [Semantic Versioning](https://semver.org). Dates are ISO-8601.
 
+## [Unreleased]
+
+### Added
+
+- Secret handles (Amendment A26, `docs/amendments/2026-12-01-secret-handles.md`,
+  guide in `docs/SECRETS.md`). Store a credential once with
+  `aivyx-pa secret set`, bind it to the tools, hosts, URLs or paths that
+  may use it, and the agent writes `{{secret:name}}` instead of the value.
+  Aivyx swaps the value in just before the tool runs, and the model, the
+  audit log and Studio only ever see the handle. Tool output is scrubbed
+  of the value, including base64 and percent-encoded forms. Federation
+  peers can never use your secrets. New: `aivyx-pa secret
+  set|list|bind|remove|import`, a Studio Secrets page, the audit events
+  `secret_used`, `secret_refused` and `secret_changed`, and a 30th
+  encrypted storage domain.
+
 ## [2.1.3] - 2026-12-01
 
 ### Fixed

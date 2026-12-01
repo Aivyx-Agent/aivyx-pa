@@ -106,6 +106,7 @@ socket is the operator").
 | `aivyx-cost` | LLM token pricing, a priced ledger over the audit chain, `[budget]` caps (Chapter K) |
 | `aivyx-federation` | Cross-boundary agent identity/trust — Ed25519 keypairs + signed envelopes (Chapter Passport) |
 | `aivyx-pack` *(own repo, `Aivyx-Agent/aivyx-pack`, pinned git dep)* | Signed pack-bundle format (build/sign/verify/unpack) underlying vertical packs (Chapter Freight); shared with aivyx-coder |
+| `aivyx-secrets` *(own repo, `Aivyx-Agent/aivyx-secrets`, pinned git dep)* | Secret handles: catalog, bindings, resolve and scrub (A26) |
 | `aivyx-dataread` | Structured-data readers (csv/xlsx/pdf) layered over `fs.read`'s sandbox (Chapter Sheaf) |
 | `aivyx-apps` | Opt-in desktop-app control (Linux/X11 via `xdotool`), a sandboxed tool subprocess (Chapter Deckhand) |
 | `aivyx-team` / `aivyx-team-types` | Multi-agent "Nonagon" team missions (lead decomposes → delegates → verifies → synthesizes) |
@@ -141,7 +142,10 @@ frontend crate outside `default-members`.
   Bridle) and a small-cycle breaker for `A,B,A,B,…` patterns. Since A25:
   at most `MAX_BATCH_CALLS = 8` calls per step (file-changing ones in a
   batch run one at a time), at most 3 model retries per step on unknown
-  tool names, and a panicking tool becomes a failed call, not a lost turn.
+  tool names, and a panicking tool becomes a failed call, not a lost turn. Since A26:
+  `{{secret:name}}` handles are resolved after the allowlist and before
+  `required_scope`, everything recorded keeps the handle, and tool output
+  is scrubbed (`aivyx-secrets`, own repo; see `docs/SECRETS.md`).
 - **D3 Agent trait + outcome types** — `Verification` / `ToolOutcome` /
   `TurnOutcome` model every possible turn result explicitly.
 - **D4 Capability Taxonomy** — `Scope` (`aivyx-capability/src/lib.rs`) is a
