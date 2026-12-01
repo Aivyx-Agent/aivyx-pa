@@ -37,6 +37,7 @@ use aivyx_ipc::graph::{GraphEntity, GraphTriple};
 use std::collections::{HashMap, HashSet};
 
 mod board_view;
+mod secrets_view;
 /// The Command Center home screen: a logbook rendered from the daemon's `Briefing`.
 mod command_center;
 mod cron_text;
@@ -97,6 +98,7 @@ const ICON_SCHEDULES: Asset = asset!("/assets/icons/schedules.svg");
 const ICON_LOOP: Asset = asset!("/assets/icons/loop.svg");
 const ICON_MISSION_CONTROL: Asset = asset!("/assets/icons/mission-control.svg");
 const ICON_REMINDERS: Asset = asset!("/assets/icons/reminders.svg");
+const ICON_SECURITY: Asset = asset!("/assets/icons/security.svg");
 const ICON_BOARD: Asset = asset!("/assets/icons/board.svg");
 const ICON_AUDIT: Asset = asset!("/assets/icons/security.svg");
 const ICON_SESSIONS: Asset = asset!("/assets/icons/channels.svg");
@@ -144,6 +146,8 @@ enum View {
     Reminders,
     /// A20 — the Factory work board: goals, projects and tasks in four columns.
     Board,
+    /// Secret handles: names and bindings, never values.
+    Secrets,
     Chat,
     Memory,
     /// Chapter Codex — the knowledge-wiki: synthesized per-topic pages.
@@ -192,7 +196,7 @@ impl View {
     /// `groups`) — reordering this array is a bigger, riskier change than
     /// this comment fix, since other code (e.g. Tab-cycling) may depend on
     /// this exact order.
-    const ALL: [View; 26] = [
+    const ALL: [View; 27] = [
         View::Command,
         View::Chat,
         View::Missions,
@@ -219,6 +223,7 @@ impl View {
         View::Reminders,
         View::Models,
         View::Board,
+        View::Secrets,
     ];
 
     /// The URL-hash slug for this view (deep-linking: `…/#memory`).
@@ -250,6 +255,7 @@ impl View {
             View::Loop => "loop",
             View::Reminders => "reminders",
             View::Board => "board",
+            View::Secrets => "secrets",
         }
     }
 
@@ -287,6 +293,7 @@ impl View {
             View::Loop => "Loop",
             View::Reminders => "Reminders",
             View::Board => "Board",
+            View::Secrets => "Secrets",
         }
     }
 }
@@ -1102,6 +1109,7 @@ fn App() -> Element {
     let loop_ui = use_signal(LoopUiState::default);
     let reminders_ui = use_signal(RemindersState::default);
     let board_ui = use_signal(board_view::BoardUi::default);
+    let secrets_ui = use_signal(secrets_view::SecretsUi::default);
     let notify_config_ui = use_signal(NotifyConfigUi::default);
     let mut audit_page = use_signal(AuditState::default);
     let sessions_page = use_signal(SessionsState::default);
@@ -1139,7 +1147,7 @@ fn App() -> Element {
         ws_task(
             rx, missions, running_overlay, dashboard, memory, memory_ui, wiki, lattice, settings, agents,
             teams, documents, voice, skills, skills_ui, mcp, mcp_config_ui, tools, gallery, schedules_ui,
-            notifications, loop_ui, reminders_ui, board_ui, notify_config_ui, audit_page, sessions_page, connected, session, transcript, streaming,
+            notifications, loop_ui, reminders_ui, board_ui, secrets_ui, notify_config_ui, audit_page, sessions_page, connected, session, transcript, streaming,
             gate, mission_ui, server_info, routing, briefing,
         )
     });
@@ -1169,6 +1177,7 @@ fn App() -> Element {
     // A20 — the Board screen and the sidebar's review badge read this; a
     // missing provider panics at runtime.
     use_context_provider(|| board_ui);
+    use_context_provider(|| secrets_ui);
     use_context_provider(|| notify_config_ui);
     use_context_provider(|| audit_page);
     use_context_provider(|| sessions_page);
@@ -1383,6 +1392,7 @@ fn App() -> Element {
         View::Loop => "Autonomous Loop",
         View::Reminders => "Reminders",
         View::Board => "Board",
+        View::Secrets => "Secrets",
     };
 
     rsx! {
@@ -1468,6 +1478,7 @@ fn App() -> Element {
                         View::Loop => rsx! { LoopPanel {} },
                         View::Reminders => rsx! { RemindersPanel {} },
                         View::Board => rsx! { board_view::BoardPanel {} },
+                        View::Secrets => rsx! { secrets_view::SecretsPanel {} },
                         View::Settings => rsx! { SettingsPanel {} },
                         View::Agents => rsx! { AgentsPanel {} },
                         View::Teams => rsx! { TeamsPanel {} },
@@ -1703,6 +1714,7 @@ fn Sidebar(view: Signal<View>, nav_open: Signal<bool>) -> Element {
     let pinned: Vec<NavEntry> = vec![
         (ICON_GUIDE, "Guide", View::Guide),
         (ICON_SETTINGS, "Settings", View::Settings),
+        (ICON_SECURITY, "Secrets", View::Secrets),
     ];
     let more_open = open_groups().contains(nav_state::MORE);
     let mut toggle = move |key: &'static str| {
@@ -1950,6 +1962,7 @@ fn guide_page_for(v: View) -> usize {
     let id = match v {
         View::Chat | View::Missions => "chat-and-missions",
         View::Board => "board",
+        View::Secrets => "access-and-settings",
         View::Memory | View::Wiki | View::Lattice => "memory",
         View::Skills | View::Agents => "skills-and-persona",
         View::Teams => "teams",
@@ -10571,6 +10584,7 @@ async fn ws_task(
     loop_ui: Signal<LoopUiState>,
     reminders_ui: Signal<RemindersState>,
     board_ui: Signal<board_view::BoardUi>,
+    secrets_ui: Signal<secrets_view::SecretsUi>,
     notify_config_ui: Signal<NotifyConfigUi>,
     audit_page: Signal<AuditState>,
     sessions_page: Signal<SessionsState>,
@@ -10616,7 +10630,7 @@ async fn ws_task(
         spawn(read_task(
             read, missions, running_overlay, dashboard, memory, memory_ui, wiki, lattice, settings, agents,
             teams, documents, voice, skills, skills_ui, mcp, mcp_config_ui, tools, gallery, schedules_ui,
-            notifications, loop_ui, reminders_ui, board_ui, notify_config_ui, audit_page, sessions_page, connected, session, transcript, streaming,
+            notifications, loop_ui, reminders_ui, board_ui, secrets_ui, notify_config_ui, audit_page, sessions_page, connected, session, transcript, streaming,
             gate, mission_ui, server_info, routing, briefing,
         ));
 
@@ -10722,6 +10736,7 @@ async fn read_task(
     mut loop_ui: Signal<LoopUiState>,
     mut reminders_ui: Signal<RemindersState>,
     mut board_ui: Signal<board_view::BoardUi>,
+    mut secrets_ui: Signal<secrets_view::SecretsUi>,
     mut notify_config_ui: Signal<NotifyConfigUi>,
     mut audit_page: Signal<AuditState>,
     mut sessions_page: Signal<SessionsState>,
@@ -11146,6 +11161,25 @@ async fn read_task(
                     payload: QueryResponsePayload::QueryError { message, .. },
                 } if id.starts_with("board-") => {
                     board_ui.write().on_error(message);
+                }
+                DaemonEnvelope::QueryResponse {
+                    payload: QueryResponsePayload::Secrets { secrets },
+                    ..
+                } => {
+                    secrets_ui.write().on_list(secrets);
+                }
+                DaemonEnvelope::QueryResponse {
+                    payload: QueryResponsePayload::SecretAck,
+                    ..
+                } => {
+                    secrets_ui.write().on_ack();
+                    ws.send(secrets_view::list_query());
+                }
+                DaemonEnvelope::QueryResponse {
+                    id,
+                    payload: QueryResponsePayload::QueryError { message, .. },
+                } if id.starts_with("secret-") => {
+                    secrets_ui.write().on_error(message);
                 }
                 DaemonEnvelope::QueryResponse {
                     payload: QueryResponsePayload::Reminders { reminders },
