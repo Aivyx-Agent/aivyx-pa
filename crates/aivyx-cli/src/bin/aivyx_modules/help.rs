@@ -208,6 +208,22 @@ const SECRET_USAGE: &[&str] = &[
     "    [--host <h>]... [--url-prefix <u>]... [--path <p>]...",
 ];
 
+/// `notes`'s usage lines.
+const NOTES_USAGE: &[&str] = &[
+    "aivyx-pa notes list",
+    "aivyx-pa notes show <target>",
+    "aivyx-pa notes add <target> --kind <host|service|repo|api|device|other>",
+    "    [--description <text>] [--ttl-days <N>]",
+    "aivyx-pa notes set <target> <key> <value>",
+    "aivyx-pa notes rm <target> [<key>] [--yes]",
+    "aivyx-pa notes expiry <target> <key> (--days <N> | --never)",
+    "aivyx-pa notes queue",
+    "aivyx-pa notes approve <id> [--value <v>]",
+    "aivyx-pa notes reject <id>",
+    "aivyx-pa notes export [--target <t>]...",
+    "aivyx-pa notes import <file> [--yes]",
+];
+
 pub const COMMANDS: &[CommandHelp] = &[
     // ---- Chat and front ends ----------------------------------------
     CommandHelp {
@@ -411,6 +427,12 @@ pub const COMMANDS: &[CommandHelp] = &[
         group: Group::Agent,
         summary: "Secret handles: credentials tools use, the model never sees",
         usage: SECRET_USAGE,
+    },
+    CommandHelp {
+        name: "notes",
+        group: Group::Agent,
+        summary: "Field notes: approve the facts your agent proposes, and set, expire, import, export",
+        usage: NOTES_USAGE,
     },
     CommandHelp {
         name: "memory",
