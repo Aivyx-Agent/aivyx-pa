@@ -2340,6 +2340,8 @@ impl ConcreteAgent {
         }
 
         let step_start = Instant::now();
+        // Audit P3 — a call that stops to ask never ran: no secret was used.
+        let tool_ran = ask_reason.is_none();
         let mut outcome = if let Some(reason) = ask_reason {
             ToolOutcome::RequiresEscalation {
                 reason,
@@ -2477,7 +2479,7 @@ impl ConcreteAgent {
             extracted_from_text,
         });
 
-        if !secrets_used.is_empty() {
+        if tool_ran && !secrets_used.is_empty() {
             self.audit.on_event(AuditTag::SecretUsed {
                 turn_id,
                 tool: tool_name.to_string(),
@@ -10118,6 +10120,11 @@ mod tests {
         assert!(shown.contains("{{secret:kvm-admin}}"), "{shown}");
         assert!(!shown.contains(SECRET_VALUE), "{shown}");
         assert!(r.tool.got.lock().unwrap().is_empty());
+        // The call never ran, so no secret was used.
+        assert!(
+            !r.audit.snapshot().iter().any(|e| matches!(e, AuditTag::SecretUsed { .. })),
+            "a declined call recorded SecretUsed: {:?}", r.audit.snapshot()
+        );
     }
 
     fn everything_recorded(r: &SecretRig) -> String {
@@ -10161,6 +10168,8 @@ mod tests {
         let out = r.agent.turn(Message::text(r.channel.session_id(), "go"), &r.channel).await;
         assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
         assert_eq!(r.tool.got.lock().unwrap()[0]["password"], SECRET_VALUE);
+        let used = r.audit.snapshot().iter().filter(|e| matches!(e, AuditTag::SecretUsed { .. })).count();
+        assert_eq!(used, 1, "the approved run records one SecretUsed");
         let asked = r.channel.inner.asked.lock().unwrap().clone();
         let all = format!("{} {asked:?}", everything_recorded(&r));
         assert!(!all.contains(SECRET_VALUE), "{all}");
