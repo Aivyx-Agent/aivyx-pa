@@ -1,7 +1,7 @@
 # Amendment A26 — Secret Handles
 
 **Date:** 2026-12-01
-**Phase:** Secret handles (spec `2026-12-01-secret-handles-design.md`).
+**Phase:** Secret handles (aivyx-pa 2.2.0; spec `2026-12-01-secret-handles-design.md`).
 **Amends:** **D1** (the turn loop contract): a handle check and handle
 substitution at dispatch, authority judged on the substituted input,
 everything recorded over handles, and output scrubbing. **D7** (encrypted
