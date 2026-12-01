@@ -260,6 +260,13 @@ pub struct AgentStackSpec {
     /// keeps turns fresh-context; `run_session` sets it from
     /// `SessionConfig::conversation_history_turns`.
     pub conversation_seeder: Option<Arc<dyn aivyx_core::llm_planner::ConversationSeeder>>,
+    /// Secret handles — the operator's secret store and the catalog behind
+    /// the planner's secrets block. `None` leaves handles unresolved and the
+    /// loop byte-identical.
+    pub secrets: Option<(
+        Arc<dyn aivyx_secrets::SecretStore>,
+        crate::user_secrets::SecretCatalog,
+    )>,
 }
 
 impl AgentStackSpec {
@@ -288,6 +295,7 @@ impl AgentStackSpec {
             checkpointer: None,
             confirm_integration_writes: c.confirm_integration_writes,
             conversation_seeder: None,
+            secrets: None,
         }
     }
 }
@@ -335,7 +343,12 @@ pub fn build_agent_stack(
         checkpointer,
         confirm_integration_writes,
         conversation_seeder,
+        secrets,
     } = spec;
+    let (secret_store, secret_catalog) = match secrets {
+        Some((store, catalog)) => (Some(store), Some(catalog)),
+        None => (None, None),
+    };
 
     let provider_for_factory = Arc::clone(&provider);
     let registry_for_factory = Arc::clone(&tools);
@@ -368,6 +381,9 @@ pub fn build_agent_stack(
         audit,
         move || {
             let mut cfg = planner_config.clone();
+            if let Some(ref catalog) = secret_catalog {
+                cfg = cfg.with_secret_block(catalog.prompt_block());
+            }
             if let Some(ref refresher) = prompt_refresher_for_factory {
                 cfg.system_prompt = Some(refresher());
             }
@@ -389,6 +405,7 @@ pub fn build_agent_stack(
     .with_budget_gate(budget_gate)
     .with_rate_gate(rate_gate)
     .with_checkpointer(checkpointer)
+    .with_secrets(secret_store)
     // Task 4 fix round 1 — same `[access] confirm_destructive` posture as
     // the tool-level fs.write/fs.delete/git.commit gate; without this the
     // agent-level confirm-destructive gate in `run_tool_call` (D1) never

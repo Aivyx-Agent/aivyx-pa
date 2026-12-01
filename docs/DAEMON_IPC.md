@@ -556,6 +556,30 @@ refuses relative paths); **`BoardRemoveWorkspace { name }`** → `BoardAck`.
 workspace id; the CLI resolves `coder:<name>` through `BoardWorkspaces`.
 Errors use the same `board_*` codes.
 
+### Secret handles
+
+The operator's named secrets (`KeyDomain::UserSecrets`), referenced in tool
+input as `{{secret:NAME}}`. Four queries, answered by the connection loop
+before `handle_query`, and **operator-only**: no tool can reach them, only
+this socket (and the CLI / Studio over it). Set, bind and remove count as
+**operator activity**.
+
+- **`SecretList`** -> `Secrets { secrets }`: `SecretInfoWire { name, binding,
+  created_at, last_used }` per secret. Never a value.
+- **`SecretSet { name, value, binding }`** -> `SecretAck`. Creates or replaces
+  a secret. `binding` is `SecretBindingWire { tools, hosts, url_prefixes,
+  paths }`; `tools` is required and non-empty. `value` (at least 6
+  characters) is write-only: it is redacted in `Debug`, and appears in no
+  response, error, audit record or log line.
+- **`SecretBind { name, binding }`** -> `SecretAck`. Replaces the binding.
+- **`SecretRemove { name }`** -> `SecretAck`.
+
+Errors are `QueryError` with `code` `secret_invalid` (bad name, short value,
+bad binding), `secret_not_found`, or `secret_unavailable` (no store, or the
+store failed). Every successful change appends `SecretChanged { op, name }`
+to the audit chain (the name, never the value) and refreshes the catalog the
+planner's system-prompt block reads, so a change shows up on the next turn.
+
 ### Operator activity
 
 The daemon tracks one clock per process (`aivyx-channel::activity::
@@ -568,7 +592,8 @@ operator), `ResolveApproval`, `ResolveGate`,
 decisions `BoardStart`, `BoardApprove`, `BoardSendBack` and `BoardCancel`,
 and its agent changes `BoardCreateAgent`, `BoardEditAgent`, `BoardPauseAgent`,
 `BoardResumeAgent`, `BoardRemoveAgent` and `BoardWakeAgent`, and its
-workspace changes `BoardAddWorkspace` and `BoardRemoveWorkspace`.
+workspace changes `BoardAddWorkspace` and `BoardRemoveWorkspace`, and the
+secret changes `SecretSet`, `SecretBind` and `SecretRemove`.
 Everything else, `GetBriefing`, `GetReminders`, the board's reads and its
 task creates, assigns and comments included, never touches the clock.
 

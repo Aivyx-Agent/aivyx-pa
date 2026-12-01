@@ -138,6 +138,9 @@ pub fn is_operator_action(msg: &FrontendMessage) -> bool {
                 | QueryPayload::BoardWakeAgent { .. }
                 | QueryPayload::BoardAddWorkspace { .. }
                 | QueryPayload::BoardRemoveWorkspace { .. }
+                | QueryPayload::SecretSet { .. }
+                | QueryPayload::SecretBind { .. }
+                | QueryPayload::SecretRemove { .. }
         ),
         _ => false,
     }

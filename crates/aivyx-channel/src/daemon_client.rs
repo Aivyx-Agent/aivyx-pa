@@ -2816,6 +2816,57 @@ async fn read_more(
     Ok(())
 }
 
+/// Secret handles — names and bindings of the operator's secrets (never
+/// values).
+pub async fn secret_list(
+    socket_path: &Path,
+) -> Result<Vec<aivyx_ipc::protocol::SecretInfoWire>, DaemonError> {
+    match send_query(socket_path, "secret-list", QueryPayload::SecretList).await? {
+        QueryResponsePayload::Secrets { secrets } => Ok(secrets),
+        QueryResponsePayload::QueryError { code, message } => Err(board_err(code, message)),
+        other => Err(DaemonError::Protocol(format!("expected Secrets, got {other:?}"))),
+    }
+}
+
+async fn secret_ack(socket_path: &Path, id: &str, payload: QueryPayload) -> Result<(), DaemonError> {
+    match send_query(socket_path, id, payload).await? {
+        QueryResponsePayload::SecretAck => Ok(()),
+        QueryResponsePayload::QueryError { code, message } => Err(board_err(code, message)),
+        other => Err(DaemonError::Protocol(format!(
+            "expected SecretAck, got {other:?}"
+        ))),
+    }
+}
+
+/// Secret handles — create or replace a secret. The value is write-only.
+pub async fn secret_set(
+    socket_path: &Path,
+    name: String,
+    value: String,
+    binding: aivyx_ipc::protocol::SecretBindingWire,
+) -> Result<(), DaemonError> {
+    secret_ack(
+        socket_path,
+        "secret-set",
+        QueryPayload::SecretSet { name, value: value.into(), binding },
+    )
+    .await
+}
+
+/// Secret handles — replace a secret's binding.
+pub async fn secret_bind(
+    socket_path: &Path,
+    name: String,
+    binding: aivyx_ipc::protocol::SecretBindingWire,
+) -> Result<(), DaemonError> {
+    secret_ack(socket_path, "secret-bind", QueryPayload::SecretBind { name, binding }).await
+}
+
+/// Secret handles — remove a secret.
+pub async fn secret_remove(socket_path: &Path, name: String) -> Result<(), DaemonError> {
+    secret_ack(socket_path, "secret-remove", QueryPayload::SecretRemove { name }).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

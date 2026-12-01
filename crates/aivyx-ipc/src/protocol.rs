@@ -122,6 +122,52 @@ pub struct IpcAttachment {
 // Phase 47 — Query/QueryResponse envelope (Web UI Phase 2)
 // ---------------------------------------------------------------------------
 
+/// A secret's scope on the wire (mirror of `aivyx_secrets::Binding`, kept
+/// here so this crate stays free of that dependency).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretBindingWire {
+    pub tools: Vec<String>,
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub url_prefixes: Vec<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+}
+
+/// One secret as listed: no value, ever.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretInfoWire {
+    pub name: String,
+    pub binding: SecretBindingWire,
+    pub created_at: u64,
+    pub last_used: Option<u64>,
+}
+
+/// A secret value in transit. Serialises as a plain string; `Debug` is
+/// redacted so a logged payload cannot leak it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SecretText(pub String);
+
+impl std::fmt::Debug for SecretText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretText(<redacted>)")
+    }
+}
+
+impl From<&str> for SecretText {
+    fn from(s: &str) -> Self {
+        Self(s.into())
+    }
+}
+
+impl From<String> for SecretText {
+    fn from(s: String) -> Self {
+        Self(s)
+    }
+}
+
 /// Inspection-side queries the frontend sends to the daemon. Carried
 /// inside [`FrontendMessage::Query`] with a correlation `id` the daemon
 /// echoes back in [`DaemonMessage::QueryResponse`].
@@ -578,6 +624,16 @@ pub enum QueryPayload {
     /// A21 — wake an agent now. The wake runs in the background; responds
     /// at once with `BoardWoke { started: 0 }`.
     BoardWakeAgent { name: String },
+    /// Secret handles — the operator's secrets by name (never values).
+    /// Responds with `Secrets`.
+    SecretList,
+    /// Create or replace a secret. The value is write-only: it is never
+    /// returned, logged or audited. Responds with `SecretAck`.
+    SecretSet { name: String, value: SecretText, binding: SecretBindingWire },
+    /// Replace a secret's binding. Responds with `SecretAck`.
+    SecretBind { name: String, binding: SecretBindingWire },
+    /// Remove a secret. Responds with `SecretAck`.
+    SecretRemove { name: String },
     /// Chapter Belay — request that a running mission halt at its next wave
     /// boundary. Responds with [`QueryResponsePayload::TeamMissionAborted`].
     AbortTeamMission {
@@ -1571,6 +1627,10 @@ pub enum QueryResponsePayload {
     BoardStarted { mission_id: String },
     /// A20 — a board change that returns nothing.
     BoardAck,
+    /// Response to [`QueryPayload::SecretList`]: names and bindings only.
+    Secrets { secrets: Vec<SecretInfoWire> },
+    /// A secret change that returns nothing.
+    SecretAck,
     /// Response to [`QueryPayload::BoardWorkspaces`].
     BoardWorkspaces { workspaces: Vec<crate::board::Workspace> },
     /// A21 — response to [`QueryPayload::BoardAgents`].
@@ -3893,6 +3953,14 @@ mod tests {
             QueryPayload::BoardWorkspaces,
             QueryPayload::BoardAddWorkspace { name: "proj".into(), path: "/srv/proj".into() },
             QueryPayload::BoardRemoveWorkspace { name: "proj".into() },
+            QueryPayload::SecretList,
+            QueryPayload::SecretSet {
+                name: "kvm".into(),
+                value: "p4ssw0rd!".into(),
+                binding: SecretBindingWire { tools: vec!["ssh.exec".into()], ..Default::default() },
+            },
+            QueryPayload::SecretBind { name: "kvm".into(), binding: SecretBindingWire::default() },
+            QueryPayload::SecretRemove { name: "kvm".into() },
         ];
         for q in queries {
             let json = serde_json::to_string(&q).unwrap();
@@ -3908,6 +3976,13 @@ mod tests {
             QueryResponsePayload::BoardAgents { agents: vec![] },
             QueryResponsePayload::BoardWorkspaces { workspaces: vec![] },
             QueryResponsePayload::BoardWoke { started: 0 },
+            QueryResponsePayload::Secrets { secrets: vec![SecretInfoWire {
+                name: "kvm".into(),
+                binding: SecretBindingWire::default(),
+                created_at: 1,
+                last_used: None,
+            }] },
+            QueryResponsePayload::SecretAck,
         ];
         for r in responses {
             let json = serde_json::to_string(&r).unwrap();

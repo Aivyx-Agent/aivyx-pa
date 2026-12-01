@@ -502,6 +502,12 @@ pub struct DaemonConfig {
     /// A21 — the board's heartbeat, for `BoardWakeAgent`. `None` ⇒ a wake
     /// answers `board_unavailable`.
     pub board_heartbeat: Option<crate::board::heartbeat::BoardHeartbeat>,
+    /// Secret handles — the operator's secret store, for the `Secret*`
+    /// queries. `None` ⇒ they answer `secret_unavailable`.
+    pub user_secrets: Option<Arc<dyn aivyx_secrets::SecretStore>>,
+    /// The name/binding catalog the planner's secrets block reads; refreshed
+    /// after every secret change.
+    pub secret_catalog: crate::user_secrets::SecretCatalog,
     /// Chapter H — the daemon's default gate policy. `Interactive` (the
     /// default) parks an escalated turn behind an operator gate and waits;
     /// `RejectAndAbort` (headless) records the refusal and finalizes without a
@@ -858,6 +864,8 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
         step_parker,
         board,
         board_heartbeat,
+        user_secrets,
+        secret_catalog,
         gate_policy,
         confine_options,
         workspace_journaling_interval,
@@ -1940,6 +1948,8 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
             step_parker: step_parker.clone(),
             board: board.clone(),
             board_heartbeat: board_heartbeat.clone(),
+            user_secrets: user_secrets.clone(),
+            secret_catalog: secret_catalog.clone(),
             gate_policy,
             channel_trigger_authz,
             config_toml_path: config_toml_path.clone(),
@@ -2253,6 +2263,10 @@ struct ConnectionContext {
     board: Option<Arc<crate::board::service::BoardService>>,
     /// A21 — see `DaemonConfig::board_heartbeat`.
     board_heartbeat: Option<crate::board::heartbeat::BoardHeartbeat>,
+    /// See `DaemonConfig::user_secrets`.
+    user_secrets: Option<Arc<dyn aivyx_secrets::SecretStore>>,
+    /// See `DaemonConfig::secret_catalog`.
+    secret_catalog: crate::user_secrets::SecretCatalog,
     gate_policy: GatePolicy,
     /// Piece C — per-channel-type authorization for `/team run`.
     channel_trigger_authz: ChannelTriggerAuthz,
@@ -2338,6 +2352,8 @@ async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
         // A20 — the board's queries (Task 5) read it.
         board,
         board_heartbeat,
+        user_secrets,
+        secret_catalog,
         gate_policy,
         channel_trigger_authz,
         config_toml_path,
@@ -3342,6 +3358,16 @@ async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
                                     board_heartbeat.as_ref(),
                                 )
                                     .await
+                            {
+                                r
+                            } else if let Some(r) =
+                                crate::user_secrets::ipc::handle_secret_query(
+                                    &payload,
+                                    user_secrets.as_ref(),
+                                    &secret_catalog,
+                                    audit_log.as_deref(),
+                                )
+                                .await
                             {
                                 r
                             } else {
@@ -4419,6 +4445,8 @@ async fn run_single_connection_daemon(
         step_parker: None,
         board: None,
         board_heartbeat: None,
+        user_secrets: None,
+        secret_catalog: Default::default(),
         gate_policy: GatePolicy::default(),
         channel_trigger_authz: ChannelTriggerAuthz::default(),
         config_toml_path: None,
@@ -4537,6 +4565,8 @@ pub(crate) fn minimal_daemon_config(
         step_parker: None,
         board: None,
         board_heartbeat: None,
+        user_secrets: None,
+        secret_catalog: Default::default(),
         gate_policy: GatePolicy::default(),
         confine_options: None,
         pricing: Default::default(),
@@ -5197,6 +5227,13 @@ async fn handle_query(
         | QueryPayload::BoardWakeAgent { .. } => QueryResponsePayload::QueryError {
             code: "board_unavailable".into(),
             message: "the board is answered by the connection loop".into(),
+        },
+        QueryPayload::SecretList
+        | QueryPayload::SecretSet { .. }
+        | QueryPayload::SecretBind { .. }
+        | QueryPayload::SecretRemove { .. } => QueryResponsePayload::QueryError {
+            code: "secret_unavailable".into(),
+            message: "secrets are answered by the connection loop".into(),
         },
         QueryPayload::AllowSharedEscalation { session_id } => {
             let Ok(uuid) = session_id.parse::<uuid::Uuid>() else {

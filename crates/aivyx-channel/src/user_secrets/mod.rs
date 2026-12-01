@@ -8,6 +8,8 @@ use aivyx_secrets::store::{check_new, now_ms};
 use aivyx_secrets::{Binding, SecretInfo, SecretStore, SecretValue, StoreError};
 use aivyx_storage::DomainHandle;
 
+pub mod ipc;
+
 pub struct UserSecretStore {
     h: DomainHandle,
 }

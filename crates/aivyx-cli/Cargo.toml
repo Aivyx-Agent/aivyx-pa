@@ -66,6 +66,7 @@ yubikey = ["dep:aivyx-yubi", "dep:base64", "aivyx-federation/yubikey"]
 # the agent, daemon, IPC, channels, and every operator subcommand
 # the binary dispatches into.
 aivyx-channel = { path = "../aivyx-channel" }
+aivyx-secrets = { workspace = true }
 # Phase 185 — the terminal UI. The binary dispatches `aivyx tui`
 # into `aivyx_tui::run`. Sitting in this separate binary crate (not
 # in aivyx-channel) is what keeps the dependency graph acyclic:

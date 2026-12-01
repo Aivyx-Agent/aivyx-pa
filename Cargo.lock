@@ -304,6 +304,7 @@ dependencies = [
  "aivyx-pack",
  "aivyx-proton",
  "aivyx-route",
+ "aivyx-secrets",
  "aivyx-signal",
  "aivyx-skills",
  "aivyx-slack",

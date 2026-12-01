@@ -10865,6 +10865,16 @@ async fn run_async(
     // namespace is one of the things the role config actually
     // configures, and inheriting it from the parent would defeat
     // the partitioning.
+    // Secret handles — the operator's secret store, opened once. The catalog
+    // (names and bindings, never values) is refreshed here and after every
+    // IPC change; planner factories read it per turn.
+    let user_secrets: Arc<dyn aivyx_secrets::SecretStore> = Arc::new(
+        aivyx_channel::user_secrets::UserSecretStore::new(storage.domain(KeyDomain::UserSecrets)),
+    );
+    let secret_catalog = aivyx_channel::user_secrets::SecretCatalog::default();
+    secret_catalog.refresh(user_secrets.as_ref()).await;
+    let child_secret_catalog = secret_catalog.clone();
+    let child_user_secrets = Arc::clone(&user_secrets);
     let provider_for_factory = Arc::clone(&provider);
     // Model routing — child turns are tagged like the parent's.
     let routed_for_factory = routed.clone();
@@ -11050,8 +11060,11 @@ async fn run_async(
         // `child_refresher_*` clones: this `move` closure needs its
         // own clone of the rendered `## Default skills` section.
         let child_refresher_default_skills_section = default_skills_section_for_factory.clone();
+        let child_catalog = child_secret_catalog.clone();
         let child_planner_factory = move || {
-            let mut cfg = planner_config.clone();
+            let mut cfg = planner_config
+                .clone()
+                .with_secret_block(child_catalog.prompt_block());
             let snap = child_refresher_shared
                 .read()
                 .expect("persona lock not poisoned at child turn build");
@@ -11101,6 +11114,7 @@ async fn run_async(
             Arc::clone(&audit_for_factory),
             child_planner_factory,
         )
+        .with_secrets(Some(Arc::clone(&child_user_secrets)))
         .with_tool_allowlist(child_tool_allowlist)
         .with_memory_topic_prefix(child_memory_topic_prefix)
         .with_checkpointer(checkpointer_for_factory.clone())
@@ -11427,8 +11441,11 @@ async fn run_async(
         // `daemon_refresher_*` clones: this `move` closure needs its
         // own clone of the rendered `## Default skills` section.
         let daemon_refresher_default_skills_section = default_skills_section.clone();
+        let daemon_secret_catalog = secret_catalog.clone();
         let planner_factory = move || {
-            let mut cfg = planner_config.clone();
+            let mut cfg = planner_config
+                .clone()
+                .with_secret_block(daemon_secret_catalog.prompt_block());
             // Per-turn rebuild from current Persona state.
             let snap = daemon_refresher_shared
                 .read()
@@ -11676,6 +11693,7 @@ async fn run_async(
         // default and no cycle breaker — closed here.
         let daemon_agent =
             ConcreteAgent::new(AgentId::new(), capabilities, tools, audit, planner_factory)
+                .with_secrets(Some(Arc::clone(&user_secrets)))
                 .with_tool_allowlist(daemon_tool_allowlist)
                 .with_memory_topic_prefix(memory_topic_prefix)
                 .with_budget_gate(daemon_budget_gate)
@@ -12155,6 +12173,8 @@ async fn run_async(
             // A20 — the work board built above.
             board: Some(board),
             board_heartbeat: Some(board_heartbeat.clone()),
+            user_secrets: Some(Arc::clone(&user_secrets)),
+            secret_catalog: secret_catalog.clone(),
             // Chapter H — the daemon's default gate posture. Interactive for
             // now; the `--headless` flag + operator-absent drivers (H.4/H.5)
             // set RejectAndAbort per run.
@@ -13455,6 +13475,7 @@ async fn run_async(
                     // fs.write/fs.delete/git.commit gate.
                     confirm_integration_writes,
                     conversation_seeder: None,
+                    secrets: Some((Arc::clone(&user_secrets), secret_catalog.clone())),
                 };
                 let agent = aivyx_channel::build_agent_stack(
                     Arc::clone(&provider),
