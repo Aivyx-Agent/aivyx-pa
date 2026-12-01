@@ -508,6 +508,11 @@ pub struct DaemonConfig {
     /// The name/binding catalog the planner's secrets block reads; refreshed
     /// after every secret change.
     pub secret_catalog: crate::user_secrets::SecretCatalog,
+    /// Field notes — the notebook store, for the `Notes*` queries. `None`
+    /// ⇒ they answer `notes_unavailable`.
+    pub field_notes_store: Option<Arc<dyn aivyx_fieldnotes::NotesStore>>,
+    /// The prompt index the planners read; refreshed after every operator op.
+    pub notes_catalog: crate::field_notes::NotesCatalog,
     /// Chapter H — the daemon's default gate policy. `Interactive` (the
     /// default) parks an escalated turn behind an operator gate and waits;
     /// `RejectAndAbort` (headless) records the refusal and finalizes without a
@@ -866,6 +871,8 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
         board_heartbeat,
         user_secrets,
         secret_catalog,
+        field_notes_store,
+        notes_catalog,
         gate_policy,
         confine_options,
         workspace_journaling_interval,
@@ -1950,6 +1957,8 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
             board_heartbeat: board_heartbeat.clone(),
             user_secrets: user_secrets.clone(),
             secret_catalog: secret_catalog.clone(),
+            field_notes_store: field_notes_store.clone(),
+            notes_catalog: notes_catalog.clone(),
             gate_policy,
             channel_trigger_authz,
             config_toml_path: config_toml_path.clone(),
@@ -2267,6 +2276,10 @@ struct ConnectionContext {
     user_secrets: Option<Arc<dyn aivyx_secrets::SecretStore>>,
     /// See `DaemonConfig::secret_catalog`.
     secret_catalog: crate::user_secrets::SecretCatalog,
+    /// See `DaemonConfig::field_notes_store`.
+    field_notes_store: Option<Arc<dyn aivyx_fieldnotes::NotesStore>>,
+    /// See `DaemonConfig::notes_catalog`.
+    notes_catalog: crate::field_notes::NotesCatalog,
     gate_policy: GatePolicy,
     /// Piece C — per-channel-type authorization for `/team run`.
     channel_trigger_authz: ChannelTriggerAuthz,
@@ -2354,6 +2367,8 @@ async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
         board_heartbeat,
         user_secrets,
         secret_catalog,
+        field_notes_store,
+        notes_catalog,
         gate_policy,
         channel_trigger_authz,
         config_toml_path,
@@ -3365,6 +3380,17 @@ async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
                                     &payload,
                                     user_secrets.as_ref(),
                                     &secret_catalog,
+                                    audit_log.as_deref(),
+                                )
+                                .await
+                            {
+                                r
+                            } else if let Some(r) =
+                                crate::field_notes::ipc::handle_notes_query(
+                                    &payload,
+                                    field_notes_store.as_ref(),
+                                    user_secrets.as_ref(),
+                                    &notes_catalog,
                                     audit_log.as_deref(),
                                 )
                                 .await
@@ -4447,6 +4473,8 @@ async fn run_single_connection_daemon(
         board_heartbeat: None,
         user_secrets: None,
         secret_catalog: Default::default(),
+        field_notes_store: None,
+        notes_catalog: Default::default(),
         gate_policy: GatePolicy::default(),
         channel_trigger_authz: ChannelTriggerAuthz::default(),
         config_toml_path: None,
@@ -4567,6 +4595,8 @@ pub(crate) fn minimal_daemon_config(
         board_heartbeat: None,
         user_secrets: None,
         secret_catalog: Default::default(),
+        field_notes_store: None,
+        notes_catalog: Default::default(),
         gate_policy: GatePolicy::default(),
         confine_options: None,
         pricing: Default::default(),
@@ -5234,6 +5264,13 @@ async fn handle_query(
         | QueryPayload::SecretRemove { .. } => QueryResponsePayload::QueryError {
             code: "secret_unavailable".into(),
             message: "secrets are answered by the connection loop".into(),
+        },
+        QueryPayload::NotesList
+        | QueryPayload::NotesOp { .. }
+        | QueryPayload::NotesImportPreview { .. }
+        | QueryPayload::NotesExport => QueryResponsePayload::QueryError {
+            code: "notes_unavailable".into(),
+            message: "field notes are answered by the connection loop".into(),
         },
         QueryPayload::AllowSharedEscalation { session_id } => {
             let Ok(uuid) = session_id.parse::<uuid::Uuid>() else {

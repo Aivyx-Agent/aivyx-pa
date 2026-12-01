@@ -141,6 +141,7 @@ pub fn is_operator_action(msg: &FrontendMessage) -> bool {
                 | QueryPayload::SecretSet { .. }
                 | QueryPayload::SecretBind { .. }
                 | QueryPayload::SecretRemove { .. }
+                | QueryPayload::NotesOp { .. }
         ),
         _ => false,
     }

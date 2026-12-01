@@ -19,6 +19,9 @@ aivyx-team-types = { path = "../aivyx-team-types" }
 aivyx-capability = { path = "../aivyx-capability" }
 # Task 3: Instance paths and names for multi-instance support.
 aivyx-instance = { path = "../aivyx-instance" }
+# Field notes — the notebook and operation types the Notes* queries carry
+# (serde-only types; the crate itself holds no I/O).
+aivyx-fieldnotes = { workspace = true }
 serde = { workspace = true }
 # LearnedSkill::{to,from}_json_value (persona) serialize through serde_json.
 serde_json = { workspace = true }

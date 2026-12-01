@@ -637,6 +637,7 @@ name = "aivyx-ipc"
 version = "2.2.0"
 dependencies = [
  "aivyx-capability",
+ "aivyx-fieldnotes",
  "aivyx-instance",
  "aivyx-team-types",
  "serde",

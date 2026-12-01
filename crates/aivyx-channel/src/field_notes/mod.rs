@@ -1,6 +1,7 @@
 //! pa's storage for field notes (`KeyDomain::FieldNotes`): the whole notebook
 //! as one record, so every change is one atomic put.
 
+pub mod ipc;
 mod tools;
 pub use tools::{FieldNotesProposeTool, FieldNotesReadTool};
 

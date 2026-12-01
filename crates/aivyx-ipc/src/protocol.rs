@@ -144,6 +144,16 @@ pub struct SecretInfoWire {
     pub last_used: Option<u64>,
 }
 
+/// A target an import would create, on the wire (mirror of
+/// `aivyx_fieldnotes::NewTarget`, which is not serde).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewTargetWire {
+    pub name: String,
+    pub kind: aivyx_fieldnotes::TargetKind,
+    pub description: Option<String>,
+    pub default_ttl_days: Option<u32>,
+}
+
 /// A secret value in transit. Serialises as a plain string; `Debug` is
 /// redacted so a logged payload cannot leak it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -637,6 +647,19 @@ pub enum QueryPayload {
     SecretBind { name: String, binding: SecretBindingWire },
     /// Remove a secret. Responds with `SecretAck`.
     SecretRemove { name: String },
+    /// Field notes — the whole notebook (operator view: values and the
+    /// pending queue included). Responds with `Notes`.
+    NotesList,
+    /// Field notes — apply one operator op (everything but `Propose`, which
+    /// is refused on this channel). Responds with `NotesOpResult`.
+    NotesOp { op: aivyx_fieldnotes::Op },
+    /// Field notes — parse an export against the current notebook and
+    /// report what an import would change; changes nothing. Responds with
+    /// `NotesImportDiff`.
+    NotesImportPreview { toml: String },
+    /// Field notes — the notebook as a TOML export. Responds with
+    /// `NotesExported`.
+    NotesExport,
     /// Chapter Belay — request that a running mission halt at its next wave
     /// boundary. Responds with [`QueryResponsePayload::TeamMissionAborted`].
     AbortTeamMission {
@@ -1634,6 +1657,21 @@ pub enum QueryResponsePayload {
     Secrets { secrets: Vec<SecretInfoWire> },
     /// A secret change that returns nothing.
     SecretAck,
+    /// Response to [`QueryPayload::NotesList`].
+    Notes { notebook: aivyx_fieldnotes::Notebook },
+    /// Response to [`QueryPayload::NotesOp`]. The inner `Err` is the
+    /// operator-facing refusal text.
+    NotesOpResult { result: Result<aivyx_fieldnotes::OpResult, String> },
+    /// Response to [`QueryPayload::NotesImportPreview`]: the same diff
+    /// `Op::Import` would apply, as plain vectors.
+    NotesImportDiff {
+        added: Vec<(String, String, String)>,
+        changed: Vec<(String, String, String, String)>,
+        unchanged: usize,
+        new_targets: Vec<NewTargetWire>,
+    },
+    /// Response to [`QueryPayload::NotesExport`].
+    NotesExported { toml: String },
     /// Response to [`QueryPayload::BoardWorkspaces`].
     BoardWorkspaces { workspaces: Vec<crate::board::Workspace> },
     /// A21 — response to [`QueryPayload::BoardAgents`].
@@ -3972,6 +4010,16 @@ mod tests {
             },
             QueryPayload::SecretBind { name: "kvm".into(), binding: SecretBindingWire::default() },
             QueryPayload::SecretRemove { name: "kvm".into() },
+            QueryPayload::NotesList,
+            QueryPayload::NotesOp {
+                op: aivyx_fieldnotes::Op::SetExpiry {
+                    target: "web01".into(),
+                    key: "os".into(),
+                    expires_at: Some(5),
+                },
+            },
+            QueryPayload::NotesImportPreview { toml: "version = 1\n".into() },
+            QueryPayload::NotesExport,
         ];
         for q in queries {
             let json = serde_json::to_string(&q).unwrap();
@@ -3994,6 +4042,26 @@ mod tests {
                 last_used: None,
             }] },
             QueryResponsePayload::SecretAck,
+            QueryResponsePayload::Notes { notebook: aivyx_fieldnotes::Notebook::default() },
+            QueryResponsePayload::NotesOpResult {
+                result: Ok(aivyx_fieldnotes::OpResult::Approved {
+                    target: "web01".into(),
+                    key: "os".into(),
+                }),
+            },
+            QueryResponsePayload::NotesOpResult { result: Err("changed: current value is x".into()) },
+            QueryResponsePayload::NotesImportDiff {
+                added: vec![("t".into(), "k".into(), "v".into())],
+                changed: vec![("t".into(), "k".into(), "a".into(), "b".into())],
+                unchanged: 2,
+                new_targets: vec![NewTargetWire {
+                    name: "t".into(),
+                    kind: aivyx_fieldnotes::TargetKind::Host,
+                    description: Some("d".into()),
+                    default_ttl_days: Some(30),
+                }],
+            },
+            QueryResponsePayload::NotesExported { toml: "version = 1\n".into() },
         ];
         for r in responses {
             let json = serde_json::to_string(&r).unwrap();

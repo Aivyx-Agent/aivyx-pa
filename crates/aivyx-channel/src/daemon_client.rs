@@ -2867,6 +2867,74 @@ pub async fn secret_remove(socket_path: &Path, name: String) -> Result<(), Daemo
     secret_ack(socket_path, "secret-remove", QueryPayload::SecretRemove { name }).await
 }
 
+/// Field notes — the whole notebook, operator view (values and queue).
+pub async fn notes_list(socket_path: &Path) -> Result<aivyx_fieldnotes::Notebook, DaemonError> {
+    match send_query(socket_path, "notes-list", QueryPayload::NotesList).await? {
+        QueryResponsePayload::Notes { notebook } => Ok(notebook),
+        QueryResponsePayload::QueryError { code, message } => Err(board_err(code, message)),
+        other => Err(DaemonError::Protocol(format!("expected Notes, got {other:?}"))),
+    }
+}
+
+/// Field notes — apply one operator op. A refusal is the `Err` text (a
+/// conflict reads `changed: current value is ...`).
+pub async fn notes_op(
+    socket_path: &Path,
+    op: aivyx_fieldnotes::Op,
+) -> Result<aivyx_fieldnotes::OpResult, DaemonError> {
+    match send_query(socket_path, "notes-op", QueryPayload::NotesOp { op }).await? {
+        QueryResponsePayload::NotesOpResult { result } => {
+            result.map_err(|m| board_err("notes_refused".into(), m))
+        }
+        QueryResponsePayload::QueryError { code, message } => Err(board_err(code, message)),
+        other => Err(DaemonError::Protocol(format!(
+            "expected NotesOpResult, got {other:?}"
+        ))),
+    }
+}
+
+/// What an import would change; nothing is saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotesImportPreview {
+    pub added: Vec<(String, String, String)>,
+    pub changed: Vec<(String, String, String, String)>,
+    pub unchanged: usize,
+    pub new_targets: Vec<aivyx_ipc::protocol::NewTargetWire>,
+}
+
+/// Field notes — preview an import against the current notebook.
+pub async fn notes_import_preview(
+    socket_path: &Path,
+    toml: String,
+) -> Result<NotesImportPreview, DaemonError> {
+    match send_query(
+        socket_path,
+        "notes-import-preview",
+        QueryPayload::NotesImportPreview { toml },
+    )
+    .await?
+    {
+        QueryResponsePayload::NotesImportDiff { added, changed, unchanged, new_targets } => {
+            Ok(NotesImportPreview { added, changed, unchanged, new_targets })
+        }
+        QueryResponsePayload::QueryError { code, message } => Err(board_err(code, message)),
+        other => Err(DaemonError::Protocol(format!(
+            "expected NotesImportDiff, got {other:?}"
+        ))),
+    }
+}
+
+/// Field notes — the notebook as a TOML export.
+pub async fn notes_export(socket_path: &Path) -> Result<String, DaemonError> {
+    match send_query(socket_path, "notes-export", QueryPayload::NotesExport).await? {
+        QueryResponsePayload::NotesExported { toml } => Ok(toml),
+        QueryResponsePayload::QueryError { code, message } => Err(board_err(code, message)),
+        other => Err(DaemonError::Protocol(format!(
+            "expected NotesExported, got {other:?}"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
