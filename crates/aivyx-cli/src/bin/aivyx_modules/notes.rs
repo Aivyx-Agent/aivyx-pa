@@ -372,9 +372,13 @@ fn expiry_op(target: String, key: String, days: Option<u32>, now: u64) -> Op {
     }
 }
 
-/// The current value out of the daemon's conflict error, if it is one.
-fn conflict_current(err: &str) -> Option<&str> {
-    err.split_once("changed: current value is ").map(|(_, c)| c)
+/// The daemon's conflict error: `Some(Some(current))` for a changed fact,
+/// `Some(None)` for a removed one, `None` when it is not a conflict.
+fn conflict_current(err: &str) -> Option<Option<&str>> {
+    if err.contains("changed: the fact no longer exists") {
+        return Some(None);
+    }
+    err.split_once("changed: current value is ").map(|(_, c)| Some(c))
 }
 
 /// Whether to re-send an approve over a changed fact: `--force`/`--yes`
@@ -495,16 +499,22 @@ pub async fn run_notes(cmd: NotesCommand) -> Result<(), String> {
             let result = match first {
                 Err(err) if !force && conflict_current(&err.to_string()).is_some() => {
                     let text = err.to_string();
-                    let current = conflict_current(&text).unwrap_or_default();
+                    let current = conflict_current(&text).flatten();
                     let nb = notes_list(&socket).await.map_err(e)?;
                     let proposed = value.clone().or_else(|| {
                         nb.queue.iter().find(|q| q.id == id).map(|q| q.value.clone())
                     });
-                    println!(
-                        "#{id} has changed since it was proposed.\n  proposal: {}\n  current:  {}",
-                        neutralise(proposed.as_deref().unwrap_or("(unknown)")),
-                        neutralise(current),
-                    );
+                    match current {
+                        Some(current) => println!(
+                            "#{id} has changed since it was proposed.\n  proposal: {}\n  current:  {}",
+                            neutralise(proposed.as_deref().unwrap_or("(unknown)")),
+                            neutralise(current),
+                        ),
+                        None => println!(
+                            "The fact was removed since #{id} was proposed.\n  proposal: {}",
+                            neutralise(proposed.as_deref().unwrap_or("(unknown)")),
+                        ),
+                    }
                     if !retry_with_force(false, confirm("Approve anyway?")) {
                         println!("Left #{id} in the queue.");
                         return Ok(());
@@ -645,7 +655,8 @@ mod tests {
 
     #[test]
     fn the_conflict_prompt_decision() {
-        assert_eq!(conflict_current("changed: current value is alpine"), Some("alpine"));
+        assert_eq!(conflict_current("changed: current value is alpine"), Some(Some("alpine")));
+        assert_eq!(conflict_current("changed: the fact no longer exists"), Some(None));
         assert_eq!(conflict_current("no such proposal"), None);
         assert!(retry_with_force(false, true));
         assert!(!retry_with_force(false, false));

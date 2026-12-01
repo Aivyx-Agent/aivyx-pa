@@ -11243,6 +11243,12 @@ async fn read_task(
                 DaemonEnvelope::QueryResponse {
                     id,
                     payload: QueryResponsePayload::QueryError { message, .. },
+                } if id == "notes-list" => {
+                    field_notes_ui.write().on_list_error(message);
+                }
+                DaemonEnvelope::QueryResponse {
+                    id,
+                    payload: QueryResponsePayload::QueryError { message, .. },
                 } if id.starts_with("notes-") => {
                     field_notes_ui.write().on_error(message);
                 }

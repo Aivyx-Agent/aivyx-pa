@@ -30,8 +30,13 @@ pub struct FieldNotesUi {
     pub notice: Option<String>,
     /// Proposal id -> the fact's current value, set when an approve hit a
     /// conflict. The card stays open and offers "Approve anyway".
-    pub conflicts: BTreeMap<u64, String>,
+    /// `None` inside means the fact was removed.
+    pub conflicts: BTreeMap<u64, Option<String>>,
     pub diff: Option<ImportDiff>,
+    /// The TOML the current diff was computed from; Apply sends exactly this.
+    pub previewed: Option<String>,
+    /// A list-load error was already shown (the poll repeats every 5 s).
+    pub list_error_shown: bool,
     pub exported: Option<String>,
 }
 
@@ -39,6 +44,7 @@ impl FieldNotesUi {
     pub fn on_notes(&mut self, notebook: Notebook) {
         self.notebook = notebook;
         self.loaded = true;
+        self.list_error_shown = false;
         // A proposal that left the queue has no conflict to show any more.
         let live: Vec<u64> = self.notebook.queue.iter().map(|p| p.id).collect();
         self.conflicts.retain(|id, _| live.contains(id));
@@ -62,6 +68,7 @@ impl FieldNotesUi {
                 }
                 if matches!(r, OpResult::Imported { .. }) {
                     self.diff = None;
+                    self.previewed = None;
                 }
                 self.notice = Some(op_notice(&r));
             }
@@ -74,8 +81,40 @@ impl FieldNotesUi {
         }
     }
 
+    /// A list-load failure: show it once, not on every poll.
+    pub fn on_list_error(&mut self, message: String) {
+        if !self.list_error_shown {
+            self.list_error_shown = true;
+            self.error = Some(message);
+        }
+    }
+
+    /// Preview was sent for `toml`; remember it for Apply.
+    pub fn begin_preview(&mut self, toml: String) {
+        self.diff = None;
+        self.previewed = Some(toml);
+    }
+
+    /// The textarea was edited: the old preview no longer describes it.
+    pub fn invalidate_preview(&mut self) {
+        self.diff = None;
+        self.previewed = None;
+    }
+
+    /// A diff arrived; it only counts if the box was not edited since.
     pub fn on_diff(&mut self, diff: ImportDiff) {
-        self.diff = Some(diff);
+        if self.previewed.is_some() {
+            self.diff = Some(diff);
+        }
+    }
+
+    /// The import to apply: exactly what was previewed, `None` when there is
+    /// no fresh preview.
+    pub fn apply_op(&self) -> Option<Op> {
+        match (&self.diff, &self.previewed) {
+            (Some(_), Some(t)) => Some(Op::Import { toml: t.clone(), file: "studio".into() }),
+            _ => None,
+        }
     }
 
     pub fn on_exported(&mut self, toml: String) {
@@ -126,9 +165,21 @@ pub fn approve_id(id: &str) -> Option<u64> {
     id.strip_prefix("notes-approve-")?.parse().ok()
 }
 
-/// `"changed: current value is X"` -> `X`.
-pub fn parse_conflict(err: &str) -> Option<String> {
-    err.strip_prefix("changed: current value is ").map(str::to_string)
+/// `"changed: current value is X"` -> `Some(Some(X))`;
+/// `"changed: the fact no longer exists"` -> `Some(None)`; else `None`.
+pub fn parse_conflict(err: &str) -> Option<Option<String>> {
+    if err == "changed: the fact no longer exists" {
+        return Some(None);
+    }
+    err.strip_prefix("changed: current value is ").map(|c| Some(c.to_string()))
+}
+
+/// The conflict banner text; `None` means the fact was removed.
+pub fn conflict_text(current: Option<&str>) -> String {
+    match current {
+        Some(c) => format!("The fact changed since this was proposed. Current value: {c}"),
+        None => "The fact was removed since this was proposed.".into(),
+    }
 }
 
 /// The operator's edit box: blank means "approve as proposed".
@@ -324,7 +375,7 @@ pub fn FieldNotesPanel() -> Element {
 }
 
 #[component]
-fn ProposalCard(p: Proposal, conflict: Option<String>) -> Element {
+fn ProposalCard(p: Proposal, conflict: Option<Option<String>>) -> Element {
     let ws = use_context::<Sender>();
     let ui = use_context::<Signal<FieldNotesUi>>();
     let mut editing = use_signal(|| false);
@@ -362,7 +413,7 @@ fn ProposalCard(p: Proposal, conflict: Option<String>) -> Element {
             }
             if let Some(cur) = conflict {
                 div { class: "notice err", role: "alert", style: "margin-top:6px;",
-                    "The fact changed since this was proposed. Current value: {cur} "
+                    "{conflict_text(cur.as_deref())} "
                     button {
                         class: "btn-ghost",
                         onclick: move |_| {
@@ -375,7 +426,12 @@ fn ProposalCard(p: Proposal, conflict: Option<String>) -> Element {
             }
             div { style: "display:flex; gap:8px; margin-top:6px;",
                 button { class: "btn", onclick: move |_| approve(false, if editing() { Some(edited()) } else { None }), "Approve" }
-                button { class: "btn-ghost", onclick: move |_| editing.set(!editing()), "Edit" }
+                button { class: "btn-ghost", onclick: move |_| {
+                    if !editing() {
+                        edited.set(p.value.clone());
+                    }
+                    editing.set(!editing());
+                }, "Edit" }
                 button {
                     class: "btn-ghost",
                     onclick: move |_| send_op(ws, ui, Op::Reject { id }),
@@ -583,7 +639,7 @@ fn FactForm(target: String) -> Element {
 #[component]
 fn TransferSection() -> Element {
     let ws = use_context::<Sender>();
-    let ui = use_context::<Signal<FieldNotesUi>>();
+    let mut ui = use_context::<Signal<FieldNotesUi>>();
     let mut paste = use_signal(String::new);
     let s = ui();
     rsx! {
@@ -608,12 +664,19 @@ fn TransferSection() -> Element {
                 placeholder: "Paste an exported TOML here",
                 "aria-label": "Import TOML",
                 value: "{paste}",
-                oninput: move |e| paste.set(e.value()),
+                oninput: move |e| {
+                    paste.set(e.value());
+                    ui.write().invalidate_preview();
+                },
             }
             button {
                 class: "btn",
                 disabled: paste().trim().is_empty(),
-                onclick: move |_| act(ws, ui, "notes-preview".into(), QueryPayload::NotesImportPreview { toml: paste() }),
+                onclick: move |_| {
+                    let t = paste();
+                    ui.write().begin_preview(t.clone());
+                    act(ws, ui, "notes-preview".into(), QueryPayload::NotesImportPreview { toml: t });
+                },
                 "Preview"
             }
             if let Some(d) = s.diff.clone() {
@@ -630,7 +693,12 @@ fn TransferSection() -> Element {
                     }
                     button {
                         class: "btn",
-                        onclick: move |_| send_op(ws, ui, Op::Import { toml: paste(), file: "studio".into() }),
+                        onclick: move |_| {
+                            let op = ui().apply_op();
+                            if let Some(op) = op {
+                                send_op(ws, ui, op);
+                            }
+                        },
                         "Apply"
                     }
                 }
@@ -701,7 +769,8 @@ mod tests {
 
     #[test]
     fn conflict_parsing_and_correlation_id() {
-        assert_eq!(parse_conflict("changed: current value is x y").as_deref(), Some("x y"));
+        assert_eq!(parse_conflict("changed: current value is x y"), Some(Some("x y".into())));
+        assert_eq!(parse_conflict("changed: the fact no longer exists"), Some(None));
         assert_eq!(parse_conflict("unknown proposal"), None);
         assert_eq!(approve_id("notes-approve-12"), Some(12));
         assert_eq!(approve_id("notes-op"), None);
@@ -712,8 +781,13 @@ mod tests {
         let mut ui = FieldNotesUi::default();
         ui.notebook.queue.push(proposal(None));
         ui.on_op_result("notes-approve-7", Err("changed: current value is old".into()));
-        assert_eq!(ui.conflicts.get(&7).map(String::as_str), Some("old"));
+        assert_eq!(ui.conflicts.get(&7), Some(&Some("old".to_string())));
         assert!(ui.error.is_none());
+        ui.on_op_result("notes-approve-7", Err("changed: the fact no longer exists".into()));
+        assert_eq!(ui.conflicts.get(&7), Some(&None));
+        assert!(ui.error.is_none());
+        assert!(conflict_text(None).contains("was removed"));
+        assert!(conflict_text(Some("old")).contains("Current value: old"));
         ui.on_op_result("notes-approve-7", Ok(OpResult::Approved { target: "web".into(), key: "os".into() }));
         assert!(ui.conflicts.is_empty());
         assert_eq!(ui.notice.as_deref(), Some("Approved web.os"));
@@ -724,7 +798,7 @@ mod tests {
     #[test]
     fn a_new_list_drops_conflicts_for_proposals_that_left() {
         let mut ui = FieldNotesUi::default();
-        ui.conflicts.insert(7, "old".into());
+        ui.conflicts.insert(7, Some("old".into()));
         ui.on_notes(Notebook::default());
         assert!(ui.conflicts.is_empty());
     }
@@ -798,5 +872,45 @@ mod tests {
         };
         assert_eq!(diff_summary(&d), "added 1 · changed 0 · unchanged 4 · new targets 1");
         assert_eq!(new_target_label(&d.new_targets[0]), "web (service): the box · default expiry 30 days");
+    }
+
+    fn diff() -> ImportDiff {
+        ImportDiff::default()
+    }
+
+    #[test]
+    fn apply_sends_exactly_the_previewed_text() {
+        let mut ui = FieldNotesUi::default();
+        assert_eq!(ui.apply_op(), None);
+        ui.begin_preview("a = 1".into());
+        assert_eq!(ui.apply_op(), None, "no diff yet");
+        ui.on_diff(diff());
+        assert_eq!(ui.apply_op(), Some(Op::Import { toml: "a = 1".into(), file: "studio".into() }));
+        ui.invalidate_preview();
+        assert_eq!(ui.apply_op(), None, "an edited box needs a fresh preview");
+        assert!(ui.diff.is_none());
+    }
+
+    #[test]
+    fn a_diff_for_an_edited_box_is_ignored() {
+        let mut ui = FieldNotesUi::default();
+        ui.begin_preview("a = 1".into());
+        ui.invalidate_preview();
+        ui.on_diff(diff());
+        assert!(ui.diff.is_none());
+        assert_eq!(ui.apply_op(), None);
+    }
+
+    #[test]
+    fn a_list_error_shows_once_until_a_list_loads() {
+        let mut ui = FieldNotesUi::default();
+        ui.on_list_error("down".into());
+        assert_eq!(ui.error.as_deref(), Some("down"));
+        ui.begin_action();
+        ui.on_list_error("down".into());
+        assert!(ui.error.is_none());
+        ui.on_notes(Notebook::default());
+        ui.on_list_error("down".into());
+        assert_eq!(ui.error.as_deref(), Some("down"));
     }
 }
