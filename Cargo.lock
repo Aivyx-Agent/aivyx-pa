@@ -218,6 +218,7 @@ dependencies = [
  "aivyx-discord",
  "aivyx-federation",
  "aivyx-federation-net",
+ "aivyx-fieldnotes",
  "aivyx-instance",
  "aivyx-ipc",
  "aivyx-kvcache",
@@ -569,6 +570,20 @@ dependencies = [
  "tokio",
  "uuid 1.28.0",
  "zeroize",
+]
+
+[[package]]
+name = "aivyx-fieldnotes"
+version = "0.1.0"
+source = "git+https://github.com/Aivyx-Agent/aivyx-fieldnotes?rev=d63d5d947951faf5631f8d71b7338eed214f3ed3#d63d5d947951faf5631f8d71b7338eed214f3ed3"
+dependencies = [
+ "aivyx-injection-guard",
+ "aivyx-secrets 0.1.1",
+ "async-trait",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "toml 0.8.23",
 ]
 
 [[package]]

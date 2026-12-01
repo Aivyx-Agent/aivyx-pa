@@ -260,7 +260,7 @@ crossterm = "0.29"
 # adopted from the sibling aivyx-coder repo rather than reimplemented here.
 # Not on crates.io (see aivyx-confine's own README) — pinned by commit SHA.
 # MUST stay a public repo: aivyx-confine, aivyx-checkpoint, aivyx-kvcache,
-# and aivyx-secrets
+# aivyx-secrets, and aivyx-fieldnotes
 # were all created 2026-08-16/2026-08-17 as private GitHub repos and adopted
 # as git dependencies here shortly after. Their privacy went undiscovered as
 # a problem until it broke the v0.9.0 release workflow on 2026-09-02 (CI's
@@ -319,6 +319,11 @@ aivyx-checkpoint = { git = "https://github.com/Aivyx-Agent/aivyx-checkpoint", re
 # The operator's secret handles (`{{secret:NAME}}`): handle syntax, bindings,
 # scrubber, resolver. Pinned by commit SHA (v0.1.0); public repo.
 aivyx-secrets = { git = "https://github.com/Aivyx-Agent/aivyx-secrets", rev = "5b871c32999c6d281f0bda5fae4faa684449b9df" }
+
+# Field notes: operator-approved keyed facts about named targets (shared logic;
+# pa provides the storage). Pinned by commit SHA (v0.1.0).
+# MUST stay a public repo — see the aivyx-confine entry above for why.
+aivyx-fieldnotes = { git = "https://github.com/Aivyx-Agent/aivyx-fieldnotes", rev = "d63d5d947951faf5631f8d71b7338eed214f3ed3" }
 
 # KV-cache persistence against a llama-server backend (LlmPlanner/
 # SpecialistFactory `with_kv_cache`), adopted from the sibling aivyx-coder
