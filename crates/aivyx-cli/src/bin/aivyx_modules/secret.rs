@@ -61,13 +61,16 @@ fn split(args: &[String]) -> Result<Parsed, String> {
             "--tools" | "--host" | "--url-prefix" | "--path" | "--from-env-file"
         ) {
             if a.starts_with("--") {
-                return Err(format!("unrecognized option `{a}`\n{USAGE}"));
+                // Only the flag name: `--x=value` must not echo the value.
+                let name = a.split('=').next().unwrap_or(a);
+                return Err(format!("unrecognized option `{name}`\n{USAGE}"));
             }
             p.positional.push(a.clone());
             continue;
         }
         let v = it
             .next()
+            .filter(|v| !v.starts_with("--"))
             .ok_or_else(|| format!("`{a}` needs a value\n{USAGE}"))?;
         match flag {
             "--tools" => {
@@ -148,11 +151,14 @@ pub(crate) fn parse(args: &[String]) -> Result<SecretCommand, String> {
     }
 }
 
-/// `KEY=value` lines to `(key lowercased, value)`. Blank and `#` lines are
-/// skipped; an optional `export ` prefix and one pair of surrounding quotes are
-/// dropped. Errors name the line number only, never the value.
+/// `KEY=value` lines to `(key lowercased, value)`. A leading UTF-8 BOM, blank
+/// and `#` lines are skipped; an optional `export ` prefix and one pair of
+/// surrounding quotes are dropped; an unquoted value loses a trailing
+/// ` # comment`. A repeated key is an error. Errors name the line number
+/// only, never the value.
 fn parse_env_file(text: &str) -> Result<Vec<(String, String)>, String> {
-    let mut out = Vec::new();
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut out: Vec<(String, String)> = Vec::new();
     for (i, raw) in text.lines().enumerate() {
         let n = i + 1;
         let line = raw.trim();
@@ -170,14 +176,31 @@ fn parse_env_file(text: &str) -> Result<Vec<(String, String)>, String> {
                 neutralise(key.trim())
             ));
         }
-        let value = value.trim();
-        let unquoted = ['"', '\'']
-            .iter()
-            .find_map(|q| value.strip_prefix(*q).and_then(|v| v.strip_suffix(*q)))
-            .unwrap_or(value);
-        out.push((name, unquoted.to_string()));
+        if out.iter().any(|(k, _)| *k == name) {
+            return Err(format!("line {n}: `{name}` is set twice in this file"));
+        }
+        out.push((name, env_value(value.trim())));
     }
     Ok(out)
+}
+
+/// A value with its quotes removed (a quoted value keeps any `#`; a closing
+/// quote may be followed by ` # comment`), or an unquoted one cut at ` #`.
+fn env_value(value: &str) -> String {
+    for q in ['"', '\''] {
+        if let Some(rest) = value.strip_prefix(q)
+            && let Some(end) = rest.find(q)
+        {
+            let after = rest[end + 1..].trim();
+            if after.is_empty() || after.starts_with('#') {
+                return rest[..end].to_string();
+            }
+        }
+    }
+    match value.find(" #").or_else(|| value.find("\t#")) {
+        Some(at) => value[..at].trim_end().to_string(),
+        None => value.to_string(),
+    }
 }
 
 fn render_list(secrets: &[SecretInfoWire]) -> String {
@@ -436,7 +459,7 @@ mod tests {
     }
 
     #[test]
-    fn list_never_shows_values_and_neutralises() {
+    fn list_shows_names_and_bindings_never_values() {
         let out = render_list(&[SecretInfoWire {
             name: "kvm".into(),
             binding: wire(&["ssh.exec"], &["h1"]),
@@ -444,5 +467,32 @@ mod tests {
             last_used: None,
         }]);
         assert!(out.contains("kvm  tools ssh.exec  hosts h1  last used never"), "{out}");
+    }
+
+    #[test]
+    fn unknown_option_never_echoes_a_value_and_a_flag_needs_a_value() {
+        let err = parse(&s(&["set", "kvm", "--tools", "x", "--pass=hunter2hunter2"])).unwrap_err();
+        assert!(err.contains("`--pass`") && !err.contains("hunter2"), "{err}");
+        let err = parse(&s(&["set", "kvm", "--tools", "--host", "h"])).unwrap_err();
+        assert!(err.contains("`--tools` needs a value"), "{err}");
+    }
+
+    #[test]
+    fn env_files_handle_comments_bom_and_duplicates() {
+        let got = parse_env_file(
+            "\u{feff}A_KEY=abc123456 # note\nB_KEY=\"has # hash\" # real comment\nC_KEY='x#y#zzzz'\nD_KEY=pw#nospace\n",
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            vec![
+                ("a_key".into(), "abc123456".into()),
+                ("b_key".into(), "has # hash".into()),
+                ("c_key".into(), "x#y#zzzz".into()),
+                ("d_key".into(), "pw#nospace".into()),
+            ]
+        );
+        let err = parse_env_file("A_KEY=abcdef123\nA_KEY=secondvalue\n").unwrap_err();
+        assert!(err.contains("line 2") && !err.contains("secondvalue"), "{err}");
     }
 }

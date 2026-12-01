@@ -177,6 +177,15 @@ impl FsReadTool {
     }
 }
 
+/// The secret-binding target for an fs call: the input `path` joined onto
+/// the tool's canonical root (absolute inputs replace it, as in
+/// [`lexical_resolve`]), deliberately **not** normalised and not touching
+/// the filesystem — the binding check refuses non-canonical paths.
+fn secret_path_target(root: &Path, input: &Value) -> Option<aivyx_secrets::SecretTarget> {
+    let p = input.get("path")?.as_str()?;
+    Some(aivyx_secrets::SecretTarget::Path(root.join(p)))
+}
+
 /// Lexically resolve `input_path` (which may be relative) against
 /// `sandbox_root`, returning an absolute path with all `.` and `..`
 /// segments collapsed. **Does not touch the filesystem** — symlinks
@@ -196,15 +205,6 @@ impl FsReadTool {
 // Chapter Z — promoted to `pub` so the daemon's read-only Documents browser
 // (`aivyx-channel::document_browse`) reuses the exact same lexical-resolve
 // guard the fs tools use, rather than reimplementing escape protection.
-/// The secret-binding target for an fs call: the input `path` joined onto
-/// the tool's canonical root (absolute inputs replace it, as in
-/// [`lexical_resolve`]), deliberately **not** normalised and not touching
-/// the filesystem — the binding check refuses non-canonical paths.
-fn secret_path_target(root: &Path, input: &Value) -> Option<aivyx_secrets::SecretTarget> {
-    let p = input.get("path")?.as_str()?;
-    Some(aivyx_secrets::SecretTarget::Path(root.join(p)))
-}
-
 pub fn lexical_resolve(sandbox_root: &Path, input_path: &Path) -> Option<PathBuf> {
     // Join semantics: if `input_path` is absolute, `PathBuf::push`
     // *replaces* the current path. That's the right thing for an
@@ -2381,6 +2381,20 @@ mod tests {
             abs,
             Some(aivyx_secrets::SecretTarget::Path("/etc/hosts".into()))
         );
+    }
+
+    #[test]
+    fn fs_delete_and_metadata_report_their_path_as_the_secret_target() {
+        let sandbox = SandboxDir::new();
+        let want = Some(aivyx_secrets::SecretTarget::Path(
+            sandbox.root.canonicalize().unwrap().join("a/b.txt"),
+        ));
+        let delete = build_delete_tool(&sandbox);
+        assert_eq!(delete.secret_target(&json!({"path": "a/b.txt"})), want);
+        let metadata = build_metadata_tool(&sandbox);
+        assert_eq!(metadata.secret_target(&json!({"path": "a/b.txt"})), want);
+        // No `path` -> no target (a list that needs one refuses).
+        assert_eq!(metadata.secret_target(&json!({})), None);
     }
 
     // ---- FsWriteTool =================================================

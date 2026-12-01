@@ -3439,6 +3439,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_changed_secret_block_replaces_the_old_one_next_turn() {
+        let mut planner = bare_planner(
+            LlmPlannerConfig::new("m")
+                .with_system_prompt("base")
+                .with_secret_block(Some("Secrets: x".into())),
+        );
+        let channel = RecChannel::new();
+        planner
+            .begin_turn(&Message::text(channel.session, "hi"), TurnId::new())
+            .await;
+        planner.config.secret_block = Some("Secrets: y".into());
+        planner
+            .begin_turn(&Message::text(channel.session, "hi"), TurnId::new())
+            .await;
+        assert_eq!(planner.config.system_prompt.as_deref(), Some("base\n\nSecrets: y"));
+    }
+
+    #[tokio::test]
+    async fn a_refiner_returning_none_still_gets_the_secret_block() {
+        let refiner = FakeRefiner::new(None);
+        let mut planner = bare_planner(
+            LlmPlannerConfig::new("m")
+                .with_system_prompt("base")
+                .with_secret_block(Some("Secrets: x".into()))
+                .with_system_prompt_refiner(refiner),
+        );
+        let channel = RecChannel::new();
+        planner
+            .begin_turn(&Message::text(channel.session, "hi"), TurnId::new())
+            .await;
+        assert_eq!(planner.config.system_prompt.as_deref(), Some("base\n\nSecrets: x"));
+    }
+
+    #[tokio::test]
     async fn no_secret_block_leaves_the_prompt_unchanged() {
         let mut planner = bare_planner(
             LlmPlannerConfig::new("m")

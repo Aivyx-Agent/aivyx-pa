@@ -474,6 +474,9 @@ mod tests {
         assert_eq!(event_type_filter("store_unlocked"), Some("StoreUnlocked"));
         assert_eq!(event_type_filter("federation_crossing"), Some("FederationCrossing"));
         assert_eq!(event_type_filter("FederationCrossing"), Some("FederationCrossing"));
+        assert_eq!(event_type_filter("secret_used"), Some("SecretUsed"));
+        assert_eq!(event_type_filter("secret_refused"), Some("SecretRefused"));
+        assert_eq!(event_type_filter("secret_changed"), Some("SecretChanged"));
         assert_eq!(event_type_filter("board_changed"), Some("BoardChanged"));
         assert_eq!(event_type_filter("BoardChanged"), Some("BoardChanged"));
         assert_eq!(event_type_filter("toolcall"), None);

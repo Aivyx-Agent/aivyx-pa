@@ -172,8 +172,11 @@ impl From<String> for SecretText {
 /// inside [`FrontendMessage::Query`] with a correlation `id` the daemon
 /// echoes back in [`DaemonMessage::QueryResponse`].
 ///
-/// All queries are read-only by contract — mutating operations stay on
-/// the existing turn-loop / gate-resolution paths.
+/// Most queries are read-only by contract — mutating operations stay on
+/// the existing turn-loop / gate-resolution paths. The exceptions are the
+/// operator-initiated `Secret*` queries (`SecretSet`, `SecretBind`,
+/// `SecretRemove`), which change the secret store and are audited as
+/// operator actions.
 ///
 /// **Authorization:** none at the query layer. The daemon IPC socket
 /// is `mode 0600` owned by the operator's UID (`PRODUCT.md` P6 /
@@ -3886,6 +3889,14 @@ pub enum DaemonEnvelope {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn secret_text_is_a_bare_json_string_and_debug_redacted() {
+        let t = SecretText("hunter2hunter2".into());
+        assert_eq!(serde_json::to_string(&t).unwrap(), "\"hunter2hunter2\"");
+        let back: SecretText = serde_json::from_str("\"hunter2hunter2\"").unwrap();
+        assert_eq!(back, t);
+        assert!(!format!("{t:?}").contains("hunter2"));
+    }
 
     #[test]
     fn board_queries_and_responses_round_trip() {

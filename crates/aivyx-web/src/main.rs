@@ -11169,10 +11169,10 @@ async fn read_task(
                     secrets_ui.write().on_list(secrets);
                 }
                 DaemonEnvelope::QueryResponse {
+                    id,
                     payload: QueryResponsePayload::SecretAck,
-                    ..
                 } => {
-                    secrets_ui.write().on_ack();
+                    secrets_ui.write().on_ack(&id);
                     ws.send(secrets_view::list_query());
                 }
                 DaemonEnvelope::QueryResponse {

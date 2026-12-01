@@ -160,6 +160,20 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn secret_changes_are_operator_actions_and_reads_are_not() {
+        let q = |payload| FrontendMessage::Query { id: "x".into(), payload };
+        let b = aivyx_ipc::protocol::SecretBindingWire::default();
+        assert!(is_operator_action(&q(QueryPayload::SecretSet {
+            name: "k".into(),
+            value: "abcdef".to_string().into(),
+            binding: b.clone(),
+        })));
+        assert!(is_operator_action(&q(QueryPayload::SecretBind { name: "k".into(), binding: b })));
+        assert!(is_operator_action(&q(QueryPayload::SecretRemove { name: "k".into() })));
+        assert!(!is_operator_action(&q(QueryPayload::SecretList)));
+    }
+
+    #[test]
     fn actions_within_a_visit_keep_the_previous_visit_as_last_here() {
         let a = Activity::default();
         assert_eq!(a.last_here(0), None);

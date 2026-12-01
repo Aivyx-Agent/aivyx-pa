@@ -3311,6 +3311,25 @@ mod tests {
         assert!(json.contains("SecretChanged") && json.contains("tok"));
     }
 
+    #[test]
+    fn secret_events_chain_and_round_trip() {
+        let t = TurnId::new();
+        let events = [
+            AuditEvent::SecretUsed { turn_id: t, tool: "ssh.exec".into(), secrets: vec!["kvm".into()] },
+            AuditEvent::SecretRefused { turn_id: t, tool: "web.fetch".into(), secret: None, reason: "path".into() },
+            AuditEvent::SecretChanged { op: "remove".into(), name: "kvm".into() },
+        ];
+        let log = HmacChainLog::new(test_key());
+        log.append(sample_tool_call()).unwrap();
+        for e in &events {
+            let json = serde_json::to_string(e).unwrap();
+            assert_eq!(&serde_json::from_str::<AuditEvent>(&json).unwrap(), e);
+            log.append(e.clone()).unwrap();
+        }
+        log.verify().unwrap();
+        assert_eq!(AuditLog::len(&log), 4);
+    }
+
     // ---- A20 — BoardChanged variant ----
 
     fn sample_board_change() -> AuditEvent {

@@ -37,9 +37,9 @@ impl SecretsUi {
         self.error = Some(message);
     }
 
-    /// A set/bind/remove was accepted.
-    pub fn on_ack(&mut self) {
-        self.notice = Some("Saved".into());
+    /// A set/bind/remove was accepted; `id` is the query's correlation id.
+    pub fn on_ack(&mut self, id: &str) {
+        self.notice = Some(if id == "secret-remove" { "Removed" } else { "Saved" }.into());
     }
 }
 
@@ -283,5 +283,14 @@ mod tests {
             paths: vec!["/a".into()],
         };
         assert_eq!(binding_label(&b), "http.fetch · urls https://x/ · paths /a");
+    }
+
+    #[test]
+    fn an_ack_says_removed_after_a_remove_and_saved_otherwise() {
+        let mut ui = SecretsUi::default();
+        ui.on_ack("secret-remove");
+        assert_eq!(ui.notice.as_deref(), Some("Removed"));
+        ui.on_ack("secret-set");
+        assert_eq!(ui.notice.as_deref(), Some("Saved"));
     }
 }

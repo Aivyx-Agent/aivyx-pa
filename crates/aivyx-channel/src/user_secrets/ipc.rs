@@ -32,6 +32,8 @@ fn store_error(e: &StoreError) -> QueryResponsePayload {
     error(code, e.to_string())
 }
 
+/// pa has no command-bound tools, so the wire has no `commands` list and a
+/// binding made over IPC never carries one (`commands` is for aivyx-coder).
 fn to_binding(w: &SecretBindingWire) -> Binding {
     Binding {
         tools: w.tools.clone(),
@@ -42,6 +44,7 @@ fn to_binding(w: &SecretBindingWire) -> Binding {
     }
 }
 
+/// `commands` is deliberately not sent: see [`to_binding`].
 fn to_wire(i: SecretInfo) -> SecretInfoWire {
     SecretInfoWire {
         name: i.name,
@@ -119,6 +122,19 @@ pub async fn handle_secret_query(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn binding_a_missing_secret_is_secret_not_found() {
+        let store: Arc<dyn SecretStore> = Arc::new(aivyx_secrets::MemoryStore::default());
+        let bind = QueryPayload::SecretBind {
+            name: "nope".into(),
+            binding: SecretBindingWire { tools: vec!["a".into()], ..Default::default() },
+        };
+        assert!(matches!(
+            handle_secret_query(&bind, Some(&store), &SecretCatalog::default(), None).await,
+            Some(QueryResponsePayload::QueryError { code, .. }) if code == "secret_not_found"
+        ));
+    }
 
     #[tokio::test]
     async fn set_list_bind_remove_over_ipc_never_returns_values() {
