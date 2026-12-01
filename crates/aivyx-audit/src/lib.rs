@@ -158,6 +158,45 @@ pub enum AuditEvent {
         name: String,
     },
 
+    /// The model proposed a field note. Additive. Carries target and key, never the value.
+    FieldNoteProposed {
+        turn_id: TurnId,
+        target: String,
+        key: String,
+        /// "queued" | "refreshed" | "refused"
+        outcome: String,
+        cited: bool,
+        flagged: bool,
+    },
+
+    /// The model read a target's field notes. Additive. Never carries values.
+    FieldNoteRead {
+        turn_id: TurnId,
+        target: String,
+    },
+
+    /// An operator approved a proposed field note. Additive. Never carries the value.
+    FieldNoteApproved {
+        target: String,
+        key: String,
+        edited: bool,
+    },
+
+    /// An operator rejected a proposed field note. Additive. Never carries the value.
+    FieldNoteRejected {
+        target: String,
+        key: String,
+    },
+
+    /// An operator changed the field-note store
+    /// (`set`, `remove`, `expiry`, `target`, `remove_target`, `import`).
+    /// Additive. Never carries a value.
+    FieldNoteChanged {
+        op: String,
+        target: String,
+        key: Option<String>,
+    },
+
     /// Supervised batching — an unattended run parked a needs-approval call
     /// for the operator's review instead of refusing it. Additive.
     StepParked {
@@ -1358,6 +1397,12 @@ impl From<aivyx_core::AuditTag> for AuditEvent {
             }
             AuditTag::SecretRefused { turn_id, tool, secret, reason } => {
                 AuditEvent::SecretRefused { turn_id, tool, secret, reason }
+            }
+            AuditTag::FieldNoteProposed { turn_id, target, key, outcome, cited, flagged } => {
+                AuditEvent::FieldNoteProposed { turn_id, target, key, outcome, cited, flagged }
+            }
+            AuditTag::FieldNoteRead { turn_id, target } => {
+                AuditEvent::FieldNoteRead { turn_id, target }
             }
             AuditTag::MemoryAccess {
                 turn_id,
@@ -3328,6 +3373,43 @@ mod tests {
         }
         log.verify().unwrap();
         assert_eq!(AuditLog::len(&log), 4);
+    }
+
+    #[test]
+    fn field_note_events_chain_and_round_trip() {
+        use aivyx_core::AuditTag;
+        let t = TurnId::new();
+        let p: AuditEvent = AuditTag::FieldNoteProposed {
+            turn_id: t,
+            target: "kvm-01".into(),
+            key: "ssh-port".into(),
+            outcome: "queued".into(),
+            cited: true,
+            flagged: false,
+        }
+        .into();
+        assert!(matches!(&p, AuditEvent::FieldNoteProposed { target, key, outcome, cited: true, flagged: false, .. }
+            if target == "kvm-01" && key == "ssh-port" && outcome == "queued"));
+        let r: AuditEvent = AuditTag::FieldNoteRead { turn_id: t, target: "kvm-01".into() }.into();
+        assert!(matches!(&r, AuditEvent::FieldNoteRead { target, .. } if target == "kvm-01"));
+        let events = [
+            p,
+            r,
+            AuditEvent::FieldNoteApproved { target: "kvm-01".into(), key: "ssh-port".into(), edited: true },
+            AuditEvent::FieldNoteRejected { target: "kvm-01".into(), key: "ssh-port".into() },
+            AuditEvent::FieldNoteChanged { op: "remove".into(), target: "kvm-01".into(), key: Some("ssh-port".into()) },
+            AuditEvent::FieldNoteChanged { op: "target".into(), target: "kvm-01".into(), key: None },
+        ];
+        let log = HmacChainLog::new(test_key());
+        log.append(sample_tool_call()).unwrap();
+        for e in &events {
+            let json = serde_json::to_string(e).unwrap();
+            assert!(json.contains("FieldNote"), "{json}");
+            assert_eq!(&serde_json::from_str::<AuditEvent>(&json).unwrap(), e);
+            log.append(e.clone()).unwrap();
+        }
+        log.verify().unwrap();
+        assert_eq!(AuditLog::len(&log), 7);
     }
 
     // ---- A20 — BoardChanged variant ----

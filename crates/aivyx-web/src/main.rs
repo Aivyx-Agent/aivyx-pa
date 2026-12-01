@@ -2628,6 +2628,11 @@ fn audit_event_label(event_type: &str) -> &str {
         "SecretUsed" => "Secret used",
         "SecretRefused" => "Secret refused",
         "SecretChanged" => "Secret changed",
+        "FieldNoteProposed" => "Field note proposed",
+        "FieldNoteRead" => "Field notes read",
+        "FieldNoteApproved" => "Field note approved",
+        "FieldNoteRejected" => "Field note rejected",
+        "FieldNoteChanged" => "Field notes changed",
         "TurnStarted" => "Reply started",
         "TurnEnded" => "Reply finished",
         "LlmCost" => "Model usage",
@@ -2665,7 +2670,8 @@ mod audit_event_label_tests {
         // Keep in step with `aivyx_audit::AuditEvent`.
         for v in [
             "ToolCall", "ScopeDenied", "RateLimited", "ApprovalRequested",
-            "ApprovalResolved", "SecretUsed", "SecretRefused", "SecretChanged", "TurnStarted", "TurnEnded",
+            "ApprovalResolved", "SecretUsed", "SecretRefused", "SecretChanged", "FieldNoteProposed", "FieldNoteRead",
+            "FieldNoteApproved", "FieldNoteRejected", "FieldNoteChanged", "TurnStarted", "TurnEnded",
             "LlmCost", "ModelRouted", "ConversationTainted", "CloudEscalation",
             "CloudConsentGranted", "EscalationArmed", "MemoryAccess", "SkillInvocation",
             "AutoNotifyDispatched", "SkillAutoProposal", "ProfileHintApplied",

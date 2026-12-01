@@ -231,6 +231,11 @@ pub const EVENT_TYPE_FILTERS: &[(&str, &str)] = &[
     ("secret_used", "SecretUsed"),
     ("secret_refused", "SecretRefused"),
     ("secret_changed", "SecretChanged"),
+    ("field_note_proposed", "FieldNoteProposed"),
+    ("field_note_read", "FieldNoteRead"),
+    ("field_note_approved", "FieldNoteApproved"),
+    ("field_note_rejected", "FieldNoteRejected"),
+    ("field_note_changed", "FieldNoteChanged"),
 ];
 
 /// The event label an `--event-type` value selects, from either spelling.
@@ -258,6 +263,11 @@ pub fn event_type_label(event: &aivyx_audit::AuditEvent) -> &'static str {
         AuditEvent::SecretUsed { .. } => "SecretUsed",
         AuditEvent::SecretRefused { .. } => "SecretRefused",
         AuditEvent::SecretChanged { .. } => "SecretChanged",
+        AuditEvent::FieldNoteProposed { .. } => "FieldNoteProposed",
+        AuditEvent::FieldNoteRead { .. } => "FieldNoteRead",
+        AuditEvent::FieldNoteApproved { .. } => "FieldNoteApproved",
+        AuditEvent::FieldNoteRejected { .. } => "FieldNoteRejected",
+        AuditEvent::FieldNoteChanged { .. } => "FieldNoteChanged",
         AuditEvent::TurnStarted { .. } => "TurnStarted",
         AuditEvent::TurnEnded { .. } => "TurnEnded",
         AuditEvent::LlmCost { .. } => "LlmCost",
@@ -477,6 +487,11 @@ mod tests {
         assert_eq!(event_type_filter("secret_used"), Some("SecretUsed"));
         assert_eq!(event_type_filter("secret_refused"), Some("SecretRefused"));
         assert_eq!(event_type_filter("secret_changed"), Some("SecretChanged"));
+        assert_eq!(event_type_filter("field_note_proposed"), Some("FieldNoteProposed"));
+        assert_eq!(event_type_filter("field_note_read"), Some("FieldNoteRead"));
+        assert_eq!(event_type_filter("field_note_approved"), Some("FieldNoteApproved"));
+        assert_eq!(event_type_filter("field_note_rejected"), Some("FieldNoteRejected"));
+        assert_eq!(event_type_filter("field_note_changed"), Some("FieldNoteChanged"));
         assert_eq!(event_type_filter("board_changed"), Some("BoardChanged"));
         assert_eq!(event_type_filter("BoardChanged"), Some("BoardChanged"));
         assert_eq!(event_type_filter("toolcall"), None);

@@ -512,7 +512,9 @@ pub const COMMANDS: &[CommandHelp] = &[
             "    (type: tool_call, scope_denied, turn_started, turn_ended,",
             "     memory_access, auto_notify_dispatched, skill_auto_proposal,",
             "     skill_invocation, store_unlocked, federation_crossing,",
-            "     board_changed, secret_used, secret_refused, secret_changed)",
+            "     board_changed, secret_used, secret_refused, secret_changed,",
+            "     field_note_proposed, field_note_read, field_note_approved,",
+            "     field_note_rejected, field_note_changed)",
         ],
     },
     CommandHelp {

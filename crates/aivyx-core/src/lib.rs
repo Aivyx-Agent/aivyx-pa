@@ -1027,6 +1027,21 @@ pub enum AuditTag {
         secret: Option<String>,
         reason: String,
     },
+    /// The model proposed a field note. Additive. Carries target and key, never the value.
+    FieldNoteProposed {
+        turn_id: TurnId,
+        target: String,
+        key: String,
+        /// "queued" | "refreshed" | "refused"
+        outcome: String,
+        cited: bool,
+        flagged: bool,
+    },
+    /// The model read a target's field notes. Additive. Never carries values.
+    FieldNoteRead {
+        turn_id: TurnId,
+        target: String,
+    },
     /// Phase 117 — fires when `skills.invoke` runs successfully.
     /// Distinct from the `ToolCall` entry the planner emits for
     /// the same call so audit forensics can answer "which skill
