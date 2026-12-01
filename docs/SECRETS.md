@@ -88,8 +88,8 @@ the reason `peer`. A remote peer never spends your credentials.
 Aivyx removes the value from tool output and errors, in plain form,
 base64 (standard and URL-safe, padded and unpadded), and percent-encoded
 forms. While a call that carries a secret runs, its streamed output is
-withheld (you see a status line, not the text) and the final output is
-scrubbed before it reaches the model. It cannot catch:
+withheld (live output isn't shown; the result still arrives at the end)
+and the final output is scrubbed before it reaches the model. It cannot catch:
 
 - a value the tool changes (a hash, a reversal, a split);
 - base64 inside a bigger blob, such as HTTP Basic `user:pass`;

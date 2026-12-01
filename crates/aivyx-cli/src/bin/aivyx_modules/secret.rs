@@ -187,6 +187,15 @@ fn parse_env_file(text: &str) -> Result<Vec<(String, String)>, String> {
 /// A value with its quotes removed (a quoted value keeps any `#`; a closing
 /// quote may be followed by ` # comment`), or an unquoted one cut at ` #`.
 fn env_value(value: &str) -> String {
+    // A value wrapped in one pair of quotes is its body, whatever it holds
+    // (`"a"b"` is `a"b`).
+    for q in ['"', '\''] {
+        if value.len() >= 2
+            && let Some(inner) = value.strip_prefix(q).and_then(|v| v.strip_suffix(q))
+        {
+            return inner.to_string();
+        }
+    }
     for q in ['"', '\''] {
         if let Some(rest) = value.strip_prefix(q)
             && let Some(end) = rest.find(q)
@@ -491,6 +500,10 @@ mod tests {
                 ("c_key".into(), "x#y#zzzz".into()),
                 ("d_key".into(), "pw#nospace".into()),
             ]
+        );
+        assert_eq!(
+            parse_env_file("Q_KEY=\"a\"b\"\n").unwrap(),
+            vec![("q_key".to_string(), "a\"b".to_string())]
         );
         let err = parse_env_file("A_KEY=abcdef123\nA_KEY=secondvalue\n").unwrap_err();
         assert!(err.contains("line 2") && !err.contains("secondvalue"), "{err}");

@@ -59,7 +59,24 @@ impl ChannelContext for SecretGuardChannel<'_> {
         }
     }
     async fn finalize(&self, outcome: &TurnOutcome) -> Result<(), ChannelError> {
-        self.inner.finalize(outcome).await
+        // Defence in depth: a child turn run on this channel finalizes
+        // through it, so scrub the outcome's text before it goes on.
+        let s = |t: &str| self.scrubber.scrub_str(t);
+        let mut outcome = outcome.clone();
+        match &mut outcome {
+            TurnOutcome::Completed { final_message, .. }
+            | TurnOutcome::Looping { final_message, .. } => *final_message = s(final_message),
+            TurnOutcome::Escalated { reason, .. } => *reason = s(reason),
+            TurnOutcome::Failed(err) => {
+                let text = err.to_string();
+                let scrubbed = s(&text);
+                if scrubbed != text {
+                    *err = crate::AivyxError::Internal(scrubbed);
+                }
+            }
+            _ => {}
+        }
+        self.inner.finalize(&outcome).await
     }
     fn cancellation_token(&self) -> CancellationToken {
         self.inner.cancellation_token()
@@ -90,5 +107,94 @@ impl ChannelContext for SecretGuardChannel<'_> {
     }
     fn scrub_tool_log(&self, line: &str) -> String {
         self.scrubber.scrub_str(&self.inner.scrub_tool_log(line))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    const VALUE: &str = "p4ssw0rd-kvm";
+
+    #[derive(Default)]
+    struct Rec {
+        events: Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl ChannelContext for Rec {
+        fn channel_name(&self) -> &str {
+            "rec"
+        }
+        fn platform(&self) -> ChannelPlatform {
+            ChannelPlatform::Local
+        }
+        fn trust_tier(&self) -> aivyx_capability::TrustTier {
+            aivyx_capability::TrustTier::Trusted
+        }
+        fn session_id(&self) -> SessionId {
+            SessionId::new()
+        }
+        async fn stream_event(&self, e: StreamEvent<'_>) -> Result<(), ChannelError> {
+            self.events.lock().unwrap().push(format!("{e:?}"));
+            Ok(())
+        }
+        async fn finalize(&self, o: &TurnOutcome) -> Result<(), ChannelError> {
+            self.events.lock().unwrap().push(format!("{o:?}"));
+            Ok(())
+        }
+        fn cancellation_token(&self) -> CancellationToken {
+            CancellationToken::new()
+        }
+        fn scrub_tool_log(&self, line: &str) -> String {
+            line.replace("INNER", "inner")
+        }
+    }
+
+    fn scrubber() -> aivyx_secrets::Scrubber {
+        aivyx_secrets::Scrubber::new(&[("kvm-admin", VALUE)])
+    }
+
+    #[tokio::test]
+    async fn tool_output_is_dropped_and_status_scrubbed() {
+        let rec = Rec::default();
+        let sc = scrubber();
+        let g = SecretGuardChannel::new(&rec, &sc);
+        let chunk = format!("out {VALUE}");
+        g.stream_event(StreamEvent::ToolOutput { tool: crate::ToolId::new(), tool_name: "t", chunk: &chunk })
+            .await
+            .unwrap();
+        g.stream_event(StreamEvent::Status(&chunk)).await.unwrap();
+        let ev = rec.events.lock().unwrap().join("\n");
+        assert!(!ev.contains("ToolOutput") && !ev.contains(VALUE), "{ev}");
+        assert!(ev.contains("{{secret:kvm-admin}}"), "{ev}");
+    }
+
+    #[test]
+    fn log_lines_get_the_handle_and_the_inner_scrub() {
+        let rec = Rec::default();
+        let sc = scrubber();
+        let g = SecretGuardChannel::new(&rec, &sc);
+        let out = g.scrub_tool_log(&format!("INNER {VALUE}"));
+        assert_eq!(out, "inner {{secret:kvm-admin}}");
+    }
+
+    #[tokio::test]
+    async fn finalize_scrubs_the_outcome_text() {
+        let rec = Rec::default();
+        let sc = scrubber();
+        let g = SecretGuardChannel::new(&rec, &sc);
+        g.finalize(&TurnOutcome::Completed {
+            final_message: format!("done {VALUE}"),
+            tool_calls_made: 1,
+            duration: std::time::Duration::ZERO,
+        })
+        .await
+        .unwrap();
+        g.finalize(&TurnOutcome::Failed(crate::AivyxError::Internal(format!("bad {VALUE}"))))
+            .await
+            .unwrap();
+        let ev = rec.events.lock().unwrap().join("\n");
+        assert!(!ev.contains(VALUE) && ev.contains("{{secret:kvm-admin}}"), "{ev}");
     }
 }
