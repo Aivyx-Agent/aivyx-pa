@@ -398,6 +398,11 @@ const KNOWN_BASES: &[&str] = &[
     "federation.relay",
     // A20 — the work board: an agent's comment or subtask on its own board task
     "board.write",
+    // A27 — field notes: `field_notes.read` reads the operator-approved facts
+    // about a named target; `field_notes.propose` queues a fact for the
+    // operator's approval (it is never a fact until approved). Unqualified.
+    "field_notes.read",
+    "field_notes.propose",
     // role mutation (Phase 30 — PRODUCT.md P8 completion)
     "role.update",
     // ollama model management (Phase 36 — local LLM story completion)
@@ -610,6 +615,7 @@ const READ_ONLY_BASES: &[&str] = &[
     "date.compute",
     "drive.read",
     "email.read",
+    "field_notes.read",
     "file_watch.list",
     "fs.metadata",
     "fs.read",
@@ -1270,6 +1276,9 @@ static CEILING_TRUSTED: LazyLock<CapabilitySet> = LazyLock::new(|| {
         "federation.relay",
         // A20 — the work board (Trusted only; not irreversible).
         "board.write",
+        // A27 — field notes (Trusted only; the propose half only queues).
+        "field_notes.read",
+        "field_notes.propose",
         "role.update",
         "ollama.list",
         "ollama.show",
@@ -1630,6 +1639,21 @@ mod tests {
         assert!(!TrustTier::SemiTrusted.default_ceiling().grants(&s));
         assert!(!IRREVERSIBLE_BASES.contains(&"board.write"));
         assert!(!READ_ONLY_BASES.contains(&"board.write"));
+    }
+
+    // ---- A27 — field notes ----
+
+    #[test]
+    fn field_notes_bases_are_known_and_trusted_only() {
+        for base in ["field_notes.read", "field_notes.propose"] {
+            assert!(KNOWN_BASES.contains(&base));
+            let s = Scope::parse(base).expect("known base");
+            assert!(TrustTier::Trusted.default_ceiling().grants(&s));
+            assert!(!TrustTier::SemiTrusted.default_ceiling().grants(&s));
+            assert!(!IRREVERSIBLE_BASES.contains(&base));
+        }
+        assert!(READ_ONLY_BASES.contains(&"field_notes.read"));
+        assert!(!READ_ONLY_BASES.contains(&"field_notes.propose"));
     }
 
     // ---- Scope::parse ----
@@ -2595,11 +2619,12 @@ mod tests {
         // A19 adds federation.relay — the outbound federation relay
         // gate (Trusted-only, irreversible); recorded in A19 itself.
         // A20 adds board.write (102 -> 103).
+        // A27 adds field_notes.read + field_notes.propose (103 -> 105).
         // Any change here means updating the addendum's
         // "Current full enumeration" section in the same PR.
         assert_eq!(
             KNOWN_BASES.len(),
-            103,
+            105,
             "If KNOWN_BASES grew, also update the A3 addendum's \
              latest count + per-base list."
         );

@@ -9445,6 +9445,18 @@ async fn run_async(
             _ => persona_refiner.clone(),
         };
 
+    // Secret handles — the operator's secret store, opened once. It is built
+    // here (ahead of the tool list) because the field-note tools scrub
+    // proposals against it; the agents below take it through `with_secrets`.
+    let user_secrets: Arc<dyn aivyx_secrets::SecretStore> = Arc::new(
+        aivyx_channel::user_secrets::UserSecretStore::new(storage.domain(KeyDomain::UserSecrets)),
+    );
+    // Field notes — one notebook store and one citation log, shared by both
+    // tools and (the log) by every agent that records tool output.
+    let field_notes_store: Arc<dyn aivyx_fieldnotes::NotesStore> = Arc::new(
+        aivyx_channel::field_notes::PaNotesStore::new(storage.domain(KeyDomain::FieldNotes)),
+    );
+    let citation_log: Arc<aivyx_fieldnotes::CitationLog> = Arc::default();
     let memory_read = MemoryReadTool::new(Arc::clone(&memory));
     // Phase 7 task 5 — per-topic GC tripwire. Phase 9 Task 3 moved
     // resolution into `aivyx-config`; the cap arrives pre-parsed
@@ -9521,6 +9533,14 @@ async fn run_async(
         Arc::new(memory_forget) as Arc<dyn Tool>,
         Arc::new(memory_search) as Arc<dyn Tool>,
         Arc::new(memory_gc) as Arc<dyn Tool>,
+        Arc::new(aivyx_channel::field_notes::FieldNotesReadTool::new(Arc::clone(
+            &field_notes_store,
+        ))) as Arc<dyn Tool>,
+        Arc::new(aivyx_channel::field_notes::FieldNotesProposeTool::new(
+            Arc::clone(&field_notes_store),
+            Arc::clone(&citation_log),
+            Arc::clone(&user_secrets),
+        )) as Arc<dyn Tool>,
     ];
     let shell_exec_scope: Option<Scope> = match build_shell_exec_for_channel(
         channel_kind,
@@ -10893,13 +10913,11 @@ async fn run_async(
     // Secret handles — the operator's secret store, opened once. The catalog
     // (names and bindings, never values) is refreshed here and after every
     // IPC change; planner factories read it per turn.
-    let user_secrets: Arc<dyn aivyx_secrets::SecretStore> = Arc::new(
-        aivyx_channel::user_secrets::UserSecretStore::new(storage.domain(KeyDomain::UserSecrets)),
-    );
     let secret_catalog = aivyx_channel::user_secrets::SecretCatalog::default();
     secret_catalog.refresh(user_secrets.as_ref()).await;
     let child_secret_catalog = secret_catalog.clone();
     let child_user_secrets = Arc::clone(&user_secrets);
+    let child_citation_log = Arc::clone(&citation_log);
     let provider_for_factory = Arc::clone(&provider);
     // Model routing — child turns are tagged like the parent's.
     let routed_for_factory = routed.clone();
@@ -11140,6 +11158,7 @@ async fn run_async(
             child_planner_factory,
         )
         .with_secrets(Some(Arc::clone(&child_user_secrets)))
+        .with_citations(Some(Arc::clone(&child_citation_log)))
         .with_tool_allowlist(child_tool_allowlist)
         .with_memory_topic_prefix(child_memory_topic_prefix)
         .with_checkpointer(checkpointer_for_factory.clone())
@@ -11719,6 +11738,7 @@ async fn run_async(
         let daemon_agent =
             ConcreteAgent::new(AgentId::new(), capabilities, tools, audit, planner_factory)
                 .with_secrets(Some(Arc::clone(&user_secrets)))
+                .with_citations(Some(Arc::clone(&citation_log)))
                 .with_tool_allowlist(daemon_tool_allowlist)
                 .with_memory_topic_prefix(memory_topic_prefix)
                 .with_budget_gate(daemon_budget_gate)

@@ -225,6 +225,21 @@ role's run still holds it. A role that
 declares its own `capability_scopes` must list `board.write` for its own
 agent to hold it (a ceiling only narrows). Amendment A20.
 
+## Field notes (A27, preview)
+
+| Tool | Scope | Min tier | Notes |
+|---|---|---|---|
+| `field_notes.read` | `field_notes.read` | Trusted | the operator-approved facts for one named target (read-only) |
+| `field_notes.propose` | `field_notes.propose` | Trusted | queues a fact for the operator to approve; never a fact until approved |
+
+The model can read approved notes and can only propose new ones. A proposal is
+labelled "cited" when its value appears in a successful tool output from the
+same session (recorded after secret scrubbing). Both refuse a federation peer's
+request. Both bases are unqualified, Trusted-tier, not irreversible;
+`field_notes.read` is read-only. The tools opt into the backcompat floor, so
+the default agent holds both; a role that declares its own `capability_scopes`
+must list them. Amendment A27.
+
 ## Local-model management (infrastructure)
 
 | Tool | Scope | Min tier | Notes |
@@ -364,6 +379,7 @@ user-facing; the scope base groups capabilities):
 | `git.status`, `git.diff` | `git.read` | one read base shared by both read tools (A12) |
 | `git.commit` | `git.write` | the destructive write base (A13b, Chapter Forge); separate from `git.read` by invariant |
 | `board.comment`, `board.subtask` | `board.write` | one write base for the two things a board run adds to its own task (A20) |
+| `field_notes.read`, `field_notes.propose` | `field_notes.read`, `field_notes.propose` | one base per tool: reading approved notes and queueing a proposal are separate grants (A27) |
 | `web.search` | `web.search` | (matches — listed for completeness) |
 
 ---

@@ -1,6 +1,9 @@
 //! pa's storage for field notes (`KeyDomain::FieldNotes`): the whole notebook
 //! as one record, so every change is one atomic put.
 
+mod tools;
+pub use tools::{FieldNotesProposeTool, FieldNotesReadTool};
+
 use aivyx_fieldnotes::{Notebook, NotesStore, Op, OpResult, Refusal, StoreError, decode, encode};
 use aivyx_secrets::Scrubber;
 use aivyx_storage::DomainHandle;

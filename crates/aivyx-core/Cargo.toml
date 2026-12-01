@@ -22,6 +22,8 @@ aivyx-kvcache = { workspace = true }
 # are tagged with. Pin lives in the workspace root's [workspace.dependencies].
 aivyx-route = { workspace = true }
 aivyx-secrets = { workspace = true }
+# Field notes — the per-session citation log the agent records tool output into.
+aivyx-fieldnotes = { workspace = true }
 # Phase 51 Task 2 — D6 typed nested errors for AivyxError::Storage /
 # Crypto. The Phase 1 TODOs in lib.rs:689,693 are finally closed.
 # Adding these as deps was deliberately deferred at Phase 1; both

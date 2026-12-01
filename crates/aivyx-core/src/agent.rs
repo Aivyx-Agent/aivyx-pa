@@ -329,6 +329,9 @@ pub struct ConcreteAgent {
     /// Operator chapter (A26) — the operator's named secrets, for
     /// `{{secret:NAME}}` handles. See [`Self::with_secrets`].
     secrets: Option<Arc<dyn aivyx_secrets::SecretStore>>,
+    /// Field notes — what each successful tool said this session, scrubbed,
+    /// so a proposed fact can be labelled cited. See [`Self::with_citations`].
+    citations: Option<Arc<aivyx_fieldnotes::CitationLog>>,
 }
 
 impl ConcreteAgent {
@@ -364,6 +367,7 @@ impl ConcreteAgent {
             taint_channels: Vec::new(),
             arming: None,
             secrets: None,
+            citations: None,
         }
     }
 
@@ -371,6 +375,14 @@ impl ConcreteAgent {
     /// handles. `None` (the default): handles are refused as unknown.
     pub fn with_secrets(mut self, store: Option<Arc<dyn aivyx_secrets::SecretStore>>) -> Self {
         self.secrets = store;
+        self
+    }
+
+    /// Field notes — record every successful tool output (after secret
+    /// scrubbing) into `log`, per session. `None` (the default): nothing is
+    /// recorded, so every proposal reads as uncited.
+    pub fn with_citations(mut self, log: Option<Arc<aivyx_fieldnotes::CitationLog>>) -> Self {
+        self.citations = log;
         self
     }
 
@@ -2421,6 +2433,25 @@ impl ConcreteAgent {
                 }
                 _ => {}
             }
+        }
+
+        // Field notes — remember what the tool said (already scrubbed), so a
+        // proposed fact can be checked against it. A peer's calls and failed
+        // calls are never recorded.
+        if let Some(log) = &self.citations
+            && message_origin != MessageOrigin::Peer
+            && let ToolOutcome::Completed { output, .. } = &outcome
+        {
+            let text = match output {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            log.record(
+                &ctx.session_id.to_string(),
+                &tool_name_str,
+                &text,
+                aivyx_fieldnotes::now_secs(),
+            );
         }
 
         // Remember a refusal so that, on a channel that can't ask, the
@@ -10358,4 +10389,107 @@ mod tests {
         }
     }
 
+
+    // ---- Field notes: citation recording ----
+
+    /// Prints a fixed line, or fails with it.
+    struct PrintTool {
+        id: ToolId,
+        fail: bool,
+    }
+    #[async_trait]
+    impl Tool for PrintTool {
+        fn id(&self) -> ToolId {
+            self.id
+        }
+        fn name(&self) -> &str {
+            "shell.exec"
+        }
+        fn description(&self) -> &str {
+            "test"
+        }
+        fn input_schema(&self) -> &Value {
+            static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+            SCHEMA.get_or_init(|| json!({}))
+        }
+        fn required_scope(&self, _input: &Value) -> Scope {
+            Scope::parse("memory.read").unwrap()
+        }
+        async fn execute(&self, _input: Value, _ctx: &ToolContext<'_>) -> ToolOutcome {
+            if self.fail {
+                ToolOutcome::Failed(AivyxError::Tool {
+                    tool: self.id,
+                    detail: "ip is 10.9.8.7".into(),
+                })
+            } else {
+                ToolOutcome::Completed {
+                    output: json!("inet 10.9.8.7/24"),
+                    verified: Verification::NotApplicable,
+                }
+            }
+        }
+    }
+
+    /// Run one `PrintTool` call; return the log and the session id.
+    async fn citation_turn(
+        fail: bool,
+        peer: bool,
+    ) -> (Arc<aivyx_fieldnotes::CitationLog>, String) {
+        let tool = Arc::new(PrintTool { id: ToolId::new(), fail });
+        let plan = vec![
+            NextStep::ToolCall {
+                tool_id: tool.id,
+                input: json!({}),
+                auto_corrected_from: None,
+                extracted_from_text: None,
+            },
+            NextStep::FinalMessage("done".to_string()),
+        ];
+        let log = Arc::new(aivyx_fieldnotes::CitationLog::default());
+        let agent = ConcreteAgent::new(
+            AgentId::new(),
+            CapabilitySet::from_scopes([Scope::parse("memory.read").unwrap()]),
+            Arc::new(ToolRegistry::new(vec![tool.clone()])),
+            RecordingAudit::new(),
+            move || Box::new(crate::planner::VecPlanner::new(plan.clone())),
+        )
+        .with_citations(Some(log.clone()));
+        let channel = ApprovingChannel::new(&[]);
+        let session = channel.session_id().to_string();
+        let msg = Message::text(channel.session_id(), "go");
+        let msg = if peer { msg.from_peer() } else { msg };
+        agent.turn(msg, &channel).await;
+        (log, session)
+    }
+
+    #[tokio::test]
+    async fn a_successful_tool_output_is_recorded_for_citation() {
+        let (log, session) = citation_turn(false, false).await;
+        let c = log.cite(&session, "10.9.8.7").expect("cited");
+        assert_eq!(c.tool, "shell.exec");
+        assert!(log.cite("another-session", "10.9.8.7").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failed_tool_output_is_not_recorded() {
+        let (log, session) = citation_turn(true, false).await;
+        assert!(log.cite(&session, "10.9.8.7").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_peer_turns_tool_output_is_not_recorded() {
+        let (log, session) = citation_turn(false, true).await;
+        assert!(log.cite(&session, "10.9.8.7").is_none());
+    }
+
+    #[tokio::test]
+    async fn the_recorded_text_holds_the_handle_not_the_secret_value() {
+        let mut r = secret_rig(&["ssh.exec"], "memory.read", false, false).await;
+        let log = Arc::new(aivyx_fieldnotes::CitationLog::default());
+        r.agent = r.agent.with_citations(Some(log.clone()));
+        let session = r.channel.session_id().to_string();
+        r.agent.turn(Message::text(r.channel.session_id(), "go"), &r.channel).await;
+        assert!(log.cite(&session, SECRET_VALUE).is_none());
+        assert!(log.cite(&session, "secret:kvm-admin").is_some());
+    }
 }
