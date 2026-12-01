@@ -99,7 +99,7 @@ use tokio::process::Command;
 
 use aivyx_capability::Scope;
 
-use crate::tools::process_group::{GroupRun, run_in_own_group};
+use crate::tools::process_group::{GroupRun, captured_text, run_in_own_group};
 use crate::{
     AivyxError, ConfineOptions, ExecutionConfiner, Tool, ToolContext, ToolId, ToolOutcome,
     Verification, default_confiner_with_options,
@@ -707,10 +707,15 @@ impl Tool for ShellExecTool {
         // SIGKILL, and a cancelled turn (Ctrl-C, its deadline) kills it at
         // once — the turn loop waits for the call to return rather than
         // dropping it, so the call stops itself.
+        // A call carrying secrets keeps `margin` more bytes, so a value cut by
+        // the head-drop is scrubbed (or stripped) rather than left as a fragment.
+        let scrubber = ctx.channel.secret_scrubber();
+        let margin = scrubber.map_or(0, |s| s.edge_margin());
         let run = run_in_own_group(
             command,
             Some(Duration::from_millis(timeout_ms)),
             Some(ctx.cancellation),
+            margin,
         );
         let output = match run.await {
             Ok(GroupRun::Finished(output)) => output,
@@ -719,8 +724,8 @@ impl Tool for ShellExecTool {
                     output: json!({
                         "cmd": cmd,
                         "cwd": canonical_cwd.display().to_string(),
-                        "stdout": String::from_utf8_lossy(&output.stdout),
-                        "stderr": String::from_utf8_lossy(&output.stderr),
+                        "stdout": captured_text(&output.stdout, scrubber),
+                        "stderr": captured_text(&output.stderr, scrubber),
                         "exit_code": -1_i64,
                         "timed_out": false,
                         "cancelled": true,
@@ -752,8 +757,8 @@ impl Tool for ShellExecTool {
         };
         let (status, stdout, stderr) = (output.status, output.stdout, output.stderr);
 
-        let stdout = String::from_utf8_lossy(&stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&stderr).into_owned();
+        let stdout = captured_text(&stdout, scrubber);
+        let stderr = captured_text(&stderr, scrubber);
         let exit_code = status.code().unwrap_or(-1);
 
         ToolOutcome::Completed {
@@ -904,6 +909,34 @@ mod tests {
             cancellation: &channel.token,
             message_origin: MessageOrigin::Operator,
         }
+    }
+
+    /// A secret cut by the 1 MiB head-drop must not leave a fragment the
+    /// scrubber can't recognise (audit I2).
+    #[tokio::test]
+    async fn a_secret_cut_by_the_head_drop_leaves_no_fragment() {
+        let scratch = Scratch::new();
+        let tool = build_tool(&scratch.dir);
+        let channel = fresh_channel();
+        let audit = NullAuditHook;
+        let scrubber = aivyx_secrets::Scrubber::new(&[("kvm-admin", "p4ssw0rd-kvm")]);
+        let guard = crate::secret_guard::SecretGuardChannel::new(&channel, &scrubber);
+        let ctx = ToolContext {
+            channel: &guard,
+            ..make_ctx(&channel, &audit)
+        };
+        // 13-byte lines, 3_000_000 bytes: the kept tail starts 7 bytes into a value.
+        let out = tool
+            .execute(
+                json!({"cmd": "yes p4ssw0rd-kvm | head -c 3000000",
+                       "args": {"timeout_ms": 60000}}),
+                &ctx,
+            )
+            .await;
+        let ToolOutcome::Completed { mut output, .. } = out else { panic!("{out:?}") };
+        scrubber.scrub_value(&mut output);
+        let stdout = output["stdout"].as_str().unwrap().replace("{{secret:kvm-admin}}", "");
+        assert!(!stdout.contains("kvm") && !stdout.contains("ssw0rd"), "{:?}", &stdout[..40]);
     }
 
     // ---- Scope derivation ------------------------------------------

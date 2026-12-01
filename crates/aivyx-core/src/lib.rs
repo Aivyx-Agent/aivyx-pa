@@ -501,6 +501,14 @@ pub trait ChannelContext: Send + Sync {
     fn scrub_tool_log(&self, line: &str) -> String {
         line.to_string()
     }
+
+    /// A26 — the scrubber over the secret values the current call carries,
+    /// for a tool that caps its own output and must scrub before cutting
+    /// (`shell.exec`). `None` by default and for a call with no secrets; the
+    /// guarded channel returns it. A wrapper must forward this.
+    fn secret_scrubber(&self) -> Option<&aivyx_secrets::Scrubber> {
+        None
+    }
 }
 
 /// Events the agent pushes to the channel during a turn. Borrowed so the

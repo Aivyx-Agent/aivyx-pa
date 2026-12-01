@@ -205,6 +205,7 @@ pub(crate) async fn run_in_own_group(
     mut command: Command,
     timeout: Option<Duration>,
     cancellation: Option<&CancellationToken>,
+    extra_capture: usize,
 ) -> Result<GroupRun, RunError> {
     command
         .process_group(0)
@@ -224,8 +225,8 @@ pub(crate) async fn run_in_own_group(
                 group.kill_now();
                 status
             },
-            read_pipe(stdout_pipe.as_mut()),
-            read_pipe(stderr_pipe.as_mut()),
+            read_pipe(stdout_pipe.as_mut(), MAX_CAPTURED_OUTPUT + extra_capture),
+            read_pipe(stderr_pipe.as_mut(), MAX_CAPTURED_OUTPUT + extra_capture),
         );
         status.map(|status| Output {
             status,
@@ -308,7 +309,7 @@ pub async fn run_command_in_group(
     command: Command,
     timeout: Duration,
 ) -> Result<CommandRun, String> {
-    match run_in_own_group(command, Some(timeout), None).await {
+    match run_in_own_group(command, Some(timeout), None, 0).await {
         Ok(GroupRun::Finished(output) | GroupRun::Cancelled(output)) => {
             Ok(CommandRun::Finished(output))
         }
@@ -321,7 +322,7 @@ pub async fn run_command_in_group(
 /// like `Command::output()`. stdin is `/dev/null`.
 pub(crate) async fn confined_output(mut command: Command) -> std::io::Result<Output> {
     command.stdin(std::process::Stdio::null());
-    match run_in_own_group(command, None, None).await {
+    match run_in_own_group(command, None, None, 0).await {
         Ok(GroupRun::Finished(output)) => Ok(output),
         Ok(GroupRun::TimedOut | GroupRun::Cancelled(_)) => {
             unreachable!("no timeout or cancellation was set")
@@ -334,11 +335,12 @@ pub(crate) async fn confined_output(mut command: Command) -> std::io::Result<Out
 /// without end (a build log, `yes`) must not grow the daemon without bound.
 pub(crate) const MAX_CAPTURED_OUTPUT: usize = 1024 * 1024;
 
-/// Read a child's captured pipe to EOF, keeping only the last
-/// [`MAX_CAPTURED_OUTPUT`] bytes while reading. A read error ends the capture
-/// early with what was read so far — the command's own exit status is what
-/// the caller acts on, not a broken pipe.
-async fn read_pipe<R: tokio::io::AsyncRead + Unpin>(pipe: Option<&mut R>) -> Vec<u8> {
+/// Read a child's captured pipe to EOF, keeping only the last `keep` bytes
+/// while reading ([`MAX_CAPTURED_OUTPUT`], plus the margin a caller that
+/// scrubs secrets asks for). A read error ends the capture early with what
+/// was read so far — the command's own exit status is what the caller acts
+/// on, not a broken pipe.
+async fn read_pipe<R: tokio::io::AsyncRead + Unpin>(pipe: Option<&mut R>, keep: usize) -> Vec<u8> {
     use tokio::io::AsyncReadExt;
     let mut buf = Vec::new();
     if let Some(pipe) = pipe {
@@ -348,19 +350,36 @@ async fn read_pipe<R: tokio::io::AsyncRead + Unpin>(pipe: Option<&mut R>) -> Vec
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     buf.extend_from_slice(&chunk[..n]);
-                    if buf.len() > 2 * MAX_CAPTURED_OUTPUT {
-                        let excess = buf.len() - MAX_CAPTURED_OUTPUT;
+                    if buf.len() > 2 * keep {
+                        let excess = buf.len() - keep;
                         buf.drain(..excess);
                     }
                 }
             }
         }
-        if buf.len() > MAX_CAPTURED_OUTPUT {
-            let excess = buf.len() - MAX_CAPTURED_OUTPUT;
+        if buf.len() > keep {
+            let excess = buf.len() - keep;
             buf.drain(..excess);
         }
     }
     buf
+}
+
+/// A captured stream as text. With a scrubber (the call carries secrets) a
+/// stream the drain cut the head of is scrubbed first, then stripped of the
+/// leading bytes where half a value could sit, then capped to
+/// [`MAX_CAPTURED_OUTPUT`]; the turn loop's scrub can't see a value whose
+/// head was dropped.
+pub(crate) fn captured_text(bytes: &[u8], scrubber: Option<&aivyx_secrets::Scrubber>) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    match scrubber {
+        Some(scrubber) if !scrubber.is_empty() && bytes.len() > MAX_CAPTURED_OUTPUT => {
+            let scrubbed = scrubber.scrub_str(&text);
+            let rest = scrubber.strip_leading_fragment(&scrubbed, scrubber.edge_margin());
+            scrubber.cut_scrubbed(rest, MAX_CAPTURED_OUTPUT, aivyx_secrets::Keep::Tail, "")
+        }
+        _ => text.into_owned(),
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

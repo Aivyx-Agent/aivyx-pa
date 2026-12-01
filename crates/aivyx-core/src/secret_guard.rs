@@ -85,6 +85,9 @@ impl ChannelContext for SecretGuardChannel<'_> {
     fn cancel_inflight(&self) {
         self.inner.cancel_inflight()
     }
+    fn secret_scrubber(&self) -> Option<&aivyx_secrets::Scrubber> {
+        Some(self.scrubber)
+    }
     fn scrub_tool_log(&self, line: &str) -> String {
         self.scrubber.scrub_str(&self.inner.scrub_tool_log(line))
     }
