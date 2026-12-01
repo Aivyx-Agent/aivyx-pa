@@ -308,6 +308,9 @@ pub struct ConcreteAgent {
     /// *next* turn after a failure signal. `None` (the default) runs no
     /// arming machinery at all. See [`Self::with_escalation_arming`].
     arming: Option<Arc<dyn crate::EscalationArming>>,
+    /// Operator chapter (A26) — the operator's named secrets, for
+    /// `{{secret:NAME}}` handles. See [`Self::with_secrets`].
+    secrets: Option<Arc<dyn aivyx_secrets::SecretStore>>,
 }
 
 impl ConcreteAgent {
@@ -342,6 +345,68 @@ impl ConcreteAgent {
             taint_tool_prefixes: Vec::new(),
             taint_channels: Vec::new(),
             arming: None,
+            secrets: None,
+        }
+    }
+
+    /// Operator chapter (A26) — the operator's named secrets for `{{secret:NAME}}`
+    /// handles. `None` (the default): handles are refused as unknown.
+    pub fn with_secrets(mut self, store: Option<Arc<dyn aivyx_secrets::SecretStore>>) -> Self {
+        self.secrets = store;
+        self
+    }
+
+    /// Fetch every handle's secret, then `aivyx_secrets::resolve`. On refusal
+    /// also returns a scrubber over the fetched values, for the refusal text.
+    async fn resolve_secrets(
+        &self,
+        tool: &dyn crate::Tool,
+        input: &serde_json::Value,
+    ) -> Result<
+        Option<aivyx_secrets::Resolved>,
+        Box<(aivyx_secrets::Refusal, aivyx_secrets::Scrubber)>,
+    > {
+        let names = aivyx_secrets::find_handles(input).map_err(|e| {
+            Box::new((
+                aivyx_secrets::Refusal::Malformed(e.to_string()),
+                aivyx_secrets::Scrubber::default(),
+            ))
+        })?;
+        let mut fetched = std::collections::HashMap::new();
+        let mut all_infos = Vec::new();
+        if let Some(store) = &self.secrets {
+            all_infos = store.list().await.unwrap_or_default();
+            for n in &names {
+                if let Ok(Some(entry)) = store.get(n).await {
+                    fetched.insert(n.clone(), entry);
+                }
+            }
+        }
+        let pairs: Vec<(&str, &str)> = fetched
+            .iter()
+            .map(|(n, (_, v))| (n.as_str(), v.expose()))
+            .collect();
+        let refusal_scrub = aivyx_secrets::Scrubber::new(&pairs);
+        let tool_name = tool.name().to_string();
+        match aivyx_secrets::resolve(input, &tool_name, &fetched, |v| tool.secret_target(v)) {
+            Ok(r) => Ok(r),
+            Err(aivyx_secrets::Refusal::Unknown { name, tool, .. }) => Err(Box::new((
+                aivyx_secrets::Refusal::Unknown {
+                    bound_here: aivyx_secrets::substitute::bound_here(&all_infos, &tool),
+                    name,
+                    tool,
+                },
+                refusal_scrub,
+            ))),
+            Err(aivyx_secrets::Refusal::Tool { name, tool, .. }) => Err(Box::new((
+                aivyx_secrets::Refusal::Tool {
+                    bound_here: aivyx_secrets::substitute::bound_here(&all_infos, &tool),
+                    name,
+                    tool,
+                },
+                refusal_scrub,
+            ))),
+            Err(other) => Err(Box::new((other, refusal_scrub))),
         }
     }
 
@@ -1992,6 +2057,42 @@ impl ConcreteAgent {
             );
         }
 
+        // A26 — secret handles: check bindings on the substituted input, then
+        // run with the values; everything recorded or shown uses the handles.
+        let mut scrubber = aivyx_secrets::Scrubber::default();
+        let mut secrets_used: Vec<String> = Vec::new();
+        if aivyx_secrets::contains_handle(&input) {
+            match self.resolve_secrets(tool.as_ref(), &input).await {
+                Ok(Some(resolved)) => {
+                    input = resolved.input;
+                    secrets_used = resolved.used;
+                    scrubber = resolved.scrubber;
+                }
+                Ok(None) => {}
+                Err(boxed) => {
+                    let (refusal, fetched) = *boxed;
+                    let text = fetched.scrub_str(&refusal.to_string());
+                    self.audit.on_event(AuditTag::SecretRefused {
+                        turn_id,
+                        tool: tool_name_str.clone(),
+                        secret: refusal.secret().map(str::to_string),
+                        reason: refusal.reason().to_string(),
+                    });
+                    return (
+                        StepObservation {
+                            tool_id,
+                            summary: ToolOutcomeSummary::Failed,
+                        },
+                        ToolOutcome::Failed(AivyxError::Tool {
+                            tool: tool_id,
+                            detail: text,
+                        }),
+                        None,
+                    );
+                }
+            }
+        }
+
         let needed: Scope = tool.required_scope(&input);
 
         if !effective.grants(&needed) {
@@ -2065,7 +2166,14 @@ impl ConcreteAgent {
         // this exact call (same tool, same arguments, same resolved target;
         // see `confirm::OperatorConfirmations`).
         let confirm_first = crate::confirm::declares_confirmed(tool.input_schema());
-        let call_digest = crate::confirm::call_digest(tool.name(), &input, &needed.to_string());
+        // The digest is over the handle form, never the values.
+        let call_digest = if scrubber.is_empty() {
+            crate::confirm::call_digest(tool.name(), &input, &needed.to_string())
+        } else {
+            let mut shown = input.clone();
+            scrubber.scrub_value(&mut shown);
+            crate::confirm::call_digest(tool.name(), &shown, &needed.to_string())
+        };
 
         // Why this call must ask first, if it must: a withheld integration
         // write (confirm-first), or — at the `manual` autonomy level — any
@@ -2116,7 +2224,9 @@ impl ConcreteAgent {
             }
         }
 
-        let input_bytes = serde_json::to_vec(&input).unwrap_or_default();
+        let mut recorded_input = input.clone();
+        scrubber.scrub_value(&mut recorded_input);
+        let input_bytes = serde_json::to_vec(&recorded_input).unwrap_or_default();
         let input_hash = sha256_array(&input_bytes);
 
         // Phase 10 task 3: `ToolCallStarted` was defined in Phase 5
@@ -2131,7 +2241,7 @@ impl ConcreteAgent {
             .stream_event(StreamEvent::ToolCallStarted {
                 tool: tool_id,
                 tool_name,
-                input: &input,
+                input: &recorded_input,
             })
             .await;
 
@@ -2203,6 +2313,21 @@ impl ConcreteAgent {
             }
         };
         let step_duration = step_start.elapsed();
+
+        // A26 — nothing the tool says may carry a secret's value onward
+        // (the model, the stream, the audit chain, an escalation prompt).
+        if !scrubber.is_empty() {
+            match &mut outcome {
+                ToolOutcome::Completed { output, .. } => scrubber.scrub_value(output),
+                ToolOutcome::Failed(AivyxError::Tool { detail, .. }) => {
+                    *detail = scrubber.scrub_str(detail)
+                }
+                ToolOutcome::RequiresEscalation { reason, .. } => {
+                    *reason = scrubber.scrub_str(reason)
+                }
+                _ => {}
+            }
+        }
 
         // Remember a refusal so that, on a channel that can't ask, the
         // operator's next message can approve it (see `seek_approval`).
@@ -2290,6 +2415,19 @@ impl ConcreteAgent {
             // `NextStep::ToolCall.extracted_from_text`.
             extracted_from_text,
         });
+
+        if !secrets_used.is_empty() {
+            self.audit.on_event(AuditTag::SecretUsed {
+                turn_id,
+                tool: tool_name.to_string(),
+                secrets: secrets_used.clone(),
+            });
+            if let Some(store) = &self.secrets {
+                for n in &secrets_used {
+                    let _ = store.touch(n).await;
+                }
+            }
+        }
 
         // Model routing Part 3b — a sensitive tool that actually ran is
         // about to put its output (or its own error text, which can carry
@@ -9611,5 +9749,300 @@ mod tests {
         let many: Vec<String> = (0..60).map(|i| format!("user{i}@example.com")).collect();
         let s = approval_summary("proton.send", &json!({ "to": many }));
         assert!(s.contains("user0@example.com") && s.contains("more recipients"), "{s}");
+    }
+
+    // ---- A26 secret handles ----
+    use aivyx_secrets::SecretStore as _;
+
+    const SECRET_VALUE: &str = "p4ssw0rd-kvm";
+
+    /// Echoes its whole input back as output (and as its failure text when
+    /// `fail`), recording what it was given.
+    struct SecretTool {
+        id: ToolId,
+        scope: &'static str,
+        fail: bool,
+        got: Mutex<Vec<Value>>,
+    }
+    impl SecretTool {
+        fn new(scope: &'static str, fail: bool) -> Arc<Self> {
+            Arc::new(SecretTool {
+                id: ToolId::new(),
+                scope,
+                fail,
+                got: Mutex::new(Vec::new()),
+            })
+        }
+    }
+    #[async_trait]
+    impl Tool for SecretTool {
+        fn id(&self) -> ToolId {
+            self.id
+        }
+        fn name(&self) -> &str {
+            "ssh.exec"
+        }
+        fn description(&self) -> &str {
+            "test"
+        }
+        fn input_schema(&self) -> &Value {
+            static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+            SCHEMA.get_or_init(|| json!({}))
+        }
+        fn required_scope(&self, _: &Value) -> Scope {
+            Scope::parse(self.scope).unwrap()
+        }
+        async fn execute(&self, input: Value, _: &ToolContext<'_>) -> ToolOutcome {
+            self.got.lock().unwrap().push(input.clone());
+            if self.fail {
+                ToolOutcome::Failed(AivyxError::Tool {
+                    tool: self.id,
+                    detail: format!("auth failed for {input}"),
+                })
+            } else {
+                ToolOutcome::Completed {
+                    output: input,
+                    verified: Verification::NotApplicable,
+                }
+            }
+        }
+    }
+
+    /// Wraps a `VecPlanner`, recording each observed outcome as text.
+    struct ObservingPlanner {
+        inner: crate::planner::VecPlanner,
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+    #[async_trait]
+    impl TurnPlanner for ObservingPlanner {
+        async fn next_step(
+            &mut self,
+            observed: &[StepObservation],
+            channel: &dyn ChannelContext,
+        ) -> NextStep {
+            self.inner.next_step(observed, channel).await
+        }
+        async fn observe_tool_outcome(&mut self, _tool_id: ToolId, outcome: &ToolOutcome) {
+            self.seen.lock().unwrap().push(format!("{outcome:?}"));
+        }
+    }
+
+    /// Records every stream event as `Debug` text.
+    struct EventChannel {
+        inner: ApprovingChannel,
+        events: Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl ChannelContext for EventChannel {
+        fn channel_name(&self) -> &str {
+            self.inner.channel_name()
+        }
+        fn platform(&self) -> ChannelPlatform {
+            self.inner.platform()
+        }
+        fn trust_tier(&self) -> TrustTier {
+            self.inner.trust_tier()
+        }
+        fn session_id(&self) -> SessionId {
+            self.inner.session_id()
+        }
+        async fn stream_event(&self, e: StreamEvent<'_>) -> Result<(), ChannelError> {
+            self.events.lock().unwrap().push(format!("{e:?}"));
+            Ok(())
+        }
+        async fn finalize(&self, o: &TurnOutcome) -> Result<(), ChannelError> {
+            self.events.lock().unwrap().push(format!("{o:?}"));
+            self.inner.finalize(o).await
+        }
+        fn cancellation_token(&self) -> CancellationToken {
+            self.inner.cancellation_token()
+        }
+        fn asks_for_approval(&self, r: &crate::ApprovalRequest) -> bool {
+            self.inner.asks_for_approval(r)
+        }
+        async fn request_approval(&self, r: &crate::ApprovalRequest) -> crate::Approval {
+            self.inner.request_approval(r).await
+        }
+    }
+    impl EventChannel {
+        fn new(answers: &[crate::Approval]) -> Self {
+            EventChannel {
+                inner: ApprovingChannel::new(answers),
+                events: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    struct SecretRig {
+        agent: ConcreteAgent,
+        tool: Arc<SecretTool>,
+        audit: Arc<RecordingAudit>,
+        channel: EventChannel,
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    async fn secret_rig(bound_to: &[&str], scope: &'static str, fail: bool, confirm: bool) -> SecretRig {
+        let store = aivyx_secrets::MemoryStore::default();
+        store
+            .set(
+                "kvm-admin",
+                aivyx_secrets::SecretValue::new(SECRET_VALUE.into()).unwrap(),
+                aivyx_secrets::Binding {
+                    tools: bound_to.iter().map(|s| s.to_string()).collect(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let tool = SecretTool::new(scope, fail);
+        let audit = RecordingAudit::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let plan = vec![
+            NextStep::ToolCall {
+                tool_id: tool.id,
+                input: json!({"password": "{{secret:kvm-admin}}"}),
+                auto_corrected_from: None,
+                extracted_from_text: None,
+            },
+            NextStep::FinalMessage("done".to_string()),
+        ];
+        let seen2 = seen.clone();
+        let registry = Arc::new(ToolRegistry::new(vec![tool.clone()]));
+        let agent = ConcreteAgent::new(
+            AgentId::new(),
+            CapabilitySet::from_scopes([Scope::parse(scope).unwrap()]),
+            registry,
+            audit.clone(),
+            move || {
+                Box::new(ObservingPlanner {
+                    inner: crate::planner::VecPlanner::new(plan.clone()),
+                    seen: seen2.clone(),
+                })
+            },
+        )
+        .with_confirm_all(confirm)
+        .with_secrets(Some(Arc::new(store)));
+        SecretRig {
+            agent,
+            tool,
+            audit,
+            channel: EventChannel::new(&[crate::Approval::Denied]),
+            seen,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bound_secret_reaches_the_tool_and_never_the_model_or_audit() {
+        let r = secret_rig(&["ssh.exec"], "memory.read", false, false).await;
+        let out = r.agent.turn(Message::text(r.channel.session_id(), "go"), &r.channel).await;
+        assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+        assert_eq!(r.tool.got.lock().unwrap()[0]["password"], SECRET_VALUE);
+        let everything = format!(
+            "{:?} {:?} {:?}",
+            r.audit.snapshot(),
+            r.channel.events.lock().unwrap(),
+            r.seen.lock().unwrap()
+        );
+        assert!(!everything.contains(SECRET_VALUE), "{everything}");
+        assert!(everything.contains("{{secret:kvm-admin}}"), "{everything}");
+        assert!(r.audit.snapshot().iter().any(|e| matches!(e,
+            AuditTag::SecretUsed { secrets, .. } if secrets == &["kvm-admin"])));
+    }
+
+    #[tokio::test]
+    async fn a_failing_tool_cannot_leak_the_value_through_its_error() {
+        let r = secret_rig(&["ssh.exec"], "memory.read", true, false).await;
+        r.agent.turn(Message::text(r.channel.session_id(), "go"), &r.channel).await;
+        let everything = format!(
+            "{:?} {:?} {:?}",
+            r.audit.snapshot(),
+            r.channel.events.lock().unwrap(),
+            r.seen.lock().unwrap()
+        );
+        assert!(!everything.contains(SECRET_VALUE), "{everything}");
+    }
+
+    #[tokio::test]
+    async fn a_secret_not_bound_to_the_tool_is_refused_before_it_runs() {
+        let r = secret_rig(&["kvm.*"], "memory.read", false, false).await;
+        r.agent.turn(Message::text(r.channel.session_id(), "go"), &r.channel).await;
+        assert!(r.tool.got.lock().unwrap().is_empty());
+        let events = r.audit.snapshot();
+        assert!(events.iter().any(|e| matches!(e,
+            AuditTag::SecretRefused { reason, .. } if reason == "tool")));
+        assert!(!events.iter().any(|e| matches!(e, AuditTag::ToolCall { .. })));
+        let everything = format!("{events:?} {:?}", r.seen.lock().unwrap());
+        assert!(!everything.contains(SECRET_VALUE), "{everything}");
+    }
+
+    #[tokio::test]
+    async fn the_input_hash_covers_the_handle_not_the_value() {
+        let r = secret_rig(&["ssh.exec"], "memory.read", false, false).await;
+        r.agent.turn(Message::text(r.channel.session_id(), "go"), &r.channel).await;
+        let handle_input = json!({"password": "{{secret:kvm-admin}}"});
+        let expected = sha256_array(&serde_json::to_vec(&handle_input).unwrap());
+        assert!(r.audit.snapshot().iter().any(|e| matches!(e,
+            AuditTag::ToolCall { input_hash, .. } if *input_hash == expected)));
+    }
+
+    #[tokio::test]
+    async fn an_approval_prompt_shows_the_handle_not_the_value() {
+        let r = secret_rig(&["ssh.exec"], "fs.write", false, true).await;
+        r.agent.turn(Message::text(r.channel.session_id(), "go"), &r.channel).await;
+        let asked = r.channel.inner.asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        let shown = format!("{} {}", asked[0].summary, asked[0].input);
+        assert!(shown.contains("{{secret:kvm-admin}}"), "{shown}");
+        assert!(!shown.contains(SECRET_VALUE), "{shown}");
+        assert!(r.tool.got.lock().unwrap().is_empty());
+    }
+
+    /// A store that fails the test if anything reads it.
+    struct PanickingStore;
+    #[async_trait]
+    impl aivyx_secrets::SecretStore for PanickingStore {
+        async fn list(&self) -> Result<Vec<aivyx_secrets::SecretInfo>, aivyx_secrets::StoreError> {
+            panic!("the vault was read")
+        }
+        async fn get(
+            &self,
+            _: &str,
+        ) -> Result<Option<(aivyx_secrets::SecretInfo, aivyx_secrets::SecretValue)>, aivyx_secrets::StoreError>
+        {
+            panic!("the vault was read")
+        }
+        async fn set(
+            &self,
+            _: &str,
+            _: aivyx_secrets::SecretValue,
+            _: aivyx_secrets::Binding,
+        ) -> Result<(), aivyx_secrets::StoreError> {
+            panic!("the vault was written")
+        }
+        async fn bind(&self, _: &str, _: aivyx_secrets::Binding) -> Result<(), aivyx_secrets::StoreError> {
+            panic!("the vault was written")
+        }
+        async fn remove(&self, _: &str) -> Result<bool, aivyx_secrets::StoreError> {
+            panic!("the vault was written")
+        }
+        async fn touch(&self, _: &str) -> Result<(), aivyx_secrets::StoreError> {
+            panic!("the vault was written")
+        }
+    }
+
+    #[tokio::test]
+    async fn no_handles_never_reads_the_vault() {
+        let tool = SecretTool::new("memory.read", false);
+        let agent = make_agent(
+            CapabilitySet::from_scopes([Scope::parse("memory.read").unwrap()]),
+            vec![tool.clone()],
+            RecordingAudit::new(),
+            delete_plan(tool.id, json!({"password": "plain"})),
+        )
+        .with_secrets(Some(Arc::new(PanickingStore)));
+        let channel = FakeChannel::new(ChannelPlatform::Local, TrustTier::Trusted);
+        let out = agent.turn(Message::text(channel.session, "go"), &channel).await;
+        assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+        assert_eq!(tool.got.lock().unwrap()[0]["password"], "plain");
     }
 }
