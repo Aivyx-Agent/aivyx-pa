@@ -46,8 +46,10 @@ a standalone token: not inside a longer word or number, and with the parts
 around `{{secret:NAME}}` handles in order.
 
 Cited does not mean true, and uncited does not mean false. A cited value
-can come from attacker-controlled output (a web page, a file). Injection
-flags on a proposal are hints. The operator decides.
+can come from attacker-controlled output (a web page, a file). Each recorded
+output is scanned for prompt-injection markers, and a proposal cited from
+one is flagged (aivyx-fieldnotes 0.1.3). Injection flags are hints. The
+operator decides.
 
 A cited re-proposal of a fact's current value refreshes its check date
 without approval.
@@ -63,6 +65,12 @@ a fact's expiry with `aivyx-pa notes expiry` (`--days N` or `--never`).
 A value, description, target name, key or evidence tool name that the
 scrubber would change (it holds a stored secret value) is refused and never
 echoed. Store a `{{secret:NAME}}` handle instead.
+
+**Amends A26 dispatch for one tool.** `Tool::keeps_secret_handles()`
+(default `false`) lets a tool receive handles unresolved: no binding check,
+no substitution, no `SecretUsed`. Only `field_notes.propose` returns `true`:
+it stores a handle as written and never sends its input anywhere a value
+would be needed. An evidence name that isn't valid is dropped, not refused.
 
 ## Limits
 

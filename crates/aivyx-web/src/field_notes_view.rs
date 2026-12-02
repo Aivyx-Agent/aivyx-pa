@@ -723,7 +723,7 @@ mod tests {
             evidence: None,
             session: "s".into(),
             proposed_at: 0,
-            citation: citation.map(|t| Citation { tool: t.into(), at: 0 }),
+            citation: citation.map(|t| Citation { tool: t.into(), at: 0, suspicious: false }),
             flags: vec![],
             base: None,
         }

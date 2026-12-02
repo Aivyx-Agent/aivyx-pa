@@ -323,7 +323,7 @@ aivyx-secrets = { git = "https://github.com/Aivyx-Agent/aivyx-secrets", rev = "5
 # Field notes: operator-approved keyed facts about named targets (shared logic;
 # pa provides the storage). Pinned by commit SHA (v0.1.0).
 # MUST stay a public repo — see the aivyx-confine entry above for why.
-aivyx-fieldnotes = { git = "https://github.com/Aivyx-Agent/aivyx-fieldnotes", rev = "d0efb8398aa6ff9ccb40feff7cad3e9471b92aa3" }
+aivyx-fieldnotes = { git = "https://github.com/Aivyx-Agent/aivyx-fieldnotes", rev = "024ef551e122026006aaac56000c726eea7610c0" }
 
 # KV-cache persistence against a llama-server backend (LlmPlanner/
 # SpecialistFactory `with_kv_cache`), adopted from the sibling aivyx-coder

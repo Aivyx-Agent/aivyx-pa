@@ -163,6 +163,12 @@ impl Tool for FieldNotesProposeTool {
         "field_notes.propose"
     }
 
+    /// A `{{secret:NAME}}` handle in a proposed value is stored as written;
+    /// a value holding a secret's real value is still refused (A27).
+    fn keeps_secret_handles(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &str {
         PROPOSE_DESCRIPTION
     }
@@ -411,6 +417,18 @@ mod tests {
         let out = r.read.execute(json!({"target": "nope"}), &r.ctx(MessageOrigin::Operator)).await;
         assert!(matches!(out, ToolOutcome::Failed(_)), "{out:?}");
         assert!(text(&out).contains("no target named"), "{}", text(&out));
+    }
+
+    #[tokio::test]
+    async fn a_handle_in_a_value_is_queued_as_written() {
+        let r = rig().await;
+        assert!(r.propose.keeps_secret_handles() && !r.read.keeps_secret_handles());
+        let input = json!({"target": "vm", "key": "ssh_key", "value": "{{secret:kvm-admin}}"});
+        let out = r.propose.execute(input, &r.ctx(MessageOrigin::Operator)).await;
+        assert!(text(&out).starts_with("queued"), "{}", text(&out));
+        let nb = r.store.load().await.unwrap();
+        assert_eq!(nb.queue[0].value, "{{secret:kvm-admin}}");
+        assert!(!format!("{nb:?}").contains(SECRET));
     }
 
     #[tokio::test]

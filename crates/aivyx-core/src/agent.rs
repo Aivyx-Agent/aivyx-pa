@@ -2111,7 +2111,7 @@ impl ConcreteAgent {
         // run with the values; everything recorded or shown uses the handles.
         let mut scrubber = aivyx_secrets::Scrubber::default();
         let mut secrets_used: Vec<String> = Vec::new();
-        if aivyx_secrets::contains_handle(&input) {
+        if !tool.keeps_secret_handles() && aivyx_secrets::contains_handle(&input) {
             // A peer's request never reaches the vault: a handle from another
             // pa instance could otherwise name this instance's secrets.
             if message_origin == MessageOrigin::Peer {
@@ -9895,6 +9895,8 @@ mod tests {
         embed_url: bool,
         /// Report `input.url` as a file-path secret target.
         path_target: bool,
+        /// Take handles unresolved, like `field_notes.propose`.
+        keeps_handles: std::sync::atomic::AtomicBool,
         got: Mutex<Vec<Value>>,
     }
     impl SecretTool {
@@ -9906,6 +9908,7 @@ mod tests {
                 internal: false,
                 embed_url: false,
                 path_target: false,
+                keeps_handles: std::sync::atomic::AtomicBool::new(false),
                 got: Mutex::new(Vec::new()),
             })
         }
@@ -9932,6 +9935,9 @@ mod tests {
                 return Scope::parse(&format!("{}:{url}", self.scope)).unwrap();
             }
             Scope::parse(self.scope).unwrap()
+        }
+        fn keeps_secret_handles(&self) -> bool {
+            self.keeps_handles.load(std::sync::atomic::Ordering::SeqCst)
         }
         fn secret_target(&self, input: &Value) -> Option<aivyx_secrets::SecretTarget> {
             if !self.path_target {
@@ -10109,6 +10115,19 @@ mod tests {
             channel: EventChannel::new(answers),
             seen,
         }
+    }
+
+    #[tokio::test]
+    async fn a_tool_that_keeps_handles_gets_them_unresolved_even_unbound() {
+        // A27: `field_notes.propose` stores a handle as written. The secret
+        // is bound to another tool, so a resolving tool would be refused.
+        let r = secret_rig(&["other.tool"], "memory.read", false, false).await;
+        r.tool.keeps_handles.store(true, std::sync::atomic::Ordering::SeqCst);
+        let out = r.agent.turn(Message::text(r.channel.session_id(), "go"), &r.channel).await;
+        assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+        assert_eq!(r.tool.got.lock().unwrap()[0]["password"], "{{secret:kvm-admin}}");
+        let audit = format!("{:?}", r.audit.snapshot());
+        assert!(!audit.contains("SecretUsed") && !audit.contains("SecretRefused"), "{audit}");
     }
 
     #[tokio::test]

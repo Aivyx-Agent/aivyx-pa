@@ -15,7 +15,9 @@ All notable changes to Aivyx are recorded here. This project adheres to
   export them with `aivyx-pa notes ...`, or in a new Studio Field notes
   page. A proposal is marked cited when its value appeared in a recent tool
   output of the session (recorded after secret scrubbing), but cited does
-  not mean true: the value may come from a web page. Facts expire after 90
+  not mean true: the value may come from a web page, and a value cited
+  from output that looked like a prompt injection is flagged. The agent may
+  propose a `{{secret:NAME}}` handle, which is stored as written. Facts expire after 90
   days or the target's own limit and are shown as STALE, not hidden. A
   value that holds a stored secret is refused. Not available to federation
   peers, aivyx-coder workers, or sessions not wired for secrets (the local

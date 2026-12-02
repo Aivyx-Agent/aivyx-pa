@@ -516,8 +516,11 @@ pub async fn run_notes(cmd: NotesCommand) -> Result<(), String> {
                         ),
                     }
                     if !retry_with_force(false, confirm("Approve anyway?")) {
-                        println!("Left #{id} in the queue.");
-                        return Ok(());
+                        // Non-zero, so a script sees nothing was approved.
+                        return Err(format!(
+                            "#{id} was left in the queue (it changed since it was proposed; \
+                             approve with --force to accept it anyway)"
+                        ));
                     }
                     notes_op(&socket, Op::Approve { id, value, force: true }).await.map_err(e)?
                 }
@@ -720,7 +723,7 @@ mod tests {
             evidence: Some("ssh.exec".into()),
             session: "s".into(),
             proposed_at: 0,
-            citation: Some(Citation { tool: "ssh.exec".into(), at: 0 }),
+            citation: Some(Citation { tool: "ssh.exec".into(), at: 0, suspicious: false }),
             flags: vec!["override-phrase".into()],
             base: Some("debian 12".into()),
         });

@@ -19,7 +19,8 @@ characters.
 Good facts: addresses, ports, which user to log in as, where a config
 lives. Don't store a credential. A value that holds a stored secret is
 refused. Store a handle instead, such as `{{secret:proxmox_token}}`; see
-`docs/SECRETS.md`.
+`docs/SECRETS.md`. The agent can propose a handle too: `field_notes.propose`
+receives `{{secret:NAME}}` as written, never the value.
 
     aivyx-pa notes add docker-vm --kind host --description "build host" --ttl-days 30
     aivyx-pa notes set docker-vm address 192.0.2.10
@@ -54,7 +55,11 @@ it is **cited**.
   The field-notes tools' own output never counts: a fact read back
   from the notebook is not evidence for it.
 - **Uncited**: it doesn't. The agent may have guessed.
-- **Flags**: the text looks like a prompt injection.
+- **Flags**: the value or reason looks like a prompt injection, or the
+  tool output the value was cited from did ("cited output: … looked like a
+  prompt injection") — a value can be planted for the agent to pick up.
+- An `evidence` that isn't a tool name is dropped; the proposal still
+  queues.
 
 Cited does not mean true, and uncited does not mean false. A cited value can
 come from output an attacker wrote, such as a web page or a file. Read the
@@ -68,7 +73,8 @@ fact's check date is refreshed without asking you.
 If the fact changed, or was removed, after the proposal was queued,
 `approve` is refused. Look at the current value first. If you still want the
 proposal, run `approve <id> --force` (the CLI asks `[y/N]`; `--yes` answers
-for you). Studio shows "Approve anyway".
+for you; declining, or no terminal to ask, leaves it queued and exits
+non-zero). Studio shows "Approve anyway".
 
 ## Expiry
 

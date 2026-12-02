@@ -1205,6 +1205,14 @@ pub trait Tool: Send + Sync {
         None
     }
 
+    /// Whether `{{secret:NAME}}` handles in this tool's input reach it as
+    /// written instead of being resolved (A27). Only a tool that stores the
+    /// handle itself (`field_notes.propose`) says so; it must never send its
+    /// input anywhere a value would be needed.
+    fn keeps_secret_handles(&self) -> bool {
+        false
+    }
+
     /// Whether this tool's required scope may be auto-granted to the
     /// default, floor-only role via the operator's backcompat floor.
     /// Default `false`: a tool must explicitly opt in. Most tools should
