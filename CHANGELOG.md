@@ -3,6 +3,18 @@
 All notable changes to Aivyx are recorded here. This project adheres to
 [Semantic Versioning](https://semver.org). Dates are ISO-8601.
 
+## [Unreleased]
+
+### Changed
+
+- Containers: Podman-first. The appliance docs (`docs/INSTALL.md`, `docs/DOCKER.md`,
+  `deploy/docker/README.md`) lead with rootless `podman compose`, with the Docker
+  commands beside them; both engines run the same image and compose files. The GPU
+  override (`deploy/docker/compose.gpu.yml`) is now a CDI device (`nvidia.com/gpu=all`;
+  Docker 25+ needs its CDI feature on). The `puppeteer` MCP recipe runs under
+  `podman` (Docker takes the same args) and names its image in full. The image
+  publish workflow also runs the published image under rootless Podman.
+
 ## [2.2.0] - 2026-12-01
 
 ### Added
