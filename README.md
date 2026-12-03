@@ -110,7 +110,7 @@ cargo build --release --bin aivyx-pa
 compose up` runs Aivyx PA as a homelab/VPS **appliance** (daemon +
 Studio in a container) — a different, deliberately-scoped profile
 from the local-first install. See
-[`docs/INSTALL.md`](docs/INSTALL.md#docker--the-server-appliance)
+[`docs/INSTALL.md`](docs/INSTALL.md#podman-or-docker--the-server-appliance)
 and [`docs/DOCKER.md`](docs/DOCKER.md).
 
 **Want a native app instead of the CLI?** Aivyx PA ships **`aivyx-desktop`** —

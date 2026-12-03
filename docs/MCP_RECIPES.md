@@ -503,15 +503,16 @@ command = "npx"
 args = ["-y", "@modelcontextprotocol/server-puppeteer"]
 
 [mcp_server.sandbox]
-# Docker is a better fit than bwrap for Chromium — it needs more
-# pieces than a bwrap one-liner cleanly carries.
-wrapper = "docker"
+# A container is a better fit than bwrap for Chromium — it needs
+# more pieces than a bwrap one-liner cleanly carries. Rootless
+# Podman; Docker takes the same args (wrapper = "docker").
+wrapper = "podman"
 args = [
     "run", "--rm", "-i",
     "--cap-drop=ALL",
     "--security-opt=no-new-privileges",
     "--network=host",   # puppeteer needs internet
-    "node:20-slim",
+    "docker.io/library/node:20-slim",   # full name: Podman won't guess a registry
     "--",
 ]
 ```

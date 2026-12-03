@@ -30,6 +30,8 @@ concurrency:
 jobs:
   build-push:
     runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -95,6 +97,7 @@ jobs:
           docker rm -f pa-smoke
 
       - name: Build + push
+        id: push
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -108,3 +111,30 @@ jobs:
           # Speed up rebuilds via the GitHub Actions cache backend.
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  # The published image must also run under rootless Podman, the engine the
+  # docs lead with (DOCKER.md, INSTALL.md): same check as the smoke test above.
+  podman-smoke:
+    needs: build-push
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Run the published image under rootless Podman
+        run: |
+          podman --version
+          image="ghcr.io/${GITHUB_REPOSITORY,,}@${{ needs.build-push.outputs.digest }}"
+          podman run -d --name pa-smoke \
+            -e AIVYX_PA_PASSPHRASE=ci-smoke-passphrase \
+            -e AIVYX_PA_PROVIDER=llamacpp -e AIVYX_PA_MODEL=smoke \
+            -e AIVYX_PA_OPENAI_BASE_URL=http://127.0.0.1:9 \
+            -p 127.0.0.1:7843:7843 "$image"
+          code=000
+          for _ in $(seq 1 60); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:7843/ || true)
+            [ "$code" != 000 ] && break
+            sleep 2
+          done
+          podman logs pa-smoke
+          if [ "$code" != 401 ]; then
+            echo "::error::Studio under rootless Podman answered $code, expected 401"; exit 1
+          fi
+          podman rm -f pa-smoke

@@ -128,14 +128,14 @@ Either way, the Web Studio is reachable from a Windows browser at
 `http://127.0.0.1:7843` (WSL2 forwards localhost to Windows
 automatically).
 
-### Option B — Docker Desktop (recommended for always-on/server use)
+### Option B — Podman Desktop or Docker Desktop (recommended for always-on/server use)
 
-If you have Docker Desktop on Windows, run the
-[server appliance](#docker--the-server-appliance) — the daemon + Web
-Studio in a container, no WSL distro to manage directly (Docker
-Desktop uses its own WSL2 backend). This is the homelab / always-on
+If you have Podman Desktop or Docker Desktop on Windows, run the
+[server appliance](#podman-or-docker--the-server-appliance) — the daemon + Web
+Studio in a container, no WSL distro to manage directly (both use their
+own WSL2 machine). This is the homelab / always-on
 profile rather than the local-first desktop one; see the
-[Docker section](#docker--the-server-appliance) for the framing and
+[container section](#podman-or-docker--the-server-appliance) for the framing and
 security posture.
 
 ## Desktop app
@@ -345,7 +345,7 @@ aivyx-pa tool-programs list      # where each one is
 release, checks it against its published SHA-256, and puts the programs
 beside `aivyx-pa`, where `aivyx-pa connect` and the daemon find them
 (`--dir <folder>` puts them elsewhere on your `PATH`). The `.deb` and the
-[Docker image](#docker--the-server-appliance) include them already,
+[container image](#podman-or-docker--the-server-appliance) include them already,
 except `aivyx-pa-card`, which only `install` brings.
 `aivyx-pa connect gmail` offers to run `install` when the program is
 missing.
@@ -376,11 +376,12 @@ Signing + notarization is on the deferred-distribution list. It
 requires an Apple Developer account and a CI-side cert pipeline;
 it lands in a follow-up phase once operator pressure surfaces.
 
-## Docker — the server appliance
+## Podman or Docker — the server appliance
 
-`docker compose up` runs Aivyx PA as an always-on **server appliance**: the
-daemon + the Studio web GUI in one container, no Rust toolchain on your
-machine.
+`podman compose up` (or `docker compose up`) runs Aivyx PA as an always-on
+**server appliance**: the daemon + the Studio web GUI in one container, no
+Rust toolchain on your machine. Rootless Podman is the recommended engine;
+every command below has a Docker spelling, and the files work with both.
 
 **This is a different deployment than the native install above.** The native
 binary is **local-first** — the agent reaches *your* real files and devices. In
@@ -393,19 +394,24 @@ always-on assistant" profile, not a drop-in for the desktop install. See
 ### Quick start (local-only)
 
 ```sh
-# 1. set the store passphrase (a Docker SECRET — not a plain env var)
+# 1. set the store passphrase (a compose SECRET — not a plain env var)
 printf '%s' 'a-strong-passphrase' > deploy/docker/secrets/passphrase
 
 # 2. bring it up with the local model server (builds the image the first time; ~minutes)
-docker compose --profile ollama up --build
-docker compose exec ollama ollama pull qwen3:8b
+podman compose --profile ollama up --build
+podman compose exec ollama ollama pull qwen3:8b
 
 # 3. open the Studio and create your agent
 #    → http://localhost:7843  → the "Create" screen (guided onboarding)
 ```
 
+With Docker: the same commands with `docker compose`. Rootless Podman runs
+`podman compose` through a compose provider (`docker-compose` if installed,
+else `podman-compose`) and needs its user socket for that:
+`systemctl --user enable --now podman.socket`.
+
 State (config, encrypted store, audit chain, OAuth tokens) persists in the
-`aivyx-pa-data` named volume across `docker compose down` / `up`. The agent's files
+`aivyx-pa-data` named volume across `podman compose down` / `up`. The agent's files
 live in `./workspace` (mounted at `/work`).
 
 ### What you should know
@@ -424,19 +430,20 @@ live in `./workspace` (mounted at `/work`).
 - **Passphrase posture.** The store passphrase comes from a Docker *secret*
   (bridged to `AIVYX_PA_PASSPHRASE` by the entrypoint), not a plain `environment:`
   value — a deliberate step down from the desktop's interactive prompt, but it
-  keeps the passphrase out of `docker inspect`.
+  keeps the passphrase out of `podman inspect` / `docker inspect`.
 - **Local models.** The bundled `ollama` sibling service is optional
-  (`docker compose --profile ollama up`) and CPU-only by default; NVIDIA GPU
-  passthrough layers in [`../deploy/docker/compose.gpu.yml`](../deploy/docker/compose.gpu.yml).
+  (`podman compose --profile ollama up`) and CPU-only by default; NVIDIA GPU
+  passthrough layers in [`../deploy/docker/compose.gpu.yml`](../deploy/docker/compose.gpu.yml)
+  (a CDI device, `nvidia.com/gpu=all`: run `sudo nvidia-ctk cdi generate
+  --output=/etc/cdi/nvidia.yaml` once; Docker 25+ needs its CDI feature on).
 - **OAuth tools** (Gmail / Calendar / Drive / Contacts / …) are baked into the
   image; completing the one-time consent in a container needs the host-network
   recipe in [`DOCKER.md`](DOCKER.md) §7.
-- **Builder.** The `Dockerfile` uses the legacy builder (no `buildx`/BuildKit
-  required); a `docker buildx build --mount=type=cache …` is an optional
-  rebuild speed-up.
+- **Builder.** The `Dockerfile` builds with Podman's builder (Buildah) or
+  Docker's legacy builder (no `buildx`/BuildKit required).
 
-The image is published to a registry in a follow-up (the CI image-publish
-phase); until then `docker compose up --build` builds it locally from source.
+Each release also publishes the image to GHCR (`ghcr.io/aivyx-agent/aivyx`);
+`podman compose up --build` builds it locally from source instead.
 
 ## Where files land
 
@@ -760,7 +767,7 @@ aivyx-pa daemon uninstall
 - **Working directory.** The unit runs from the directory holding your
   `aivyx-pa.toml` when you install from there (a per-directory config),
   else `$HOME` — where the daemon finds `~/.config/aivyx-pa/aivyx-pa.toml`.
-- **Windows / containers** — use the [Docker appliance](#docker--the-server-appliance)
+- **Windows / containers** — use the [container appliance](#podman-or-docker--the-server-appliance)
   (always-on by design) or the desktop app's autostart instead.
 
 Re-running `aivyx-pa daemon install` is idempotent — it rewrites the unit

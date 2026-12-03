@@ -1,12 +1,16 @@
 # Optional NVIDIA-GPU override for the bundled Ollama service (Chapter Harbor HB.2).
 #
 # GPU passthrough needs the NVIDIA Container Toolkit installed on the host
-# (https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/). Without
-# it, Ollama runs CPU-only (the default in docker-compose.yml) — correct, just
-# slower. GPU is opt-in, never the default path.
+# (https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/) and its
+# CDI spec generated once: `sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`.
+# Podman reads CDI devices natively; Docker 25+ does with its CDI feature on
+# (`"features": {"cdi": true}` in /etc/docker/daemon.json). Without it, Ollama
+# runs CPU-only (the default in docker-compose.yml) — correct, just slower. GPU
+# is opt-in, never the default path.
 #
-# Usage (layer this over the base compose, with the ollama profile):
-#   docker compose \
+# Usage (layer this over the base compose, with the ollama profile;
+# `docker compose` works the same):
+#   podman compose \
 #     -f docker-compose.yml \
 #     -f deploy/docker/compose.gpu.yml \
 #     --profile ollama up
@@ -17,12 +21,6 @@
 
 services:
   ollama:
-    # Reserve all NVIDIA GPUs for Ollama (the modern compose device-reservation
-    # form; equivalent to `--gpus all`).
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: all
-              capabilities: ["gpu"]
+    # All NVIDIA GPUs, as a CDI device (equivalent to `--gpus all`).
+    devices:
+      - nvidia.com/gpu=all

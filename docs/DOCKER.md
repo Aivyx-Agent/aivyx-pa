@@ -1,5 +1,13 @@
 # Containerized Deployment (Chapter Harbor)
 
+> **Podman or Docker (2026-12).** The appliance is a plain OCI image and a
+> compose file, and both engines run them. Rootless Podman is the recommended
+> engine: `podman compose …` wherever this document says `docker compose …`
+> (Podman runs it through a compose provider and its user socket,
+> `systemctl --user enable --now podman.socket`), and the GPU override uses a
+> CDI device (`nvidia.com/gpu=all`). Docker works unchanged. The design below
+> was written for Docker and applies to both.
+
 > **Status:** ✅ **shipped** (Chapter Harbor HB.0–HB.5 complete). Aivyx PA ships as a
 > **docker-compose appliance**: a one-command, always-on daemon + Studio for a
 > homelab box or VPS, no Rust toolchain on the operator's machine. The two opt-in
@@ -8,7 +16,7 @@
 > `Dockerfile` + `docker-compose.yml` + baked appliance config are **built and
 > run end-to-end** (HB.1 §9); the OAuth-in-Docker recipe is documented (§7); the
 > operator install steps live in
-> [`INSTALL.md`](INSTALL.md#docker--the-server-appliance); and a CI workflow
+> [`INSTALL.md`](INSTALL.md#podman-or-docker--the-server-appliance); and a CI workflow
 > publishes the image to GHCR on each version tag (HB.5). This document remains
 > the locked design reference (framing in §2, the security-sensitive daemon
 > changes in §4).
@@ -205,13 +213,14 @@ long-running daemon container picks them up.
 # prints a consent URL to open in your host browser, captures the redirect on
 # host-loopback, and offers to add the [[tool_process]] entry to the mounted
 # aivyx-pa.toml.
-docker compose run --rm -it \
+podman compose run --rm -it \
   --network host \
   --entrypoint aivyx-pa \
   aivyx connect contacts
 
 # then restart the daemon so it loads the new tokens + [[tool_process]] entry
-docker compose restart aivyx
+podman compose restart aivyx
+# (with Docker: the same two commands with `docker compose`)
 ```
 
 Because `connect` writes to `/root/.aivyx-pa/...` (the `aivyx-pa-data` volume) and the
@@ -219,9 +228,10 @@ daemon mounts the same volume, the credential and the config edit are visible to
 the daemon after the restart. Nothing is published; the consent listener lives
 on host-loopback only for the duration of the one-shot.
 
-### Docker Desktop (macOS / Windows) — host networking caveat
+### Podman Desktop / Docker Desktop (macOS / Windows) — host networking caveat
 
-`--network host` does not share host-loopback the same way on Docker Desktop.
+`--network host` does not share host-loopback the same way on Podman Desktop
+or Docker Desktop (both run containers in a VM).
 There, run the per-service auth on the **host** instead — `aivyx-pa connect <svc>`
 with a natively-installed `aivyx-pa` + `aivyx-<svc>` (the cargo-dist binaries) — then
 make the resulting `~/.aivyx-pa/tool-processes/<svc>/` directory available to the
@@ -254,7 +264,7 @@ cross-platform fix, and the host-networking dance retires. Tracked, not built.
 | **HB.1** | ✅ The **first-boot spike** (originally an Anthropic profile; local-only since 2.0): multi-stage `Dockerfile` (debian-slim runtime, daemon + all tool binaries) + `docker-compose.yml` for a no-Ollama, no-OAuth profile + baked appliance config + secret-bridging entrypoint. Includes the §4.1 `web_ui_host` change (opt-in). **Built + ran end-to-end** (Docker 29.5, legacy builder): image builds (290 MB), daemon boots, Studio reachable through the published port, state persists across `down`/`up`, passphrase bridged from the Docker secret. Three build-verify fixes: `WORKDIR /root/.aivyx-pa` (the daemon reads `./aivyx-pa.toml` from the CWD), the appliance role named `default` (the active role), and a legacy-builder Dockerfile (no `buildx`/BuildKit cache mounts required). |
 | **HB.2** | ✅ The §4.2 opt-in **Origin allowlist** (`web_ui_allowed_origins`, default empty = localhost-only) + the F-4 non-loopback startup warning + the optional **Ollama sibling** (CPU default; opt-in GPU override `deploy/docker/compose.gpu.yml`). |
 | **HB.3** | ✅ The **OAuth-in-Docker recipe** (§7) — corrected from the original sketch: the callback listener binds container-loopback + Google mandates a loopback `redirect_uri`, so the flow uses **host networking** (Linux) / a host-run binary (Docker Desktop), tokens landing in the shared volume. Doc, not code. *Recipe is code-read-verified, not yet live-run against a real Google app.* |
-| **HB.4** | ✅ **Docs**: this file's status flipped to *usable from source* + an [INSTALL.md "Docker"](INSTALL.md#docker--the-server-appliance) section leading with the appliance-vs-desktop framing (§2), the passphrase-secret + exposure/TLS guidance, the Ollama/GPU + OAuth pointers, and the worked compose quick-start. |
+| **HB.4** | ✅ **Docs**: this file's status flipped to *usable from source* + an [INSTALL.md "Docker"](INSTALL.md#podman-or-docker--the-server-appliance) section leading with the appliance-vs-desktop framing (§2), the passphrase-secret + exposure/TLS guidance, the Ollama/GPU + OAuth pointers, and the worked compose quick-start. |
 | **HB.5** | ✅ **CI image publish**: `.github/workflows/docker-publish.yml` builds + pushes `ghcr.io/aivyx-agent/aivyx` on each version tag (same glob as the cargo-dist `release.yml`) + on `workflow_dispatch` (tag `edge`). Linux/amd64, buildx + GHA layer cache. **First run green** (manual dispatch, ~9.5 min cold cache): built + pushed `ghcr.io/aivyx-agent/aivyx:edge` with OCI source/revision labels. **Live on version tags** (`v0.5.0` green, tags `0.5.0`/`0.5`/`latest`); the GHCR package is **public** — anonymous `docker pull` verified, and the image boots clean against Ollama. No operational TODOs remain. |
 
 ## 10. Open questions (resolved)
