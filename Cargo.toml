@@ -370,7 +370,7 @@ aivyx-route = { git = "https://github.com/Aivyx-Agent/aivyx-route", rev = "8f806
 # Extracted from crates/aivyx-pack into its own repo 2026-10-07. Not on
 # crates.io — pinned by commit SHA, same as the shared crates above.
 # MUST stay a public repo — see the aivyx-confine entry above for why.
-aivyx-pack = { git = "https://github.com/Aivyx-Agent/aivyx-pack", rev = "5c1866c327ae7c673c8102e890fa5024e869bf2f" }
+aivyx-pack = { git = "https://github.com/Aivyx-Agent/aivyx-pack", rev = "c217d6af8e7d0c2efc2ea4cc9917f75f167cab25" }
 
 # Shared tool-call grammar (Chapters Stencil/Emboss), extracted 2026-10-18.
 # MUST stay a public repo — see the aivyx-confine entry above for why.
