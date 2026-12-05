@@ -10637,20 +10637,154 @@ mod tests {
         }
     }
 
-    /// Every tool name the code defines: `fn name(&self)` string literals in
-    /// non-test source across the workspace's crates, plus the generated
-    /// tools reference (it also lists names built at run time, such as
-    /// `federation.chat`).
-    fn known_tool_names() -> std::collections::BTreeSet<String> {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let mut names = std::collections::BTreeSet::new();
-        let reference = std::fs::read_to_string(root.join("docs/manual/reference/03-tools.md"))
-            .expect("the generated tools reference");
-        for (i, part) in reference.split('`').enumerate() {
-            if i % 2 == 1 && !part.contains(' ') {
-                names.insert(part.to_string());
+    /// Tool names built at run time, so no `fn name` literal holds them
+    /// (`federation_tool.rs` formats `federation.{verb}`). Each must still
+    /// be listed in the generated tools reference.
+    const RUNTIME_TOOL_NAMES: &[&str] = &["federation.chat", "federation.task", "federation.search"];
+
+    /// The byte length of the string, char or comment starting at `i`
+    /// (`None` when there is none), so brace matching can skip it.
+    fn skip_literal(b: &[u8], i: usize) -> Option<usize> {
+        let rest = &b[i..];
+        if rest.starts_with(b"//") {
+            return Some(rest.iter().position(|&c| c == b'\n').unwrap_or(rest.len()));
+        }
+        if rest.starts_with(b"/*") {
+            return Some(rest.windows(2).position(|w| w == b"*/").map_or(rest.len(), |p| p + 2));
+        }
+        if rest.first() == Some(&b'r') && matches!(rest.get(1), Some(b'#' | b'"')) {
+            let hashes = rest[1..].iter().take_while(|&&c| c == b'#').count();
+            if rest.get(1 + hashes) == Some(&b'"') {
+                let mut close = vec![b'"'];
+                close.extend(std::iter::repeat_n(b'#', hashes));
+                let body = 2 + hashes;
+                return Some(
+                    rest[body..]
+                        .windows(close.len())
+                        .position(|w| w == close.as_slice())
+                        .map_or(rest.len(), |p| body + p + close.len()),
+                );
             }
         }
+        if rest.first() == Some(&b'"') {
+            let mut j = 1;
+            while j < rest.len() {
+                match rest[j] {
+                    b'\\' => j += 2,
+                    b'"' => return Some(j + 1),
+                    _ => j += 1,
+                }
+            }
+            return Some(rest.len());
+        }
+        if rest.first() == Some(&b'\'') {
+            // A char literal ('{', '\n', '\''); otherwise a lifetime.
+            if rest.get(1) == Some(&b'\\') {
+                return rest[2..].iter().position(|&c| c == b'\'').map(|p| p + 3);
+            }
+            if rest.get(2) == Some(&b'\'') {
+                return Some(3);
+            }
+        }
+        None
+    }
+
+    /// `src` with every `#[cfg(test)]` item (a test module, a test-only
+    /// impl) removed, wherever it sits in the file.
+    fn without_test_items(src: &str) -> String {
+        let b = src.as_bytes();
+        let mut out = String::new();
+        let mut i = 0;
+        let mut copied = 0;
+        while i < b.len() {
+            if let Some(n) = skip_literal(b, i) {
+                i += n.max(1);
+                continue;
+            }
+            if !b[i..].starts_with(b"#[cfg(test)]") {
+                i += 1;
+                continue;
+            }
+            out.push_str(&src[copied..i]);
+            // Skip to the end of the item: its matching `}`, or `;` first.
+            let mut j = i + "#[cfg(test)]".len();
+            let mut depth = 0usize;
+            while j < b.len() {
+                if let Some(n) = skip_literal(b, j) {
+                    j += n.max(1);
+                    continue;
+                }
+                match b[j] {
+                    b'{' => depth += 1,
+                    // A `}` at depth 0 closes the enclosing scope: stop there.
+                    b'}' if depth == 0 => break,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            j += 1;
+                            break;
+                        }
+                    }
+                    b';' if depth == 0 => {
+                        j += 1;
+                        break;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            i = j;
+            copied = j;
+        }
+        out.push_str(&src[copied.min(src.len())..]);
+        out
+    }
+
+    /// The tool names a Rust source file defines: the string literal that
+    /// is the whole body of a `fn name(&self) -> &str` outside test items.
+    fn tool_names_in_source(src: &str) -> Vec<String> {
+        let code = without_test_items(src);
+        let mut names = Vec::new();
+        for chunk in code.split("fn name(&self) -> &str").skip(1) {
+            let Some(body) = chunk.trim_start().strip_prefix('{') else { continue };
+            let Some(rest) = body.trim_start().strip_prefix('"') else { continue };
+            if let Some(end) = rest.find('"')
+                && rest[end + 1..].trim_start().starts_with('}')
+            {
+                names.push(rest[..end].to_string());
+            }
+        }
+        names
+    }
+
+    /// Every entry of the model-authored lists that names no real tool.
+    /// `code` is the names the source defines; `reference` the generated
+    /// tools reference, consulted only for [`RUNTIME_TOOL_NAMES`].
+    fn model_authored_drift(code: &std::collections::BTreeSet<String>, reference: &str) -> Vec<String> {
+        let mut known = code.clone();
+        for n in RUNTIME_TOOL_NAMES {
+            if reference.contains(&format!("`{n}`")) {
+                known.insert((*n).to_string());
+            }
+        }
+        let mut drift: Vec<String> = MODEL_AUTHORED_NAMES
+            .iter()
+            .filter(|n| !known.contains(**n))
+            .map(|n| format!("no tool named {n}"))
+            .collect();
+        drift.extend(
+            MODEL_AUTHORED_PREFIXES
+                .iter()
+                .filter(|p| !known.iter().any(|n| n.starts_with(**p)))
+                .map(|p| format!("no tool starts with {p}")),
+        );
+        drift
+    }
+
+    /// The names every non-test `.rs` file under `crates/` defines.
+    fn tool_names_in_workspace() -> std::collections::BTreeSet<String> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut names = std::collections::BTreeSet::new();
         let mut dirs = vec![root.join("crates")];
         while let Some(dir) = dirs.pop() {
             for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
@@ -10659,20 +10793,11 @@ mod tests {
                     if path.file_name().is_some_and(|n| n != "target" && n != "tests") {
                         dirs.push(path);
                     }
-                    continue;
-                }
-                if path.extension().is_none_or(|e| e != "rs") {
-                    continue;
-                }
-                let text = std::fs::read_to_string(&path).unwrap_or_default();
-                let code = text.split("#[cfg(test)]").next().unwrap_or("");
-                for chunk in code.split("fn name(&self) -> &str").skip(1) {
-                    let body = chunk.trim_start().trim_start_matches('{').trim_start();
-                    if let Some(rest) = body.strip_prefix('"')
-                        && let Some(end) = rest.find('"')
-                    {
-                        names.insert(rest[..end].to_string());
-                    }
+                } else if path.extension().is_some_and(|e| e == "rs")
+                    && !path.file_name().is_some_and(|n| n == "tests.rs" || n.to_string_lossy().ends_with("_tests.rs"))
+                {
+                    let text = std::fs::read_to_string(&path).unwrap_or_default();
+                    names.extend(tool_names_in_source(&text));
                 }
             }
         }
@@ -10682,16 +10807,54 @@ mod tests {
     #[test]
     fn every_model_authored_entry_names_a_real_tool() {
         // A renamed tool would silently fall out of the exclusion and become
-        // citable again; this fails instead.
-        let names = known_tool_names();
-        assert!(names.contains("shell.exec") && names.contains("delegate_task"), "premise");
-        for n in MODEL_AUTHORED_NAMES {
-            assert!(names.contains(*n), "no tool named {n}");
-        }
-        for p in MODEL_AUTHORED_PREFIXES {
-            assert!(names.iter().any(|n| n.starts_with(p)), "no tool starts with {p}");
-        }
+        // citable again; this fails instead. The code is the authority; the
+        // reference only vouches for names built at run time.
+        let code = tool_names_in_workspace();
+        assert!(code.contains("shell.exec") && code.contains("delegate_task"), "premise");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let reference = std::fs::read_to_string(root.join("docs/manual/reference/03-tools.md"))
+            .expect("the generated tools reference");
+        assert_eq!(model_authored_drift(&code, &reference), Vec::<String>::new());
         assert!(!output_is_model_authored("health.check.recent_changes"));
+    }
+
+    #[test]
+    fn the_drift_check_sees_a_rename_and_ignores_test_fixtures_and_prose() {
+        let src = r##"
+            #[cfg(test)]
+            mod early { fn name(&self) -> &str { "early.fixture" } }
+            impl Tool for A { fn name(&self) -> &str { "memory.read" } }
+            #[cfg(test)]
+            mod tests {
+                const J: &str = r#"{"unbalanced": "}}}"#;
+                const C: char = '}';
+                impl Tool for Fake { fn name(&self) -> &str { "turn.history" } }
+            }
+            impl Tool for B { fn name(&self) -> &str {
+                "loop.next"
+            } }
+            impl Tool for C { fn name(&self) -> &str { if x { "a.b" } else { "c.d" } } }
+        "##;
+        let names = tool_names_in_source(src);
+        assert_eq!(names, ["memory.read", "loop.next"], "after a test item, never inside one");
+
+        let all: std::collections::BTreeSet<String> = MODEL_AUTHORED_NAMES
+            .iter()
+            .map(|n| n.to_string())
+            .chain(MODEL_AUTHORED_PREFIXES.iter().map(|p| format!("{p}x")))
+            .collect();
+        let reference: String = RUNTIME_TOOL_NAMES.iter().map(|n| format!("`{n}` ")).collect();
+        assert!(model_authored_drift(&all, &reference).is_empty());
+        // `turn.history` renamed in code: found, even though prose in the
+        // reference still mentions the old name.
+        let mut renamed = all.clone();
+        renamed.remove("turn.history");
+        let prose = format!("{reference} `turn.history` `memory.x`");
+        assert_eq!(model_authored_drift(&renamed, &prose), ["no tool named turn.history"]);
+        // A prefix only prose satisfies is drift too.
+        let mut no_memory = all.clone();
+        no_memory.retain(|n| !n.starts_with("memory."));
+        assert_eq!(model_authored_drift(&no_memory, &prose), ["no tool starts with memory."]);
     }
 
     #[tokio::test]
