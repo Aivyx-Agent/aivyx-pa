@@ -489,8 +489,8 @@ pub async fn run_notes(cmd: NotesCommand) -> Result<(), String> {
                     neutralise(&target),
                     if n == 1 { "" } else { "s" }
                 )) {
-                    println!("Left {} in place.", neutralise(&target));
-                    return Ok(());
+                    // Non-zero, as a declined approve or import.
+                    return Err(format!("left {} in place (declined)", neutralise(&target)));
                 }
             }
             notes_op(&socket, Op::RemoveTarget { name: target.clone() })
