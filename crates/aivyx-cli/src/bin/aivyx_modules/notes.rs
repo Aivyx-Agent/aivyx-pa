@@ -22,7 +22,7 @@ pub const USAGE: &str = "usage:
   aivyx-pa notes list
   aivyx-pa notes show <target>
   aivyx-pa notes add <target> --kind <host|service|repo|api|device|other>
-      [--description <text>] [--ttl-days <N>]
+      [--description <text>] [--ttl-days <1-3650>]
   aivyx-pa notes set <target> <key> <value>
   aivyx-pa notes rm <target> [<key>] [--yes]
   aivyx-pa notes expiry <target> <key> (--days <N> | --never)
@@ -164,6 +164,14 @@ pub(crate) fn parse(args: &[String]) -> Result<NotesCommand, String> {
                 .as_deref()
                 .map(|v| number::<u32>("--ttl-days", v))
                 .transpose()?;
+            // Checked here so the operator hears the range before the daemon
+            // is asked (the crate refuses the same values with BadTtl).
+            if aivyx_fieldnotes::validate::check_ttl_days(ttl_days).is_err() {
+                return Err(format!(
+                    "--ttl-days must be 1 to {} days",
+                    aivyx_fieldnotes::MAX_TTL_DAYS
+                ));
+            }
             Ok(NotesCommand::Add {
                 target: target.clone(),
                 kind,
@@ -333,8 +341,10 @@ fn render_diff(d: &NotesImportPreview) -> String {
             neutralise(&t.name),
             t.kind.as_str(),
             t.description.as_deref().map_or_else(|| "-".into(), neutralise),
-            t.default_ttl_days
-                .map_or_else(|| "default".to_string(), |n| format!("{n} days")),
+            t.default_ttl_days.map_or_else(
+                || "default".to_string(),
+                |n| format!("{} days", n.clamp(1, aivyx_fieldnotes::MAX_TTL_DAYS))
+            ),
         ));
     }
     for (t, k, v) in &d.added {
@@ -684,6 +694,8 @@ mod tests {
         assert_eq!(conflict_current("changed: current value is alpine"), Some(Some("alpine")));
         assert_eq!(conflict_current("changed: the fact no longer exists"), Some(None));
         assert_eq!(conflict_current("no such proposal"), None);
+        // A replaced proposal's old id is not a conflict: the error stands.
+        assert_eq!(conflict_current("proposal 1 was replaced or already reviewed"), None);
         assert!(retry_with_force(false, true));
         assert!(!retry_with_force(false, false));
         assert!(!retry_with_force(true, true));
@@ -697,6 +709,11 @@ mod tests {
         assert!(parse(&s(&["add", "web01"])).is_err()); // --kind is required
         assert!(parse(&s(&["add", "web01", "--kind", "toaster"])).is_err());
         assert!(parse(&s(&["add", "web01", "--kind", "host", "--ttl-days", "x"])).is_err());
+        for bad in ["0", "3651"] {
+            let err = parse(&s(&["add", "web01", "--kind", "host", "--ttl-days", bad])).unwrap_err();
+            assert!(err.contains("1 to 3650"), "{bad}: {err}");
+        }
+        assert!(parse(&s(&["add", "web01", "--kind", "host", "--ttl-days", "3650"])).is_ok());
         assert!(parse(&s(&["expiry", "web01", "os"])).is_err());
         assert!(parse(&s(&["expiry", "web01", "os", "--days", "7", "--never"])).is_err());
         assert!(parse(&s(&["approve", "abc"])).is_err());
@@ -808,6 +825,19 @@ mod tests {
         assert!(out.contains("new target t  kind api  description payments  expiry 30 days"), "{out}");
         assert!(out.contains("+ t.k = v") && out.contains("~ t.j: a -> b"), "{out}");
         assert!(out.contains("1 added, 1 changed, 3 unchanged, 1 new target"), "{out}");
+        // A TTL shows as it takes effect (clamped, like Target::ttl_days).
+        let out = render_diff(&NotesImportPreview {
+            added: vec![],
+            changed: vec![],
+            unchanged: 0,
+            new_targets: vec![NewTargetWire {
+                name: "t".into(),
+                kind: TargetKind::Api,
+                description: None,
+                default_ttl_days: Some(9999),
+            }],
+        });
+        assert!(out.contains("expiry 3650 days"), "{out}");
     }
 
     #[test]

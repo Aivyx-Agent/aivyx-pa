@@ -4,7 +4,9 @@
 
 use std::collections::BTreeMap;
 
-use aivyx_fieldnotes::{Fact, Notebook, Op, OpResult, Proposal, Source, Target, TargetKind, ymd};
+use aivyx_fieldnotes::{
+    Fact, MAX_TTL_DAYS, Notebook, Op, OpResult, Proposal, Source, Target, TargetKind, validate, ymd,
+};
 use aivyx_ipc::protocol::{FrontendMessage, NewTargetWire, QueryPayload};
 use dioxus::prelude::*;
 
@@ -76,7 +78,15 @@ impl FieldNotesUi {
                 (Some(n), Some(current)) => {
                     self.conflicts.insert(n, current);
                 }
-                _ => self.error = Some(e),
+                _ => {
+                    // A replaced (or already reviewed) proposal: its card is
+                    // stale. The list is reloaded after every op result, so
+                    // the queue shows the new proposal; drop any conflict.
+                    if let Some(n) = parse_replaced(&e) {
+                        self.conflicts.remove(&n);
+                    }
+                    self.error = Some(e);
+                }
             },
         }
     }
@@ -163,6 +173,28 @@ pub fn citation_badge(p: &Proposal) -> Result<String, ()> {
 /// The correlation id's proposal number for an approve (`notes-approve-7`).
 pub fn approve_id(id: &str) -> Option<u64> {
     id.strip_prefix("notes-approve-")?.parse().ok()
+}
+
+/// `"proposal N was replaced or already reviewed"` (the daemon's text for a
+/// proposal id that is gone; a re-proposal of the same fact gets a new id)
+/// -> `Some(N)`.
+pub fn parse_replaced(err: &str) -> Option<u64> {
+    err.strip_prefix("proposal ")?
+        .strip_suffix(" was replaced or already reviewed")?
+        .parse()
+        .ok()
+}
+
+/// A target's default expiry as it takes effect: the crate clamps a stored
+/// value to 1..=`MAX_TTL_DAYS`, so the page shows the same number.
+pub fn shown_ttl(days: u32) -> u32 {
+    days.clamp(1, MAX_TTL_DAYS)
+}
+
+/// The edit form's TTL box for a stored target: blank for the standard
+/// expiry, else the value in effect (clamped), so saving it never fails.
+pub fn ttl_field(t: &Target) -> String {
+    t.default_ttl_days.map(|n| shown_ttl(n).to_string()).unwrap_or_default()
 }
 
 /// `"changed: current value is X"` -> `Some(Some(X))`;
@@ -266,7 +298,8 @@ pub fn target_op(name: &str, kind: &str, description: &str, ttl: &str) -> Result
     let default_ttl_days = if ttl.is_empty() {
         None
     } else {
-        Some(ttl.parse::<u32>().map_err(|_| "Default expiry must be a whole number of days".to_string())?)
+        let days = ttl.parse::<u32>().ok().filter(|d| validate::check_ttl_days(Some(*d)).is_ok());
+        Some(days.ok_or_else(|| format!("Default expiry must be a whole number of days, 1 to {MAX_TTL_DAYS}"))?)
     };
     Ok(Op::UpsertTarget { name: name.into(), kind, description, default_ttl_days })
 }
@@ -299,7 +332,7 @@ pub fn new_target_label(t: &NewTargetWire) -> String {
         out.push_str(d);
     }
     match t.default_ttl_days {
-        Some(n) => out.push_str(&format!(" · default expiry {n} days")),
+        Some(n) => out.push_str(&format!(" · default expiry {} days", shown_ttl(n))),
         None => out.push_str(" · default expiry (standard)"),
     }
     out
@@ -500,7 +533,7 @@ fn TargetsSection() -> Element {
                                     t_name.set(name.clone());
                                     t_kind.set(t.kind.as_str().to_string());
                                     t_desc.set(t.description.clone().unwrap_or_default());
-                                    t_ttl.set(t.default_ttl_days.map(|n| n.to_string()).unwrap_or_default());
+                                    t_ttl.set(ttl_field(&t));
                                 }
                             },
                             "Edit target"
@@ -545,7 +578,7 @@ fn TargetsSection() -> Element {
                 }
             }
             input { class: "input", placeholder: "Description", "aria-label": "Description", value: "{t_desc}", oninput: move |e| t_desc.set(e.value()) }
-            input { class: "input", placeholder: "Default expiry in days (blank: standard 90)", "aria-label": "Default expiry days", value: "{t_ttl}", oninput: move |e| t_ttl.set(e.value()) }
+            input { class: "input", placeholder: "Default expiry, 1 to 3650 days (blank: standard 90)", "aria-label": "Default expiry days", value: "{t_ttl}", oninput: move |e| t_ttl.set(e.value()) }
             button {
                 class: "btn",
                 onclick: move |_| {
@@ -846,6 +879,37 @@ mod tests {
         );
         assert!(target_op(" ", "host", "", "").is_err());
         assert!(target_op("web", "host", "", "abc").is_err());
+        // 1..=MAX_TTL_DAYS, stated in the error.
+        assert!(target_op("web", "host", "", "1").is_ok());
+        assert!(target_op("web", "host", "", "3650").is_ok());
+        for bad in ["0", "3651", "4294967295"] {
+            let e = target_op("web", "host", "", bad).unwrap_err();
+            assert!(e.contains("1 to 3650"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_replaced_proposal_is_reported_and_its_conflict_dropped() {
+        assert_eq!(parse_replaced("proposal 7 was replaced or already reviewed"), Some(7));
+        assert_eq!(parse_replaced("no proposal 7"), None);
+        let mut ui = FieldNotesUi::default();
+        ui.on_op_result("notes-approve-7", Err("changed: current value is old".into()));
+        assert!(ui.conflicts.contains_key(&7));
+        ui.on_op_result("notes-approve-7", Err("proposal 7 was replaced or already reviewed".into()));
+        assert!(!ui.conflicts.contains_key(&7));
+        assert_eq!(ui.error.as_deref(), Some("proposal 7 was replaced or already reviewed"));
+    }
+
+    #[test]
+    fn stored_ttls_show_clamped_like_the_crate() {
+        let t = |d| Target { kind: TargetKind::Host, description: None, default_ttl_days: d, facts: Default::default() };
+        assert_eq!(ttl_field(&t(None)), "");
+        assert_eq!(ttl_field(&t(Some(30))), "30");
+        assert_eq!(ttl_field(&t(Some(0))), "1");
+        assert_eq!(ttl_field(&t(Some(9999))), "3650");
+        assert_eq!(shown_ttl(9999), t(Some(9999)).ttl_days());
+        let w = NewTargetWire { name: "w".into(), kind: TargetKind::Host, description: None, default_ttl_days: Some(9999) };
+        assert_eq!(new_target_label(&w), "w (host) · default expiry 3650 days");
     }
 
     #[test]

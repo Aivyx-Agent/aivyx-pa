@@ -213,7 +213,7 @@ const NOTES_USAGE: &[&str] = &[
     "aivyx-pa notes list",
     "aivyx-pa notes show <target>",
     "aivyx-pa notes add <target> --kind <host|service|repo|api|device|other>",
-    "    [--description <text>] [--ttl-days <N>]",
+    "    [--description <text>] [--ttl-days <1-3650>]",
     "aivyx-pa notes set <target> <key> <value>",
     "aivyx-pa notes rm <target> [<key>] [--yes]",
     "aivyx-pa notes expiry <target> <key> (--days <N> | --never)",
