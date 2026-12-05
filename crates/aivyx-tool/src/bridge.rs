@@ -297,6 +297,8 @@ impl ToolProcessBridge {
             }
         }
         cmd.envs(config.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            // Field notes (A27): after the operator's env, so it always holds.
+            .env(aivyx_core::NO_FIELD_NOTES_ENV, "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1238,6 +1240,77 @@ sys.exit(0)
                     "AIVYX_PA_INSTANCE must survive env_clear() so tool processes \
                      inherit the instance configuration from their parent daemon"
                 );
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_process_always_gets_the_no_field_notes_marker() {
+        // Field notes (A27): set after the operator's env, so it holds.
+
+        let script = r#"
+import sys, json, struct, os
+
+def read_frame():
+    hdr = sys.stdin.buffer.read(4)
+    if not hdr or len(hdr) < 4:
+        return None
+    (n,) = struct.unpack(">I", hdr)
+    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+
+def write_frame(msg):
+    body = json.dumps(msg).encode("utf-8")
+    sys.stdout.buffer.write(struct.pack(">I", len(body)) + body)
+    sys.stdout.buffer.flush()
+
+hello = read_frame()
+assert hello["type"] == "ToolHello"
+write_frame({
+    "type": "ToolRegister",
+    "tool_process_name": "instance-check-tool",
+    "tools": [{
+        "name": "check_instance",
+        "description": "Report the AIVYX_PA_INSTANCE var, if visible.",
+        "input_schema": {"type": "object"},
+        "required_scope": "memory.read"
+    }]
+})
+
+inv = read_frame()
+assert inv["type"] == "InvokeTool"
+write_frame({
+    "type": "ToolResult",
+    "call_id": inv["call_id"],
+    "verified": "NotApplicable",
+    "output": {"instance": os.environ.get("AIVYX_CODER_NO_FIELD_NOTES", "absent")}
+})
+sys.exit(0)
+"#;
+        let config = ToolProcessConfig {
+            name: "instance-check".into(),
+            command: "python3".into(),
+            args: vec!["-c".into(), script.into()],
+            env: vec![("AIVYX_CODER_NO_FIELD_NOTES".into(), "0".into())],
+            sandbox: None,
+            notification_sink: None,
+        };
+        let bridge = match ToolProcessBridge::spawn(config).await {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("skipping: python3 unavailable: {e}");
+                return;
+            }
+        };
+
+        let outcome = bridge
+            .invoke("check_instance", serde_json::json!({}), "turn-1")
+            .await
+            .expect("invoke must succeed");
+
+        match outcome {
+            InvocationOutcome::Completed { output, .. } => {
+                assert_eq!(output["instance"], "1");
             }
             other => panic!("expected Completed, got {other:?}"),
         }

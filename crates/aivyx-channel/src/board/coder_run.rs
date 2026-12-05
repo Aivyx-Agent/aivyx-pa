@@ -369,7 +369,7 @@ fn is_withheld(name: &str) -> bool {
 
 /// Tells a spawned aivyx-coder worker to load no field notes (spec F5): the
 /// notebook is the operator's view of their systems, not a worker's.
-pub(crate) const NO_FIELD_NOTES_ENV: &str = "AIVYX_CODER_NO_FIELD_NOTES";
+pub(crate) use aivyx_core::NO_FIELD_NOTES_ENV;
 
 /// Remove every withheld name in `names` from the child's environment.
 /// Names that aren't UTF-8 are skipped (no credential name is).

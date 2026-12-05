@@ -810,6 +810,8 @@ async fn run_confined(
             command.env(var, val);
         }
     }
+    // Field notes (A27): hooks run here too.
+    command.env(crate::NO_FIELD_NOTES_ENV, "1");
     confined_output(confiner.confine(command)).await
 }
 
@@ -1623,6 +1625,7 @@ mod git_tests {
         crate::tools::shell::SAFE_ENV_DEFAULTS.contains(&name)
             || matches!(name, "TMPDIR" | "PWD" | "OLDPWD" | "SHLVL" | "_")
             || name.starts_with("GIT_")
+            || name == crate::NO_FIELD_NOTES_ENV
     }
 
     /// Run by `git_hooks_do_not_inherit_the_daemons_secrets` in a child
@@ -1655,6 +1658,7 @@ mod git_tests {
         let env = env.expect("the hook ran and wrote its environment");
         assert!(!env.contains("AIVYX_PA_PASSPHRASE"), "{env}");
         assert!(!env.contains("sk-fake-secret"), "{env}");
+        assert!(env.lines().any(|l| l == "AIVYX_CODER_NO_FIELD_NOTES=1"), "{env}");
         let leaked: Vec<&str> = env
             .lines()
             .filter_map(|l| l.split_once('=').map(|(k, _)| k))

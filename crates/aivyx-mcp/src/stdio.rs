@@ -104,6 +104,8 @@ impl StdioTransport {
         // server's API token). Set on the spawned command; a sandbox
         // wrapper inherits and passes them to the wrapped child.
         cmd.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        // Field notes (A27): after the operator's env, so it always holds.
+        cmd.env(aivyx_core::NO_FIELD_NOTES_ENV, "1");
         // Chapter Conduit (CD.3) — capture stderr into a bounded ring
         // buffer when the caller wants diagnostics; otherwise discard
         // it as before.
@@ -215,6 +217,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Field notes (A27): the server always sees the marker, even when the
+    /// operator's env sets it to something else.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_server_always_gets_the_no_field_notes_marker() {
+        let env = vec![("AIVYX_CODER_NO_FIELD_NOTES".to_string(), "0".to_string())];
+        let t = StdioTransport::start(
+            "sh",
+            &["-c", "echo \"marker=$AIVYX_CODER_NO_FIELD_NOTES\""],
+            &env,
+            None,
+            None,
+        )
+        .await
+        .expect("sh spawns");
+        assert_eq!(t.receive().await.unwrap(), "marker=1");
+        t.kill().await;
     }
 
     /// Sanity: with no sandbox, the existing failure path is

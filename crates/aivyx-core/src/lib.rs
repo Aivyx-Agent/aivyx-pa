@@ -51,6 +51,14 @@ pub use agent::{
     TurnSafety,
 };
 pub use gate_policy::GatePolicy;
+
+/// Field notes (A27) — set on every process pa starts for the model
+/// (`shell.exec`, `git.*`, tool processes, MCP stdio servers, spawned
+/// aivyx-coder workers), always overriding the caller's own env.
+/// aivyx-coder honours it, so pa's model can't naively run
+/// `aivyx-coder notes approve`. A guard, not a boundary: a command can
+/// unset it (`docs/THREAT_MODEL.md` §5.11).
+pub const NO_FIELD_NOTES_ENV: &str = "AIVYX_CODER_NO_FIELD_NOTES";
 pub use llm_planner::{LlmPlanner, LlmPlannerConfig, PruneSink};
 pub use planner::{
     NextStep, StepObservation, ToolCallRequest, ToolRegistry, TurnPlanner, VecPlanner,

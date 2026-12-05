@@ -684,6 +684,9 @@ impl Tool for ShellExecTool {
         for (k, v) in &declared_env {
             command.env(k, v);
         }
+        // Field notes (A27): set last, so the model's declared env can't
+        // clear it. A guard against a naive `aivyx-coder notes approve`.
+        command.env(crate::NO_FIELD_NOTES_ENV, "1");
         // Phase 42 — put the child and all its descendants into
         // their own process group (PGID = child PID). Without
         // this, `sh -c "cmd1 | cmd2"` forks cmd1 and cmd2 as
@@ -1401,6 +1404,31 @@ mod tests {
                     stdout.contains("ABSENT"),
                     "canary var should not leak to child; got: {stdout}"
                 );
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_child_always_gets_the_no_field_notes_marker() {
+        // Even when the model declares the variable itself.
+        let scratch = Scratch::new();
+        let tool = build_tool(&scratch.dir);
+        let channel = fresh_channel();
+        let audit = NullAuditHook;
+        let ctx = make_ctx(&channel, &audit);
+        let out = tool
+            .execute(
+                json!({
+                    "cmd": "printenv AIVYX_CODER_NO_FIELD_NOTES",
+                    "args": { "env": { "AIVYX_CODER_NO_FIELD_NOTES": "0" } }
+                }),
+                &ctx,
+            )
+            .await;
+        match out {
+            ToolOutcome::Completed { output, .. } => {
+                assert_eq!(output["stdout"].as_str().unwrap().trim(), "1");
             }
             other => panic!("expected Completed, got {other:?}"),
         }
