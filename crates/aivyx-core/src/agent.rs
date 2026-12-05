@@ -2582,6 +2582,77 @@ impl ConcreteAgent {
     }
 }
 
+/// Field notes (A27) — tools whose output is essentially text a model wrote,
+/// so it is never recorded in the citation log. Citing it would let the model
+/// launder a value it made up: store it, read it back, propose it as cited.
+///
+/// - `field_notes.*`: the notebook itself; a fact is not evidence for itself.
+/// - `memory.*`: entries the model wrote (`memory.write`) or that were
+///   extracted from the conversation; reads, searches and the write/forget
+///   acknowledgements all echo them.
+/// - `graph.*`: the knowledge graph, extracted by a model from memory.
+/// - `turn.history`: past turns, including the model's own replies.
+/// - `workspace.*`: the agent's own notebook directory.
+/// - `skills.*`: learned skills, authored by the agent.
+/// - `reflection.*`: the model's proposals about itself.
+/// - `role.*`: role/persona text the model switched to or wrote.
+/// - `team.*` and the Nonagon team tools (`delegate_task`, `query_agent`,
+///   `send_message`, `read_message`, `decompose_task`, `synthesize_results`,
+///   `verify_output`): replies of specialists, other model runs briefed by
+///   this one.
+/// - `federation.*`: a peer instance's agent reply (chat, task, its skills).
+/// - `loop.*`, `board.*`, `task.*`, `remind.*`, `schedule.*`, `mission.*`:
+///   notes, comments and items the model created; listing them echoes it.
+/// - `webhook.*`, `file_watch.*`, `budget.*`, `health.check.{add,list,remove}`:
+///   stores of items the model supplied (`health.check.recent_changes`
+///   reports observed changes and stays citable).
+/// - `vision.generate_svg`: SVG a model wrote.
+///
+/// Best effort: a tool the model controls can still echo a value (`shell.exec`
+/// running `echo`, `fs.read` of a file it wrote). Refreshes are audited.
+fn output_is_model_authored(tool_name: &str) -> bool {
+    MODEL_AUTHORED_PREFIXES.iter().any(|p| tool_name.starts_with(p))
+        || MODEL_AUTHORED_NAMES.contains(&tool_name)
+}
+
+/// Tool-name prefixes for [`output_is_model_authored`].
+const MODEL_AUTHORED_PREFIXES: &[&str] = &[
+    "field_notes.",
+    "memory.",
+    "graph.",
+    "workspace.",
+    "skills.",
+    "reflection.",
+    "role.",
+    "team.",
+    "federation.",
+    "loop.",
+    "board.",
+    "task.",
+    "remind.",
+    "schedule.",
+    "mission.",
+    "webhook.",
+    "file_watch.",
+    "budget.",
+];
+
+/// Exact tool names for [`output_is_model_authored`].
+const MODEL_AUTHORED_NAMES: &[&str] = &[
+    "turn.history",
+    "delegate_task",
+    "query_agent",
+    "send_message",
+    "read_message",
+    "decompose_task",
+    "synthesize_results",
+    "verify_output",
+    "vision.generate_svg",
+    "health.check.add",
+    "health.check.list",
+    "health.check.remove",
+];
+
 /// Short static label for a `ToolOutcomeSummary`, used as the
 /// `outcome_summary` field of `StreamEvent::ToolCallFinished`.
 /// Static strings so the event can borrow them for its `&'a str`
@@ -2612,61 +2683,6 @@ impl ConcreteAgent {
 /// per-tool does exist today (`injection_scan_enabled` /
 /// `injection_scan_exempt` on this struct), so a false positive there is
 /// no longer an unconditional hard-stop with no escape hatch.
-/// Field notes (A27) — tools whose output is essentially text a model wrote,
-/// so it is never recorded in the citation log. Citing it would let the model
-/// launder a value it made up: store it, read it back, propose it as cited.
-///
-/// - `field_notes.*`: the notebook itself; a fact is not evidence for itself.
-/// - `memory.*`: entries the model wrote (`memory.write`) or that were
-///   extracted from the conversation; reads, searches and the write/forget
-///   acknowledgements all echo them.
-/// - `graph.*`: the knowledge graph, extracted by a model from memory.
-/// - `turn.history`: past turns, including the model's own replies.
-/// - `workspace.*`: the agent's own notebook directory.
-/// - `skills.*`: learned skills, authored by the agent.
-/// - `reflection.*`: the model's proposals about itself.
-/// - `role.*`: role/persona text the model switched to or wrote.
-/// - `team.*` and the Nonagon team tools (`delegate_task`, `query_agent`,
-///   `send_message`, `read_message`, `decompose_task`, `synthesize_results`,
-///   `verify_output`): replies of specialists, other model runs briefed by
-///   this one.
-/// - `federation.*`: a peer instance's agent reply (chat, task, its skills).
-/// - `loop.*`, `board.*`, `task.*`, `remind.*`, `schedule.*`, `mission.*`:
-///   notes, comments and items the model created; listing them echoes it.
-///
-/// Best effort: a tool the model controls can still echo a value (`shell.exec`
-/// running `echo`, `fs.read` of a file it wrote). Refreshes are audited.
-fn output_is_model_authored(tool_name: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "field_notes.",
-        "memory.",
-        "graph.",
-        "workspace.",
-        "skills.",
-        "reflection.",
-        "role.",
-        "team.",
-        "federation.",
-        "loop.",
-        "board.",
-        "task.",
-        "remind.",
-        "schedule.",
-        "mission.",
-    ];
-    const NAMES: &[&str] = &[
-        "turn.history",
-        "delegate_task",
-        "query_agent",
-        "send_message",
-        "read_message",
-        "decompose_task",
-        "synthesize_results",
-        "verify_output",
-    ];
-    PREFIXES.iter().any(|p| tool_name.starts_with(p)) || NAMES.contains(&tool_name)
-}
-
 fn check_for_injection(output: &serde_json::Value, tool_name: &str) -> Option<String> {
     let text = output.to_string();
     let finding = aivyx_injection_guard::scan_for_injection_markers(&text, tool_name)?;
@@ -10603,15 +10619,79 @@ mod tests {
             "read_message",
             "synthesize_results",
             "verify_output",
+            "vision.generate_svg",
+            "webhook.list",
+            "webhook.create",
+            "file_watch.list",
+            "health.check.add",
+            "health.check.list",
+            "budget.summary",
         ] {
             let (log, session) = citation_turn_as(name, false, false).await;
             assert!(log.cite(&session, "10.9.8.7").is_none(), "{name} was recorded");
         }
         // An observation of the world still is.
-        for name in ["fs.read", "web.fetch", "net.dns", "gmail.read"] {
+        for name in ["fs.read", "web.fetch", "net.dns", "gmail.read", "health.check.recent_changes"] {
             let (log, session) = citation_turn_as(name, false, false).await;
             assert!(log.cite(&session, "10.9.8.7").is_some(), "{name} was not recorded");
         }
+    }
+
+    /// Every tool name the code defines: `fn name(&self)` string literals in
+    /// non-test source across the workspace's crates, plus the generated
+    /// tools reference (it also lists names built at run time, such as
+    /// `federation.chat`).
+    fn known_tool_names() -> std::collections::BTreeSet<String> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut names = std::collections::BTreeSet::new();
+        let reference = std::fs::read_to_string(root.join("docs/manual/reference/03-tools.md"))
+            .expect("the generated tools reference");
+        for (i, part) in reference.split('`').enumerate() {
+            if i % 2 == 1 && !part.contains(' ') {
+                names.insert(part.to_string());
+            }
+        }
+        let mut dirs = vec![root.join("crates")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if path.file_name().is_some_and(|n| n != "target" && n != "tests") {
+                        dirs.push(path);
+                    }
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let code = text.split("#[cfg(test)]").next().unwrap_or("");
+                for chunk in code.split("fn name(&self) -> &str").skip(1) {
+                    let body = chunk.trim_start().trim_start_matches('{').trim_start();
+                    if let Some(rest) = body.strip_prefix('"')
+                        && let Some(end) = rest.find('"')
+                    {
+                        names.insert(rest[..end].to_string());
+                    }
+                }
+            }
+        }
+        names
+    }
+
+    #[test]
+    fn every_model_authored_entry_names_a_real_tool() {
+        // A renamed tool would silently fall out of the exclusion and become
+        // citable again; this fails instead.
+        let names = known_tool_names();
+        assert!(names.contains("shell.exec") && names.contains("delegate_task"), "premise");
+        for n in MODEL_AUTHORED_NAMES {
+            assert!(names.contains(*n), "no tool named {n}");
+        }
+        for p in MODEL_AUTHORED_PREFIXES {
+            assert!(names.iter().any(|n| n.starts_with(p)), "no tool starts with {p}");
+        }
+        assert!(!output_is_model_authored("health.check.recent_changes"));
     }
 
     #[tokio::test]
