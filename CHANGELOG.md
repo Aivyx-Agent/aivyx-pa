@@ -3,7 +3,7 @@
 All notable changes to Aivyx are recorded here. This project adheres to
 [Semantic Versioning](https://semver.org). Dates are ISO-8601.
 
-## [Unreleased]
+## [2.3.0] - 2026-12-06
 
 ### Added
 
@@ -59,6 +59,15 @@ All notable changes to Aivyx are recorded here. This project adheres to
   Docker 25+ needs its CDI feature on). The `puppeteer` MCP recipe runs under
   `podman` (Docker takes the same args) and names its image in full. The image
   publish workflow also runs the published image under rootless Podman.
+
+### Security
+
+- calamine 0.39 for `data.xlsx` spreadsheet reading (RUSTSEC-2026-0628: a
+  crafted .xls, .xlsb or .ods file could panic the reader or make it
+  allocate without bound).
+- snow 0.10.2 under federation's Noise transport (RUSTSEC-2026-0626: a
+  failed handshake step did not roll back its cipher state).
+- pin-project-lite 0.2.19 (0.2.17 was yanked).
 
 ## [2.2.0] - 2026-12-01
 

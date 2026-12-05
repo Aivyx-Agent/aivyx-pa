@@ -1,7 +1,7 @@
 # Amendment A27 — Field Notes
 
 **Date:** 2026-12-02
-**Phase:** Field notes (preview; spec `2026-12-01-field-notes-design.md` in
+**Phase:** Field notes (preview; aivyx-pa 2.3.0; spec `2026-12-01-field-notes-design.md` in
 `aivyx-ecosystem`; crate `aivyx-fieldnotes` v0.1.4, own repo).
 **Amends:** **D1** (the turn loop contract): every successful tool output
 that a model did not essentially write itself, after secret scrubbing, is
