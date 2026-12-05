@@ -219,6 +219,7 @@ const NOTES_USAGE: &[&str] = &[
     "aivyx-pa notes expiry <target> <key> (--days <N> | --never)",
     "aivyx-pa notes queue",
     "aivyx-pa notes approve <id> [--value <v>] [--force] [--yes]",
+    "    (--force or --yes: approve through a conflict, a fact changed since)",
     "aivyx-pa notes reject <id>",
     "aivyx-pa notes export [--target <t>]...",
     "aivyx-pa notes import <file> [--yes]",

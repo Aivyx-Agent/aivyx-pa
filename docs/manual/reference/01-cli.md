@@ -448,6 +448,7 @@ aivyx-pa notes rm <target> [<key>] [--yes]
 aivyx-pa notes expiry <target> <key> (--days <N> | --never)
 aivyx-pa notes queue
 aivyx-pa notes approve <id> [--value <v>] [--force] [--yes]
+    (--force or --yes: approve through a conflict, a fact changed since)
 aivyx-pa notes reject <id>
 aivyx-pa notes export [--target <t>]...
 aivyx-pa notes import <file> [--yes]
@@ -455,10 +456,13 @@ aivyx-pa notes import <file> [--yes]
 
 `queue` shows each proposal with whether it is cited (its value appeared in
 a recent tool output) and any injection flags; neither proves a value true.
-If the fact changed after the proposal was queued, `approve` is refused;
-review the current value, then use `--force`. `export` prints TOML to
+If the fact changed after the proposal was queued, `approve` shows the
+current value and asks; `--force` and `--yes` both approve through the
+conflict without asking. A declined prompt
+leaves the proposal queued and exits non-zero. `export` prints TOML to
 stdout; `import` previews the added facts, changed facts and new targets,
-and never changes an existing target's metadata. Values containing a stored
+asks before applying them (`--yes` skips the question; declining exits
+non-zero), and never changes an existing target's metadata. Values containing a stored
 secret are refused: use a `{{secret:NAME}}` handle. See
 [Field notes](../../guide/21-field-notes.md).
 

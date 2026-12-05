@@ -28,6 +28,7 @@ pub const USAGE: &str = "usage:
   aivyx-pa notes expiry <target> <key> (--days <N> | --never)
   aivyx-pa notes queue
   aivyx-pa notes approve <id> [--value <v>] [--force] [--yes]
+      (--force or --yes: approve through a conflict, a fact changed since)
   aivyx-pa notes reject <id>
   aivyx-pa notes export [--target <t>]...      (TOML on stdout)
   aivyx-pa notes import <file> [--yes]";
@@ -387,6 +388,17 @@ fn retry_with_force(forced: bool, answered_yes: bool) -> bool {
     !forced && answered_yes
 }
 
+/// Whether to apply an import: `--yes` never asks. A declined prompt is an
+/// error (non-zero exit), as for a declined approve, so a script sees that
+/// nothing was imported.
+fn import_go_ahead(yes: bool, ask: impl FnOnce() -> bool) -> Result<(), String> {
+    if yes || ask() {
+        Ok(())
+    } else {
+        Err("imported nothing (declined; pass --yes to import without asking)".to_string())
+    }
+}
+
 /// Ask on stderr, read the answer from stdin.
 fn confirm(question: &str) -> bool {
     eprint!("{question} [y/N] ");
@@ -563,10 +575,7 @@ pub async fn run_notes(cmd: NotesCommand) -> Result<(), String> {
                 println!("Nothing to import.");
                 return Ok(());
             }
-            if !yes && !confirm("Import these changes?") {
-                println!("Imported nothing.");
-                return Ok(());
-            }
+            import_go_ahead(yes, || confirm("Import these changes?"))?;
             notes_op(&socket, Op::Import { toml, file: file_label(&file) })
                 .await
                 .map_err(e)?;
@@ -654,6 +663,20 @@ mod tests {
             parse(&s(&["import", "n.toml", "--yes"])).unwrap(),
             NotesCommand::Import { file: "n.toml".into(), yes: true }
         );
+    }
+
+    #[test]
+    fn the_usage_says_yes_forces_through_a_conflict() {
+        let line = USAGE.lines().find(|l| l.contains("--yes") && l.contains("conflict"));
+        assert!(line.is_some(), "{USAGE}");
+    }
+
+    #[test]
+    fn a_declined_import_is_an_error_and_yes_never_asks() {
+        let err = import_go_ahead(false, || false).unwrap_err();
+        assert!(err.contains("nothing"), "{err}");
+        assert!(import_go_ahead(false, || true).is_ok());
+        assert!(import_go_ahead(true, || panic!("--yes must not ask")).is_ok());
     }
 
     #[test]
