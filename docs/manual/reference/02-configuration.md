@@ -264,7 +264,7 @@ OS-level process confinement (Landlock + seccomp) for the commands the agent run
 |---|---|---|---|
 | `default_backend` | string |  | `none` (no default sandbox), `auto` (bubblewrap, else firejail), `bubblewrap` or `firejail`. `aivyx-pa init` writes `auto`. |
 | `require_enforcement` | bool | `true` | Refuse to run a command when confinement can't be set up. On by default; off fails open. |
-| `allow_unix_sockets` | bool | `false` | Let confined commands reach local daemons (Unix sockets). Any daemon that runs commands (D-Bus, docker) is then a way out of the sandbox. |
+| `allow_unix_sockets` | bool | `false` | Let confined commands reach local daemons (Unix sockets). Any daemon that runs commands (D-Bus, docker) is then a way out of the sandbox, and so is pa's own daemon socket: the model could then approve field notes and change secrets as the operator (`docs/THREAT_MODEL.md` §5.11). |
 | `allow_leaving_process_group` | bool | `false` | Allow `setsid`/`setpgid` (job control, some test runners). A process that leaves survives the call. |
 | `share_system_tmp` | bool | `false` | Give confined commands read and write on the shared `/tmp`, including other programs' temp files. |
 

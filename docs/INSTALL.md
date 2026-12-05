@@ -689,7 +689,7 @@ block in `examples/aivyx-pa.toml` and `docs/THREAT_MODEL.md` §4.1:
 
 ```toml
 [sandbox]
-allow_unix_sockets = false            # true: local daemons reachable (sandbox no longer contains code execution)
+allow_unix_sockets = false            # true: local daemons reachable (sandbox no longer contains code execution; the model can reach pa's own socket, so "only the operator approves" no longer holds)
 allow_leaving_process_group = false   # true: setsid/setpgid allowed; such processes outlive the call
 share_system_tmp = false              # true: shared /tmp writable instead of a private TMPDIR
 ```

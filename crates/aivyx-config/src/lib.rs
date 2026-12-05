@@ -1132,7 +1132,9 @@ pub struct AivyxConfig {
     /// `socket(AF_UNIX)` block so confined commands can reach local
     /// daemons (ssh-agent, gpg-agent, docker, the D-Bus session bus).
     /// `false` by default: with it on, a confined command can ask a local
-    /// daemon to run code outside the sandbox (`systemd-run --user`).
+    /// daemon to run code outside the sandbox (`systemd-run --user`), or
+    /// reach pa's own daemon socket and act as the operator (approve field
+    /// notes, change secrets; `docs/THREAT_MODEL.md` §5.11).
     pub allow_unix_sockets: Sourced<bool>,
     /// `[sandbox] allow_leaving_process_group` — opt out of aivyx-confine's
     /// `setsid`/`setpgid` block. `false` by default: with it on, a confined

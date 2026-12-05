@@ -18,8 +18,9 @@ All notable changes to Aivyx are recorded here. This project adheres to
   not mean true: the value may come from a web page, and a value cited
   from output that looked like a prompt injection is flagged. Output the
   model essentially wrote itself (memory, past turns, its workspace and
-  skills, team, specialist and federation replies, its own tasks and
-  notes) never counts as a citation. A cited re-proposal of a fact's
+  skills, team, specialist and federation replies, generated SVG, its own
+  tasks, notes, webhooks, file watches, budget entries and health checks)
+  never counts as a citation. A cited re-proposal of a fact's
   current value refreshes its check date: a best effort, since the model
   could echo a value through a tool it controls; every refresh is audited
   as `field_note_proposed` with outcome `refreshed`. The agent may
@@ -33,12 +34,18 @@ All notable changes to Aivyx are recorded here. This project adheres to
   `aivyx-pa notes import` and `notes rm <target>` exit non-zero when their
   prompt is declined, as a declined `approve` does. A new proposal for a
   fact with one already pending replaces it under a new id; the old id is
-  refused as "replaced or already reviewed". A target's default expiry is
+  refused as "not in the queue". A target's default expiry is
   1 to 3650 days. A citation from output that looked like a prompt
   injection never refreshes a fact (aivyx-fieldnotes 0.1.4). Notes can be exported to and imported from
   aivyx-coder. New: the audit events `field_note_proposed`,
   `field_note_read`, `field_note_approved`, `field_note_rejected` and
-  `field_note_changed` (target and key, never a value), and a 31st
+  `field_note_changed` (target and key, never a value). Every process pa
+  starts for the model (`shell.exec`, `git.*`, tool processes, MCP stdio
+  servers, aivyx-coder workers) gets `AIVYX_CODER_NO_FIELD_NOTES=1`, a guard
+  against a naive `aivyx-coder notes approve`. "Only the operator approves"
+  holds while the confined shell can't reach the daemon socket (the Linux
+  default); not on macOS, with `[sandbox] allow_unix_sockets`, or with
+  `[studio] insecure_no_auth` (THREAT_MODEL §5.11). And a 31st
   encrypted storage domain.
 
 ### Changed

@@ -508,9 +508,14 @@ link is printed only to the operator's own terminal: by an interactive
 `aivyx-pa daemon run`, by the chat REPL's banner (only when its stdout
 is a terminal, so `aivyx-pa | tee` can't store it), and on request by
 `aivyx-pa doctor` and `aivyx-pa studio`. Ward keeps the agent's file
-tools away from the token, but an agent allowed `shell.exec` could run
-`aivyx-pa studio --token`; such an agent can already reach the `0600`
-daemon socket, so this grants it nothing new. The browser's history keeps the pre-redirect
+tools away from the token. On Linux with the default confinement,
+`shell.exec` can't open an `AF_UNIX` socket (seccomp, aivyx-confine
+`671e0bd`, see §4.1 item 5), so it can't reach the daemon socket, and
+`aivyx-pa studio --token` fails there too. Where shell confinement does
+not hold (macOS, where `shell.exec` runs unconfined under
+`NoopConfiner`; `[sandbox] allow_unix_sockets = true`), an agent allowed
+`shell.exec` can reach the `0600` socket and run operator commands; see
+§5.11. The browser's history keeps the pre-redirect
 URL; anyone who can read the operator's browser profile already sits
 inside the trust boundary this does not claim to defend. A second
 account's own daemon can't bind the same default port while the first
@@ -986,6 +991,36 @@ attack surface beyond "an unmaintained GTK3 binding is loaded into an
 opt-in native process on the operator's own machine." Revisit if/when
 `tao`/`wry` ship a GTK4 Linux backend, or if the desktop shell's
 webview model changes for other reasons.
+
+### 5.11 Operator-only IPC operations from a process the model drives (known gap)
+
+The daemon socket's `0600` mode is the operator boundary (§3): anything
+that can connect to it is treated as the operator. The operator-only
+operations behind it (approving or rejecting field-notes proposals,
+setting secrets and their bindings, access and autonomy changes) are
+therefore only out of the model's reach while nothing the model drives
+can open that socket. "Only the operator approves" (field notes, A27)
+and "only the operator sets secrets and their bindings" (A26) hold only
+while shell confinement holds:
+
+- **Holds:** Linux with the default `[sandbox]`: `shell.exec` and `git.*`
+  can't create an `AF_UNIX` socket and lose `XDG_RUNTIME_DIR`.
+- **Does not hold:** macOS (`shell.exec` runs unconfined,
+  `NoopConfiner`); `[sandbox] allow_unix_sockets = true`; `[studio]
+  insecure_no_auth = true` (the Studio WebSocket then needs no token, so
+  a command that can reach the port can drive it); and MCP stdio servers
+  that can run commands, which pa starts unconfined with the daemon's
+  environment, `XDG_RUNTIME_DIR` included.
+
+pa sets `AIVYX_CODER_NO_FIELD_NOTES=1` in every process it starts for the
+model (`shell.exec`, `git.*`, tool processes, MCP stdio servers, spawned
+aivyx-coder workers), which aivyx-coder honours: a guard against the model
+naively running `aivyx-coder notes approve`, not a boundary (a command can
+unset it).
+
+**Planned hardening:** an operator token (like Studio's) required for
+operator-only IPC operations, so reaching the socket is no longer enough
+to approve or change them.
 
 ## 6. Property summary
 

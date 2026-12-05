@@ -55,9 +55,11 @@ it is **cited**.
   Output that is essentially text a model wrote never counts: the
   field-notes tools' own, memory (`memory.*`, `graph.*`), past turns
   (`turn.history`), the agent's workspace, learned skills, reflections,
-  roles, team and specialist replies, federation peers' replies, and the
-  agent's own loop notes, board comments, tasks, reminders, schedules and
-  missions. A value the agent stored and read back is not evidence for it.
+  roles, team and specialist replies, federation peers' replies, generated
+  SVG (`vision.generate_svg`), and the agent's own loop notes, board
+  comments, tasks, reminders, schedules, missions, webhooks, file watches,
+  budget entries and health checks (`health.check.recent_changes`, which
+  reports observed changes, still counts). A value the agent stored and read back is not evidence for it.
 - **Uncited**: it doesn't. The agent may have guessed.
 - **Flags**: the value or reason looks like a prompt injection, or the
   tool output the value was cited from did ("cited output: … looked like a
@@ -79,8 +81,9 @@ prompt injection never refreshes; it queues flagged for you instead.
 
 If the agent proposes a new value for a fact that already has a proposal
 waiting, the new one replaces it with a **new id**, so you always approve
-what you saw. Approving or rejecting the old id says "proposal N was
-replaced or already reviewed" (the CLI exits non-zero; Studio reloads the
+what you saw. Approving or rejecting the old id says "proposal N is not in
+the queue (it doesn't exist, was replaced by a newer proposal for the same
+fact, or was already reviewed)" (the CLI exits non-zero; Studio reloads the
 queue).
 
 ### Conflicts
@@ -139,6 +142,17 @@ Not available:
 
 Team specialists get the tools only if their role's tool allowlist names
 `field_notes.read` or `field_notes.propose`.
+
+**Who can approve.** "Only the operator approves" holds while nothing the
+model drives can reach the daemon socket, which is the operator boundary.
+That is the Linux default: the confined shell can't open a Unix socket. It
+does not hold on macOS (the shell is unconfined), with `[sandbox]
+allow_unix_sockets = true`, or with `[studio] insecure_no_auth = true`; and
+an MCP stdio server that can run commands inherits `XDG_RUNTIME_DIR` from
+the daemon. pa also sets `AIVYX_CODER_NO_FIELD_NOTES=1` in every process it
+starts for the model (a guard against a naive `aivyx-coder notes approve`,
+not a boundary). An operator token for operator-only IPC operations is
+planned; see `docs/THREAT_MODEL.md` §5.11.
 
 ## Audit
 

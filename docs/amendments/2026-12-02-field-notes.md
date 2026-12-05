@@ -46,8 +46,13 @@ model wrote (`output_is_model_authored` in `aivyx-core/src/agent.rs`): the
 `memory.*`, `graph.*`, `turn.history`, `workspace.*`, `skills.*`,
 `reflection.*`, `role.*`, `team.*` and the team tools (`delegate_task`,
 `query_agent`, `send_message`, `read_message`, `decompose_task`,
-`synthesize_results`, `verify_output`), `federation.*`, and `loop.*`,
-`board.*`, `task.*`, `remind.*`, `schedule.*`, `mission.*`. Citing those
+`synthesize_results`, `verify_output`), `federation.*`,
+`vision.generate_svg` (SVG a model wrote), and the stores of items the
+model supplied: `loop.*`, `board.*`, `task.*`, `remind.*`, `schedule.*`,
+`mission.*`, `webhook.*`, `file_watch.*`, `budget.*` and
+`health.check.{add,list,remove}` (`health.check.recent_changes` reports
+observed changes and stays citable). A test checks every entry still
+names a real tool. Citing those
 would let the model store a value, read it back and propose it as cited. A
 proposal is **cited** when its value appears in a recent output as
 a standalone token: not inside a longer word or number, and with the parts
@@ -70,8 +75,9 @@ scan never refreshes; the proposal queues flagged instead (crate 0.1.4).
 A new proposal for a target and key that already has one pending replaces
 it under a **new** id, so an approval always binds to what the operator
 saw. Approving or rejecting the old id is refused: the operator surfaces say
-"proposal N was replaced or already reviewed" (the CLI exits non-zero,
-Studio reloads the queue).
+"proposal N is not in the queue (it doesn't exist, was replaced by a newer
+proposal for the same fact, or was already reviewed)", one shared text in
+`aivyx-ipc` (the CLI exits non-zero, Studio reloads the queue).
 
 ## Expiry
 
@@ -132,6 +138,18 @@ No event holds a value. A name that is not valid is audited as `<invalid>`.
 If appending the audit event fails after an operator's notes operation
 succeeded, the operation stands and the failure is only logged to stderr,
 as for secrets (A26).
+
+## Who can approve
+
+"Only the operator approves" holds while nothing the model drives can reach
+the daemon socket (the operator boundary): the Linux default, where the
+confined shell can't open an `AF_UNIX` socket. It does not hold on macOS
+(unconfined shell), with `[sandbox] allow_unix_sockets = true`, with
+`[studio] insecure_no_auth = true`, or through an MCP stdio server that can
+run commands (it inherits `XDG_RUNTIME_DIR`). pa sets
+`AIVYX_CODER_NO_FIELD_NOTES=1` in every process it starts for the model, a
+guard, not a boundary. An operator token for operator-only IPC operations
+is planned (`docs/THREAT_MODEL.md` §5.11).
 
 ## Where field notes work
 

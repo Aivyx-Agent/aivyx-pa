@@ -2161,7 +2161,10 @@ parent_role = "researcher"
 #   allow_unix_sockets          — reach local daemons again. Any daemon
 #                                 that runs commands (the D-Bus session
 #                                 bus via `systemd-run --user`, docker)
-#                                 is then a way out of the sandbox.
+#                                 is then a way out of the sandbox, and
+#                                 so is pa's own socket: the model could
+#                                 approve field notes and change secrets
+#                                 as the operator (THREAT_MODEL.md §5.11).
 #   allow_leaving_process_group — allow setsid/setpgid (interactive job
 #                                 control, Python start_new_session=True,
 #                                 test runners that use process groups).

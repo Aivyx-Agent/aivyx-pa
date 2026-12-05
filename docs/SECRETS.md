@@ -113,6 +113,17 @@ is a known follow-up.
 
 Bind a secret to the fewest tools and targets you can.
 
+## Who can change secrets
+
+Setting, removing and rebinding secrets are operator-only daemon
+operations. That holds while nothing the model drives can reach the daemon
+socket: the Linux default, where the confined shell can't open a Unix
+socket. It does not hold on macOS (the shell is unconfined), with
+`[sandbox] allow_unix_sockets = true`, or with `[studio] insecure_no_auth =
+true`; and an MCP stdio server that can run commands inherits
+`XDG_RUNTIME_DIR` from the daemon. An operator token for operator-only
+operations is planned; see `docs/THREAT_MODEL.md` §5.11.
+
 ## Audit events
 
 - `secret_used`: handles were resolved (turn, tool, secret names).

@@ -74,7 +74,7 @@ turns share one session, which "cited" needs.
 
 - [ ] Replace: propose `k = a`, then `k = b` for the same target and key.
       `notes queue` shows one proposal with a NEW id; `notes approve <old id>`
-      prints `proposal <old id> was replaced or already reviewed` and exits
+      prints `proposal <old id> is not in the queue (...)` and exits
       non-zero; Studio shows the same text and the reloaded queue.
 - [ ] Exclusions: in one session the model runs `memory.write` with a value,
       then `memory.read`, then proposes it: queued **uncited**. Same for a
@@ -95,3 +95,8 @@ turns share one session, which "cited" needs.
 - [ ] Declined prompts exit non-zero: `notes rm <target> </dev/null`,
       `notes import <file> </dev/null`, `notes approve <conflicting id> </dev/null`.
 - [ ] Local REPL: `field_notes.read` works; a proposal queues uncited.
+- [ ] `shell.exec` `printenv AIVYX_CODER_NO_FIELD_NOTES` prints `1`, even
+      with the variable declared as `0` in the call's `env`.
+- [ ] On Linux with the default `[sandbox]`, `shell.exec` running
+      `aivyx-pa notes queue` fails (no Unix socket); see THREAT_MODEL §5.11
+      for where it doesn't.
