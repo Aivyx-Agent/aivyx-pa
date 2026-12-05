@@ -321,7 +321,7 @@ aivyx-checkpoint = { git = "https://github.com/Aivyx-Agent/aivyx-checkpoint", re
 aivyx-secrets = { git = "https://github.com/Aivyx-Agent/aivyx-secrets", rev = "5b871c32999c6d281f0bda5fae4faa684449b9df" }
 
 # Field notes: operator-approved keyed facts about named targets (shared logic;
-# pa provides the storage). Pinned by commit SHA (v0.1.0).
+# pa provides the storage). Pinned by commit SHA (v0.1.4).
 # MUST stay a public repo — see the aivyx-confine entry above for why.
 aivyx-fieldnotes = { git = "https://github.com/Aivyx-Agent/aivyx-fieldnotes", rev = "1fe6276e96af15f27316271ea64e7648d8995a87" }
 

@@ -341,6 +341,8 @@ fn render_diff(d: &NotesImportPreview) -> String {
             neutralise(&t.name),
             t.kind.as_str(),
             t.description.as_deref().map_or_else(|| "-".into(), neutralise),
+            // Defensive clamp: the daemon refuses a new target's out-of-range
+            // TTL before any preview, so this never changes a value today.
             t.default_ttl_days.map_or_else(
                 || "default".to_string(),
                 |n| format!("{} days", n.clamp(1, aivyx_fieldnotes::MAX_TTL_DAYS))
@@ -694,8 +696,10 @@ mod tests {
         assert_eq!(conflict_current("changed: current value is alpine"), Some(Some("alpine")));
         assert_eq!(conflict_current("changed: the fact no longer exists"), Some(None));
         assert_eq!(conflict_current("no such proposal"), None);
-        // A replaced proposal's old id is not a conflict: the error stands.
-        assert_eq!(conflict_current("proposal 1 was replaced or already reviewed"), None);
+        // A proposal no longer in the queue is not a conflict: the error
+        // stands (printed as the daemon sent it; non-zero exit).
+        let gone = aivyx_ipc::protocol::notes_proposal_gone_text(1);
+        assert_eq!(conflict_current(&gone), None);
         assert!(retry_with_force(false, true));
         assert!(!retry_with_force(false, false));
         assert!(!retry_with_force(true, true));
@@ -825,19 +829,6 @@ mod tests {
         assert!(out.contains("new target t  kind api  description payments  expiry 30 days"), "{out}");
         assert!(out.contains("+ t.k = v") && out.contains("~ t.j: a -> b"), "{out}");
         assert!(out.contains("1 added, 1 changed, 3 unchanged, 1 new target"), "{out}");
-        // A TTL shows as it takes effect (clamped, like Target::ttl_days).
-        let out = render_diff(&NotesImportPreview {
-            added: vec![],
-            changed: vec![],
-            unchanged: 0,
-            new_targets: vec![NewTargetWire {
-                name: "t".into(),
-                kind: TargetKind::Api,
-                description: None,
-                default_ttl_days: Some(9999),
-            }],
-        });
-        assert!(out.contains("expiry 3650 days"), "{out}");
     }
 
     #[test]

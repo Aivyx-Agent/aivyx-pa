@@ -144,6 +144,23 @@ pub struct SecretInfoWire {
     pub last_used: Option<u64>,
 }
 
+/// The tail of the daemon's refusal for a field-notes proposal id that is
+/// not in the queue (`Refusal::UnknownProposal`): since aivyx-fieldnotes
+/// 0.1.4 a re-proposal of the same fact replaces a pending one under a new
+/// id. Shared so the daemon, the CLI and Studio say and recognise the same
+/// text.
+pub const NOTES_PROPOSAL_GONE: &str = " is not in the queue (it doesn't exist, was replaced by a newer proposal for the same fact, or was already reviewed)";
+
+/// `"proposal N is not in the queue (...)"`.
+pub fn notes_proposal_gone_text(id: u64) -> String {
+    format!("proposal {id}{NOTES_PROPOSAL_GONE}")
+}
+
+/// The id in [`notes_proposal_gone_text`]'s text, `None` for any other text.
+pub fn parse_notes_proposal_gone(text: &str) -> Option<u64> {
+    text.strip_prefix("proposal ")?.strip_suffix(NOTES_PROPOSAL_GONE)?.parse().ok()
+}
+
 /// A target an import would create, on the wire (mirror of
 /// `aivyx_fieldnotes::NewTarget`, which is not serde).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

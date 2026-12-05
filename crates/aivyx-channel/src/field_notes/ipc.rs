@@ -30,12 +30,6 @@ fn store_error(_: &StoreError) -> QueryResponsePayload {
     error("notes_unavailable", "the field-notes store couldn't be read or written")
 }
 
-/// What the operator hears for a proposal id that is gone: replaced by a
-/// newer proposal for the same fact, or already approved or rejected.
-pub fn replaced_text(id: u64) -> String {
-    format!("proposal {id} was replaced or already reviewed")
-}
-
 /// The operator-facing refusal text. A conflict carries the current value
 /// (the operator owns it); every other refusal's text holds no value.
 fn refusal_text(r: &Refusal) -> String {
@@ -43,8 +37,8 @@ fn refusal_text(r: &Refusal) -> String {
         Refusal::Conflict { current: Some(c) } => format!("changed: current value is {c}"),
         Refusal::Conflict { current: None } => "changed: the fact no longer exists".into(),
         // A re-proposal replaces a pending one under a new id (crate 0.1.4),
-        // so an approve or reject of the old id lands here.
-        Refusal::UnknownProposal(id) => replaced_text(*id),
+        // so an approve or reject of the old id lands here too.
+        Refusal::UnknownProposal(id) => aivyx_ipc::protocol::notes_proposal_gone_text(*id),
         other => other.to_string(),
     }
 }
@@ -346,7 +340,11 @@ mod tests {
         assert_eq!(s.load().await.unwrap().queue[0].id, 2);
         for o in [Op::Approve { id: 1, value: None, force: false }, Op::Reject { id: 1 }] {
             let r = done(handle_notes_query(&op(o), Some(&s), None, &cat, None).await);
-            assert_eq!(r.unwrap_err(), "proposal 1 was replaced or already reviewed");
+            assert_eq!(
+                r.unwrap_err(),
+                "proposal 1 is not in the queue (it doesn't exist, was replaced by a newer \
+                 proposal for the same fact, or was already reviewed)"
+            );
         }
         assert_eq!(s.load().await.unwrap().queue.len(), 1);
     }

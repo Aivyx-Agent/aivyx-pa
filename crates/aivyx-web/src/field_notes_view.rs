@@ -79,10 +79,11 @@ impl FieldNotesUi {
                     self.conflicts.insert(n, current);
                 }
                 _ => {
-                    // A replaced (or already reviewed) proposal: its card is
+                    // A proposal no longer in the queue (replaced, or already
+                    // reviewed): its card is
                     // stale. The list is reloaded after every op result, so
                     // the queue shows the new proposal; drop any conflict.
-                    if let Some(n) = parse_replaced(&e) {
+                    if let Some(n) = aivyx_ipc::protocol::parse_notes_proposal_gone(&e) {
                         self.conflicts.remove(&n);
                     }
                     self.error = Some(e);
@@ -173,16 +174,6 @@ pub fn citation_badge(p: &Proposal) -> Result<String, ()> {
 /// The correlation id's proposal number for an approve (`notes-approve-7`).
 pub fn approve_id(id: &str) -> Option<u64> {
     id.strip_prefix("notes-approve-")?.parse().ok()
-}
-
-/// `"proposal N was replaced or already reviewed"` (the daemon's text for a
-/// proposal id that is gone; a re-proposal of the same fact gets a new id)
-/// -> `Some(N)`.
-pub fn parse_replaced(err: &str) -> Option<u64> {
-    err.strip_prefix("proposal ")?
-        .strip_suffix(" was replaced or already reviewed")?
-        .parse()
-        .ok()
 }
 
 /// A target's default expiry as it takes effect: the crate clamps a stored
@@ -332,6 +323,9 @@ pub fn new_target_label(t: &NewTargetWire) -> String {
         out.push_str(d);
     }
     match t.default_ttl_days {
+        // Defensive: the daemon refuses an import with an out-of-range TTL
+        // for a new target before any preview, so this clamp never changes
+        // a value today.
         Some(n) => out.push_str(&format!(" · default expiry {} days", shown_ttl(n))),
         None => out.push_str(" · default expiry (standard)"),
     }
@@ -889,15 +883,18 @@ mod tests {
     }
 
     #[test]
-    fn a_replaced_proposal_is_reported_and_its_conflict_dropped() {
-        assert_eq!(parse_replaced("proposal 7 was replaced or already reviewed"), Some(7));
-        assert_eq!(parse_replaced("no proposal 7"), None);
+    fn a_proposal_not_in_the_queue_is_reported_and_its_conflict_dropped() {
+        use aivyx_ipc::protocol::{notes_proposal_gone_text, parse_notes_proposal_gone};
+        let gone = notes_proposal_gone_text(7);
+        assert!(gone.starts_with("proposal 7 is not in the queue (it doesn't exist, was replaced"), "{gone}");
+        assert_eq!(parse_notes_proposal_gone(&gone), Some(7));
+        assert_eq!(parse_notes_proposal_gone("no proposal 7"), None);
         let mut ui = FieldNotesUi::default();
         ui.on_op_result("notes-approve-7", Err("changed: current value is old".into()));
         assert!(ui.conflicts.contains_key(&7));
-        ui.on_op_result("notes-approve-7", Err("proposal 7 was replaced or already reviewed".into()));
+        ui.on_op_result("notes-approve-7", Err(gone.clone()));
         assert!(!ui.conflicts.contains_key(&7));
-        assert_eq!(ui.error.as_deref(), Some("proposal 7 was replaced or already reviewed"));
+        assert_eq!(ui.error.as_deref(), Some(gone.as_str()));
     }
 
     #[test]
@@ -908,8 +905,6 @@ mod tests {
         assert_eq!(ttl_field(&t(Some(0))), "1");
         assert_eq!(ttl_field(&t(Some(9999))), "3650");
         assert_eq!(shown_ttl(9999), t(Some(9999)).ttl_days());
-        let w = NewTargetWire { name: "w".into(), kind: TargetKind::Host, description: None, default_ttl_days: Some(9999) };
-        assert_eq!(new_target_label(&w), "w (host) · default expiry 3650 days");
     }
 
     #[test]
