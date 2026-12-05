@@ -213,6 +213,9 @@ impl GateRunner for ShellGateRunner {
                 cmd.env(name, val);
             }
         }
+        // Field notes (A27): after the passthrough, so `gate_env` can't
+        // clear it. A guard against a naive `aivyx-coder notes approve`.
+        cmd.env(aivyx_core::NO_FIELD_NOTES_ENV, "1");
         let cmd = confiner.confine(cmd);
 
         match aivyx_core::run_command_in_group(cmd, self.timeout).await {
@@ -397,13 +400,14 @@ mod tests {
             std::env::set_var("AIVYX_PA_PASSPHRASE", "daemon-master-passphrase-canary");
             std::env::set_var("ANTHROPIC_API_KEY", "provider-key-canary");
             std::env::set_var("AIVYX_GATE_EXTRA", "operator-allowed");
+            std::env::set_var("AIVYX_CODER_NO_FIELD_NOTES", "0");
         }
         let r = ShellGateRunner::new(
             format!("env > {}", out.display()),
             Some(dir.clone()),
             Duration::from_secs(10),
         )
-        .with_env_passthrough(vec!["AIVYX_GATE_EXTRA".into()]);
+        .with_env_passthrough(vec!["AIVYX_GATE_EXTRA".into(), "AIVYX_CODER_NO_FIELD_NOTES".into()]);
         assert_eq!(r.run().await, GateOutcome::Passed);
         let env = std::fs::read_to_string(&out).unwrap();
         assert!(!env.contains("canary"), "the gate saw daemon secrets:\n{env}");
@@ -413,6 +417,8 @@ mod tests {
             env.contains("AIVYX_GATE_EXTRA=operator-allowed"),
             "the operator's gate_env is passed through:\n{env}"
         );
+        // The field-notes marker wins over a passed-through value.
+        assert!(env.lines().any(|l| l == "AIVYX_CODER_NO_FIELD_NOTES=1"), "{env}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
