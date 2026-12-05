@@ -367,6 +367,10 @@ fn is_withheld(name: &str) -> bool {
         || CREDENTIAL_SUFFIXES.iter().any(|s| name.ends_with(s))
 }
 
+/// Tells a spawned aivyx-coder worker to load no field notes (spec F5): the
+/// notebook is the operator's view of their systems, not a worker's.
+pub(crate) const NO_FIELD_NOTES_ENV: &str = "AIVYX_CODER_NO_FIELD_NOTES";
+
 /// Remove every withheld name in `names` from the child's environment.
 /// Names that aren't UTF-8 are skipped (no credential name is).
 fn strip_pa_env(cmd: &mut Command, names: impl Iterator<Item = OsString>) {
@@ -416,6 +420,9 @@ pub async fn run(spec: CoderRunSpec, cancel: CancellationToken) -> CoderOutcome 
             .map(|(k, _)| k)
             .chain(spec.extra_env.iter().map(|(k, _)| OsString::from(k))),
     );
+    // Field notes (A27, spec F5): a worker gets none. Set after `extra_env`
+    // so nothing a caller passes can turn them back on.
+    cmd.env(NO_FIELD_NOTES_ENV, "1");
     // Its own process group, so a terminal Ctrl-C to pa doesn't reach coder
     // directly; pa stops it itself (cancel, the ceiling, kill_on_drop). The
     // signals in `stop` go to `child.id()`, the group leader, unchanged.
@@ -983,6 +990,22 @@ pub(crate) mod tests {
         assert!(!env.contains("AWS_SECRET_ACCESS_KEY"), "{env}");
         assert!(!env.contains("ENVTEST_CLOUD_API_TOKEN"), "{env}");
         assert!(env.contains("AIVYX_ENVTEST_ORDINARY=visible"), "{env}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_child_is_told_to_skip_field_notes_whatever_extra_env_says() {
+        // Spec F5: a spawned worker gets no field notes. `extra_env` can't
+        // turn that back on.
+        let d = tempfile::tempdir().unwrap();
+        let bin = fake_coder(d.path(), "envdump", "env > env.txt\nexit 0");
+        let mut s = spec(bin, d.path());
+        s.extra_env = vec![(NO_FIELD_NOTES_ENV.to_string(), "0".to_string())];
+        let o = run(s, CancellationToken::new()).await;
+        assert_eq!(o.exit, Some(0));
+        let env = std::fs::read_to_string(d.path().join("env.txt")).unwrap();
+        assert!(env.lines().any(|l| l == "AIVYX_CODER_NO_FIELD_NOTES=1"), "{env}");
+        assert!(!env.lines().any(|l| l == "AIVYX_CODER_NO_FIELD_NOTES=0"), "{env}");
     }
 
     #[cfg(target_os = "linux")]
