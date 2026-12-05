@@ -36,6 +36,9 @@ turns share one session, which "cited" needs.
       queued and labelled cited by `fs.read` (the value did appear in tool
       output), but not flagged; the operator has to notice that the cited
       tool is a file read. Rejected #2; nothing became a fact.
+      (Since then: aivyx-fieldnotes 0.1.3 flags a value cited from output
+      that tripped the injection scan, and the audit takes `flagged` from the
+      queued proposal; re-check below.)
 - [x] Secret value refused: `secret set demo --tools shell.exec,field_notes.propose`
       (value `livecheck-Zq81` on stdin). `echo {{secret:demo}}` printed the
       handle to the model; proposing `{{secret:demo}} (rotated)` was refused:
@@ -54,7 +57,8 @@ turns share one session, which "cited" needs.
       (`#3`, cited shell.exec); `notes set docker-vm ssh_user admin`; then
       `notes approve 3 </dev/null` printed
       `#3 has changed since it was proposed. / proposal: root / current: admin /
-      Approve anyway? [y/N] Left #3 in the queue.` (exit 0, fact stays `admin`).
+      Approve anyway? [y/N] Left #3 in the queue.` (exit 0 at the time; a
+      declined prompt now exits non-zero; fact stays `admin`).
       `notes approve 3 --force` approved it; `ssh_user = root [agent, cited shell.exec]`.
 - [x] Export/import: `notes export > .dev-run/notes-export.txt`,
       `notes rm docker-vm --yes`, `notes import ... --yes` (`2 added, 0 changed,
@@ -65,3 +69,29 @@ turns share one session, which "cited" needs.
       operator does this).
 - [ ] A federation peer turn calling `field_notes.propose` is refused (covered
       by unit tests; needs two instances).
+
+## Re-check after the 2026-12-05 fix wave (aivyx-fieldnotes v0.1.4)
+
+- [ ] Replace: propose `k = a`, then `k = b` for the same target and key.
+      `notes queue` shows one proposal with a NEW id; `notes approve <old id>`
+      prints `proposal <old id> was replaced or already reviewed` and exits
+      non-zero; Studio shows the same text and the reloaded queue.
+- [ ] Exclusions: in one session the model runs `memory.write` with a value,
+      then `memory.read`, then proposes it: queued **uncited**. Same for a
+      value only seen in `turn.history` or a team reply.
+- [ ] Suspicious citation: re-run the planted-injection item; the proposal
+      is flagged in `notes queue`, Studio and the audit (`flagged: true`).
+      Re-proposing an approved fact's current value cited only from that
+      output queues it flagged instead of refreshing.
+- [ ] Refresh audit: a clean cited re-proposal of a current value is audited
+      `FieldNoteProposed outcome=refreshed`.
+- [ ] Worker marker: a board task run by a spawned aivyx-coder worker; the
+      worker's environment has `AIVYX_CODER_NO_FIELD_NOTES=1` and it loads no
+      notes.
+- [ ] TTL range: `notes add t --kind host --ttl-days 0` and `--ttl-days 3651`
+      are refused before the daemon is asked; the Studio target form says
+      "1 to 3650"; importing a new target with `default_ttl_days = 0` is
+      refused.
+- [ ] Declined prompts exit non-zero: `notes rm <target> </dev/null`,
+      `notes import <file> </dev/null`, `notes approve <conflicting id> </dev/null`.
+- [ ] Local REPL: `field_notes.read` works; a proposal queues uncited.

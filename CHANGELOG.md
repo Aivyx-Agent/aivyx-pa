@@ -30,8 +30,12 @@ All notable changes to Aivyx are recorded here. This project adheres to
   or chat-app channel sessions; the local REPL has both tools but no index
   or citations, so its proposals queue uncited. A failed audit append after
   a successful notes operation is only logged to stderr, as for secrets.
-  `aivyx-pa notes import` exits non-zero when its prompt is declined, as a
-  declined `approve` does. Notes can be exported to and imported from
+  `aivyx-pa notes import` and `notes rm <target>` exit non-zero when their
+  prompt is declined, as a declined `approve` does. A new proposal for a
+  fact with one already pending replaces it under a new id; the old id is
+  refused as "replaced or already reviewed". A target's default expiry is
+  1 to 3650 days. A citation from output that looked like a prompt
+  injection never refreshes a fact (aivyx-fieldnotes 0.1.4). Notes can be exported to and imported from
   aivyx-coder. New: the audit events `field_note_proposed`,
   `field_note_read`, `field_note_approved`, `field_note_rejected` and
   `field_note_changed` (target and key, never a value), and a 31st

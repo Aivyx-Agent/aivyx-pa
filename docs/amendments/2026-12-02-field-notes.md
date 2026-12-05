@@ -64,11 +64,21 @@ without approval. This is best effort, not proof the value was re-observed:
 the model can still echo a value through a tool it controls (`shell.exec`
 running `echo`, `fs.read` of a file it wrote). Model-authored outputs are
 excluded as above, and every refresh is audited as `FieldNoteProposed` with
-`outcome = "refreshed"`.
+`outcome = "refreshed"`. A citation from output that tripped the injection
+scan never refreshes; the proposal queues flagged instead (crate 0.1.4).
+
+A new proposal for a target and key that already has one pending replaces
+it under a **new** id, so an approval always binds to what the operator
+saw. Approving or rejecting the old id is refused: the operator surfaces say
+"proposal N was replaced or already reviewed" (the CLI exits non-zero,
+Studio reloads the queue).
 
 ## Expiry
 
-A fact expires after 90 days (`DEFAULT_TTL_DAYS`) or its target's own TTL.
+A fact expires after 90 days (`DEFAULT_TTL_DAYS`) or its target's own TTL,
+which must be 1 to 3650 days (`MAX_TTL_DAYS`; `Refusal::BadTtl` on a target
+upsert and on import of a new target). A stored TTL outside that range is
+clamped, and the operator surfaces show the clamped value.
 Expired facts are still shown to the model, marked STALE. The operator sets
 a fact's expiry with `aivyx-pa notes expiry` (`--days N` or `--never`).
 

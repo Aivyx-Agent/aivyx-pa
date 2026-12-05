@@ -74,7 +74,14 @@ fact's check date is refreshed without asking you. This is best effort: the
 agent could still echo a value through a tool it controls (a shell `echo`,
 a file it wrote). Model-written output is excluded as above, and every
 refresh is in the audit log as `field_note_proposed` with
-`outcome = "refreshed"`.
+`outcome = "refreshed"`. A value cited only from output that looked like a
+prompt injection never refreshes; it queues flagged for you instead.
+
+If the agent proposes a new value for a fact that already has a proposal
+waiting, the new one replaces it with a **new id**, so you always approve
+what you saw. Approving or rejecting the old id says "proposal N was
+replaced or already reviewed" (the CLI exits non-zero; Studio reloads the
+queue).
 
 ### Conflicts
 
@@ -86,7 +93,8 @@ non-zero). Studio shows "Approve anyway".
 
 ## Expiry
 
-A fact expires after 90 days, or after the target's own `--ttl-days`. An
+A fact expires after 90 days, or after the target's own `--ttl-days`
+(1 to 3650 days; anything else is refused). An
 expired fact is still shown to the agent, marked STALE, so it knows to
 check it.
 
