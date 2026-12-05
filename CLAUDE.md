@@ -147,8 +147,10 @@ frontend crate outside `default-members`.
   `{{secret:name}}` handles are resolved after the allowlist and before
   `required_scope`, everything recorded keeps the handle, and tool output
   is scrubbed (`aivyx-secrets`, own repo; see `docs/SECRETS.md`). Since A27:
-  every successful, scrubbed tool output is recorded in a per-session
-  citation log (last 50, 64 KiB each), which labels `field_notes.propose`
+  every successful, scrubbed tool output (except model-authored ones:
+  memory, team replies, the agent's own notes; `output_is_model_authored`)
+  is recorded in a per-session citation log (last 50, 64 KiB each), which
+  labels `field_notes.propose`
   proposals cited or uncited; the model reads and proposes field notes,
   only the operator approves (`aivyx-fieldnotes`, own repo; see
   `docs/FIELD_NOTES.md`).

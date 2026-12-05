@@ -16,12 +16,22 @@ All notable changes to Aivyx are recorded here. This project adheres to
   page. A proposal is marked cited when its value appeared in a recent tool
   output of the session (recorded after secret scrubbing), but cited does
   not mean true: the value may come from a web page, and a value cited
-  from output that looked like a prompt injection is flagged. The agent may
+  from output that looked like a prompt injection is flagged. Output the
+  model essentially wrote itself (memory, past turns, its workspace and
+  skills, team, specialist and federation replies, its own tasks and
+  notes) never counts as a citation. A cited re-proposal of a fact's
+  current value refreshes its check date: a best effort, since the model
+  could echo a value through a tool it controls; every refresh is audited
+  as `field_note_proposed` with outcome `refreshed`. The agent may
   propose a `{{secret:NAME}}` handle, which is stored as written. Facts expire after 90
   days or the target's own limit and are shown as STALE, not hidden. A
   value that holds a stored secret is refused. Not available to federation
-  peers, aivyx-coder workers, or sessions not wired for secrets (the local
-  REPL, chat-app channels). Notes can be exported to and imported from
+  peers, aivyx-coder workers (started with `AIVYX_CODER_NO_FIELD_NOTES=1`),
+  or chat-app channel sessions; the local REPL has both tools but no index
+  or citations, so its proposals queue uncited. A failed audit append after
+  a successful notes operation is only logged to stderr, as for secrets.
+  `aivyx-pa notes import` exits non-zero when its prompt is declined, as a
+  declined `approve` does. Notes can be exported to and imported from
   aivyx-coder. New: the audit events `field_note_proposed`,
   `field_note_read`, `field_note_approved`, `field_note_rejected` and
   `field_note_changed` (target and key, never a value), and a 31st

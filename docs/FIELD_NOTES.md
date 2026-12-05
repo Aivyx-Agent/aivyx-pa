@@ -52,8 +52,12 @@ it is **cited**.
 - **Cited**: the value appears in a recent tool output of that session (the
   last 50 outputs, each up to 64 KiB, after secret scrubbing) as a
   standalone word, not inside a longer word or number.
-  The field-notes tools' own output never counts: a fact read back
-  from the notebook is not evidence for it.
+  Output that is essentially text a model wrote never counts: the
+  field-notes tools' own, memory (`memory.*`, `graph.*`), past turns
+  (`turn.history`), the agent's workspace, learned skills, reflections,
+  roles, team and specialist replies, federation peers' replies, and the
+  agent's own loop notes, board comments, tasks, reminders, schedules and
+  missions. A value the agent stored and read back is not evidence for it.
 - **Uncited**: it doesn't. The agent may have guessed.
 - **Flags**: the value or reason looks like a prompt injection, or the
   tool output the value was cited from did ("cited output: … looked like a
@@ -66,7 +70,11 @@ come from output an attacker wrote, such as a web page or a file. Read the
 value and judge it yourself.
 
 If the agent proposes a fact's current value again and it is cited, the
-fact's check date is refreshed without asking you.
+fact's check date is refreshed without asking you. This is best effort: the
+agent could still echo a value through a tool it controls (a shell `echo`,
+a file it wrote). Model-written output is excluded as above, and every
+refresh is in the audit log as `field_note_proposed` with
+`outcome = "refreshed"`.
 
 ### Conflicts
 
@@ -99,7 +107,7 @@ new target with its kind, description and TTL, before you apply it.
 
 The same file format moves notes to and from aivyx-coder. Import shows the
 added facts, the changed facts and the new targets, then asks (`--yes`
-skips). It never changes an existing target's kind, description or TTL.
+skips; declining imports nothing and exits non-zero). It never changes an existing target's kind, description or TTL.
 Imported facts keep the check and expiry dates they were exported with.
 
 ## Where it works
@@ -107,12 +115,17 @@ Imported facts keep the check and expiry dates they were exported with.
 Main chat, the autonomous loop, standing agents and board work run by pa
 itself, and voice. These are the sessions wired for secrets.
 
+The local REPL (`aivyx-pa` with no arguments) has both tools but no index
+and no citations: the agent can read notes there, and anything it proposes
+queues uncited.
+
 Not available:
 
 - federation peers: no index, and both tools refuse;
-- spawned aivyx-coder workers;
-- sessions not wired for secrets: the local REPL, channel sessions
-  (Telegram, Discord, Matrix, Signal, Proton, Slack) and remote adapters.
+- spawned aivyx-coder workers: pa starts them with
+  `AIVYX_CODER_NO_FIELD_NOTES=1`, so they load no notes;
+- channel sessions not wired for secrets (Telegram, Discord, Matrix,
+  Signal, Proton, Slack) and remote adapters.
   Their scopes are Trusted-only, so a semi-trusted channel can't use the
   tools.
 
@@ -124,6 +137,12 @@ Team specialists get the tools only if their role's tool allowlist names
 `field_note_proposed`, `field_note_read`, `field_note_approved`,
 `field_note_rejected` and `field_note_changed` carry the target and key,
 never a value. A name that isn't valid is recorded as `<invalid>`.
+`field_note_proposed` also records the outcome (queued, refreshed or
+refused) and the cited and flagged marks the queued proposal carries.
+
+If writing the audit event fails after one of your notes operations
+succeeded, the operation stands and the failure is only logged to stderr,
+the same as for secrets.
 
 Storage is the encrypted `KeyDomain::FieldNotes` domain. A corrupt store is
 an error; it is never replaced by an empty one.

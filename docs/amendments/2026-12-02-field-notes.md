@@ -2,9 +2,10 @@
 
 **Date:** 2026-12-02
 **Phase:** Field notes (preview; spec `2026-12-01-field-notes-design.md` in
-`aivyx-ecosystem`; crate `aivyx-fieldnotes` v0.1.2, own repo).
-**Amends:** **D1** (the turn loop contract): every successful tool output,
-after secret scrubbing, is recorded into a per-session citation log, and two
+`aivyx-ecosystem`; crate `aivyx-fieldnotes` v0.1.4, own repo).
+**Amends:** **D1** (the turn loop contract): every successful tool output
+that a model did not essentially write itself, after secret scrubbing, is
+recorded into a per-session citation log, and two
 tools read and propose notes. **D7** (encrypted storage): one new key
 domain, `KeyDomain::FieldNotes`.
 **Leaves unchanged:** D2–D6, the outcome types, and the other amendments.
@@ -39,9 +40,16 @@ read them and can propose a new one. It can never write one.
 After scrubbing (D1, A26), each **successful** tool output is recorded in a
 per-session log: the last 50 outputs, each at most 64 KiB, and at most 32
 sessions held. Failed calls are not recorded (an error can echo model
-input), nor are the `field_notes.*` tools' own outputs (a fact read back is
-not evidence for it, and would let a read-then-propose refresh a stale fact
-without the operator). A proposal is **cited** when its value appears in a recent output as
+input), nor are the outputs of tools whose output is essentially text a
+model wrote (`output_is_model_authored` in `aivyx-core/src/agent.rs`): the
+`field_notes.*` tools themselves (a fact read back is not evidence for it),
+`memory.*`, `graph.*`, `turn.history`, `workspace.*`, `skills.*`,
+`reflection.*`, `role.*`, `team.*` and the team tools (`delegate_task`,
+`query_agent`, `send_message`, `read_message`, `decompose_task`,
+`synthesize_results`, `verify_output`), `federation.*`, and `loop.*`,
+`board.*`, `task.*`, `remind.*`, `schedule.*`, `mission.*`. Citing those
+would let the model store a value, read it back and propose it as cited. A
+proposal is **cited** when its value appears in a recent output as
 a standalone token: not inside a longer word or number, and with the parts
 around `{{secret:NAME}}` handles in order.
 
@@ -52,7 +60,11 @@ one is flagged (aivyx-fieldnotes 0.1.3). Injection flags are hints. The
 operator decides.
 
 A cited re-proposal of a fact's current value refreshes its check date
-without approval.
+without approval. This is best effort, not proof the value was re-observed:
+the model can still echo a value through a tool it controls (`shell.exec`
+running `echo`, `fs.read` of a file it wrote). Model-authored outputs are
+excluded as above, and every refresh is audited as `FieldNoteProposed` with
+`outcome = "refreshed"`.
 
 ## Expiry
 
@@ -100,22 +112,29 @@ replaced by an empty one.
 
 | Event | When |
 |---|---|
-| `FieldNoteProposed` | the model queued or refreshed a proposal (target, key) |
+| `FieldNoteProposed` | the model proposed (target, key, `outcome` queued, refreshed or refused, `cited`, `flagged` as the queued proposal carries them) |
 | `FieldNoteRead` | the model read a target (target) |
 | `FieldNoteApproved` | the operator approved (target, key, edited) |
 | `FieldNoteRejected` | the operator rejected (target, key) |
 | `FieldNoteChanged` | the operator changed the store (op, target, key) |
 
 No event holds a value. A name that is not valid is audited as `<invalid>`.
+If appending the audit event fails after an operator's notes operation
+succeeded, the operation stands and the failure is only logged to stderr,
+as for secrets (A26).
 
 ## Where field notes work
 
 The same sessions that are wired for secrets: main chat, the autonomous
 loop, standing agents and board work run by pa itself, and voice.
 
+The local REPL gets both tools from the shared tool list but no index and
+no citation log: it can read notes, and its proposals queue uncited.
+
 Not available: federation peers (refused, and no index), spawned
-aivyx-coder workers, and sessions not wired for secrets (the local REPL,
-channel sessions for Telegram, Discord, Matrix, Signal, Proton and Slack,
-and remote adapters). Their scopes are Trusted-only, so a semi-trusted
+aivyx-coder workers (pa sets `AIVYX_CODER_NO_FIELD_NOTES=1` in the worker's
+environment, which a caller's extra environment cannot override), and
+channel sessions not wired for secrets (Telegram, Discord, Matrix, Signal,
+Proton and Slack, and remote adapters). Their scopes are Trusted-only, so a semi-trusted
 channel cannot use the tools. Team specialists get the tools only when
 their role's tool allowlist names them.

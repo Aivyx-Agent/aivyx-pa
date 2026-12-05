@@ -23,6 +23,12 @@ Cited doesn't mean true, and uncited doesn't mean false. A cited value can
 come from something an attacker wrote, such as a web page. Read the value,
 edit it if needed, then approve or reject.
 
+If the assistant suggests a fact's current value again and it is cited,
+the fact's check date is refreshed without asking you. That is a best
+effort, not proof: the assistant could repeat a value through a tool it
+controls. Values it wrote itself (its memory, its notes, team replies)
+never count as cited, and every refresh is in the audit log.
+
 If the fact changed after the suggestion was queued, approving is refused.
 Check the current value, then choose **Approve anyway** if you still want it.
 
@@ -47,4 +53,5 @@ See the [command-line reference](../manual/reference/01-cli.md#aivyx-pa-notes)
 and `docs/FIELD_NOTES.md` for every command, export and import to
 aivyx-coder, and what isn't covered. Field notes work in the main chat, the
 autonomous loop, standing agents, board work and voice; not for federation
-peers, aivyx-coder workers, or chat-app sessions.
+peers, aivyx-coder workers, or chat-app sessions. In the local terminal chat
+the assistant can read notes, but its suggestions are always uncited.
