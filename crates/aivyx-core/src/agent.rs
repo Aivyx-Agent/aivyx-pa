@@ -2437,12 +2437,13 @@ impl ConcreteAgent {
 
         // Field notes — remember what the tool said (already scrubbed), so a
         // proposed fact can be checked against it. A peer's calls and failed
-        // calls are never recorded, nor are the field-notes tools' own: a
-        // fact read back from the notebook is not evidence for it, and citing
-        // it would let a read-then-propose refresh a stale fact unseen.
+        // calls are never recorded, nor are tools whose output is text a
+        // model wrote (see `output_is_model_authored`): a value read back
+        // from the agent's own notes is not evidence for it, and citing it
+        // would let a write-read-propose refresh a stale fact unseen.
         if let Some(log) = &self.citations
             && message_origin != MessageOrigin::Peer
-            && !tool_name_str.starts_with("field_notes.")
+            && !output_is_model_authored(&tool_name_str)
             && let ToolOutcome::Completed { output, .. } = &outcome
         {
             let text = match output {
@@ -2611,6 +2612,61 @@ impl ConcreteAgent {
 /// per-tool does exist today (`injection_scan_enabled` /
 /// `injection_scan_exempt` on this struct), so a false positive there is
 /// no longer an unconditional hard-stop with no escape hatch.
+/// Field notes (A27) — tools whose output is essentially text a model wrote,
+/// so it is never recorded in the citation log. Citing it would let the model
+/// launder a value it made up: store it, read it back, propose it as cited.
+///
+/// - `field_notes.*`: the notebook itself; a fact is not evidence for itself.
+/// - `memory.*`: entries the model wrote (`memory.write`) or that were
+///   extracted from the conversation; reads, searches and the write/forget
+///   acknowledgements all echo them.
+/// - `graph.*`: the knowledge graph, extracted by a model from memory.
+/// - `turn.history`: past turns, including the model's own replies.
+/// - `workspace.*`: the agent's own notebook directory.
+/// - `skills.*`: learned skills, authored by the agent.
+/// - `reflection.*`: the model's proposals about itself.
+/// - `role.*`: role/persona text the model switched to or wrote.
+/// - `team.*` and the Nonagon team tools (`delegate_task`, `query_agent`,
+///   `send_message`, `read_message`, `decompose_task`, `synthesize_results`,
+///   `verify_output`): replies of specialists, other model runs briefed by
+///   this one.
+/// - `federation.*`: a peer instance's agent reply (chat, task, its skills).
+/// - `loop.*`, `board.*`, `task.*`, `remind.*`, `schedule.*`, `mission.*`:
+///   notes, comments and items the model created; listing them echoes it.
+///
+/// Best effort: a tool the model controls can still echo a value (`shell.exec`
+/// running `echo`, `fs.read` of a file it wrote). Refreshes are audited.
+fn output_is_model_authored(tool_name: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "field_notes.",
+        "memory.",
+        "graph.",
+        "workspace.",
+        "skills.",
+        "reflection.",
+        "role.",
+        "team.",
+        "federation.",
+        "loop.",
+        "board.",
+        "task.",
+        "remind.",
+        "schedule.",
+        "mission.",
+    ];
+    const NAMES: &[&str] = &[
+        "turn.history",
+        "delegate_task",
+        "query_agent",
+        "send_message",
+        "read_message",
+        "decompose_task",
+        "synthesize_results",
+        "verify_output",
+    ];
+    PREFIXES.iter().any(|p| tool_name.starts_with(p)) || NAMES.contains(&tool_name)
+}
+
 fn check_for_injection(output: &serde_json::Value, tool_name: &str) -> Option<String> {
     let text = output.to_string();
     let finding = aivyx_injection_guard::scan_for_injection_markers(&text, tool_name)?;
@@ -10512,6 +10568,50 @@ mod tests {
         // A fact read back from the notebook is not evidence for it.
         let (log, session) = citation_turn_as("field_notes.read", false, false).await;
         assert!(log.cite(&session, "10.9.8.7").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_value_echoed_through_memory_read_is_not_citable() {
+        // The model wrote the memory itself: reading it back is not
+        // evidence, so proposing the value afterwards stays uncited.
+        let (log, session) = citation_turn_as("memory.read", false, false).await;
+        assert!(log.cite(&session, "10.9.8.7").is_none());
+    }
+
+    #[tokio::test]
+    async fn model_authored_tool_outputs_are_not_recorded() {
+        for name in [
+            "memory.search",
+            "memory.write",
+            "graph.query",
+            "turn.history",
+            "workspace.read",
+            "skills.invoke",
+            "reflection.propose",
+            "role.switch",
+            "team.run",
+            "loop.note",
+            "board.comment",
+            "task.list",
+            "remind.list",
+            "schedule.list",
+            "mission.status",
+            "federation.chat",
+            "federation.task",
+            "delegate_task",
+            "query_agent",
+            "read_message",
+            "synthesize_results",
+            "verify_output",
+        ] {
+            let (log, session) = citation_turn_as(name, false, false).await;
+            assert!(log.cite(&session, "10.9.8.7").is_none(), "{name} was recorded");
+        }
+        // An observation of the world still is.
+        for name in ["fs.read", "web.fetch", "net.dns", "gmail.read"] {
+            let (log, session) = citation_turn_as(name, false, false).await;
+            assert!(log.cite(&session, "10.9.8.7").is_some(), "{name} was not recorded");
+        }
     }
 
     #[tokio::test]
