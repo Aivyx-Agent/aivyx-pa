@@ -40,12 +40,14 @@ All notable changes to Aivyx are recorded here. This project adheres to
   aivyx-coder. New: the audit events `field_note_proposed`,
   `field_note_read`, `field_note_approved`, `field_note_rejected` and
   `field_note_changed` (target and key, never a value). Every process pa
-  starts for the model (`shell.exec`, `git.*`, tool processes, MCP stdio
-  servers, aivyx-coder workers) gets `AIVYX_CODER_NO_FIELD_NOTES=1`, a guard
-  against a naive `aivyx-coder notes approve`. "Only the operator approves"
-  holds while the confined shell can't reach the daemon socket (the Linux
-  default); not on macOS, with `[sandbox] allow_unix_sockets`, or with
-  `[studio] insecure_no_auth` (THREAT_MODEL §5.11). And a 31st
+  starts for the model (`shell.exec`, `git.*`, the loop gate, tool
+  processes, MCP stdio servers, aivyx-coder workers) gets
+  `AIVYX_CODER_NO_FIELD_NOTES=1`, a guard against a naive `aivyx-coder
+  notes approve`. "Only the operator approves" holds while the confined
+  shell can't reach the daemon socket (the Linux default); not on macOS,
+  with `[sandbox] allow_unix_sockets`, with `[studio] insecure_no_auth`, or
+  through an MCP stdio server or a `[[tool_process]]` without a sandbox
+  wrapper that can run commands (THREAT_MODEL §5.11). And a 31st
   encrypted storage domain.
 
 ### Changed

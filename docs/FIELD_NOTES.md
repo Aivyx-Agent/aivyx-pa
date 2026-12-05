@@ -147,11 +147,13 @@ Team specialists get the tools only if their role's tool allowlist names
 model drives can reach the daemon socket, which is the operator boundary.
 That is the Linux default: the confined shell can't open a Unix socket. It
 does not hold on macOS (the shell is unconfined), with `[sandbox]
-allow_unix_sockets = true`, or with `[studio] insecure_no_auth = true`; and
-an MCP stdio server that can run commands inherits `XDG_RUNTIME_DIR` from
-the daemon. pa also sets `AIVYX_CODER_NO_FIELD_NOTES=1` in every process it
-starts for the model (a guard against a naive `aivyx-coder notes approve`,
-not a boundary). An operator token for operator-only IPC operations is
+allow_unix_sockets = true`, with `[studio] insecure_no_auth = true`, or
+through an MCP stdio server or a `[[tool_process]]` without a sandbox
+wrapper that can run commands (both run unconfined). pa also sets
+`AIVYX_CODER_NO_FIELD_NOTES=1` in every process it starts for the model,
+the loop gate included (a guard against a naive `aivyx-coder notes
+approve`, not a boundary; an operator sandbox wrapper that clears the
+environment, such as `bwrap --clearenv`, drops it). An operator token for operator-only IPC operations is
 planned; see `docs/THREAT_MODEL.md` §5.11.
 
 ## Audit

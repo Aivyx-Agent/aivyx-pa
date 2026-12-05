@@ -145,10 +145,13 @@ as for secrets (A26).
 the daemon socket (the operator boundary): the Linux default, where the
 confined shell can't open an `AF_UNIX` socket. It does not hold on macOS
 (unconfined shell), with `[sandbox] allow_unix_sockets = true`, with
-`[studio] insecure_no_auth = true`, or through an MCP stdio server that can
-run commands (it inherits `XDG_RUNTIME_DIR`). pa sets
-`AIVYX_CODER_NO_FIELD_NOTES=1` in every process it starts for the model, a
-guard, not a boundary. An operator token for operator-only IPC operations
+`[studio] insecure_no_auth = true`, or through an MCP stdio server or a
+`[[tool_process]]` without a sandbox wrapper that can run commands (both
+run unconfined). pa sets `AIVYX_CODER_NO_FIELD_NOTES=1` in every process it
+starts for the model (`shell.exec`, `git.*`, the loop gate, tool
+processes, MCP stdio servers, aivyx-coder workers), a guard, not a
+boundary; an operator sandbox wrapper that clears the environment
+(`bwrap --clearenv`) drops it. An operator token for operator-only IPC operations
 is planned (`docs/THREAT_MODEL.md` §5.11).
 
 ## Where field notes work

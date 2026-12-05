@@ -508,14 +508,16 @@ link is printed only to the operator's own terminal: by an interactive
 `aivyx-pa daemon run`, by the chat REPL's banner (only when its stdout
 is a terminal, so `aivyx-pa | tee` can't store it), and on request by
 `aivyx-pa doctor` and `aivyx-pa studio`. Ward keeps the agent's file
-tools away from the token. On Linux with the default confinement,
-`shell.exec` can't open an `AF_UNIX` socket (seccomp, aivyx-confine
-`671e0bd`, see §4.1 item 5), so it can't reach the daemon socket, and
-`aivyx-pa studio --token` fails there too. Where shell confinement does
-not hold (macOS, where `shell.exec` runs unconfined under
-`NoopConfiner`; `[sandbox] allow_unix_sockets = true`), an agent allowed
-`shell.exec` can reach the `0600` socket and run operator commands; see
-§5.11. The browser's history keeps the pre-redirect
+tools away from the token. `aivyx-pa studio --token` only reads the
+token file; on Linux with the default confinement it fails from
+`shell.exec` because the confiner denies the token file and pa's config
+(Landlock, `shell_confine_deny_paths`), and the same confinement keeps
+`shell.exec` from opening an `AF_UNIX` socket (seccomp, aivyx-confine
+`671e0bd`, see §4.1 item 5), so it can't reach the daemon socket either.
+Where shell confinement does not hold (macOS, where `shell.exec` runs
+unconfined under `NoopConfiner`; `[sandbox] allow_unix_sockets = true`
+reaches the socket), an agent allowed `shell.exec` can act as the
+operator; see §5.11. The browser's history keeps the pre-redirect
 URL; anyone who can read the operator's browser profile already sits
 inside the trust boundary this does not claim to defend. A second
 account's own daemon can't bind the same default port while the first
@@ -1003,20 +1005,24 @@ can open that socket. "Only the operator approves" (field notes, A27)
 and "only the operator sets secrets and their bindings" (A26) hold only
 while shell confinement holds:
 
-- **Holds:** Linux with the default `[sandbox]`: `shell.exec` and `git.*`
-  can't create an `AF_UNIX` socket and lose `XDG_RUNTIME_DIR`.
+- **Holds:** Linux with the default `[sandbox]`: `shell.exec`, `git.*`
+  and the loop gate can't create an `AF_UNIX` socket (seccomp).
 - **Does not hold:** macOS (`shell.exec` runs unconfined,
   `NoopConfiner`); `[sandbox] allow_unix_sockets = true`; `[studio]
   insecure_no_auth = true` (the Studio WebSocket then needs no token, so
-  a command that can reach the port can drive it); and MCP stdio servers
-  that can run commands, which pa starts unconfined with the daemon's
-  environment, `XDG_RUNTIME_DIR` included.
+  a command that can reach the port can drive it); MCP stdio servers that
+  can run commands, which pa starts unconfined; and `[[tool_process]]`
+  entries that can run commands and have no sandbox wrapper, which are
+  unconfined too. (That an MCP server also inherits `XDG_RUNTIME_DIR` is
+  incidental: being unconfined is what matters, and the socket path can
+  be found without it.)
 
 pa sets `AIVYX_CODER_NO_FIELD_NOTES=1` in every process it starts for the
-model (`shell.exec`, `git.*`, tool processes, MCP stdio servers, spawned
-aivyx-coder workers), which aivyx-coder honours: a guard against the model
-naively running `aivyx-coder notes approve`, not a boundary (a command can
-unset it).
+model (`shell.exec`, `git.*`, the loop gate, tool processes, MCP stdio
+servers, spawned aivyx-coder workers), which aivyx-coder honours: a guard
+against the model naively running `aivyx-coder notes approve`, not a
+boundary. A command can unset it, and an operator sandbox wrapper that
+clears the environment (such as `bwrap --clearenv`) drops it.
 
 **Planned hardening:** an operator token (like Studio's) required for
 operator-only IPC operations, so reaching the socket is no longer enough
