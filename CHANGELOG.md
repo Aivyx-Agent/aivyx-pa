@@ -3,6 +3,13 @@
 All notable changes to Aivyx are recorded here. This project adheres to
 [Semantic Versioning](https://semver.org). Dates are ISO-8601.
 
+## [Unreleased]
+
+### Added
+
+- A "Secret handles" page in the user guide (`docs/guide/22-secret-handles.md`),
+  also in the Studio's guide.
+
 ## [2.3.0] - 2026-12-06
 
 ### Added

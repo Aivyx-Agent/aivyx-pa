@@ -34,6 +34,7 @@ Task-by-task, for everyday use. These pages are also built into the Studio
 19. [Packs](../guide/19-packs.md)
 20. [The board](../guide/20-board.md)
 21. [Field notes](../guide/21-field-notes.md)
+22. [Secret handles](../guide/22-secret-handles.md)
 
 ## Part 2 — Reference
 

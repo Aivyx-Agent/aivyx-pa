@@ -40,7 +40,7 @@ own limit. An expired fact is still shown to the assistant, marked STALE.
 You can set a fact's expiry in days, or to never.
 
 Don't put a password or token in a note. Such a value is refused. Use a
-secret handle such as `{{secret:proxmox_token}}` instead.
+[secret handle](22-secret-handles.md) such as `{{secret:proxmox_token}}` instead.
 
 ## From the terminal
 
