@@ -913,7 +913,11 @@ pub(crate) async fn run_routing_status(
     );
     print!("{}", render_classifier(&access.classifier));
     if escalation_active(Some(routing), &access.escalation) {
-        let cloud = shared_candidates(&prepared.config, &prepared.default, Some(&prepared.refresher.registry));
+        let cloud = shared_candidates(
+            &prepared.config,
+            &prepared.default,
+            Some(&prepared.refresher.registry),
+        );
         print!("{}", render_escalation(&access.escalation, &cloud));
     }
     // Model routing Part 4 — one residency poll (no background task: this

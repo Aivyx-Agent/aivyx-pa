@@ -191,6 +191,7 @@ pub async fn run_doctor() -> Result<(), String> {
                 &cfg.model.value,
                 cfg.model_entry.as_deref(),
                 cfg.reasoning_effort.as_deref(),
+                &format!("{:?}", cfg.provider.value).to_lowercase(),
                 &registry,
             );
             print!("{text}");

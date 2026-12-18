@@ -8313,13 +8313,16 @@ async fn run_async(
     // before any provider exists, so a value the model refuses stops
     // start-up with the valid choices instead of failing a request.
     let model_registry = models::load_registry()?;
-    let effort = models::resolve(
+    let (resolution, effort_note) = models::resolve_with_note(
         &model,
         config_model_entry.as_deref(),
         config_reasoning_effort.as_deref(),
         &model_registry,
-    )?
-    .effort;
+    )?;
+    if let Some(note) = effort_note {
+        eprintln!("aivyx-pa: {note}");
+    }
+    let effort = resolution.effort;
     let provider: Arc<dyn LlmProvider> = match provider_kind.value {
         ProviderKind::OpenAi => {
             // 2.0 (local-only): an OpenAI-compatible local server. The
@@ -8757,7 +8760,9 @@ async fn run_async(
     {
         let default_endpoint =
             routing::default_endpoint(provider_kind.value, routing_base_url.as_deref());
-        if let Some(first) = routing::shared_candidates(cfg, &default_endpoint, Some(&model_registry)).first() {
+        if let Some(first) =
+            routing::shared_candidates(cfg, &default_endpoint, Some(&model_registry)).first()
+        {
             guard.set_on_failure_model(Some(first.id.clone()));
         }
     }

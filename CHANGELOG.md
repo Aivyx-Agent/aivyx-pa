@@ -10,7 +10,9 @@ All notable changes to Aivyx are recorded here. This project adheres to
 - `[agent] reasoning_effort` and `[agent] model_entry`: reasoning effort on
   a common scale, mapped per model through the shared model registry
   (aivyx-models), checked at start-up; `aivyx-pa doctor` shows the entry and
-  the value sent.
+  the value sent. A model whose registry entry has no effort setting is sent
+  nothing, with a note at start-up and in `doctor`. A malformed
+  `~/.config/aivyx/models.toml` (shared with aivyx-coder) stops start-up.
 
 ## [2.3.2] - 2026-12-18
 
