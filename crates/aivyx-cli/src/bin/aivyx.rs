@@ -8333,7 +8333,7 @@ async fn run_async(
                 None => OpenAiConfig::without_api_key(),
             }
             .with_base_url(base_url)
-            .with_reasoning_effort(effort.clone());
+            .with_reasoning_effort(&model, effort.clone());
             let p = OpenAiProvider::new(cfg)
                 .map_err(|e| format!("failed to build OpenAI-compatible provider: {e}"))?;
             Arc::new(p)
@@ -8408,7 +8408,7 @@ async fn run_async(
             // Chapter Emboss (EB.2) — grammar-constrained tool-calling
             // for llama-server (default off).
             .with_constrain_tool_calls(openai_constrain_tool_calls)
-            .with_reasoning_effort(effort.clone());
+            .with_reasoning_effort(&model, effort.clone());
             let p = OpenAiProvider::new(cfg)
                 .map_err(|e| format!("failed to build llama-server provider: {e}"))?;
             Arc::new(p)
@@ -8431,7 +8431,7 @@ async fn run_async(
             // Chapter Emboss (EB.2) — Jan is llama.cpp-backed; same
             // grammar-constrained tool-calling knob (default off).
             .with_constrain_tool_calls(openai_constrain_tool_calls)
-            .with_reasoning_effort(effort.clone());
+            .with_reasoning_effort(&model, effort.clone());
             let p = OpenAiProvider::new(cfg)
                 .map_err(|e| format!("failed to build Jan provider: {e}"))?;
             Arc::new(p)
@@ -8452,7 +8452,7 @@ async fn run_async(
             };
             let p = OpenAiProvider::new(
                 cfg.with_base_url(base_url)
-                    .with_reasoning_effort(effort.clone()),
+                    .with_reasoning_effort(&model, effort.clone()),
             )
             .map_err(|e| format!("failed to build Lemonade provider: {e}"))?;
             Arc::new(p)
@@ -8540,7 +8540,7 @@ async fn run_async(
             // broker forwards the request to a real llama-server
             // untouched).
             .with_constrain_tool_calls(openai_constrain_tool_calls)
-            .with_reasoning_effort(effort.clone());
+            .with_reasoning_effort(&model, effort.clone());
             let p = OpenAiProvider::new(cfg)
                 .map_err(|e| format!("failed to build aivyx-broker provider: {e}"))?;
             Arc::new(p)

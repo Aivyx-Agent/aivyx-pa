@@ -62,10 +62,12 @@ pub struct OpenAiConfig {
     ///
     /// [`tool_grammar::tool_call_grammar`]: crate::tool_grammar::tool_call_grammar
     pub constrain_tool_calls: bool,
-    /// The `[agent] reasoning_effort` resolved through the model registry:
-    /// sent with every request except a `no_thinking` one. `None` sends
-    /// nothing.
-    pub reasoning_effort: Option<String>,
+    /// The `[agent] reasoning_effort` resolved through the model registry,
+    /// paired with the model it was resolved for. Sent only on requests
+    /// for that model (and never on a `no_thinking` one): a request for
+    /// any other model, e.g. one routed through the same endpoint, gets
+    /// nothing. `None` sends nothing.
+    pub reasoning_effort: Option<(String, String)>,
 }
 
 impl OpenAiConfig {
@@ -115,9 +117,14 @@ impl OpenAiConfig {
         self
     }
 
-    /// The resolved reasoning effort to send (`None`: send nothing).
-    pub fn with_reasoning_effort(mut self, effort: Option<String>) -> Self {
-        self.reasoning_effort = effort;
+    /// The resolved reasoning effort (`None`: send nothing), valid only
+    /// for `model`: it is sent on requests for that model alone.
+    pub fn with_reasoning_effort(
+        mut self,
+        model: impl Into<String>,
+        effort: Option<String>,
+    ) -> Self {
+        self.reasoning_effort = effort.map(|e| (model.into(), e));
         self
     }
 }
@@ -234,7 +241,7 @@ impl LlmProvider for OpenAiProvider {
             )?;
         apply_reasoning_effort(
             &mut body,
-            self.config.reasoning_effort.as_deref(),
+            effort_for(&self.config, request.model),
             request.no_thinking,
         );
         let body_bytes = serde_json::to_vec(&body)
@@ -283,6 +290,15 @@ impl LlmProvider for OpenAiProvider {
 // ---------------------------------------------------------------------------
 // Request-body construction
 // ---------------------------------------------------------------------------
+
+/// The configured effort, only when `request_model` is the model it was
+/// resolved for.
+fn effort_for<'a>(config: &'a OpenAiConfig, request_model: &str) -> Option<&'a str> {
+    match &config.reasoning_effort {
+        Some((model, effort)) if model == request_model => Some(effort.as_str()),
+        _ => None,
+    }
+}
 
 /// Put the resolved reasoning effort in the body: the top-level field
 /// (Ollama-compatible servers, vLLM) and `chat_template_kwargs` (llama.cpp,
@@ -785,6 +801,27 @@ mod tests {
     use crate::transport::ByteStream;
     use crate::{LlmToolCallRecord, LlmToolDescriptor};
     use futures_util::stream;
+
+    #[test]
+    fn effort_is_sent_for_the_model_it_was_resolved_for() {
+        let cfg = OpenAiConfig::without_api_key()
+            .with_reasoning_effort("agent-model", Some("high".into()));
+        assert_eq!(effort_for(&cfg, "agent-model"), Some("high"));
+    }
+
+    #[test]
+    fn effort_is_not_sent_for_another_model() {
+        let cfg = OpenAiConfig::without_api_key()
+            .with_reasoning_effort("agent-model", Some("high".into()));
+        assert_eq!(effort_for(&cfg, "routed-model"), None);
+    }
+
+    #[test]
+    fn no_configured_effort_is_never_sent() {
+        let cfg = OpenAiConfig::without_api_key().with_reasoning_effort("agent-model", None);
+        assert_eq!(effort_for(&cfg, "agent-model"), None);
+        assert_eq!(effort_for(&OpenAiConfig::without_api_key(), "agent-model"), None);
+    }
 
     #[test]
     fn reasoning_effort_goes_in_both_fields() {
