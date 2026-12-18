@@ -5,6 +5,8 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ## [Unreleased]
 
+## [2.3.2] - 2026-12-18
+
 ### Fixed
 
 - Containers: the image now keeps all of pa's state in the `/root/.aivyx-pa`
