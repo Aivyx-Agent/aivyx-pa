@@ -26,6 +26,34 @@ pub fn resolve(
         .map_err(|e| format!("[agent] reasoning_effort: {e}"))
 }
 
+/// The doctor's "Model registry" section and whether it passed.
+pub fn doctor_section(
+    model: &str,
+    entry: Option<&str>,
+    effort: Option<&str>,
+    registry: &Registry,
+) -> (String, bool) {
+    let mut out = String::from("\nModel registry:\n");
+    match resolve(model, entry, effort, registry) {
+        Err(e) => {
+            out.push_str(&format!("  ✗ {e}\n"));
+            (out, false)
+        }
+        Ok(r) => {
+            match &r.entry {
+                Some(id) => out.push_str(&format!("  ✓ `{model}` is registry entry `{id}`\n")),
+                None => out.push_str(&format!(
+                    "  • no registry entry for `{model}`; reasoning_effort is sent as written\n"
+                )),
+            }
+            if let (Some(asked), Some(sent)) = (effort, r.effort.as_deref()) {
+                out.push_str(&format!("  • reasoning effort {asked} → {sent}\n"));
+            }
+            (out, true)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -63,5 +91,27 @@ mod tests {
     fn unset_sends_nothing() {
         let r = resolve(QWEN4, None, None, &Registry::builtin()).unwrap();
         assert_eq!(r.effort, None);
+    }
+
+    #[test]
+    fn doctor_names_the_entry_and_the_value_sent() {
+        let (text, ok) = doctor_section(QWEN4, None, Some("medium"), &Registry::builtin());
+        assert!(ok);
+        assert!(text.contains(QWEN4), "{text}");
+        assert!(text.contains("reasoning effort medium → high"), "{text}");
+    }
+
+    #[test]
+    fn doctor_says_when_no_entry_was_found() {
+        let (text, ok) = doctor_section("my-own-model", None, None, &Registry::builtin());
+        assert!(ok);
+        assert!(text.contains("no registry entry for `my-own-model`"), "{text}");
+    }
+
+    #[test]
+    fn doctor_fails_a_refused_effort() {
+        let (text, ok) = doctor_section(QWEN4, None, Some("extreme"), &Registry::builtin());
+        assert!(!ok);
+        assert!(text.contains("✗"), "{text}");
     }
 }

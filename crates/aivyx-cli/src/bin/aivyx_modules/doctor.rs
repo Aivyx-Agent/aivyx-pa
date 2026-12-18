@@ -170,7 +170,7 @@ pub async fn run_doctor() -> Result<(), String> {
         Some(home) => check_kitchen(&home).await,
         None => true,
     };
-    let all_ok = provider_ok && memory_ok && kitchen_ok;
+    let mut all_ok = provider_ok && memory_ok && kitchen_ok;
 
     // Chapter Anchor — service-install status. Informational: not being
     // installed is fine for interactive use, so it never fails the doctor.
@@ -181,6 +181,26 @@ pub async fn run_doctor() -> Result<(), String> {
     // recover it. Informational only, same as check_service() above —
     // never fails the doctor.
     check_gatehouse(&cfg);
+
+    // The shared model registry (aivyx-models): which entry the `[agent]`
+    // model matched and the reasoning-effort value actually sent. A refused
+    // effort fails the doctor, as it stops start-up.
+    match crate::models::load_registry() {
+        Ok(registry) => {
+            let (text, ok) = crate::models::doctor_section(
+                &cfg.model.value,
+                cfg.model_entry.as_deref(),
+                cfg.reasoning_effort.as_deref(),
+                &registry,
+            );
+            print!("{text}");
+            all_ok &= ok;
+        }
+        Err(e) => {
+            println!("\nModel registry:\n  ✗ {e}");
+            all_ok = false;
+        }
+    }
 
     // aivyx-confine's carved-home limit — informational, never fails the
     // doctor; printed only when it applies.

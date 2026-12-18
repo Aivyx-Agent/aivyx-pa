@@ -45,6 +45,8 @@ The model the agent uses and how a turn behaves. Pairs with one provider section
 | `system_prompt` | string |  | Extra instructions added to the agent's system prompt. |
 | `provider` | `openai` \| `ollama` \| `llamacpp` \| `jan` \| `mistralrs` \| `broker` \| `lemonade` | `"llamacpp"` | Which backend serves the model. |
 | `turn_timeout_secs` | integer |  | Per-turn wall-clock deadline override (seconds). Unset → the built-in 120s default. |
+| `reasoning_effort` | string |  | How hard the model reasons: `off`, `low`, `medium`, `high` or `max`, which pa maps onto the values your model's chat template accepts (Qwen4-35B-A3B has no `medium`, so `medium` sends `high`), or one of the model's own values. Unset: pa sends nothing and the server's default applies. A value the model doesn't accept stops pa at start-up and lists the valid ones; `aivyx-pa doctor` shows what is sent. Applies to the `[agent]` model only: other models that routing sends to the same server get no effort. |
+| `model_entry` | string |  | The model registry entry to use when the server's model ID isn't one the registry knows. Models and overrides go in `~/.config/aivyx/models.toml`. |
 | `cycle_detection` | bool |  | Small-cycle breaker switch. On by default (since 2.1.3): the loop's repeating-cycle detector catches `A,B,A,B,…` that the consecutive-identical breaker misses. |
 | `conversation_history_messages` | integer |  | Conversation-history replay depth in messages (user and assistant lines each count as one). Unset → `8`; `0` disables. |
 | `injection_scan_enabled` | bool |  | Global on/off for the active injection scan. Unset → `true` (fail-closed, matching `[sandbox] require_enforcement`'s posture). |

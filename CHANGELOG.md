@@ -5,6 +5,13 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- `[agent] reasoning_effort` and `[agent] model_entry`: reasoning effort on
+  a common scale, mapped per model through the shared model registry
+  (aivyx-models), checked at start-up; `aivyx-pa doctor` shows the entry and
+  the value sent.
+
 ## [2.3.2] - 2026-12-18
 
 ### Fixed
