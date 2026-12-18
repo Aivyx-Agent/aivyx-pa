@@ -5,6 +5,36 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- Containers: the image now keeps all of pa's state in the `/root/.aivyx-pa`
+  volume. It sets `XDG_DATA_HOME=/root/.aivyx-pa/data` and
+  `XDG_CONFIG_HOME=/root/.aivyx-pa/config` and links `~/.local/share/aivyx-pa`
+  there, so the Matrix, Proton and Signal channel state, the federation
+  identity, the KV-cache index, generated images and `card-unlock.toml`
+  survive the container being recreated. Before, they lived in the
+  container's own layer and were lost on every recreate (an image update, a
+  compose `down`/`up`). A test checks that each of these paths sits on a
+  declared volume.
+- Studio: a WebSocket refused because its origin isn't allowed is now
+  logged (`rejected websocket from origin …`, once a minute per origin,
+  naming the setting to change). Before, a Studio opened on a LAN address
+  just kept saying "Connection to the agent lost — reconnecting…" with
+  nothing in the log.
+- The WSL release job waits up to 90 minutes for the Docker image (was 30):
+  for 2.3.1 Docker Publish took 41 minutes and the WSL assets needed a
+  re-run.
+- Container docs and the shipped compose name the published image
+  `ghcr.io/aivyx-agent/aivyx-pa` (they still said `…/aivyx`, its name
+  before the repository rename).
+
+### Added
+
+- `AIVYX_PA_STUDIO_ALLOWED_ORIGINS`: the Studio's allowed origins as a
+  comma-separated list, replacing `[studio] allowed_origins`, so a
+  container can name the addresses it is served on without editing the
+  config its entrypoint seeded.
+
 ## [2.3.1] - 2026-12-18
 
 ### Added

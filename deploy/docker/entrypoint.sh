@@ -24,6 +24,13 @@ if [ -z "${AIVYX_PA_PASSPHRASE:-}" ]; then
     exit 2
 fi
 
+# pa's XDG data and config dirs live inside the /root/.aivyx-pa volume (the
+# Dockerfile sets XDG_DATA_HOME / XDG_CONFIG_HOME and links
+# ~/.local/share/aivyx-pa there). A fresh volume is empty: create the targets
+# so the link is never dangling.
+mkdir -p "${XDG_DATA_HOME:-/root/.aivyx-pa/data}/aivyx-pa" \
+    "${XDG_CONFIG_HOME:-/root/.aivyx-pa/config}/aivyx-pa"
+
 # The config the daemon reads (the Dockerfile sets AIVYX_PA_CONFIG_PATH; pa
 # never reads one from its working directory). First boot seeds it with the
 # baked appliance config unless the operator mounted their own (or a prior run

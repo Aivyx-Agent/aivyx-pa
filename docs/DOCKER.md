@@ -22,7 +22,7 @@
 > changes in §4).
 >
 > **CI verified + live** — every version tag builds and pushes
-> `ghcr.io/aivyx-agent/aivyx` (the `v0.5.0` Docker Publish run is green), the GHCR
+> `ghcr.io/aivyx-agent/aivyx-pa` (`…/aivyx` before the 2026-09 rename) (the `v0.5.0` Docker Publish run is green), the GHCR
 > package is **public** (anonymous `docker pull` works — `latest` tracks the newest
 > release), and the image is **verified to boot**: `docker run … -e
 > AIVYX_PA_PROVIDER=ollama -e AIVYX_PA_MODEL=… --network host` brings the daemon 0.5.0 up
@@ -107,8 +107,11 @@ sends `Origin: http://localhost:7843`, which **passes** — so a localhost-only
 spike needs *only* §4.1. But accessing from another machine
 (`http://studio.mybox.lan:7843`) sends a non-allowlisted Origin and is
 **rejected**. Remote access therefore needs an opt-in allowlist
-(`[studio] allowed_origins = ["https://studio.mybox.lan"]`), empty by
-default (= localhost-only, today's behavior). Loosening it is a real exposure;
+(`[studio] allowed_origins = ["https://studio.mybox.lan"]`, or since 2.3.2
+`AIVYX_PA_STUDIO_ALLOWED_ORIGINS`, comma-separated, which replaces the list),
+empty by default (= localhost-only, today's behavior). A refused origin is
+logged (`rejected websocket from origin …`, once a minute per origin) since
+2.3.2; before that the Studio just kept reconnecting. Loosening it is a real exposure;
 pair it with the built-in auth token (below) and TLS terminated at a proxy.
 
 ### 4.3 Web UI auth token (`[studio] auth_token`, Chapter Postern)
@@ -164,10 +167,10 @@ substitute — still terminate TLS at a reverse proxy for remote access.
 ```yaml
 services:
   aivyx:
-    image: ghcr.io/aivyx-agent/aivyx:latest      # HB.5 publishes this
+    image: ghcr.io/aivyx-agent/aivyx-pa:latest      # HB.5 publishes this
     ports: ["127.0.0.1:7843:7843"]               # host-localhost only by default
     volumes:
-      - aivyx-pa-data:/root/.aivyx-pa              # config + encrypted store + tokens
+      - aivyx-pa-data:/root/.aivyx-pa              # all state: config, store, tokens, and (2.3.2) the XDG data + config dirs
       - ./workspace:/work                         # the agent's fs_root (access level)
     environment:
       - AIVYX_PA_PROVIDER=ollama                   # local-only: the ollama sibling below (2.0)

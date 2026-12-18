@@ -395,15 +395,56 @@ fn should_log_rejected_token(
     ip: std::net::IpAddr,
     now: std::time::Instant,
 ) -> bool {
-    let mut guard = map.lock().expect("rejected-token log map poisoned");
-    let should_log = match guard.get(&ip) {
+    should_log_rejection(map, ip, now)
+}
+
+/// The same cooldown as the token log, keyed by the refused `Origin`.
+fn should_log_rejected_origin(
+    map: &Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    origin: String,
+    now: std::time::Instant,
+) -> bool {
+    should_log_rejection(map, origin, now)
+}
+
+/// True (and records `now` against `key`) the first time `key` is seen,
+/// or once [`REJECTED_TOKEN_LOG_COOLDOWN`] has elapsed since it was last
+/// logged.
+fn should_log_rejection<K: std::hash::Hash + Eq>(
+    map: &Mutex<std::collections::HashMap<K, std::time::Instant>>,
+    key: K,
+    now: std::time::Instant,
+) -> bool {
+    let mut guard = map.lock().expect("rejection log map poisoned");
+    let should_log = match guard.get(&key) {
         Some(last) => now.duration_since(*last) >= REJECTED_TOKEN_LOG_COOLDOWN,
         None => true,
     };
     if should_log {
-        guard.insert(ip, now);
+        guard.insert(key, now);
     }
     should_log
+}
+
+/// The log line for a `/ws` upgrade refused by the Origin check. Before
+/// 2.3.2 this was silent, and a Studio opened on a LAN address just kept
+/// "reconnecting".
+fn rejected_origin_message(origin: &str) -> String {
+    format!(
+        "aivyx-pa web ui: rejected websocket from origin {origin}: not this host's \
+         loopback and not in [studio] allowed_origins (or \
+         AIVYX_PA_STUDIO_ALLOWED_ORIGINS); add it there if you serve the Studio at that address"
+    )
+}
+
+fn log_rejected_origin_once(origin: &str) {
+    static LAST_LOGGED: std::sync::OnceLock<
+        Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    let map = LAST_LOGGED.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if should_log_rejected_origin(map, origin.to_string(), std::time::Instant::now()) {
+        eprintln!("{}", rejected_origin_message(origin));
+    }
 }
 
 fn log_rejected_token_once(ip: std::net::IpAddr) {
@@ -493,6 +534,9 @@ async fn handle_connection(
         // already reach the Unix socket directly, so they're inside the trust
         // boundary regardless.
         if !ws_origin_allowed(&request_head, port, allowed_origins) {
+            if let Some(origin) = parse_origin(&request_head) {
+                log_rejected_origin_once(origin.trim_end_matches('/'));
+            }
             return serve_bytes(
                 stream,
                 "403 Forbidden",
@@ -1307,6 +1351,32 @@ mod tests {
         // A different IP is tracked independently — not starved by ip_a's
         // own cooldown.
         assert!(should_log_rejected_token(&map, ip_b, t0));
+    }
+
+    #[test]
+    fn rejected_origin_message_names_the_origin_and_both_fixes() {
+        // A browser on the LAN address used to get a silent 403 on /ws and
+        // a Studio stuck on "reconnecting"; the log line must say why.
+        let msg = rejected_origin_message("http://10.80.80.181:7843");
+        assert!(msg.contains("http://10.80.80.181:7843"), "{msg}");
+        assert!(msg.contains("[studio] allowed_origins"), "{msg}");
+        assert!(msg.contains("AIVYX_PA_STUDIO_ALLOWED_ORIGINS"), "{msg}");
+    }
+
+    #[test]
+    fn rejected_origin_log_has_a_per_origin_cooldown() {
+        use std::collections::HashMap;
+        use std::time::{Duration, Instant};
+
+        let map: Mutex<HashMap<String, Instant>> = Mutex::new(HashMap::new());
+        let t0 = Instant::now();
+        let a = "http://10.80.80.181:7843".to_string();
+        let b = "http://aivyx-nas:7843".to_string();
+
+        assert!(should_log_rejected_origin(&map, a.clone(), t0));
+        assert!(!should_log_rejected_origin(&map, a.clone(), t0 + Duration::from_secs(5)));
+        assert!(should_log_rejected_origin(&map, b, t0 + Duration::from_secs(5)));
+        assert!(should_log_rejected_origin(&map, a, t0 + REJECTED_TOKEN_LOG_COOLDOWN));
     }
 
     #[test]

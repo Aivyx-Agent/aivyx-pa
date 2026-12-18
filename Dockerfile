@@ -52,6 +52,11 @@ COPY --from=builder /out/ /usr/local/bin/
 COPY deploy/docker/aivyx.appliance.toml /etc/aivyx/aivyx.appliance.toml
 COPY deploy/docker/entrypoint.sh /usr/local/bin/aivyx-entrypoint
 RUN chmod +x /usr/local/bin/aivyx-entrypoint
+# The home-based data folder (generated images under vision/, and the socket
+# and pid file when XDG_RUNTIME_DIR is unset) is the same folder as the XDG
+# data dir below, inside the volume. The entrypoint creates the target.
+RUN mkdir -p /root/.local/share \
+    && ln -s /root/.aivyx-pa/data/aivyx-pa /root/.local/share/aivyx-pa
 
 # Studio + state live here; mount a named volume on /root/.aivyx-pa to persist.
 # The config is named explicitly: since v0.19.4 pa never reads `./aivyx-pa.toml`
@@ -61,6 +66,13 @@ RUN chmod +x /usr/local/bin/aivyx-entrypoint
 # another file.
 ENV HOME=/root
 ENV AIVYX_PA_CONFIG_PATH=/root/.aivyx-pa/aivyx-pa.toml
+# pa's data dir (Matrix E2EE state, Proton and Signal state, the federation
+# identity, the KV-cache index, the socket) and config dir (card-unlock.toml)
+# live inside the /root/.aivyx-pa volume, not in the container's own layer,
+# so they survive the container being recreated (2.3.2). Guarded by
+# crates/aivyx-instance/tests/container_paths.rs.
+ENV XDG_DATA_HOME=/root/.aivyx-pa/data
+ENV XDG_CONFIG_HOME=/root/.aivyx-pa/config
 WORKDIR /root/.aivyx-pa
 VOLUME ["/root/.aivyx-pa", "/work"]
 EXPOSE 7843

@@ -71,17 +71,17 @@ jobs:
         run: |
           set -eu
           ref="${IMAGE,,}:${VERSION}"   # GHCR requires a lowercase repo path
-          # 90 attempts x 20s = 30 min, matching the "wait for cargo-dist's
-          # release" loop below -- the previous 30-attempt/10-min budget was
-          # shorter than Docker Publish's own real, historical 11-25 min
-          # runtime, so this loop could (and did, for v0.9.1) exhaust its
-          # retries and fail before the base image was ever actually ready.
-          for i in $(seq 1 90); do
+          # 270 attempts x 20s = 90 min. Docker Publish has taken 11-25 min
+          # historically but 41 min for v2.3.1, when the old 30-min budget
+          # (and the 10-min one before it, for v0.9.1) ran out before the
+          # base image was ready and the release shipped without its WSL
+          # assets until a re-run.
+          for i in $(seq 1 270); do
             if docker pull "$ref"; then
               echo "BASE_REF=$ref" >> "$GITHUB_ENV"
               exit 0
             fi
-            echo "base image $ref not ready yet (attempt $i/90) — waiting…"
+            echo "base image $ref not ready yet (attempt $i/270) — waiting…"
             sleep 20
           done
           echo "base image $ref never appeared"; exit 1

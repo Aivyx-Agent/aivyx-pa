@@ -411,15 +411,24 @@ else `podman-compose`) and needs its user socket for that:
 `systemctl --user enable --now podman.socket`.
 
 State (config, encrypted store, audit chain, OAuth tokens) persists in the
-`aivyx-pa-data` named volume across `podman compose down` / `up`. The agent's files
-live in `./workspace` (mounted at `/work`).
+`aivyx-pa-data` named volume across `podman compose down` / `up`. Since 2.3.2
+that includes everything else pa keeps: the image points `XDG_DATA_HOME` and
+`XDG_CONFIG_HOME` into the volume (`/root/.aivyx-pa/data`, `/root/.aivyx-pa/config`),
+so the Matrix, Proton and Signal channel state, the federation identity, the
+KV-cache index, generated images and `card-unlock.toml` survive the container
+being recreated (before 2.3.2 they lived in the container's own layer and did
+not). The agent's files live in `./workspace` (mounted at `/work`).
 
 ### What you should know
 
 - **Localhost only by default.** The compose publishes to `127.0.0.1:7843`.
   Exposing the Studio off-host needs **both** `[studio] host = "0.0.0.0"`
-  *and* `[studio] allowed_origins = ["https://your-host"]` (the daemon
-  rejects off-host WebSocket origins otherwise), **plus** auth + TLS in front
+  *and* `[studio] allowed_origins = ["https://your-host"]` (or, in a
+  container, `AIVYX_PA_STUDIO_ALLOWED_ORIGINS=https://your-host,http://10.0.0.5:7843`
+  in `environment:`, which replaces the list). Otherwise the daemon refuses
+  the Studio's WebSocket from that address: the page loads but stays on
+  "Connection to the agent lost — reconnecting…", and since 2.3.2 the
+  daemon log says `rejected websocket from origin …`. **Plus** auth + TLS in front
   (a reverse proxy like Caddy/Traefik — Aivyx PA doesn't ship one). The daemon
   prints a one-line warning when it binds a non-loopback host. **Also check
   the host's own firewall** (ufw/firewalld/iptables) if a client still can't
@@ -442,7 +451,7 @@ live in `./workspace` (mounted at `/work`).
 - **Builder.** The `Dockerfile` builds with Podman's builder (Buildah) or
   Docker's legacy builder (no `buildx`/BuildKit required).
 
-Each release also publishes the image to GHCR (`ghcr.io/aivyx-agent/aivyx`);
+Each release also publishes the image to GHCR (`ghcr.io/aivyx-agent/aivyx-pa`);
 `podman compose up --build` builds it locally from source instead.
 
 ## Where files land

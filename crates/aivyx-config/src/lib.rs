@@ -6786,6 +6786,9 @@ const ENV_OPENAI_API_KEY: &str = "AIVYX_PA_OPENAI_API_KEY";
 const ENV_OPENAI_BASE_URL: &str = "AIVYX_PA_OPENAI_BASE_URL";
 const ENV_KVCACHE_STORE_PATH: &str = "AIVYX_PA_KVCACHE_STORE_PATH";
 const ENV_PROVIDER: &str = "AIVYX_PA_PROVIDER";
+/// `[studio] allowed_origins` as a comma-separated list; replaces the TOML
+/// list when set (containers: the origins the Studio is served on).
+const ENV_STUDIO_ALLOWED_ORIGINS: &str = "AIVYX_PA_STUDIO_ALLOWED_ORIGINS";
 /// Phase 75 — env override for the embedding-backend API key.
 /// Highest priority in the env > TOML > encrypted-store
 /// fall-through, matching the anthropic / openai key pattern.
@@ -6809,6 +6812,7 @@ pub const STABLE_ENV_VARS: &[(&str, &str)] = &[
     (ENV_OPENAI_BASE_URL, "openai.base_url"),
     (ENV_EMBEDDING_API_KEY, "embedding.api_key"),
     (ENV_KVCACHE_STORE_PATH, "kvcache.store_path"),
+    (ENV_STUDIO_ALLOWED_ORIGINS, "studio.allowed_origins (comma-separated; replaces the list)"),
     (ENV_STORAGE_PATH, "storage.path"),
     (ENV_FS_ROOT, "fs.root"),
     (ENV_WORKSPACE, "workspace.path"),
@@ -9493,7 +9497,24 @@ impl AivyxConfig {
             web_ui_host,
             web_ui_insecure_no_auth,
             web_ui_allowed_origins: {
-                let entries = toml.studio.allowed_origins.unwrap_or_default();
+                // The env var (comma-separated) replaces the TOML list, so a
+                // container can name the origins it is served on without
+                // editing the config its entrypoint seeded.
+                let from_env = env_string(ENV_STUDIO_ALLOWED_ORIGINS);
+                let field = if from_env.is_some() {
+                    ENV_STUDIO_ALLOWED_ORIGINS
+                } else {
+                    "studio.allowed_origins"
+                };
+                let entries = match from_env {
+                    Some(list) => list
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|o| !o.is_empty())
+                        .map(str::to_string)
+                        .collect(),
+                    None => toml.studio.allowed_origins.unwrap_or_default(),
+                };
                 for o in &entries {
                     // A bare origin: scheme://authority, no path/query/fragment.
                     let authority = o.split_once("://").map(|(_, rest)| rest);
@@ -9504,7 +9525,7 @@ impl AivyxConfig {
                             && !a.contains('#'));
                     if !valid {
                         return Err(ConfigError::Invalid {
-                            field: "studio.allowed_origins",
+                            field,
                             reason: format!(
                                 "each entry must be a bare origin \
                                  (scheme://host[:port], no path); got {o:?}"

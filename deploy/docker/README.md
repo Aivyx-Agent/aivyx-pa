@@ -56,9 +56,9 @@ State (config, encrypted store, audit chain, OAuth tokens) persists in the
   daemon boots, Studio serves on `:7843`, state persists across `down`/`up`.
   No `buildx`/BuildKit needed.
 - **Published image (HB.5).** `.github/workflows/docker-publish.yml` pushes
-  `ghcr.io/aivyx-agent/aivyx` on each version tag (and `:edge` on manual
+  `ghcr.io/aivyx-agent/aivyx-pa` on each version tag (and `:edge` on manual
   dispatch). To run from the published image instead of building, drop the
   `build:` block in `docker-compose.yml` and set
-  `image: ghcr.io/aivyx-agent/aivyx:latest`. **One-time:** the GHCR package
+  `image: ghcr.io/aivyx-agent/aivyx-pa:latest`. **One-time:** the GHCR package
   starts private — make it public in the org's package settings so users can
   pull without authenticating.

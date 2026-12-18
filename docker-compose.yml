@@ -13,7 +13,7 @@ services:
   aivyx:
     # Builds locally from source by default. To pull the published image
     # instead (HB.5), delete the `build:` block and set:
-    #   image: ghcr.io/aivyx-agent/aivyx:latest
+    #   image: ghcr.io/aivyx-agent/aivyx-pa:latest
     build:
       context: .
       dockerfile: Dockerfile
@@ -23,7 +23,7 @@ services:
     ports:
       - "127.0.0.1:7843:7843"
     volumes:
-      - aivyx-pa-data:/root/.aivyx-pa  # config + encrypted store + audit chain + tokens
+      - aivyx-pa-data:/root/.aivyx-pa  # all state: config, encrypted store, audit chain, tokens, channel + federation state
       - ./workspace:/work              # the agent's filesystem reach (fs_root)
     secrets:
       - aivyx_pa_passphrase            # → AIVYX_PA_PASSPHRASE via the entrypoint

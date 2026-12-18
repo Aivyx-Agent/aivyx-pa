@@ -117,6 +117,7 @@ impl EnvScope {
             "AIVYX_PA_OPENAI_API_KEY",
             "AIVYX_PA_OPENAI_BASE_URL",
             "AIVYX_PA_PROVIDER",
+            "AIVYX_PA_STUDIO_ALLOWED_ORIGINS",
         ];
         let saved: Vec<_> = vars
             .iter()
@@ -5035,6 +5036,49 @@ fn daemon_web_ui_allowed_origins_rejects_path() {
     assert!(
         err.to_string().contains("studio.allowed_origins"),
         "error should name the field: {err}"
+    );
+    drop(env);
+}
+
+#[test]
+fn studio_allowed_origins_env_replaces_toml_list() {
+    // A container sets the origins it is served on without editing the
+    // seeded config: comma-separated, whitespace trimmed, env wins.
+    let env = EnvScope::new();
+    env.set(
+        "AIVYX_PA_STUDIO_ALLOWED_ORIGINS",
+        "http://10.80.80.181:7843, http://aivyx-nas:7843",
+    );
+    let cfg = load_with_toml(
+        "\n[studio]\nallowed_origins = [\"https://studio.example\"]\n",
+        "origins-env",
+    );
+    assert_eq!(
+        cfg.web_ui_allowed_origins,
+        vec!["http://10.80.80.181:7843".to_string(), "http://aivyx-nas:7843".to_string()]
+    );
+    drop(env);
+}
+
+#[test]
+fn studio_allowed_origins_env_rejects_path_naming_the_variable() {
+    let env = EnvScope::new();
+    env.set("AIVYX_PA_STUDIO_ALLOWED_ORIGINS", "http://nas:7843/studio");
+    let tmp = TempDir::new("origins-env-bad");
+    let toml_path = tmp.path().join("aivyx-pa.toml");
+    std::fs::write(&toml_path, "\n[studio]\nenabled = true\n").unwrap();
+    let opts = LoadOptions {
+        toml_path: Some(toml_path),
+        require_api_key: false,
+        require_telegram_token: false,
+        require_discord_token: false,
+        require_slack_tokens: false,
+        role_override: None,
+    };
+    let err = AivyxConfig::load_from_env_and_toml(&opts).expect_err("must reject");
+    assert!(
+        err.to_string().contains("AIVYX_PA_STUDIO_ALLOWED_ORIGINS"),
+        "error should name the variable: {err}"
     );
     drop(env);
 }
