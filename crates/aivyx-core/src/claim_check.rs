@@ -142,6 +142,11 @@ pub fn detect_identifier_drift(final_message: &str, source_texts: &[String]) -> 
         if source_pool.contains(&token) || flagged.contains(&token) {
             continue;
         }
+        // A case-only difference is the same identifier written in a
+        // different case, not a slip (2.3.3).
+        if source_pool.iter().any(|s| s.eq_ignore_ascii_case(&token)) {
+            continue;
+        }
         if let Some(closest) = source_pool
             .iter()
             .find(|candidate| edit_distance_is_one(&token, candidate))
@@ -205,7 +210,15 @@ fn identifier_tokens(text: &str) -> Vec<String> {
             // hyphenated identifiers (VH-EZT) and dates
             // (2026-08-28 vs 2026-08-27, where flagging a drifted date
             // is arguably desirable) while excluding pure punctuation.
-            let is_hyphenated = t.contains('-') && (has_digit || has_alpha);
+            //
+            // 2.3.3 — a hyphenated run of letters only is code-shaped
+            // when it has no lowercase letter (VH-EZT, AMBER-FALCON).
+            // Ordinary hyphenated English ("out-of-hours", "follow-up")
+            // otherwise qualified, so a capital at the start of a
+            // sentence ("Out-of-hours") or a plural ("follow-ups") was
+            // flagged as a drifted identifier (2026-12-18 NAS trial).
+            let has_lower = t.chars().any(|c| c.is_ascii_lowercase());
+            let is_hyphenated = t.contains('-') && (has_digit || (has_alpha && !has_lower));
             // Exactly-4-char all-uppercase is ICAO/tail-number-code
             // shaped (e.g. "YPJT"); restricting to length 4 (rather
             // than "any all-uppercase run") excludes ordinary longer
@@ -382,6 +395,35 @@ mod tests {
         // regardless of what final_message contains.
         let notes = detect_identifier_drift("VH-EQT departed on schedule.", &[]);
         assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    #[test]
+    fn identifier_drift_ignores_case_only_differences_in_hyphenated_words() {
+        // The 2026-12-18 NAS trial: both models wrote "Out-of-hours" at the
+        // start of a sentence where the handbook said "out-of-hours", and
+        // each reply got a false "double-check this identifier" note.
+        let sources = vec!["Rule 47.4: out-of-hours calls go to the duty phone.".to_string()];
+        let notes = detect_identifier_drift("Out-of-hours calls go to the duty phone.", &sources);
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    #[test]
+    fn identifier_drift_ignores_ordinary_hyphenated_words() {
+        // A plural or tense slip in a hyphenated English word is not an
+        // identifier drift.
+        let sources = vec!["Schedule a follow-up with the vendor.".to_string()];
+        let notes = detect_identifier_drift("I listed the follow-ups for you.", &sources);
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    #[test]
+    fn identifier_drift_still_flags_a_case_change_in_a_code() {
+        // A letter swapped in a code still flags even when it is the
+        // only uppercase letter that changed: case-insensitive equality
+        // is what exempts a token, not mixed case.
+        let sources = vec!["Code AMBER-FALCON unlocks the safe.".to_string()];
+        let notes = detect_identifier_drift("The code is AMBER-FALCOM.", &sources);
+        assert_eq!(notes.len(), 1, "{notes:?}");
     }
 
     #[test]
