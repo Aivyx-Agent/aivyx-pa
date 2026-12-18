@@ -241,6 +241,7 @@ async fn fixture_opts(floor_has_board_write: bool, role_has_team_run: bool) -> F
         turn_lock: Arc::new(tokio::sync::Mutex::new(())),
         parker: None,
         roles,
+        run_tool_allowlist: None,
         team: None,
         notify: None,
         notify_target: None,

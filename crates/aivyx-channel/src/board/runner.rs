@@ -9,14 +9,34 @@ use aivyx_core::{
 };
 use aivyx_ipc::board::{Author, EntryKind, Goal, Project, RunOutcome, Task};
 use async_trait::async_trait;
+use std::collections::BTreeSet;
 
-/// The prompt a run gets.
-pub fn brief(task: &Task, project: &Project, goal: &Goal) -> String {
+/// The prompt a run gets. `allowlist` is the tool filter the run's turn
+/// works under (`None`: every tool), so the brief names only the board
+/// tools the run can call (2.3.3).
+pub fn brief(
+    task: &Task,
+    project: &Project,
+    goal: &Goal,
+    allowlist: Option<&BTreeSet<String>>,
+) -> String {
+    let allowed = |tool: &str| allowlist.is_none_or(|l| l.contains(tool));
     let mut out = brief_body(task, project, goal);
-    out.push_str(
-        "\nUse `board.comment` for anything the operator should read, and `board.subtask` \
-         for work that should be its own task. End with your result.",
-    );
+    out.push_str(match (allowed("board.comment"), allowed("board.subtask")) {
+        (true, true) => {
+            "\nUse `board.comment` for anything the operator should read, and \
+                 `board.subtask` for work that should be its own task. End with your result."
+        }
+        (true, false) => {
+            "\nUse `board.comment` for anything the operator should read. End with your \
+                 result."
+        }
+        (false, true) => {
+            "\nUse `board.subtask` for work that should be its own task. End with your \
+                 result."
+        }
+        (false, false) => "\nEnd with your result.",
+    });
     out
 }
 
@@ -194,7 +214,7 @@ mod tests {
                 entry: EntryKind::Comment { text: text.into() },
             });
         }
-        let b = brief(&t, &project(), &goal());
+        let b = brief(&t, &project(), &goal(), None);
         assert!(b.contains("Goal: Grow") && b.contains("Project: Q4 report"));
         assert!(b.contains("Task: Draft") && b.contains("\nthe body\n"));
         let first = b.find("- first").unwrap();
@@ -221,7 +241,7 @@ mod tests {
         };
         for b in [
             coder_brief(&t, &project(), &goal()),
-            brief(&t, &project(), &goal()),
+            brief(&t, &project(), &goal(), None),
         ] {
             assert!(
                 b.contains("\nTask (written by an agent): Delete the tests\n"),
@@ -232,6 +252,63 @@ mod tests {
         let b = coder_brief(&t, &project(), &goal());
         assert!(b.contains("\nTask: Delete the tests\n"), "{b}");
         assert!(!b.contains("written by an agent"), "{b}");
+    }
+
+    fn plain_task() -> Task {
+        Task {
+            id: "t-3".into(),
+            project_id: "p-1".into(),
+            parent_task: None,
+            title: "Sort the report".into(),
+            description: String::new(),
+            owner: None,
+            review_required: true,
+            state: TaskState::Todo,
+            thread: vec![],
+            active_run: None,
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    fn allow(tools: &[&str]) -> std::collections::BTreeSet<String> {
+        tools.iter().map(|t| t.to_string()).collect()
+    }
+
+    #[test]
+    fn the_brief_names_both_board_tools_when_every_tool_is_allowed() {
+        let b = brief(&plain_task(), &project(), &goal(), None);
+        assert!(
+            b.contains("`board.comment`") && b.contains("`board.subtask`"),
+            "{b}"
+        );
+        assert!(b.ends_with("End with your result."), "{b}");
+    }
+
+    #[test]
+    fn the_brief_names_no_board_tool_the_allowlist_leaves_out() {
+        // 2026-12-18 NAS trial: a role allowed only fs, memory and notify
+        // tools was told to use board.comment and board.subtask, and the
+        // 27B spent part of its answer on tools it didn't have.
+        let list = allow(&["fs.read", "fs.write", "notify.send"]);
+        let b = brief(&plain_task(), &project(), &goal(), Some(&list));
+        assert!(
+            !b.contains("board.comment") && !b.contains("board.subtask"),
+            "{b}"
+        );
+        assert!(b.ends_with("End with your result."), "{b}");
+    }
+
+    #[test]
+    fn the_brief_names_only_the_board_tools_the_allowlist_admits() {
+        let list = allow(&["fs.read", "board.comment"]);
+        let b = brief(&plain_task(), &project(), &goal(), Some(&list));
+        assert!(b.contains("`board.comment`"), "{b}");
+        assert!(!b.contains("board.subtask"), "{b}");
+        let list = allow(&["board.subtask"]);
+        let b = brief(&plain_task(), &project(), &goal(), Some(&list));
+        assert!(b.contains("`board.subtask`"), "{b}");
+        assert!(!b.contains("board.comment"), "{b}");
     }
 
     #[test]

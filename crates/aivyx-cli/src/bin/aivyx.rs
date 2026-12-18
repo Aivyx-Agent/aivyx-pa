@@ -11773,7 +11773,7 @@ async fn run_async(
             ConcreteAgent::new(AgentId::new(), capabilities, tools, audit, planner_factory)
                 .with_secrets(Some(Arc::clone(&user_secrets)))
                 .with_citations(Some(Arc::clone(&citation_log)))
-                .with_tool_allowlist(daemon_tool_allowlist)
+                .with_tool_allowlist(daemon_tool_allowlist.clone())
                 .with_memory_topic_prefix(memory_topic_prefix)
                 .with_budget_gate(daemon_budget_gate)
                 .with_rate_gate(daemon_rate_gate)
@@ -11843,6 +11843,7 @@ async fn run_async(
                 turn_lock: Arc::new(tokio::sync::Mutex::new(())),
                 parker: step_parker.clone(),
                 roles: board_roles,
+                run_tool_allowlist: daemon_tool_allowlist,
                 team: team_missions.clone(),
                 notify: Some(Arc::clone(&notify_dispatcher)),
                 notify_target: default_notify_target_name.clone(),

@@ -180,6 +180,7 @@ async fn fixture_timed(
         agent: setup.agent,
         turn_lock: Arc::new(tokio::sync::Mutex::new(())),
         parker: None,
+        run_tool_allowlist: None,
         roles: roles(),
         team: setup.team,
         notify_target: setup.notify.as_ref().map(|_| "ops".to_string()),

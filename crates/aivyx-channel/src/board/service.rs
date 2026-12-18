@@ -63,6 +63,10 @@ pub struct BoardDeps {
     pub parker: Option<Arc<StepParker>>,
     /// Role name → the role's `capability_scopes`.
     pub roles: HashMap<String, CapabilitySet>,
+    /// The tool filter a role run's turn works under: the daemon agent's
+    /// `tool_allowlist` (`None`: every tool). The brief names only the
+    /// board tools it admits (2.3.3).
+    pub run_tool_allowlist: Option<std::collections::BTreeSet<String>>,
     pub team: Option<TeamMissionService>,
     pub notify: Option<Arc<NotifyDispatcher>>,
     pub notify_target: Option<String>,
@@ -762,7 +766,12 @@ impl BoardService {
     /// The brief for `task`: its project's and goal's titles plus its notes.
     async fn brief_for(&self, task: &Task) -> Result<String, BoardError> {
         let (project, goal) = self.project_and_goal(task).await?;
-        Ok(brief(task, &project, &goal))
+        Ok(brief(
+            task,
+            &project,
+            &goal,
+            self.deps().run_tool_allowlist.as_ref(),
+        ))
     }
 
     async fn project_and_goal(&self, task: &Task) -> Result<(Project, Goal), BoardError> {

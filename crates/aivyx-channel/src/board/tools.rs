@@ -255,6 +255,7 @@ mod tests {
             turn_lock: Arc::new(tokio::sync::Mutex::new(())),
             parker: None,
             roles,
+            run_tool_allowlist: None,
             team: None,
             notify: None,
             notify_target: None,
