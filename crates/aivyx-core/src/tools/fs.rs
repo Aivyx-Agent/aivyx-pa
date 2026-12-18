@@ -694,7 +694,43 @@ impl FsWriteToolConfig {
             schema: write_input_schema_value(),
             confirm_destructive: self.confirm_destructive,
             sensitive: self.sensitive,
+            created_this_turn: std::sync::Mutex::new(CreatedFiles::default()),
         })
+    }
+}
+
+/// How many recent turns [`CreatedFiles`] remembers. Turns can run
+/// concurrently on one shared tool, so more than one is kept; past this the
+/// oldest is dropped, which only means its files ask again.
+const CREATED_FILES_TURNS: usize = 16;
+
+/// 2.3.3 — the files `fs.write` created fresh in each recent turn. Under
+/// confirm-first, rewriting one of them in the same turn needs no approval:
+/// it held nothing of the operator's when the turn began. A file that
+/// already existed never enters this list, even after a confirmed
+/// overwrite.
+#[derive(Debug, Default)]
+struct CreatedFiles {
+    turns: std::collections::VecDeque<(crate::TurnId, std::collections::HashSet<PathBuf>)>,
+}
+
+impl CreatedFiles {
+    fn contains(&self, turn: crate::TurnId, path: &Path) -> bool {
+        self.turns
+            .iter()
+            .any(|(t, paths)| *t == turn && paths.contains(path))
+    }
+
+    fn record(&mut self, turn: crate::TurnId, path: PathBuf) {
+        if let Some((_, paths)) = self.turns.iter_mut().find(|(t, _)| *t == turn) {
+            paths.insert(path);
+            return;
+        }
+        if self.turns.len() >= CREATED_FILES_TURNS {
+            self.turns.pop_front();
+        }
+        self.turns
+            .push_back((turn, std::collections::HashSet::from([path])));
     }
 }
 
@@ -713,6 +749,8 @@ pub struct FsWriteTool {
     confirm_destructive: bool,
     /// Chapter Portcullis — write guard for secret + persistence paths.
     sensitive: Arc<crate::sensitive_paths::SensitivePolicy>,
+    /// 2.3.3 — files this tool created fresh, per recent turn.
+    created_this_turn: std::sync::Mutex<CreatedFiles>,
 }
 
 impl FsWriteTool {
@@ -772,7 +810,7 @@ impl Tool for FsWriteTool {
         }
     }
 
-    async fn execute(&self, input: Value, _ctx: &ToolContext<'_>) -> ToolOutcome {
+    async fn execute(&self, input: Value, ctx: &ToolContext<'_>) -> ToolOutcome {
         // ---- Validate input fields -------------------------------
         let path_str = match input.get("path").and_then(|v| v.as_str()) {
             Some(s) => s,
@@ -829,7 +867,18 @@ impl Tool for FsWriteTool {
         // A fresh write to a new path is not destructive and never gates;
         // clobbering an existing file is irreversible and needs
         // `confirmed: true` when the operator enabled confirm-first.
-        if self.confirm_destructive && lexical_abs.exists() && !is_confirmed(&input) {
+        // 2.3.3 — except a file this tool created earlier in the same turn.
+        let existed_before = lexical_abs.exists();
+        let created_this_turn = || {
+            self.created_this_turn
+                .lock()
+                .is_ok_and(|c| c.contains(ctx.turn_id, &lexical_abs))
+        };
+        if self.confirm_destructive
+            && existed_before
+            && !is_confirmed(&input)
+            && !created_this_turn()
+        {
             return ToolOutcome::RequiresEscalation {
                 reason: format!(
                     "overwriting {path_str:?} can't be undone. {DESTRUCTIVE_CONFIRM_HINT}"
@@ -1074,6 +1123,11 @@ impl Tool for FsWriteTool {
             Ok(md) if md.len() as usize == content_bytes.len() => Verification::Verified,
             _ => Verification::Unverified,
         };
+        if !existed_before {
+            if let Ok(mut created) = self.created_this_turn.lock() {
+                created.record(ctx.turn_id, lexical_abs.clone());
+            }
+        }
 
         ToolOutcome::Completed {
             output: json!({
@@ -3253,6 +3307,101 @@ mod tests {
             fs::read_to_string(sandbox.root.join("notes.txt")).unwrap(),
             "original",
             "original content must survive the refusal"
+        );
+    }
+
+    #[test]
+    fn write_confirm_first_allows_rewriting_a_file_created_this_turn() {
+        // 2026-12-18 NAS trial: under autonomous the 27B wrote a report,
+        // noticed it was unsorted, and its rewrite of its own file stopped
+        // on the overwrite gate (headless rc 3). Nothing of the operator's
+        // is lost by rewriting a file this turn created.
+        let sandbox = SandboxDir::new();
+        let tool = FsWriteToolConfig::new(sandbox.root.clone())
+            .with_confirm_destructive(true)
+            .build()
+            .unwrap();
+        let (session, turn) = (crate::SessionId::new(), crate::TurnId::new());
+        let first = run_execute_in(
+            &tool,
+            json!({"path": "report.md", "content": "unsorted"}),
+            session,
+            turn,
+        );
+        assert!(matches!(first, ToolOutcome::Completed { .. }), "{first:?}");
+        let again = run_execute_in(
+            &tool,
+            json!({"path": "report.md", "content": "sorted"}),
+            session,
+            turn,
+        );
+        assert!(matches!(again, ToolOutcome::Completed { .. }), "{again:?}");
+        assert_eq!(
+            fs::read_to_string(sandbox.root.join("report.md")).unwrap(),
+            "sorted"
+        );
+    }
+
+    #[test]
+    fn write_confirm_first_gates_a_file_created_in_an_earlier_turn() {
+        // The exemption lasts one turn: by the next turn the operator may
+        // rely on the file, so overwriting it asks again.
+        let sandbox = SandboxDir::new();
+        let tool = FsWriteToolConfig::new(sandbox.root.clone())
+            .with_confirm_destructive(true)
+            .build()
+            .unwrap();
+        let session = crate::SessionId::new();
+        let first = run_execute_in(
+            &tool,
+            json!({"path": "report.md", "content": "v1"}),
+            session,
+            crate::TurnId::new(),
+        );
+        assert!(matches!(first, ToolOutcome::Completed { .. }), "{first:?}");
+        let later = run_execute_in(
+            &tool,
+            json!({"path": "report.md", "content": "v2"}),
+            session,
+            crate::TurnId::new(),
+        );
+        assert!(
+            matches!(later, ToolOutcome::RequiresEscalation { .. }),
+            "{later:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(sandbox.root.join("report.md")).unwrap(),
+            "v1"
+        );
+    }
+
+    #[test]
+    fn write_confirm_first_still_gates_a_file_that_existed_before_the_turn() {
+        // Writing over an existing file once does not make it "created this
+        // turn": a second overwrite in the same turn still asks.
+        let sandbox = SandboxDir::new();
+        sandbox.write_file("notes.txt", b"original");
+        let tool = FsWriteToolConfig::new(sandbox.root.clone())
+            .with_confirm_destructive(true)
+            .build()
+            .unwrap();
+        let (session, turn) = (crate::SessionId::new(), crate::TurnId::new());
+        let ran = run_execute_in(
+            &tool,
+            json!({"path": "notes.txt", "content": "new", "confirmed": true}),
+            session,
+            turn,
+        );
+        assert!(matches!(ran, ToolOutcome::Completed { .. }), "{ran:?}");
+        let again = run_execute_in(
+            &tool,
+            json!({"path": "notes.txt", "content": "newer"}),
+            session,
+            turn,
+        );
+        assert!(
+            matches!(again, ToolOutcome::RequiresEscalation { .. }),
+            "{again:?}"
         );
     }
 
