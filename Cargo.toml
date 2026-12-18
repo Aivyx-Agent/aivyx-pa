@@ -258,8 +258,8 @@ crossterm = "0.29"
 
 # Shared Landlock+seccomp process confinement for shell.exec/git.rs,
 # adopted from the sibling aivyx-coder repo rather than reimplemented here.
-# Not on crates.io (see aivyx-confine's own README) — pinned by commit SHA.
-# MUST stay a public repo: aivyx-confine, aivyx-checkpoint, aivyx-kvcache,
+# Shared crates all live in the public aivyx-blocks repo, pinned by tag (v1.1.1).
+# MUST stay a public repo (aivyx-blocks): aivyx-confine, aivyx-checkpoint, aivyx-kvcache,
 # aivyx-secrets, and aivyx-fieldnotes
 # were all created 2026-08-16/2026-08-17 as private GitHub repos and adopted
 # as git dependencies here shortly after. Their privacy went undiscovered as
@@ -295,15 +295,15 @@ crossterm = "0.29"
 # outright (E0425). The only one of the four shipped targets
 # aivyx-confine had never actually been cross-compiled for before --
 # it wasn't adopted until 2026-08-17, after aivyx's last real release.
-aivyx-confine = { git = "https://github.com/Aivyx-Agent/aivyx-confine", rev = "e4b604e2dfa90a87cb1a6ccb0bb627cda00b3fe8", default-features = false }
+aivyx-confine = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.1.1", default-features = false }
 
 # Shared git-ref checkpoint/rollback for fs_root's mutating tools
 # (fs.write, fs.delete, shell.exec), adopted from the sibling aivyx-coder
 # repo (via aivyx-checkpoint) rather than reimplemented here. Not on
-# crates.io — pinned by commit SHA. No platform-specific backend (pure
+# crates.io — pinned by the aivyx-blocks tag. No platform-specific backend (pure
 # git plumbing, unlike aivyx-confine) so no default-features/target-gating
 # split is needed.
-# MUST stay a public repo — see the aivyx-confine entry above for why;
+# MUST stay a public repo (aivyx-blocks) — see the aivyx-confine entry above for why;
 # this was the specific dependency whose private-repo auth failure was
 # traced and fixed in Phase 192 (Chapter N).
 #
@@ -314,30 +314,30 @@ aivyx-confine = { git = "https://github.com/Aivyx-Agent/aivyx-confine", rev = "e
 # `.git/config`, the checkpointer's own git invocation won't run it.
 # Defense in depth alongside the tool-level `.git`-write block in
 # `aivyx-core::tools::fs::touches_git_metadata`.
-aivyx-checkpoint = { git = "https://github.com/Aivyx-Agent/aivyx-checkpoint", rev = "55f4c93ee87c593f58b5e0ca206263cead98f20d" }
+aivyx-checkpoint = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.1.1" }
 
 # The operator's secret handles (`{{secret:NAME}}`): handle syntax, bindings,
-# scrubber, resolver. Pinned by commit SHA (v0.1.0); public repo.
-aivyx-secrets = { git = "https://github.com/Aivyx-Agent/aivyx-secrets", rev = "5b871c32999c6d281f0bda5fae4faa684449b9df" }
+# scrubber, resolver. From aivyx-blocks (tag v1.1.1); public repo.
+aivyx-secrets = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.1.1" }
 
 # Field notes: operator-approved keyed facts about named targets (shared logic;
-# pa provides the storage). Pinned by commit SHA (v0.1.4).
-# MUST stay a public repo — see the aivyx-confine entry above for why.
-aivyx-fieldnotes = { git = "https://github.com/Aivyx-Agent/aivyx-fieldnotes", rev = "1fe6276e96af15f27316271ea64e7648d8995a87" }
+# pa provides the storage). From aivyx-blocks (tag v1.1.1).
+# MUST stay a public repo (aivyx-blocks) — see the aivyx-confine entry above for why.
+aivyx-fieldnotes = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.1.1" }
 
 # KV-cache persistence against a llama-server backend (LlmPlanner/
 # SpecialistFactory `with_kv_cache`), adopted from the sibling aivyx-coder
-# repo rather than reimplemented here. Not on crates.io — pinned by commit
-# SHA. No platform-specific backend, same as aivyx-checkpoint, so no
+# repo rather than reimplemented here. Not on crates.io — pinned by the
+# aivyx-blocks tag. No platform-specific backend, same as aivyx-checkpoint, so no
 # default-features/target-gating split is needed. Centralized here
 # 2026-08-27 — previously duplicated verbatim across aivyx-core, aivyx-team,
 # aivyx-cli, and aivyx-channel's own Cargo.toml files.
-# MUST stay a public repo — see the aivyx-confine entry above for why.
-aivyx-kvcache = { git = "https://github.com/Aivyx-Agent/aivyx-kvcache", rev = "5e0f2a8601bde6f72bde1acbd61744c3f7d13116" }
+# MUST stay a public repo (aivyx-blocks) — see the aivyx-confine entry above for why.
+aivyx-kvcache = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.1.1" }
 
 # Hardware-backed Ed25519 signing via a YubiKey's OpenPGP card applet
 # (Chapter Passport's optional hardware-identity backend, aivyx-federation's
-# `IdentitySigner::Hardware`). Same pinned-by-commit-SHA pattern as
+# `IdentitySigner::Hardware`). Same pinned-by-tag pattern as
 # aivyx-checkpoint/aivyx-confine/aivyx-kvcache above — MUST stay a public
 # repo for the same CI-checkout reason (a `git` dependency, unlike a `path`
 # dependency, does NOT require local filesystem presence to resolve, but it
@@ -345,7 +345,7 @@ aivyx-kvcache = { git = "https://github.com/Aivyx-Agent/aivyx-kvcache", rev = "5
 # consuming crate (not here) because it transitively needs `libpcsclite` at
 # build time via `pcsc-sys` — gated behind the `yubikey` Cargo feature,
 # off by default, so the default workspace build never touches it.
-aivyx-yubi = { git = "https://github.com/Aivyx-Agent/aivyx-yubi", rev = "badc3218fea6029a449bbec5f74aa85f2cd9f784" }
+aivyx-yubi = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.1.1" }
 aivyx-card-helper = { path = "crates/aivyx-card-helper" }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 
@@ -353,43 +353,44 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 # tool output (fs.read, web.fetch, every tool-process/MCP tool),
 # extracted from the sibling aivyx-coder repo rather than reimplemented
 # here — see docs/superpowers/specs/2026-09-05-injection-guard-design.md.
-# Not on crates.io — pinned by commit SHA, same as aivyx-checkpoint/
+# Not on crates.io — pinned by the aivyx-blocks tag, same as aivyx-checkpoint/
 # aivyx-confine/aivyx-kvcache above. No platform-specific backend, so no
 # default-features/target-gating split is needed.
-# MUST stay a public repo — see the aivyx-confine entry above for why.
-aivyx-injection-guard = { git = "https://github.com/Aivyx-Agent/aivyx-injection-guard", rev = "a3eb989ea86b4784a3bd118d21530c5731ae21f6" }
-aivyx-skills = { git = "https://github.com/Aivyx-Agent/aivyx-skills", rev = "ffaff98acf1bd32955e6abdb659444215218416e" }
+# MUST stay a public repo (aivyx-blocks) — see the aivyx-confine entry above for why.
+aivyx-injection-guard = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.1.1" }
+aivyx-skills = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.1.1" }
 
 # Task-aware model routing (capability matching, tiering, discovery),
 # shared by `aivyx-pa` and `aivyx-coder`. Not on crates.io — pinned by
-# commit SHA, same pattern as aivyx-checkpoint/aivyx-confine/aivyx-kvcache/
+# aivyx-blocks tag, same pattern as aivyx-checkpoint/aivyx-confine/aivyx-kvcache/
 # aivyx-injection-guard/aivyx-skills above.
-aivyx-route = { git = "https://github.com/Aivyx-Agent/aivyx-route", rev = "8f806d8d7618235a17236da35e3b5aaf7b9ff52e" }
+aivyx-route = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.1.1" }
+aivyx-models = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.1.1" }
 
 # The signed pack-bundle format (Chapter Freight), shared with aivyx-coder.
-# Extracted from crates/aivyx-pack into its own repo 2026-10-07. Not on
-# crates.io — pinned by commit SHA, same as the shared crates above.
-# MUST stay a public repo — see the aivyx-confine entry above for why.
-aivyx-pack = { git = "https://github.com/Aivyx-Agent/aivyx-pack", rev = "c217d6af8e7d0c2efc2ea4cc9917f75f167cab25" }
+# Extracted from crates/aivyx-pack 2026-10-07. Not on
+# crates.io — pinned by the aivyx-blocks tag, same as the shared crates above.
+# MUST stay a public repo (aivyx-blocks) — see the aivyx-confine entry above for why.
+aivyx-pack = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.1.1" }
 
 # Shared tool-call grammar (Chapters Stencil/Emboss), extracted 2026-10-18.
-# MUST stay a public repo — see the aivyx-confine entry above for why.
-aivyx-stencil = { git = "https://github.com/Aivyx-Agent/aivyx-toolbench", rev = "80d251f7b811a4570bd8912f0e82c0fc9feabb0f" }
+# MUST stay a public repo (aivyx-blocks) — see the aivyx-confine entry above for why.
+aivyx-stencil = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.1.1" }
 
 # Standalone generation backends for the aivyx-vision tool process's
 # vision.generate_svg / vision.generate_image / vision.generate_3d
 # (Chapter design docs:
 # aivyx-ecosystem/docs/superpowers/specs/2026-09-18-aivyx-vision-v1-design.md,
 # docs/superpowers/specs/2026-09-18-vision-image-3d-adoption-design.md).
-# Not on crates.io — pinned by commit SHA, same as aivyx-checkpoint/
+# Not on crates.io — pinned by the aivyx-blocks tag, same as aivyx-checkpoint/
 # aivyx-confine/aivyx-kvcache/aivyx-injection-guard above. All three pinned
-# to the same rev (Milestone 2 Pass A's merge commit) so they never drift
+# to the same aivyx-blocks tag so they never drift
 # out of lockstep with each other. No platform-specific backend, so no
 # target-gating needed.
-# MUST stay a public repo — see the aivyx-confine entry above for why.
-aivyx-vision-svg = { git = "https://github.com/Aivyx-Agent/aivyx-vision", rev = "426b7d9532efa989fa2ad2d3c88fab14912d9915" }
-aivyx-vision-core = { git = "https://github.com/Aivyx-Agent/aivyx-vision", rev = "426b7d9532efa989fa2ad2d3c88fab14912d9915" }
-aivyx-vision-mold = { git = "https://github.com/Aivyx-Agent/aivyx-vision", rev = "426b7d9532efa989fa2ad2d3c88fab14912d9915" }
+# MUST stay a public repo (aivyx-blocks) — see the aivyx-confine entry above for why.
+aivyx-vision-svg = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.1.1" }
+aivyx-vision-core = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.1.1" }
+aivyx-vision-mold = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.1.1" }
 
 # The profile that 'dist' will build with
 [profile.dist]
