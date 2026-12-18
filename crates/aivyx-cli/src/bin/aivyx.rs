@@ -7979,6 +7979,10 @@ async fn run_async(
         // Chapter Bridle (BR.4) — `[agent] turn_timeout_secs` override,
         // passed to the SessionConfig below (slow local backends).
         turn_timeout_secs,
+        // `[agent] reasoning_effort` / `model_entry`: loaded raw, not used yet
+        // (the registry resolution lands in a later task).
+        reasoning_effort: _,
+        model_entry: _,
         // `[agent] max_reply_tokens` — every turn's reply limit (was a fixed
         // 1024), and the budget gate's worst-case estimate.
         max_reply_tokens,

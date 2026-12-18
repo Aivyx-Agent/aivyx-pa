@@ -1469,6 +1469,11 @@ pub struct AivyxConfig {
     /// default. Raised for slow local backends; the binary passes it to
     /// `ConcreteAgent::with_turn_timeout`.
     pub turn_timeout_secs: Option<u64>,
+    /// `[agent] reasoning_effort` as written; the binary resolves it
+    /// through the model registry (`aivyx-models`).
+    pub reasoning_effort: Option<String>,
+    /// `[agent] model_entry` as written.
+    pub model_entry: Option<String>,
     /// Task 5c part 3 — `[agent] max_reply_tokens`: the most tokens pa asks
     /// the model for in one reply of a turn (the request's `max_tokens`).
     /// Default [`DEFAULT_MAX_REPLY_TOKENS`]. The model server's own limit
@@ -5295,6 +5300,15 @@ struct RawAgent {
     /// backends where a legitimate turn exceeds two minutes.
     #[serde(default)]
     turn_timeout_secs: Option<u64>,
+    /// `[agent] reasoning_effort`: a scale level (off, low, medium, high,
+    /// max) or one of the model's own values, resolved through the model
+    /// registry at start-up. Unset: nothing is sent.
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    /// `[agent] model_entry`: the registry entry to use instead of the one
+    /// serving `[agent] model`.
+    #[serde(default)]
+    model_entry: Option<String>,
     /// Small-cycle breaker switch. On by default (since 2.1.3): the loop's
     /// repeating-cycle detector catches `A,B,A,B,…` that the
     /// consecutive-identical breaker misses. `false` turns it off. See
@@ -9457,6 +9471,8 @@ impl AivyxConfig {
             mistralrs_options,
             broker_base_url,
             turn_timeout_secs: toml.agent.turn_timeout_secs,
+            reasoning_effort: toml.agent.reasoning_effort.clone(),
+            model_entry: toml.agent.model_entry.clone(),
             max_reply_tokens,
             cycle_detection: toml.agent.cycle_detection,
             injection_scan_enabled,

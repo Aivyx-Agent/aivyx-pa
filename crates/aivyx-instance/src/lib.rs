@@ -200,6 +200,18 @@ impl InstancePaths {
         self.config_dir().map(|d| d.join("card-unlock.toml"))
     }
 
+    /// The model registry's operator file, `<config_home>/aivyx/models.toml`:
+    /// shared by every instance and with aivyx-coder, so it sits beside
+    /// `aivyx-pa/`, not inside it (aivyx-models).
+    pub fn models_registry_file(&self) -> Option<PathBuf> {
+        let config_home = self
+            .dirs
+            .xdg_config_home
+            .clone()
+            .or_else(|| self.dirs.home.as_ref().map(|h| h.join(".config")))?;
+        Some(config_home.join("aivyx").join("models.toml"))
+    }
+
     /// Data directory: `<data_home>/aivyx-pa[/instances/<n>]`
     fn data_dir_base(&self) -> Option<PathBuf> {
         let data_home = self
@@ -776,6 +788,19 @@ mod tests {
     fn the_card_unlock_file_sits_beside_the_config() {
         let d = p("default", dirs(Some("/h"), Some("/c"), Some("/d"), Some("/r")));
         assert_eq!(d.card_unlock_file().unwrap(), d.config_dir().unwrap().join("card-unlock.toml"));
+    }
+
+    #[test]
+    fn the_models_registry_file_is_shared_by_every_instance() {
+        let d = p("default", dirs(Some("/h"), Some("/c"), Some("/d"), Some("/r")));
+        assert_eq!(d.models_registry_file().unwrap(), PathBuf::from("/c/aivyx/models.toml"));
+        let named = p("work", dirs(Some("/h"), Some("/c"), Some("/d"), Some("/r")));
+        assert_eq!(named.models_registry_file(), d.models_registry_file());
+        let no_xdg = p("default", dirs(Some("/h"), None, Some("/d"), Some("/r")));
+        assert_eq!(
+            no_xdg.models_registry_file().unwrap(),
+            PathBuf::from("/h/.config/aivyx/models.toml")
+        );
     }
 
     #[test]

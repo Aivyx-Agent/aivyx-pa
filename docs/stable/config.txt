@@ -12,10 +12,12 @@ agent.injection_scan_enabled: bool?
 agent.injection_scan_exempt: [str]
 agent.max_reply_tokens: u32?
 agent.model: str?
+agent.model_entry: str?
 agent.provider = "mistral-rs" (build-time feature)
 agent.provider = "mistral_rs" (build-time feature)
 agent.provider = "mistralrs" (build-time feature)
 agent.provider: ProviderKind? (one of: openai | ollama | llama-cpp | llama_cpp | llamacpp | jan | aivyx-broker | aivyx_broker | broker | lemonade)
+agent.reasoning_effort: str?
 agent.role: str?
 agent.system_prompt: str?
 agent.turn_timeout_secs: u64?

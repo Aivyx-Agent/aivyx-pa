@@ -14119,6 +14119,7 @@ const DEFAULT_FIELD_KEYS: &[(&str, &str)] = &[
     ("memory_ttl_secs", "memory.ttl_secs"),
     ("mistralrs_options", "mistralrs"),
     ("model", "agent.model"),
+    ("model_entry", "agent.model_entry"),
     ("notify_targets", "notify_target"),
     ("ollama_options", "ollama"),
     ("ollama_prompt_strategies", "ollama.prompt_strategies"),
@@ -14142,6 +14143,7 @@ const DEFAULT_FIELD_KEYS: &[(&str, &str)] = &[
     ("recall_cluster", "recall_cluster"),
     ("recall_feedback", "recall_feedback"),
     ("recall_judgment", "recall_judgment"),
+    ("reasoning_effort", "agent.reasoning_effort"),
     ("reflection_schedules", "reflection_schedule"),
     ("reminders_check_interval_secs", "reminders.check_interval_secs"),
     ("require_enforcement", "sandbox.require_enforcement"),
@@ -14870,4 +14872,20 @@ fn the_routing_writer_emits_shared() {
     let out = toml::to_string(&doc).unwrap();
     assert!(out.contains("locality = \"shared\""), "{out}");
     assert!(!out.contains("cloud"), "{out}");
+}
+
+#[test]
+fn agent_reasoning_effort_and_model_entry_load_raw() {
+    let env = EnvScope::new();
+    let cfg = load_with_toml(
+        "[agent]\nmodel = \"qwen4-35b-a3b-ud-q4_k_xl\"\nreasoning_effort = \"medium\"\nmodel_entry = \"qwen4-35b-a3b-ud-q4_k_xl\"\n",
+        "registry-effort-set",
+    );
+    assert_eq!(cfg.reasoning_effort.as_deref(), Some("medium"));
+    assert_eq!(cfg.model_entry.as_deref(), Some("qwen4-35b-a3b-ud-q4_k_xl"));
+
+    let unset = load_with_toml("[agent]\nmodel = \"qwen3\"\n", "registry-effort-unset");
+    assert_eq!(unset.reasoning_effort, None);
+    assert_eq!(unset.model_entry, None);
+    drop(env);
 }

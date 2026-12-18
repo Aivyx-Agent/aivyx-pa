@@ -170,6 +170,13 @@ pub fn tag_for(snapshot: Snapshot, key: &str) -> Option<Tag> {
     NOT_STABLE
         .iter()
         .filter(|e| e.snapshot == snapshot && key.starts_with(e.prefix))
+        // In `defaults.txt` keys are bare, so `agent.model` must not tag a
+        // sibling such as `agent.model_entry`.
+        .filter(|e| {
+            snapshot != Snapshot::Defaults
+                || e.prefix.ends_with(['.', '[', ']', '_'])
+                || !key[e.prefix.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+        })
         .find(|e| !(e.tag == Tag::Advanced && key.ends_with(".enabled")))
         .map(|e| e.tag)
 }
