@@ -303,6 +303,7 @@ dependencies = [
  "aivyx-matrix",
  "aivyx-mcp",
  "aivyx-memory",
+ "aivyx-models",
  "aivyx-pack",
  "aivyx-proton",
  "aivyx-route",

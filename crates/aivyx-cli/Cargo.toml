@@ -118,6 +118,7 @@ aivyx-kvcache = { workspace = true }
 # configured provider at startup (`aivyx_modules/routing.rs`). `discovery`
 # probes the extra `[routing.endpoints.*]` for their models.
 aivyx-route = { workspace = true, features = ["discovery"] }
+aivyx-models = { workspace = true }
 aivyx-telegram = { path = "../aivyx-telegram" }
 aivyx-discord = { path = "../aivyx-discord" }
 aivyx-slack = { path = "../aivyx-slack" }

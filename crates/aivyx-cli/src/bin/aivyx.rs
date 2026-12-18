@@ -157,6 +157,8 @@ mod learning;
 mod loop_cli;
 #[path = "aivyx_modules/mcp_recipes.rs"]
 mod mcp_recipes;
+#[path = "aivyx_modules/models.rs"]
+mod models;
 #[path = "aivyx_modules/board.rs"]
 mod board;
 #[path = "aivyx_modules/secret.rs"]
@@ -7979,10 +7981,10 @@ async fn run_async(
         // Chapter Bridle (BR.4) — `[agent] turn_timeout_secs` override,
         // passed to the SessionConfig below (slow local backends).
         turn_timeout_secs,
-        // `[agent] reasoning_effort` / `model_entry`: loaded raw, not used yet
-        // (the registry resolution lands in a later task).
-        reasoning_effort: _,
-        model_entry: _,
+        // `[agent] reasoning_effort` / `model_entry`: resolved through the
+        // model registry before the providers are built (see `models`).
+        reasoning_effort: config_reasoning_effort,
+        model_entry: config_model_entry,
         // `[agent] max_reply_tokens` — every turn's reply limit (was a fixed
         // 1024), and the budget gate's worst-case estimate.
         max_reply_tokens,
@@ -8307,6 +8309,17 @@ async fn run_async(
         // Set below, once the routing guard and the audit log exist.
         ..routing::SharedAccess::default()
     };
+    // aivyx-models — resolve `[agent] reasoning_effort` for this model
+    // before any provider exists, so a value the model refuses stops
+    // start-up with the valid choices instead of failing a request.
+    let model_registry = models::load_registry()?;
+    let effort = models::resolve(
+        &model,
+        config_model_entry.as_deref(),
+        config_reasoning_effort.as_deref(),
+        &model_registry,
+    )?
+    .effort;
     let provider: Arc<dyn LlmProvider> = match provider_kind.value {
         ProviderKind::OpenAi => {
             // 2.0 (local-only): an OpenAI-compatible local server. The
@@ -8319,7 +8332,8 @@ async fn run_async(
                 Some(k) => OpenAiConfig::new(k.value),
                 None => OpenAiConfig::without_api_key(),
             }
-            .with_base_url(base_url);
+            .with_base_url(base_url)
+            .with_reasoning_effort(effort.clone());
             let p = OpenAiProvider::new(cfg)
                 .map_err(|e| format!("failed to build OpenAI-compatible provider: {e}"))?;
             Arc::new(p)
@@ -8393,7 +8407,8 @@ async fn run_async(
             }
             // Chapter Emboss (EB.2) — grammar-constrained tool-calling
             // for llama-server (default off).
-            .with_constrain_tool_calls(openai_constrain_tool_calls);
+            .with_constrain_tool_calls(openai_constrain_tool_calls)
+            .with_reasoning_effort(effort.clone());
             let p = OpenAiProvider::new(cfg)
                 .map_err(|e| format!("failed to build llama-server provider: {e}"))?;
             Arc::new(p)
@@ -8415,7 +8430,8 @@ async fn run_async(
             }
             // Chapter Emboss (EB.2) — Jan is llama.cpp-backed; same
             // grammar-constrained tool-calling knob (default off).
-            .with_constrain_tool_calls(openai_constrain_tool_calls);
+            .with_constrain_tool_calls(openai_constrain_tool_calls)
+            .with_reasoning_effort(effort.clone());
             let p = OpenAiProvider::new(cfg)
                 .map_err(|e| format!("failed to build Jan provider: {e}"))?;
             Arc::new(p)
@@ -8434,8 +8450,11 @@ async fn run_async(
                 Some(k) => OpenAiConfig::new(k.value),
                 None => OpenAiConfig::without_api_key(),
             };
-            let p = OpenAiProvider::new(cfg.with_base_url(base_url))
-                .map_err(|e| format!("failed to build Lemonade provider: {e}"))?;
+            let p = OpenAiProvider::new(
+                cfg.with_base_url(base_url)
+                    .with_reasoning_effort(effort.clone()),
+            )
+            .map_err(|e| format!("failed to build Lemonade provider: {e}"))?;
             Arc::new(p)
         }
         ProviderKind::MistralRs => {
@@ -8520,7 +8539,8 @@ async fn run_async(
             // tool-calling knob as the direct llama-server path (the
             // broker forwards the request to a real llama-server
             // untouched).
-            .with_constrain_tool_calls(openai_constrain_tool_calls);
+            .with_constrain_tool_calls(openai_constrain_tool_calls)
+            .with_reasoning_effort(effort.clone());
             let p = OpenAiProvider::new(cfg)
                 .map_err(|e| format!("failed to build aivyx-broker provider: {e}"))?;
             Arc::new(p)
@@ -8737,7 +8757,7 @@ async fn run_async(
     {
         let default_endpoint =
             routing::default_endpoint(provider_kind.value, routing_base_url.as_deref());
-        if let Some(first) = routing::shared_candidates(cfg, &default_endpoint).first() {
+        if let Some(first) = routing::shared_candidates(cfg, &default_endpoint, Some(&model_registry)).first() {
             guard.set_on_failure_model(Some(first.id.clone()));
         }
     }

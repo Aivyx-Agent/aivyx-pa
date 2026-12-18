@@ -30,7 +30,7 @@ use aivyx_llm::{
 use aivyx_route::{
     Availability, Capability, ConfigIssue, DefaultEndpoint, EndpointConfig, EndpointKind, EndpointRef, Locality,
     ModelKey, ModelProfile, ResidencyNote, ResidencySnapshot, RosterEntry, Router,
-    RoutingConfig, find, merge,
+    RoutingConfig, find,
 };
 use aivyx_storage::Storage;
 
@@ -355,6 +355,9 @@ struct DiscoveryRefresher {
     /// skipped (the roster and default still merge) rather than run on a
     /// client that would follow redirects or use a proxy.
     client: Option<aivyx_route::discovery::reqwest::Client>,
+    /// The model registry, loaded once in `prepare`: fills unset context
+    /// windows and capabilities in every merge.
+    registry: aivyx_models::Registry,
 }
 
 #[async_trait::async_trait]
@@ -364,7 +367,12 @@ impl ProfileRefresher for DiscoveryRefresher {
             (Some(client), true) => aivyx_route::discovery::discover_all(&self.config, client).await,
             _ => Vec::new(),
         };
-        let mut profiles = merge(&self.config, &self.default_endpoint, &reports);
+        let mut profiles = aivyx_route::merge_with_registry(
+            &self.config,
+            &self.default_endpoint,
+            &reports,
+            Some(&self.registry),
+        );
         clamp_ollama_windows(&mut profiles, &self.config);
         without_shared_endpoints(&mut profiles, &self.config);
         profiles
@@ -377,8 +385,9 @@ impl ProfileRefresher for DiscoveryRefresher {
 pub(crate) fn shared_candidates(
     config: &RoutingConfig,
     default: &DefaultEndpoint,
+    registry: Option<&aivyx_models::Registry>,
 ) -> Vec<ModelProfile> {
-    merge(config, default, &[])
+    aivyx_route::merge_with_registry(config, default, &[], registry)
         .into_iter()
         .filter(|p| {
             config
@@ -632,6 +641,7 @@ async fn prepare(
         config: config.clone(),
         default_endpoint: default.clone(),
         client: crate::routing::discovery_client(),
+        registry: crate::models::load_registry()?,
     });
     let profiles = refresher.refresh().await;
     let default_key = ModelKey {
@@ -682,7 +692,7 @@ pub(crate) async fn wrap_with_routing(
         router,
         provider_factory(&config),
     )
-    .with_refresher(refresher);
+    .with_refresher(refresher.clone());
     if let Some(observer) = observer {
         routed = routed.with_observer(observer);
     }
@@ -699,7 +709,7 @@ pub(crate) async fn wrap_with_routing(
     if escalation_active(Some(routing), &access.escalation)
         && let Some(guard) = &access.escalation_guard
     {
-        let cloud = shared_candidates(&config, &default);
+        let cloud = shared_candidates(&config, &default, Some(&refresher.registry));
         if cloud.is_empty() {
             eprintln!(
                 "aivyx-pa: routing: a shared [routing.endpoints] entry is configured but no \
@@ -903,7 +913,7 @@ pub(crate) async fn run_routing_status(
     );
     print!("{}", render_classifier(&access.classifier));
     if escalation_active(Some(routing), &access.escalation) {
-        let cloud = shared_candidates(&prepared.config, &prepared.default);
+        let cloud = shared_candidates(&prepared.config, &prepared.default, Some(&prepared.refresher.registry));
         print!("{}", render_escalation(&access.escalation, &cloud));
     }
     // Model routing Part 4 — one residency poll (no background task: this

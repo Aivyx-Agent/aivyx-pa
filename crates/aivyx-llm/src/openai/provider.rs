@@ -62,6 +62,10 @@ pub struct OpenAiConfig {
     ///
     /// [`tool_grammar::tool_call_grammar`]: crate::tool_grammar::tool_call_grammar
     pub constrain_tool_calls: bool,
+    /// The `[agent] reasoning_effort` resolved through the model registry:
+    /// sent with every request except a `no_thinking` one. `None` sends
+    /// nothing.
+    pub reasoning_effort: Option<String>,
 }
 
 impl OpenAiConfig {
@@ -71,6 +75,7 @@ impl OpenAiConfig {
             base_url: None,
             include_stream_usage: true,
             constrain_tool_calls: false,
+            reasoning_effort: None,
         }
     }
 
@@ -89,6 +94,7 @@ impl OpenAiConfig {
             base_url: None,
             include_stream_usage: true,
             constrain_tool_calls: false,
+            reasoning_effort: None,
         }
     }
 
@@ -106,6 +112,12 @@ impl OpenAiConfig {
     /// (llama.cpp-family servers only). Default off.
     pub fn with_constrain_tool_calls(mut self, on: bool) -> Self {
         self.constrain_tool_calls = on;
+        self
+    }
+
+    /// The resolved reasoning effort to send (`None`: send nothing).
+    pub fn with_reasoning_effort(mut self, effort: Option<String>) -> Self {
+        self.reasoning_effort = effort;
         self
     }
 }
@@ -214,12 +226,17 @@ impl LlmProvider for OpenAiProvider {
         // Chapter Emboss (EB.3) — constrain only on tool-carrying turns
         // and only when the operator enabled it (llama.cpp-family).
         let constrain = self.config.constrain_tool_calls && !request.tools.is_empty();
-        let body =
+        let mut body =
             build_request_body(
                 &request,
                 self.config.include_stream_usage,
                 constrain,
             )?;
+        apply_reasoning_effort(
+            &mut body,
+            self.config.reasoning_effort.as_deref(),
+            request.no_thinking,
+        );
         let body_bytes = serde_json::to_vec(&body)
             .map_err(|e| LlmError::Parse(format!("request serialization: {e}")))?;
 
@@ -266,6 +283,26 @@ impl LlmProvider for OpenAiProvider {
 // ---------------------------------------------------------------------------
 // Request-body construction
 // ---------------------------------------------------------------------------
+
+/// Put the resolved reasoning effort in the body: the top-level field
+/// (Ollama-compatible servers, vLLM) and `chat_template_kwargs` (llama.cpp,
+/// vLLM, Strata), merged with any kwargs already there. A `no_thinking`
+/// request keeps only its own switch.
+fn apply_reasoning_effort(body: &mut Value, effort: Option<&str>, no_thinking: bool) {
+    let Some(effort) = effort else {
+        return;
+    };
+    if no_thinking {
+        return;
+    }
+    body["reasoning_effort"] = json!(effort);
+    match body.get_mut("chat_template_kwargs").and_then(Value::as_object_mut) {
+        Some(kwargs) => {
+            kwargs.insert("reasoning_effort".into(), json!(effort));
+        }
+        None => body["chat_template_kwargs"] = json!({"reasoning_effort": effort}),
+    }
+}
 
 fn build_request_body(
     request: &LlmRequest<'_>,
@@ -748,6 +785,37 @@ mod tests {
     use crate::transport::ByteStream;
     use crate::{LlmToolCallRecord, LlmToolDescriptor};
     use futures_util::stream;
+
+    #[test]
+    fn reasoning_effort_goes_in_both_fields() {
+        let mut body = json!({"model": "m"});
+        apply_reasoning_effort(&mut body, Some("high"), false);
+        assert_eq!(body["reasoning_effort"], "high");
+        assert_eq!(body["chat_template_kwargs"]["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn no_effort_sends_nothing() {
+        let mut body = json!({"model": "m"});
+        apply_reasoning_effort(&mut body, None, false);
+        assert!(body.get("reasoning_effort").is_none());
+        assert!(body.get("chat_template_kwargs").is_none());
+    }
+
+    #[test]
+    fn a_no_thinking_request_gets_no_effort() {
+        let mut body = json!({"model": "m", "chat_template_kwargs": {"enable_thinking": false}});
+        apply_reasoning_effort(&mut body, Some("high"), true);
+        assert!(body.get("reasoning_effort").is_none());
+        assert_eq!(body["chat_template_kwargs"], json!({"enable_thinking": false}));
+    }
+
+    #[test]
+    fn the_effort_merges_into_existing_template_kwargs() {
+        let mut body = json!({"model": "m", "chat_template_kwargs": {"other": 1}});
+        apply_reasoning_effort(&mut body, Some("low"), false);
+        assert_eq!(body["chat_template_kwargs"], json!({"other": 1, "reasoning_effort": "low"}));
+    }
 
     fn stream_from(chunks: Vec<&'static str>) -> ByteStream {
         let iter = chunks
