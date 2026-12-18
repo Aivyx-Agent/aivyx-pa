@@ -1894,13 +1894,18 @@ fn run() -> Result<(), String> {
                         Err(_) => false,
                     };
                 if looks_like_lock && daemon_up {
-                    return Err(format!(
-                        "a daemon is already running and holds the store \
-                         lock at {storage_path:?}. Send non-interactive \
-                         turns to it with `aivyx-pa --headless \"...\"` (routes \
-                         over the daemon IPC), or stop the daemon first with \
-                         `aivyx-pa daemon stop`."
-                    ));
+                    let offline = if verify_only {
+                        Some("--verify-only")
+                    } else if audit_export_params.is_some() {
+                        Some("audit export")
+                    } else if cost_today.is_some() {
+                        Some("cost")
+                    } else if routing_explain_limit.is_some() {
+                        Some("routing explain")
+                    } else {
+                        None
+                    };
+                    return Err(store_lock_message(&storage_path, offline));
                 }
                 return Err(format!(
                     "failed to open encrypted store at {storage_path:?}: {e}"
@@ -6681,6 +6686,29 @@ fn run_mcp_recipes(name: Option<&str>) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+/// The error for a store open that failed because a running daemon holds
+/// the store lock. `offline` names the offline command that was run
+/// (`audit export`, `cost`, …); those read the store directly and can't go
+/// through the daemon, so the fix is to stop it (2.3.3). Anything else is a
+/// turn, which `--headless` can send to the daemon.
+fn store_lock_message(storage_path: &std::path::Path, offline: Option<&str>) -> String {
+    if let Some(command) = offline {
+        return format!(
+            "a daemon is already running and holds the store lock at \
+             {storage_path:?}. `aivyx-pa {command}` reads the store directly, so \
+             stop the daemon first with `aivyx-pa daemon stop`, run it, then \
+             start the daemon again."
+        );
+    }
+    format!(
+        "a daemon is already running and holds the store \
+         lock at {storage_path:?}. Send non-interactive \
+         turns to it with `aivyx-pa --headless \"...\"` (routes \
+         over the daemon IPC), or stop the daemon first with \
+         `aivyx-pa daemon stop`."
+    )
 }
 
 /// Phase 105 — drive the JSONL audit-chain emitter against
@@ -15698,6 +15726,27 @@ mod tests {
             err.contains("non-empty"),
             "error must call out non-empty: {err}"
         );
+    }
+
+    // ----------------------------------------------------------------
+    // 2.3.3 — the store-lock message names the fix for the command run
+    // ----------------------------------------------------------------
+
+    #[test]
+    fn store_lock_message_for_an_offline_command_says_to_stop_the_daemon() {
+        // 2026-12-18 NAS trial: `audit export` with the daemon up was told
+        // to send turns with `--headless`, which can't export anything.
+        let msg = store_lock_message(std::path::Path::new("/s/store.redb"), Some("audit export"));
+        assert!(msg.contains("`aivyx-pa audit export`"), "{msg}");
+        assert!(msg.contains("aivyx-pa daemon stop"), "{msg}");
+        assert!(!msg.contains("--headless"), "{msg}");
+    }
+
+    #[test]
+    fn store_lock_message_for_a_turn_points_at_headless() {
+        let msg = store_lock_message(std::path::Path::new("/s/store.redb"), None);
+        assert!(msg.contains("--headless"), "{msg}");
+        assert!(msg.contains("aivyx-pa daemon stop"), "{msg}");
     }
 
     // ----------------------------------------------------------------
