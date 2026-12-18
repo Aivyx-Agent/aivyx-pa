@@ -5,10 +5,22 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ## [Unreleased]
 
+## [2.3.1] - 2026-12-18
+
 ### Added
 
 - A "Secret handles" page in the user guide (`docs/guide/22-secret-handles.md`),
   also in the Studio's guide.
+
+### Security
+
+- lettre 0.11.26 (RUSTSEC-2026-0665 to RUSTSEC-2026-0669), among them SMTP
+  command injection through line breaks in command arguments and header
+  injection through CR and LF in custom header names. Email notifications
+  send through lettre's SMTP transport; the Proton channel uses lettre
+  only to build messages, and its one custom header name is fixed.
+- serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650,
+  RUSTSEC-2026-0659) and serde 1.0.230.
 
 ## [2.3.0] - 2026-12-06
 

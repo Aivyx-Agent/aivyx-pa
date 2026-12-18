@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-apps"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-capability",
  "aivyx-core",
@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-audit"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-capability",
  "aivyx-core",
@@ -149,7 +149,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-auth-cli"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-instance",
  "serde",
@@ -159,7 +159,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-calendar"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-capability",
  "aivyx-core",
@@ -180,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-capability"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "globset",
  "serde",
@@ -190,7 +190,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-card-helper"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-yubi",
  "base64 0.22.1",
@@ -206,7 +206,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-channel"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-audit",
  "aivyx-capability",
@@ -278,7 +278,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-cli"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-audit",
  "aivyx-capability",
@@ -346,7 +346,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-config"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-capability",
  "aivyx-cost",
@@ -382,7 +382,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-contacts"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-capability",
  "aivyx-core",
@@ -401,7 +401,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-core"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-capability",
  "aivyx-checkpoint",
@@ -435,7 +435,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-cost"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -443,7 +443,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-crypto"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "argon2",
  "chacha20poly1305 0.10.1",
@@ -455,7 +455,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-dataread"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-capability",
  "aivyx-core",
@@ -473,7 +473,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-desktop"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-instance",
  "aivyx-ipc",
@@ -492,7 +492,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-discord"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-audit",
  "aivyx-capability",
@@ -513,7 +513,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-drive"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-capability",
  "aivyx-core",
@@ -535,7 +535,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-federation"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-capability",
  "aivyx-config",
@@ -556,7 +556,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-federation-net"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-crypto",
  "aivyx-federation",
@@ -590,7 +590,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-gmail"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-auth-cli",
  "aivyx-capability",
@@ -610,7 +610,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-google-oauth"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-instance",
  "reqwest 0.12.28",
@@ -627,14 +627,14 @@ source = "git+https://github.com/Aivyx-Agent/aivyx-injection-guard?rev=a3eb989ea
 
 [[package]]
 name = "aivyx-instance"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "aivyx-ipc"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-capability",
  "aivyx-fieldnotes",
@@ -646,14 +646,14 @@ dependencies = [
 
 [[package]]
 name = "aivyx-kitchen"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-vertical-sdk",
 ]
 
 [[package]]
 name = "aivyx-kitchen-toolkit"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-capability",
  "aivyx-core",
@@ -687,7 +687,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-llm"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-route",
  "aivyx-stencil",
@@ -710,7 +710,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-matrix"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-audit",
  "aivyx-capability",
@@ -733,7 +733,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-mcp"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-capability",
  "aivyx-core",
@@ -749,7 +749,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-memory"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-capability",
  "aivyx-core",
@@ -765,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-n8n"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-auth-cli",
  "aivyx-capability",
@@ -784,7 +784,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-notion"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-auth-cli",
  "aivyx-capability",
@@ -802,7 +802,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-obsidian"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-auth-cli",
  "aivyx-capability",
@@ -836,7 +836,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-proton"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-audit",
  "aivyx-capability",
@@ -898,7 +898,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-signal"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-audit",
  "aivyx-capability",
@@ -930,7 +930,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-slack"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-audit",
  "aivyx-capability",
@@ -959,7 +959,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-storage"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-crypto",
  "async-trait",
@@ -971,7 +971,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-team"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-capability",
  "aivyx-checkpoint",
@@ -990,7 +990,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-team-types"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-capability",
  "serde",
@@ -1001,7 +1001,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-telegram"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-audit",
  "aivyx-capability",
@@ -1022,7 +1022,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-tool"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-capability",
  "aivyx-core",
@@ -1037,7 +1037,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-toolkit"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-capability",
  "aivyx-core",
@@ -1057,7 +1057,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-tui"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-channel",
  "crossterm 0.29.0",
@@ -1068,7 +1068,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-vertical-sdk"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-capability",
  "aivyx-core",
@@ -1078,11 +1078,11 @@ dependencies = [
 
 [[package]]
 name = "aivyx-verticals-placeholder"
-version = "2.3.0"
+version = "2.3.1"
 
 [[package]]
 name = "aivyx-vision"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-capability",
  "aivyx-core",
@@ -1149,7 +1149,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-voice"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-capability",
  "aivyx-core",
@@ -1173,7 +1173,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-web"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aivyx-fieldnotes",
  "aivyx-ipc",
@@ -1310,7 +1310,7 @@ version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40c48f72fd53cd289104fc64099abca73db4166ad86ea0b4341abe65af83dadc"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -1321,7 +1321,7 @@ checksum = "291e6a250ff86cd4a820112fb8898808a366d8f9f58ce16d1f538353ad55747d"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -4144,7 +4144,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4383,9 +4383,9 @@ dependencies = [
 
 [[package]]
 name = "email-encoding"
-version = "0.4.3"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f690ae2169f2ceb3f45b28b6fcd8fa16839f2f5c8818546774b9425f5f71004"
+checksum = "3a39e1f97267413d1585683852a5abb1dd99046e53ad175512f193565a1edc2b"
 dependencies = [
  "base64 0.23.1",
  "memchr",
@@ -4538,7 +4538,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7005,9 +7005,9 @@ checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
 
 [[package]]
 name = "lettre"
-version = "0.11.24"
+version = "0.11.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f294f3d7cdb313e578acef7d7727d4e8d897e0fcd0d6d58c19959cec95073f19"
+checksum = "35263186e88019728d6587ceb8f70b0ce8fd1b9eb53de5b0707fbf9aecff237e"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -8515,7 +8515,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -10958,7 +10958,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -11038,7 +11038,7 @@ dependencies = [
  "security-framework 3.7.0",
  "security-framework-sys",
  "webpki-root-certs 1.0.11",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -11396,9 +11396,9 @@ checksum = "1bc711410fbe7399f390ca1c3b60ad0f53f80e95c5eb935e52268a0e2cd49acc"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -11489,18 +11489,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -11554,10 +11554,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash 0.2.0",
  "indexmap 2.14.2",
  "itoa",
  "memchr",
@@ -12066,7 +12067,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a766e1110788c36f4fa1c2b71b387a7815aa65f88ce0229841826633d93723e"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -12303,7 +12304,7 @@ version = "0.9.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e690409a034dc81758d2986dcc0e01ffe4a77c65902a120777f5182dd40b1f7f"
 dependencies = [
- "base64 0.23.1",
+ "base64 0.22.1",
  "data-url",
  "quick-error",
  "url",
@@ -12649,7 +12650,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -12680,7 +12681,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -13648,7 +13649,7 @@ checksum = "f2f6fb2847f6742cd76af783a2a2c49e9375d0a111c7bef6f71cd9e738c72d6e"
 dependencies = [
  "memoffset",
  "tempfile",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -14562,7 +14563,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
