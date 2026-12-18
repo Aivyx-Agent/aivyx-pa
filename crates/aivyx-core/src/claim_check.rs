@@ -74,6 +74,29 @@ const RULES: &[ClaimRule] = &[
         note: "I mentioned sending a notification, but I didn't actually send one \
                this turn.",
     },
+    // 2.3.3 — a promise of a future action is a claim too: nothing will
+    // happen later unless a schedule was made now (2026-12-18 NAS trial:
+    // "I'll keep an eye out for that and remind you on the 12th", no
+    // scheduler). Only first-person "will" forms; offers ("I'd remind
+    // you", "I can remind you") don't match.
+    ClaimRule {
+        phrases: &[
+            "i'll remind you",
+            "i will remind you",
+            "i'll keep an eye out",
+            "i will keep an eye out",
+            "i'll ping you",
+            "i will ping you",
+            "i'll check back",
+            "i will check back",
+            "i'll let you know when",
+            "i will let you know when",
+        ],
+        fulfilling_tools: &["schedule.create"],
+        note: "I said I'd remind you or check back later, but I didn't set up a \
+               schedule this turn, so nothing will happen unless you ask me to \
+               create one.",
+    },
 ];
 
 /// Compare a completed turn's `final_message` against the `called_tools` (tool
@@ -96,7 +119,9 @@ pub fn has_unfulfilled_claim_annotation(final_message: &str) -> bool {
 }
 
 pub fn detect_unfulfilled_claims(final_message: &str, called_tools: &[String]) -> Vec<String> {
-    let msg = final_message.to_lowercase();
+    // Models often write a typographic apostrophe ("I\u{2019}ve"); the
+    // phrases use the ASCII one.
+    let msg = final_message.to_lowercase().replace('\u{2019}', "'");
     let mut notes = Vec::new();
     for rule in RULES {
         let claimed = rule.phrases.iter().any(|p| msg.contains(p));
@@ -331,6 +356,48 @@ mod tests {
             &tools(&[]),
         );
         assert!(notes.is_empty());
+    }
+
+    #[test]
+    fn flags_a_promise_to_remind_with_no_schedule() {
+        // 2026-12-18 NAS trial: the 27B saved a dentist appointment and
+        // ended "I'll keep an eye out for that and remind you on the 12th."
+        // with no scheduler; next turn it said it couldn't remind anyone.
+        let notes = detect_unfulfilled_claims(
+            "Saved. I'll keep an eye out for that and remind you on the 12th.",
+            &tools(&["memory.write"]),
+        );
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("remind"), "{notes:?}");
+    }
+
+    #[test]
+    fn a_promise_to_remind_is_fulfilled_by_a_schedule() {
+        let notes = detect_unfulfilled_claims(
+            "Done. I'll remind you two days ahead.",
+            &tools(&["schedule.create"]),
+        );
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    #[test]
+    fn a_conditional_offer_to_remind_is_not_a_promise() {
+        for msg in [
+            "Per your preference, I'd remind you two days ahead.",
+            "I can remind you on the 12th if you set up a schedule.",
+            "Want me to remind you?",
+        ] {
+            let notes = detect_unfulfilled_claims(msg, &tools(&[]));
+            assert!(notes.is_empty(), "{msg}: {notes:?}");
+        }
+    }
+
+    #[test]
+    fn claims_with_a_typographic_apostrophe_are_still_checked() {
+        let notes = detect_unfulfilled_claims("I\u{2019}ll remind you tomorrow.", &tools(&[]));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let notes = detect_unfulfilled_claims("I\u{2019}ve scheduled a daily review.", &tools(&[]));
+        assert_eq!(notes.len(), 1, "{notes:?}");
     }
 
     #[test]
