@@ -9916,8 +9916,9 @@ fn env_secret(var: &str) -> Option<SecretString> {
     env_string(var).map(SecretString::from)
 }
 
-/// Read a secret from the file named by `var` (empty is unset). Trailing
-/// line endings are trimmed. The error names the variable and the path,
+/// Read a secret from the file named by `var` (an empty variable is unset;
+/// an empty file is an error, almost certainly a mistake). Trailing line
+/// endings are trimmed. The error names the variable and the path,
 /// never the content.
 fn env_secret_file(var: &str, field: &'static str) -> Result<Option<SecretString>, ConfigError> {
     let Some(path) = env_string(var) else {
@@ -9927,7 +9928,11 @@ fn env_secret_file(var: &str, field: &'static str) -> Result<Option<SecretString
         field,
         reason: format!("{var}={path} cannot be read: {e}"),
     })?;
-    Ok(Some(SecretString::from(text.trim_end_matches(['\r', '\n']).to_string())))
+    let secret = text.trim_end_matches(['\r', '\n']);
+    if secret.trim().is_empty() {
+        return Err(ConfigError::Invalid { field, reason: format!("{var}={path} is empty") });
+    }
+    Ok(Some(SecretString::from(secret.to_string())))
 }
 
 /// Read an env var as a `PathBuf`, same empty-is-unset rule.

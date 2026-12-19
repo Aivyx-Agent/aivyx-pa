@@ -14897,7 +14897,7 @@ fn openai_api_key_file_is_read_when_the_key_is_unset() {
     let env = EnvScope::new();
     let dir = TempDir::new("keyfile");
     let key = dir.path().join("strata_api_key");
-    std::fs::write(&key, "from-file\n").unwrap();
+    std::fs::write(&key, "from-file\r\n").unwrap();
     env.set("AIVYX_PA_PROVIDER", "openai");
     env.set("AIVYX_PA_OPENAI_BASE_URL", "http://127.0.0.1:8080");
     env.set("AIVYX_PA_OPENAI_API_KEY_FILE", key.to_str().unwrap());
@@ -14937,6 +14937,35 @@ fn an_unreadable_key_file_names_the_path_not_a_value() {
         }
         other => panic!("{other:?}"),
     }
+    drop(env);
+}
+
+#[test]
+fn an_empty_key_file_is_an_error() {
+    let env = EnvScope::new();
+    let dir = TempDir::new("keyfile3");
+    let key = dir.path().join("empty");
+    std::fs::write(&key, "\n").unwrap();
+    env.set("AIVYX_PA_PROVIDER", "openai");
+    env.set("AIVYX_PA_OPENAI_BASE_URL", "http://127.0.0.1:8080");
+    env.set("AIVYX_PA_OPENAI_API_KEY_FILE", key.to_str().unwrap());
+    let err = AivyxConfig::load_from_env_and_toml(&LoadOptions::test_env_only()).unwrap_err();
+    match &err {
+        ConfigError::Invalid { field: "openai.api_key", reason } => {
+            assert!(reason.contains(key.to_str().unwrap()), "{reason}");
+            assert!(reason.contains("empty"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+    drop(env);
+}
+
+#[test]
+fn reasoning_effort_env_overrides_the_toml() {
+    let env = EnvScope::new();
+    env.set("AIVYX_PA_REASONING_EFFORT", "high");
+    let cfg = load_with_toml("[agent]\nreasoning_effort = \"low\"\n", "effort-env-over-toml");
+    assert_eq!(cfg.reasoning_effort.as_deref(), Some("high"));
     drop(env);
 }
 

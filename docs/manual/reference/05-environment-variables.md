@@ -25,11 +25,13 @@ The variables in the first four tables are part of pa's stable surface
 |---|---|
 | `AIVYX_PA_PROVIDER` | `[agent] provider` |
 | `AIVYX_PA_MODEL` | `[agent] model` |
+| `AIVYX_PA_REASONING_EFFORT` | `[agent] reasoning_effort` |
 | `AIVYX_PA_SYSTEM_PROMPT` | `[agent] system_prompt` |
 | `AIVYX_PA_ROLE` | `[agent] role`, the active role (the `--role` flag wins) |
 | `AIVYX_PA_ANTHROPIC_API_KEY` | `[anthropic] api_key`. Unused since 2.0 (the Anthropic provider was removed); still read so a stored key isn't lost, and `aivyx-pa doctor` notes it. |
 | `ANTHROPIC_API_KEY` | The same, when `AIVYX_PA_ANTHROPIC_API_KEY` is unset. Unused since 2.0. |
 | `AIVYX_PA_OPENAI_API_KEY` | `[openai] api_key`. Optional: only for a local OpenAI-compatible server that wants one. |
+| `AIVYX_PA_OPENAI_API_KEY_FILE` | `[openai] api_key`, read from this file when `AIVYX_PA_OPENAI_API_KEY` is unset (the plain variable wins when both are set). Suits container secrets, e.g. `/run/secrets/...`. Trailing line endings are trimmed; an empty file is an error. |
 | `AIVYX_PA_OPENAI_BASE_URL` | `[openai] base_url` |
 | `AIVYX_PA_EMBEDDING_API_KEY` | `[embedding] api_key` |
 | `AIVYX_PA_KVCACHE_STORE_PATH` | `[kvcache] store_path` |
