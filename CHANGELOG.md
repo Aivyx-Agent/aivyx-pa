@@ -5,7 +5,7 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ## [Unreleased]
 
-## [2.4.0] - 2026-12-19
+## [2.4.0] - 2026-12-20
 
 ### Added
 
