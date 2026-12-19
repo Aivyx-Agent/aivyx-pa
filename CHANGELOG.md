@@ -20,7 +20,7 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ### Changed
 
-- The shared crates come from aivyx-blocks v1.2.0.
+- The shared crates come from aivyx-blocks v1.2.1.
 
 ## [2.3.3] - 2026-12-19
 

@@ -258,7 +258,7 @@ crossterm = "0.29"
 
 # Shared Landlock+seccomp process confinement for shell.exec/git.rs,
 # adopted from the sibling aivyx-coder repo rather than reimplemented here.
-# Shared crates all live in the public aivyx-blocks repo, pinned by tag (v1.2.0).
+# Shared crates all live in the public aivyx-blocks repo, pinned by tag (v1.2.1).
 # MUST stay a public repo (aivyx-blocks): aivyx-confine, aivyx-checkpoint, aivyx-kvcache,
 # aivyx-secrets, and aivyx-fieldnotes
 # were all created 2026-08-16/2026-08-17 as private GitHub repos and adopted
@@ -295,7 +295,7 @@ crossterm = "0.29"
 # outright (E0425). The only one of the four shipped targets
 # aivyx-confine had never actually been cross-compiled for before --
 # it wasn't adopted until 2026-08-17, after aivyx's last real release.
-aivyx-confine = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.0", default-features = false }
+aivyx-confine = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.1", default-features = false }
 
 # Shared git-ref checkpoint/rollback for fs_root's mutating tools
 # (fs.write, fs.delete, shell.exec), adopted from the sibling aivyx-coder
@@ -314,16 +314,16 @@ aivyx-confine = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1
 # `.git/config`, the checkpointer's own git invocation won't run it.
 # Defense in depth alongside the tool-level `.git`-write block in
 # `aivyx-core::tools::fs::touches_git_metadata`.
-aivyx-checkpoint = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.0" }
+aivyx-checkpoint = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.1" }
 
 # The operator's secret handles (`{{secret:NAME}}`): handle syntax, bindings,
-# scrubber, resolver. From aivyx-blocks (tag v1.2.0); public repo.
-aivyx-secrets = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.0" }
+# scrubber, resolver. From aivyx-blocks (tag v1.2.1); public repo.
+aivyx-secrets = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.1" }
 
 # Field notes: operator-approved keyed facts about named targets (shared logic;
-# pa provides the storage). From aivyx-blocks (tag v1.2.0).
+# pa provides the storage). From aivyx-blocks (tag v1.2.1).
 # MUST stay a public repo (aivyx-blocks) — see the aivyx-confine entry above for why.
-aivyx-fieldnotes = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.0" }
+aivyx-fieldnotes = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.1" }
 
 # KV-cache persistence against a llama-server backend (LlmPlanner/
 # SpecialistFactory `with_kv_cache`), adopted from the sibling aivyx-coder
@@ -333,7 +333,7 @@ aivyx-fieldnotes = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = 
 # 2026-08-27 — previously duplicated verbatim across aivyx-core, aivyx-team,
 # aivyx-cli, and aivyx-channel's own Cargo.toml files.
 # MUST stay a public repo (aivyx-blocks) — see the aivyx-confine entry above for why.
-aivyx-kvcache = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.0" }
+aivyx-kvcache = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.1" }
 
 # Hardware-backed Ed25519 signing via a YubiKey's OpenPGP card applet
 # (Chapter Passport's optional hardware-identity backend, aivyx-federation's
@@ -345,7 +345,7 @@ aivyx-kvcache = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1
 # consuming crate (not here) because it transitively needs `libpcsclite` at
 # build time via `pcsc-sys` — gated behind the `yubikey` Cargo feature,
 # off by default, so the default workspace build never touches it.
-aivyx-yubi = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.0" }
+aivyx-yubi = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.1" }
 aivyx-card-helper = { path = "crates/aivyx-card-helper" }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 
@@ -357,25 +357,25 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 # aivyx-confine/aivyx-kvcache above. No platform-specific backend, so no
 # default-features/target-gating split is needed.
 # MUST stay a public repo (aivyx-blocks) — see the aivyx-confine entry above for why.
-aivyx-injection-guard = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.0" }
-aivyx-skills = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.0" }
+aivyx-injection-guard = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.1" }
+aivyx-skills = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.1" }
 
 # Task-aware model routing (capability matching, tiering, discovery),
 # shared by `aivyx-pa` and `aivyx-coder`. Not on crates.io — pinned by
 # aivyx-blocks tag, same pattern as aivyx-checkpoint/aivyx-confine/aivyx-kvcache/
 # aivyx-injection-guard/aivyx-skills above.
-aivyx-route = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.0" }
-aivyx-models = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.0" }
+aivyx-route = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.1" }
+aivyx-models = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.1" }
 
 # The signed pack-bundle format (Chapter Freight), shared with aivyx-coder.
 # Extracted from crates/aivyx-pack 2026-10-07. Not on
 # crates.io — pinned by the aivyx-blocks tag, same as the shared crates above.
 # MUST stay a public repo (aivyx-blocks) — see the aivyx-confine entry above for why.
-aivyx-pack = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.0" }
+aivyx-pack = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.1" }
 
 # Shared tool-call grammar (Chapters Stencil/Emboss), extracted 2026-10-18.
 # MUST stay a public repo (aivyx-blocks) — see the aivyx-confine entry above for why.
-aivyx-stencil = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.0" }
+aivyx-stencil = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.1" }
 
 # Standalone generation backends for the aivyx-vision tool process's
 # vision.generate_svg / vision.generate_image / vision.generate_3d
@@ -388,9 +388,9 @@ aivyx-stencil = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1
 # out of lockstep with each other. No platform-specific backend, so no
 # target-gating needed.
 # MUST stay a public repo (aivyx-blocks) — see the aivyx-confine entry above for why.
-aivyx-vision-svg = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.0" }
-aivyx-vision-core = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.0" }
-aivyx-vision-mold = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.0" }
+aivyx-vision-svg = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.1" }
+aivyx-vision-core = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.1" }
+aivyx-vision-mold = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.1" }
 
 # The profile that 'dist' will build with
 [profile.dist]
