@@ -6797,6 +6797,11 @@ const ENV_SLACK_CHANNEL_ID: &str = "AIVYX_PA_SLACK_CHANNEL_ID";
 /// and above the [`DEFAULT_ROLE_NAME`] fall-through). Phase 11 Task 1.
 const ENV_ROLE: &str = "AIVYX_PA_ROLE";
 const ENV_OPENAI_API_KEY: &str = "AIVYX_PA_OPENAI_API_KEY";
+/// A file holding the OpenAI-compatible server's key (a container
+/// secret); read when `AIVYX_PA_OPENAI_API_KEY` is unset.
+const ENV_OPENAI_API_KEY_FILE: &str = "AIVYX_PA_OPENAI_API_KEY_FILE";
+/// `[agent] reasoning_effort` (containers set it from the stack file).
+const ENV_REASONING_EFFORT: &str = "AIVYX_PA_REASONING_EFFORT";
 const ENV_OPENAI_BASE_URL: &str = "AIVYX_PA_OPENAI_BASE_URL";
 const ENV_KVCACHE_STORE_PATH: &str = "AIVYX_PA_KVCACHE_STORE_PATH";
 const ENV_PROVIDER: &str = "AIVYX_PA_PROVIDER";
@@ -6823,6 +6828,11 @@ pub const STABLE_ENV_VARS: &[(&str, &str)] = &[
     (ENV_ANTHROPIC_API_KEY, "anthropic.api_key"),
     (ENV_ANTHROPIC_API_KEY_BARE, "anthropic.api_key (when AIVYX_PA_ANTHROPIC_API_KEY is unset)"),
     (ENV_OPENAI_API_KEY, "openai.api_key"),
+    (
+        ENV_OPENAI_API_KEY_FILE,
+        "openai.api_key, read from this file (when AIVYX_PA_OPENAI_API_KEY is unset)",
+    ),
+    (ENV_REASONING_EFFORT, "agent.reasoning_effort"),
     (ENV_OPENAI_BASE_URL, "openai.base_url"),
     (ENV_EMBEDDING_API_KEY, "embedding.api_key"),
     (ENV_KVCACHE_STORE_PATH, "kvcache.store_path"),
@@ -6987,14 +6997,17 @@ impl AivyxConfig {
             });
 
         // --- openai_api_key -----------------------------------------
-        let openai_api_key = env_secret(ENV_OPENAI_API_KEY)
-            .map(|s| SourcedSecret::new(s, FieldSource::Env))
-            .or_else(|| {
-                toml.openai
-                    .api_key
-                    .as_ref()
-                    .map(|s| SourcedSecret::new(SecretString::from(s.to_string()), FieldSource::Toml))
-            });
+        let openai_api_key = match env_secret(ENV_OPENAI_API_KEY) {
+            Some(s) => Some(s),
+            None => env_secret_file(ENV_OPENAI_API_KEY_FILE, "openai.api_key")?,
+        }
+        .map(|s| SourcedSecret::new(s, FieldSource::Env))
+        .or_else(|| {
+            toml.openai
+                .api_key
+                .as_ref()
+                .map(|s| SourcedSecret::new(SecretString::from(s.to_string()), FieldSource::Toml))
+        });
 
         // --- openai_base_url ----------------------------------------
         let openai_base_url = match env_string(ENV_OPENAI_BASE_URL) {
@@ -9471,7 +9484,8 @@ impl AivyxConfig {
             mistralrs_options,
             broker_base_url,
             turn_timeout_secs: toml.agent.turn_timeout_secs,
-            reasoning_effort: toml.agent.reasoning_effort.clone(),
+            reasoning_effort: env_string(ENV_REASONING_EFFORT)
+                .or_else(|| toml.agent.reasoning_effort.clone()),
             model_entry: toml.agent.model_entry.clone(),
             max_reply_tokens,
             cycle_detection: toml.agent.cycle_detection,
@@ -9900,6 +9914,20 @@ fn env_string(var: &str) -> Option<String> {
 /// Read an env var as a `SecretString`, same empty-is-unset rule.
 fn env_secret(var: &str) -> Option<SecretString> {
     env_string(var).map(SecretString::from)
+}
+
+/// Read a secret from the file named by `var` (empty is unset). Trailing
+/// line endings are trimmed. The error names the variable and the path,
+/// never the content.
+fn env_secret_file(var: &str, field: &'static str) -> Result<Option<SecretString>, ConfigError> {
+    let Some(path) = env_string(var) else {
+        return Ok(None);
+    };
+    let text = std::fs::read_to_string(&path).map_err(|e| ConfigError::Invalid {
+        field,
+        reason: format!("{var}={path} cannot be read: {e}"),
+    })?;
+    Ok(Some(SecretString::from(text.trim_end_matches(['\r', '\n']).to_string())))
 }
 
 /// Read an env var as a `PathBuf`, same empty-is-unset rule.

@@ -7,6 +7,8 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ### Added
 
+- `AIVYX_PA_OPENAI_API_KEY_FILE` reads the server key from a file (a
+  container secret); `AIVYX_PA_REASONING_EFFORT` sets `[agent] reasoning_effort`.
 - `[agent] reasoning_effort` and `[agent] model_entry`: reasoning effort on
   a common scale, mapped per model through the shared model registry
   (aivyx-models), checked at start-up; `aivyx-pa doctor` shows the entry and

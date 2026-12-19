@@ -115,6 +115,8 @@ impl EnvScope {
             // parallel cargo-test runs.
             "AIVYX_PA_ROLE",
             "AIVYX_PA_OPENAI_API_KEY",
+            "AIVYX_PA_OPENAI_API_KEY_FILE",
+            "AIVYX_PA_REASONING_EFFORT",
             "AIVYX_PA_OPENAI_BASE_URL",
             "AIVYX_PA_PROVIDER",
             "AIVYX_PA_STUDIO_ALLOWED_ORIGINS",
@@ -14887,5 +14889,62 @@ fn agent_reasoning_effort_and_model_entry_load_raw() {
     let unset = load_with_toml("[agent]\nmodel = \"qwen3\"\n", "registry-effort-unset");
     assert_eq!(unset.reasoning_effort, None);
     assert_eq!(unset.model_entry, None);
+    drop(env);
+}
+
+#[test]
+fn openai_api_key_file_is_read_when_the_key_is_unset() {
+    let env = EnvScope::new();
+    let dir = TempDir::new("keyfile");
+    let key = dir.path().join("strata_api_key");
+    std::fs::write(&key, "from-file\n").unwrap();
+    env.set("AIVYX_PA_PROVIDER", "openai");
+    env.set("AIVYX_PA_OPENAI_BASE_URL", "http://127.0.0.1:8080");
+    env.set("AIVYX_PA_OPENAI_API_KEY_FILE", key.to_str().unwrap());
+    let cfg = AivyxConfig::load_from_env_and_toml(&LoadOptions::test_env_only()).expect("load");
+    let k = cfg.openai_api_key.as_ref().expect("a key");
+    assert_eq!(k.value.expose_secret(), "from-file");
+    assert_eq!(k.source, FieldSource::Env);
+    drop(env);
+}
+
+#[test]
+fn the_plain_openai_key_wins_over_the_key_file() {
+    let env = EnvScope::new();
+    let dir = TempDir::new("keyfile2");
+    let key = dir.path().join("k");
+    std::fs::write(&key, "from-file").unwrap();
+    env.set("AIVYX_PA_PROVIDER", "openai");
+    env.set("AIVYX_PA_OPENAI_BASE_URL", "http://127.0.0.1:8080");
+    env.set("AIVYX_PA_OPENAI_API_KEY", "plain");
+    env.set("AIVYX_PA_OPENAI_API_KEY_FILE", key.to_str().unwrap());
+    let cfg = AivyxConfig::load_from_env_and_toml(&LoadOptions::test_env_only()).expect("load");
+    assert_eq!(cfg.openai_api_key.as_ref().unwrap().value.expose_secret(), "plain");
+    drop(env);
+}
+
+#[test]
+fn an_unreadable_key_file_names_the_path_not_a_value() {
+    let env = EnvScope::new();
+    env.set("AIVYX_PA_PROVIDER", "openai");
+    env.set("AIVYX_PA_OPENAI_BASE_URL", "http://127.0.0.1:8080");
+    env.set("AIVYX_PA_OPENAI_API_KEY_FILE", "/definitely/not/here/key");
+    let err = AivyxConfig::load_from_env_and_toml(&LoadOptions::test_env_only()).unwrap_err();
+    match &err {
+        ConfigError::Invalid { field: "openai.api_key", reason } => {
+            assert!(reason.contains("/definitely/not/here/key"), "{reason}");
+            assert!(reason.contains("AIVYX_PA_OPENAI_API_KEY_FILE"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+    drop(env);
+}
+
+#[test]
+fn reasoning_effort_comes_from_the_environment() {
+    let env = EnvScope::new();
+    env.set("AIVYX_PA_REASONING_EFFORT", "high");
+    let cfg = AivyxConfig::load_from_env_and_toml(&LoadOptions::test_env_only()).expect("load");
+    assert_eq!(cfg.reasoning_effort.as_deref(), Some("high"));
     drop(env);
 }
