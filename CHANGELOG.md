@@ -5,6 +5,8 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-19
+
 ### Added
 
 - `AIVYX_PA_OPENAI_API_KEY_FILE` reads the server key from a file (a
@@ -15,6 +17,41 @@ All notable changes to Aivyx are recorded here. This project adheres to
   the value sent. A model whose registry entry has no effort setting is sent
   nothing, with a note at start-up and in `doctor`. A malformed
   `~/.config/aivyx/models.toml` (shared with aivyx-coder) stops start-up.
+
+### Changed
+
+- The shared crates come from aivyx-blocks v1.2.0.
+
+## [2.3.3] - 2026-12-19
+
+### Fixed
+
+From the Qwen4 trial on the NAS (2026-12-18):
+
+- A reply that writes an ordinary word with different capitals ("Out-of-hours"
+  for the handbook's "out-of-hours") no longer gets a false "double-check this
+  identifier" note. A hyphenated run of letters counts as an identifier only
+  with no lowercase letter (VH-EZT, AMBER-FALCON).
+- A promise to remind or check back ("I'll remind you on the 12th", "I'll keep
+  an eye out") is a claim that only `schedule.create` fulfils; without one the
+  reply gets an honest note. Offers ("I can remind you") don't count. Claims
+  written with a typographic apostrophe (U+2019) are now checked too; they
+  slipped past every rule before.
+- Under `confirm_destructive`, a turn can rewrite a file it created itself
+  without a confirm-first approval. A file that existed before the turn still
+  needs one, and the next turn the gate applies again.
+- A role run's brief names only the board tools the role's allowlist admits,
+  so the model no longer reaches for `board.comment` or `board.subtask` it
+  can't call.
+- With the daemon running, `audit export`, `audit export --verify-only`,
+  `cost` and `routing explain` now say to stop the daemon, run the command and
+  start it again (they read the store directly). Before, they suggested
+  `--headless`, which can't do any of them.
+
+### Changed
+
+- The shared crates come from the aivyx-blocks repository (tag v1.1.1), one
+  version for all of them. No behaviour change.
 
 ## [2.3.2] - 2026-12-18
 
