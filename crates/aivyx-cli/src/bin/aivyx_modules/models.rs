@@ -46,6 +46,9 @@ pub fn resolve_with_note(
             );
             Ok((Resolution { entry: entry_id, effort: None }, Some(note)))
         }
+        // The error names `model_entry` itself; it is a config error even
+        // with no effort set.
+        Err(e @ ResolveError::UnknownEntry { .. }) => Err(format!("[agent] {e}")),
         Err(e) => Err(format!("[agent] reasoning_effort: {e}")),
     }
 }
@@ -116,6 +119,15 @@ mod tests {
         let err = resolve(QWEN4, None, Some("extreme"), &Registry::builtin()).unwrap_err();
         assert!(err.starts_with("[agent] reasoning_effort:"), "{err}");
         assert!(err.contains("xhigh, high, low, off"), "{err}");
+    }
+
+    #[test]
+    fn an_unknown_model_entry_is_reported_under_model_entry() {
+        for effort in [Some("medium"), None] {
+            let err = resolve(QWEN4, Some("nope"), effort, &Registry::builtin()).unwrap_err();
+            assert!(err.starts_with("[agent] `model_entry = \"nope\"`"), "{err}");
+            assert!(!err.contains("reasoning_effort"), "{err}");
+        }
     }
 
     #[test]

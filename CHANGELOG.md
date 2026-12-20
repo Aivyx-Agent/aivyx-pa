@@ -5,6 +5,11 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- An `[agent] model_entry` that names no registry entry is reported as an
+  unknown `model_entry`, not under `reasoning_effort`.
+
 ## [2.4.0] - 2026-12-20
 
 ### Added
