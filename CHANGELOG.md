@@ -5,6 +5,13 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- The shared crates come from aivyx-blocks v1.2.2. The model registry now
+  refuses an entry (also in `~/.config/aivyx/models.toml`) whose reasoning
+  `map` sends a level the model also takes to a different value, or whose
+  `served_as` lists a blank ID or the same ID twice.
+
 ### Fixed
 
 - An `[agent] model_entry` that names no registry entry is reported as an
