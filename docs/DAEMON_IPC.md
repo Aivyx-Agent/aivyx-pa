@@ -617,6 +617,16 @@ value): `FieldNoteApproved { target, key, edited }`, `FieldNoteRejected
 `target` is the file name). The model-side events `FieldNoteProposed` and
 `FieldNoteRead` sit beside them, next to `SecretChanged`.
 
+Playbook audit events (names only: never a step's input, output or a
+secret value): a run the agent makes after its one approval records
+`PlaybookRunStarted { turn_id, name, run_id, steps }`, one `PlaybookStep
+{ turn_id, run_id, n, tool, check, attempts }` per step (`check` is
+`passed`, `failed` or `none`) and `PlaybookRunFinished { turn_id, run_id,
+outcome }`. A run the operator or a schedule starts records the operator
+event `PlaybookRun { name, run_id, outcome, by }` (`by` is `operator` or
+`schedule`; a schedule that names a playbook without `unattended = true`
+records `outcome` `refused: not unattended`).
+
 ### Operator activity
 
 The daemon tracks one clock per process (`aivyx-channel::activity::
