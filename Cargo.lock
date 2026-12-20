@@ -226,6 +226,7 @@ dependencies = [
  "aivyx-matrix",
  "aivyx-mcp",
  "aivyx-memory",
+ "aivyx-playbooks",
  "aivyx-proton",
  "aivyx-route",
  "aivyx-secrets",
@@ -842,6 +843,21 @@ dependencies = [
  "sha2 0.10.9",
  "tar",
  "thiserror 2.0.21",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "aivyx-playbooks"
+version = "1.2.3"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.3#8105c0323d5d0468cc70e44f1c4aea0ff0447183"
+dependencies = [
+ "aivyx-secrets",
+ "async-trait",
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
  "toml 0.8.23",
 ]
 

@@ -260,7 +260,7 @@ crossterm = "0.29"
 # adopted from the sibling aivyx-coder repo rather than reimplemented here.
 # Shared crates all live in the public aivyx-blocks repo, pinned by tag (v1.2.3).
 # MUST stay a public repo (aivyx-blocks): aivyx-confine, aivyx-checkpoint, aivyx-kvcache,
-# aivyx-secrets, and aivyx-fieldnotes
+# aivyx-secrets, aivyx-fieldnotes, and aivyx-playbooks
 # were all created 2026-08-16/2026-08-17 as private GitHub repos and adopted
 # as git dependencies here shortly after. Their privacy went undiscovered as
 # a problem until it broke the v0.9.0 release workflow on 2026-09-02 (CI's
@@ -324,6 +324,11 @@ aivyx-secrets = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1
 # pa provides the storage). From aivyx-blocks (tag v1.2.3).
 # MUST stay a public repo (aivyx-blocks) — see the aivyx-confine entry above for why.
 aivyx-fieldnotes = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.3" }
+
+# Playbooks: frozen, checked tool-call sequences (format, validation, run loop;
+# pa provides the dispatch). From aivyx-blocks (tag v1.2.3).
+# MUST stay a public repo (aivyx-blocks) — see the aivyx-confine entry above for why.
+aivyx-playbooks = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.3" }
 
 # KV-cache persistence against a llama-server backend (LlmPlanner/
 # SpecialistFactory `with_kv_cache`), adopted from the sibling aivyx-coder

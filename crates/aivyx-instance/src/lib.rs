@@ -392,6 +392,11 @@ impl InstancePaths {
         self.home_dir().map(|h| h.join("packs"))
     }
 
+    /// Playbooks: `home_dir/playbooks` (`<name>.toml` files inside).
+    pub fn playbooks_dir(&self) -> Option<PathBuf> {
+        self.home_dir().map(|h| h.join("playbooks"))
+    }
+
     /// Matrix channel state: `data_dir/matrix` — the `matrix-sdk` SQLite
     /// store and the sealed `session.enc`. Per instance, so each named
     /// instance is its own Matrix device.
@@ -692,6 +697,14 @@ mod tests {
         assert_eq!(d.packs_dir().unwrap(), PathBuf::from("/h/.aivyx-pa/packs"));
         let r = p("shop", dirs(Some("/h"), None, None, None));
         assert_eq!(r.packs_dir().unwrap(), PathBuf::from("/h/.aivyx-pa/instances/shop/packs"));
+    }
+
+    #[test]
+    fn playbooks_dir_sits_in_the_instance_home() {
+        let d = p("default", dirs(Some("/h"), None, None, None));
+        assert_eq!(d.playbooks_dir().unwrap(), PathBuf::from("/h/.aivyx-pa/playbooks"));
+        let r = p("shop", dirs(Some("/h"), None, None, None));
+        assert_eq!(r.playbooks_dir().unwrap(), PathBuf::from("/h/.aivyx-pa/instances/shop/playbooks"));
     }
 
     #[test]

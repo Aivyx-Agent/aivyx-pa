@@ -1,0 +1,259 @@
+//! pa's playbook library: `<instance dir>/playbooks/<name>.toml`, read on
+//! every call so a hand edit takes effect at once.
+
+use std::path::PathBuf;
+
+use aivyx_instance::InstancePaths;
+use aivyx_playbooks::{Playbook, Problem, is_slug};
+
+/// One library file, as listed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub name: String,
+    pub description: String,
+    pub unattended: bool,
+    /// Parse error or validation problems, as text; empty when the playbook
+    /// is ready to run. Tool names are not checked at listing time.
+    pub problems: Vec<String>,
+}
+
+pub struct PlaybookLibrary {
+    dir: PathBuf,
+}
+
+impl PlaybookLibrary {
+    /// A library with no home directory (`dir` empty) lists nothing and
+    /// refuses every load and save.
+    pub fn open(paths: &InstancePaths) -> Self {
+        Self {
+            dir: paths.playbooks_dir().unwrap_or_default(),
+        }
+    }
+
+    fn file(&self, name: &str) -> Result<PathBuf, String> {
+        if !is_slug(name) {
+            return Err(format!("{name:?} is not a valid playbook name"));
+        }
+        if self.dir.as_os_str().is_empty() {
+            return Err("no playbook directory for this instance".into());
+        }
+        Ok(self.dir.join(format!("{name}.toml")))
+    }
+
+    fn read(&self, name: &str) -> Result<Playbook, String> {
+        let path = self.file(name)?;
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("can't read playbook {name:?}: {e}"))?;
+        Playbook::from_toml(&text, name).map_err(|e| e.to_string())
+    }
+
+    /// Every `.toml` file, sorted by name. Tool names are not checked here
+    /// (the caller knows the tool registry; see [`Self::problems`]).
+    pub fn list(&self) -> Vec<Entry> {
+        let Ok(rd) = std::fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        let mut out: Vec<Entry> = rd
+            .flatten()
+            .filter_map(|e| {
+                let path = e.path();
+                if path.extension()? != "toml" || !path.is_file() {
+                    return None;
+                }
+                let stem = path.file_stem()?.to_str()?.to_string();
+                Some(match self.read(&stem) {
+                    Ok(pb) => Entry {
+                        problems: pb
+                            .validate(&|_| true, &|_| true)
+                            .iter()
+                            .map(|p| p.to_string())
+                            .collect(),
+                        description: pb.description,
+                        unattended: pb.unattended,
+                        name: stem,
+                    },
+                    Err(e) => Entry {
+                        name: stem,
+                        description: String::new(),
+                        unattended: false,
+                        problems: vec![e],
+                    },
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    pub fn load(&self, name: &str) -> Result<Playbook, String> {
+        self.read(name)
+    }
+
+    /// Writes a new file; an existing one is never overwritten.
+    pub fn save_draft(&self, name: &str, toml: &str) -> Result<PathBuf, String> {
+        use std::io::Write;
+        let path = self.file(name)?;
+        if toml.len() > aivyx_playbooks::MAX_FILE_BYTES {
+            return Err("the playbook is larger than 64 KB".into());
+        }
+        std::fs::create_dir_all(&self.dir)
+            .map_err(|e| format!("can't create the playbook directory: {e}"))?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    format!("a playbook named {name:?} already exists")
+                } else {
+                    format!("can't write playbook {name:?}: {e}")
+                }
+            })?;
+        f.write_all(toml.as_bytes())
+            .map_err(|e| format!("can't write playbook {name:?}: {e}"))?;
+        Ok(path)
+    }
+
+    /// The crate's validation, with this product's tool registry and the
+    /// field-note targets visible here (`notes_visible` takes a target name).
+    pub fn problems(
+        &self,
+        pb: &Playbook,
+        known_tool: &dyn Fn(&str) -> bool,
+        notes_visible: &dyn Fn(&str) -> bool,
+    ) -> Vec<Problem> {
+        pb.validate(known_tool, notes_visible)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GOOD: &str = r#"
+name = "good"
+description = "A good one"
+unattended = true
+
+[[step]]
+tool = "shell.exec"
+input = { command = "true" }
+check = { exit = 0 }
+"#;
+
+    const TODO: &str = r#"
+name = "draft"
+description = "Not checked yet"
+
+[[step]]
+tool = "shell.exec"
+input = { command = "true" }
+check = "TODO"
+"#;
+
+    fn lib() -> (tempfile::TempDir, PlaybookLibrary) {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = InstancePaths::with_home_or_default(tmp.path());
+        let lib = PlaybookLibrary::open(&paths);
+        std::fs::create_dir_all(&lib.dir).unwrap();
+        (tmp, lib)
+    }
+
+    fn put(lib: &PlaybookLibrary, file: &str, text: &str) {
+        std::fs::write(lib.dir.join(file), text).unwrap();
+    }
+
+    #[test]
+    fn lives_under_the_instance_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = InstancePaths::with_home_or_default(tmp.path());
+        let lib = PlaybookLibrary::open(&paths);
+        assert_eq!(lib.dir, paths.playbooks_dir().unwrap());
+        assert!(lib.dir.starts_with(tmp.path()));
+    }
+
+    #[test]
+    fn lists_good_bad_and_todo_files() {
+        let (_t, lib) = lib();
+        put(&lib, "good.toml", GOOD);
+        put(&lib, "draft.toml", TODO);
+        put(&lib, "broken.toml", "this is = not [ valid");
+        put(&lib, "notes.txt", "ignored");
+        let list = lib.list();
+        let names: Vec<_> = list.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["broken", "draft", "good"]);
+        assert!(list[0].problems[0].contains("not a playbook"));
+        assert!(list[1].problems.iter().any(|p| p.contains("TODO")));
+        assert!(list[1].problems.iter().all(|p| !p.contains("unknown tool")));
+        assert_eq!(list[2].description, "A good one");
+        assert!(list[2].unattended);
+        assert!(list[2].problems.is_empty());
+    }
+
+    #[test]
+    fn loads_by_name_and_sees_hand_edits() {
+        let (_t, lib) = lib();
+        put(&lib, "good.toml", GOOD);
+        assert_eq!(lib.load("good").unwrap().description, "A good one");
+        put(&lib, "good.toml", &GOOD.replace("A good one", "Edited"));
+        assert_eq!(lib.load("good").unwrap().description, "Edited");
+        assert!(lib.load("absent").is_err());
+    }
+
+    #[test]
+    fn a_name_that_is_not_the_stem_is_refused() {
+        let (_t, lib) = lib();
+        put(&lib, "other.toml", GOOD);
+        let err = lib.load("other").unwrap_err();
+        assert!(err.contains("doesn't match"), "{err}");
+        let listed = lib.list();
+        assert_eq!(listed.len(), 1);
+        assert!(!listed[0].problems.is_empty());
+    }
+
+    #[test]
+    fn save_draft_writes_once_and_never_overwrites() {
+        let (_t, lib) = lib();
+        let path = lib.save_draft("draft", TODO).unwrap();
+        assert_eq!(path, lib.dir.join("draft.toml"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), TODO);
+        let err = lib.save_draft("draft", GOOD).unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), TODO);
+    }
+
+    #[test]
+    fn save_draft_creates_the_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = PlaybookLibrary::open(&InstancePaths::with_home_or_default(tmp.path()));
+        assert!(!lib.dir.exists());
+        lib.save_draft("draft", TODO).unwrap();
+        assert!(lib.dir.join("draft.toml").exists());
+    }
+
+    #[test]
+    fn names_that_could_leave_the_directory_are_refused() {
+        let (tmp, lib) = lib();
+        for bad in ["../evil", "a/b", "/abs", "..", ".hidden", "UPPER", ""] {
+            assert!(lib.load(bad).is_err(), "load {bad:?}");
+            assert!(lib.save_draft(bad, TODO).is_err(), "save {bad:?}");
+        }
+        let outside = tmp.path().join("evil.toml");
+        assert!(!outside.exists());
+    }
+
+    #[test]
+    fn problems_combine_crate_validation_and_product_checks() {
+        let (_t, lib) = lib();
+        put(&lib, "good.toml", GOOD);
+        let pb = lib.load("good").unwrap();
+        assert!(lib.problems(&pb, &|_| true, &|_| true).is_empty());
+        let p = lib.problems(&pb, &|_| false, &|_| true);
+        assert!(matches!(p[0], Problem::UnknownTool { step: 1, .. }));
+        let note = GOOD.replace("true\" }", "{{note:srv.key}}\" }");
+        put(&lib, "good.toml", &note);
+        let pb = lib.load("good").unwrap();
+        let p = lib.problems(&pb, &|_| true, &|_| false);
+        assert!(matches!(p[0], Problem::NoteNotVisible { .. }), "{p:?}");
+    }
+}

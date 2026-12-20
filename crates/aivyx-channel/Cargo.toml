@@ -85,6 +85,7 @@ aivyx-crypto = { path = "../aivyx-crypto" }
 aivyx-storage = { path = "../aivyx-storage" }
 aivyx-secrets = { workspace = true }
 aivyx-fieldnotes = { workspace = true }
+aivyx-playbooks = { workspace = true }
 thiserror = { workspace = true }
 
 # Zeroize the transient passphrase buffer between "passphrase sourced"
