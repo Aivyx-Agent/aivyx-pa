@@ -5,6 +5,8 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ## [Unreleased]
 
+## [2.4.2] - 2026-12-21
+
 ### Changed
 
 - The shared crates come from aivyx-blocks v1.2.3. The model registry's
