@@ -1051,6 +1051,31 @@ pub enum AuditTag {
         turn_id: TurnId,
         target: String,
     },
+    /// A playbook run began (after the operator approved its plan). Additive.
+    /// Carries the playbook name and run id, never a parameter value.
+    PlaybookRunStarted {
+        turn_id: TurnId,
+        name: String,
+        run_id: String,
+        steps: usize,
+    },
+    /// A playbook step finished. Additive. Carries the tool name and counts,
+    /// never the step's inputs or output.
+    PlaybookStep {
+        turn_id: TurnId,
+        run_id: String,
+        n: usize,
+        tool: String,
+        /// "passed" | "failed" | "none"
+        check: String,
+        attempts: u32,
+    },
+    /// A playbook run ended. Additive. `outcome` is a short word, never output.
+    PlaybookRunFinished {
+        turn_id: TurnId,
+        run_id: String,
+        outcome: String,
+    },
     /// Phase 117 — fires when `skills.invoke` runs successfully.
     /// Distinct from the `ToolCall` entry the planner emits for
     /// the same call so audit forensics can answer "which skill

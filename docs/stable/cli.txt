@@ -13,7 +13,8 @@ audit
        skill_invocation, store_unlocked, federation_crossing,
        board_changed, secret_used, secret_refused, secret_changed,
        field_note_proposed, field_note_read, field_note_approved,
-       field_note_rejected, field_note_changed)
+       field_note_rejected, field_note_changed, playbook_run_started,
+       playbook_step, playbook_run_finished, playbook_run)
 autonomy
   aivyx-pa autonomy show
   aivyx-pa autonomy set <manual|assisted|supervised|autonomous|unleashed>

@@ -5,6 +5,10 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ## [Unreleased]
 
+- New audit events for playbooks: `playbook_run_started`, `playbook_step`,
+  `playbook_run_finished` and `playbook_run` (names, run ids and tool names,
+  never inputs, outputs or values).
+
 ## [2.4.2] - 2026-12-21
 
 ### Changed

@@ -175,6 +175,42 @@ pub enum AuditEvent {
         target: String,
     },
 
+    /// A playbook run began. Additive. Name and run id only, never a parameter value.
+    PlaybookRunStarted {
+        turn_id: TurnId,
+        name: String,
+        run_id: String,
+        steps: usize,
+    },
+
+    /// A playbook step finished. Additive. Tool name and counts only, never
+    /// the step's inputs or output.
+    PlaybookStep {
+        turn_id: TurnId,
+        run_id: String,
+        n: usize,
+        tool: String,
+        /// "passed" | "failed" | "none"
+        check: String,
+        attempts: u32,
+    },
+
+    /// A playbook run ended. Additive. A short outcome word, never output.
+    PlaybookRunFinished {
+        turn_id: TurnId,
+        run_id: String,
+        outcome: String,
+    },
+
+    /// An operator or a schedule started a playbook run outside a model turn
+    /// (`by` is "operator" or "schedule"). Additive. Never carries a value.
+    PlaybookRun {
+        name: String,
+        run_id: String,
+        outcome: String,
+        by: String,
+    },
+
     /// An operator approved a proposed field note. Additive. Never carries the value.
     FieldNoteApproved {
         target: String,
@@ -1403,6 +1439,15 @@ impl From<aivyx_core::AuditTag> for AuditEvent {
             }
             AuditTag::FieldNoteRead { turn_id, target } => {
                 AuditEvent::FieldNoteRead { turn_id, target }
+            }
+            AuditTag::PlaybookRunStarted { turn_id, name, run_id, steps } => {
+                AuditEvent::PlaybookRunStarted { turn_id, name, run_id, steps }
+            }
+            AuditTag::PlaybookStep { turn_id, run_id, n, tool, check, attempts } => {
+                AuditEvent::PlaybookStep { turn_id, run_id, n, tool, check, attempts }
+            }
+            AuditTag::PlaybookRunFinished { turn_id, run_id, outcome } => {
+                AuditEvent::PlaybookRunFinished { turn_id, run_id, outcome }
             }
             AuditTag::MemoryAccess {
                 turn_id,
@@ -3410,6 +3455,66 @@ mod tests {
         }
         log.verify().unwrap();
         assert_eq!(AuditLog::len(&log), 7);
+    }
+
+    #[test]
+    fn playbook_events_chain_and_round_trip() {
+        use aivyx_core::AuditTag;
+        let t = TurnId::new();
+        let s: AuditEvent = AuditTag::PlaybookRunStarted {
+            turn_id: t,
+            name: "nightly-backup".into(),
+            run_id: "r-1".into(),
+            steps: 3,
+        }
+        .into();
+        assert!(matches!(&s, AuditEvent::PlaybookRunStarted { name, run_id, steps: 3, .. }
+            if name == "nightly-backup" && run_id == "r-1"));
+        let st: AuditEvent = AuditTag::PlaybookStep {
+            turn_id: t,
+            run_id: "r-1".into(),
+            n: 2,
+            tool: "shell.exec".into(),
+            check: "passed".into(),
+            attempts: 1,
+        }
+        .into();
+        assert!(matches!(&st, AuditEvent::PlaybookStep { n: 2, tool, check, attempts: 1, .. }
+            if tool == "shell.exec" && check == "passed"));
+        let f: AuditEvent = AuditTag::PlaybookRunFinished {
+            turn_id: t,
+            run_id: "r-1".into(),
+            outcome: "completed".into(),
+        }
+        .into();
+        assert!(matches!(&f, AuditEvent::PlaybookRunFinished { outcome, .. } if outcome == "completed"));
+        let events = [
+            s,
+            st,
+            f,
+            AuditEvent::PlaybookRun {
+                name: "nightly-backup".into(),
+                run_id: "r-1".into(),
+                outcome: "completed".into(),
+                by: "operator".into(),
+            },
+            AuditEvent::PlaybookRun {
+                name: "nightly-backup".into(),
+                run_id: "r-2".into(),
+                outcome: "failed".into(),
+                by: "schedule".into(),
+            },
+        ];
+        let log = HmacChainLog::new(test_key());
+        log.append(sample_tool_call()).unwrap();
+        for e in &events {
+            let json = serde_json::to_string(e).unwrap();
+            assert!(json.contains("Playbook"), "{json}");
+            assert_eq!(&serde_json::from_str::<AuditEvent>(&json).unwrap(), e);
+            log.append(e.clone()).unwrap();
+        }
+        log.verify().unwrap();
+        assert_eq!(AuditLog::len(&log), 6);
     }
 
     // ---- A20 — BoardChanged variant ----

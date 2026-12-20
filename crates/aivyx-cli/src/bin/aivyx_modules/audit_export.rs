@@ -236,6 +236,10 @@ pub const EVENT_TYPE_FILTERS: &[(&str, &str)] = &[
     ("field_note_approved", "FieldNoteApproved"),
     ("field_note_rejected", "FieldNoteRejected"),
     ("field_note_changed", "FieldNoteChanged"),
+    ("playbook_run_started", "PlaybookRunStarted"),
+    ("playbook_step", "PlaybookStep"),
+    ("playbook_run_finished", "PlaybookRunFinished"),
+    ("playbook_run", "PlaybookRun"),
 ];
 
 /// The event label an `--event-type` value selects, from either spelling.
@@ -268,6 +272,10 @@ pub fn event_type_label(event: &aivyx_audit::AuditEvent) -> &'static str {
         AuditEvent::FieldNoteApproved { .. } => "FieldNoteApproved",
         AuditEvent::FieldNoteRejected { .. } => "FieldNoteRejected",
         AuditEvent::FieldNoteChanged { .. } => "FieldNoteChanged",
+        AuditEvent::PlaybookRunStarted { .. } => "PlaybookRunStarted",
+        AuditEvent::PlaybookStep { .. } => "PlaybookStep",
+        AuditEvent::PlaybookRunFinished { .. } => "PlaybookRunFinished",
+        AuditEvent::PlaybookRun { .. } => "PlaybookRun",
         AuditEvent::TurnStarted { .. } => "TurnStarted",
         AuditEvent::TurnEnded { .. } => "TurnEnded",
         AuditEvent::LlmCost { .. } => "LlmCost",
@@ -492,6 +500,11 @@ mod tests {
         assert_eq!(event_type_filter("field_note_approved"), Some("FieldNoteApproved"));
         assert_eq!(event_type_filter("field_note_rejected"), Some("FieldNoteRejected"));
         assert_eq!(event_type_filter("field_note_changed"), Some("FieldNoteChanged"));
+        assert_eq!(event_type_filter("playbook_run_started"), Some("PlaybookRunStarted"));
+        assert_eq!(event_type_filter("playbook_step"), Some("PlaybookStep"));
+        assert_eq!(event_type_filter("playbook_run_finished"), Some("PlaybookRunFinished"));
+        assert_eq!(event_type_filter("playbook_run"), Some("PlaybookRun"));
+        assert_eq!(event_type_filter("PlaybookRun"), Some("PlaybookRun"));
         assert_eq!(event_type_filter("board_changed"), Some("BoardChanged"));
         assert_eq!(event_type_filter("BoardChanged"), Some("BoardChanged"));
         assert_eq!(event_type_filter("toolcall"), None);
