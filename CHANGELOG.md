@@ -5,6 +5,13 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- The shared crates come from aivyx-blocks v1.2.3. The model registry's
+  commit-pin rule for Hugging Face sources (also in
+  `~/.config/aivyx/models.toml`) now matches the host in any case and
+  covers `hf.co`.
+
 ## [2.4.1] - 2026-12-20
 
 ### Changed
