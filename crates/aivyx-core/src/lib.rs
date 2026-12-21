@@ -1622,8 +1622,9 @@ pub fn playbook_warnings(pb: &aivyx_playbooks::Playbook) -> Vec<String> {
     warnings
 }
 
-/// Whether a capture regex takes "anything" somewhere: an unescaped `.`,
-/// `\S` or negated class (`[^…]`) repeated by `+`, `*` or `{`.
+/// Whether a capture regex takes "anything" somewhere: an unescaped `.`
+/// (outside a class), `\S` or negated class (`[^…]`) repeated by `+`, `*`
+/// or `{`.
 fn loose_regex(re: &str) -> bool {
     let c: Vec<char> = re.chars().collect();
     let repeated = |i: usize| c.get(i).is_some_and(|ch| matches!(ch, '+' | '*' | '{'));
@@ -1635,6 +1636,14 @@ fn loose_regex(re: &str) -> bool {
                     return true;
                 }
                 i += 2;
+            }
+            // Inside a class (`[a-z.+]`) `.` and `+` are literal: skip it.
+            '[' if c.get(i + 1) != Some(&'^') => {
+                let mut j = i + 2;
+                while j < c.len() && !(c[j] == ']' && c[j - 1] != '\\') {
+                    j += 1;
+                }
+                i = j + 1;
             }
             '.' => {
                 if repeated(i + 1) {
@@ -1874,6 +1883,9 @@ check = "none"
             (r"regex:host=([a-z0-9.-]{1,63})", "shell.exec"),
             (r"regex:v(\d+\.+\d+)", "shell.exec"),
             (r"regex:host=(\S+)", "step.net"),
+            // `.` and `+` inside a class are literal characters.
+            (r"regex:host=([a-z.+]{1,63})", "shell.exec"),
+            (r"regex:v([0-9.]+)", "shell.exec"),
         ] {
             let text = format!(
                 r#"

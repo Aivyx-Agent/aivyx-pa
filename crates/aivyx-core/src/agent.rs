@@ -12420,6 +12420,45 @@ check = "none"
     }
 
     #[tokio::test]
+    async fn a_clean_re_ask_does_not_untaint_an_earlier_parked_run() {
+        // A routine fires twice: the first fire's batch trips Picket and its
+        // run is parked; the second fire asks for the same call cleanly (and
+        // is parked too). Approving the first entry still runs tainted.
+        let parked = |id: &str| crate::Approval::Parked { id: id.into() };
+        let pb = pb_taint("step.fetch");
+        let r = pb_rig_full(
+            &[("taint", &pb)],
+            vec![json!({"name": "taint"})],
+            &[parked("aa"), parked("bb")],
+            true,
+        )
+        .await;
+        r.go().await;
+        r.go().await;
+        let asked = r.asked();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(
+            asked[0].reason.contains("injection scan"),
+            "{}",
+            asked[0].reason
+        );
+        // Fire 2's own batch was clean, but the pending taint is kept and
+        // its ask says so.
+        assert!(
+            asked[1].reason.contains("earlier ask"),
+            "{}",
+            asked[1].reason
+        );
+        let out = r
+            .agent
+            .run_approved_call("playbook.run", json!({"name": "taint"}), &r.channel)
+            .await
+            .expect("the parked run");
+        assert!(out.contains("stopped: step 2 failed"), "{out}");
+        assert!(r.net.got.lock().unwrap().is_empty(), "the post never ran");
+    }
+
+    #[tokio::test]
     async fn a_tainted_batch_playbook_run_approved_by_a_reply_runs_tainted() {
         let pb = pb_taint("step.fetch");
         for tainted in [true, false] {

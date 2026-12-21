@@ -186,7 +186,10 @@ as it will run and why:
   line, or a note at the end of the report, says so). A run called in
   such a batch keeps its taint however you approve it: at once, later from
   the review list (a parked approval), or by replying "yes" on a channel
-  that can't ask; its approval prompt says so. Any later step
+  that can't ask; its approval prompt says so. If the same run (same
+  playbook and params) is asked for again before that approval is used, a
+  routine firing again say, the new ask stays tainted too and says so (it
+  errs on the safe side). Any later step
   that reaches the network, sends something out or runs a command asks
   first: `net.*` and `web.*` tools, integration sends and writes (email,
   messages, Drive, Notion, Obsidian, n8n, contacts, calendar, another pa

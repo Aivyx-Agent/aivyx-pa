@@ -48,6 +48,11 @@ const NOT_SHOWN: &str = "there's no record of the plan you were shown for this r
      restarted, or many other runs were asked for meanwhile), so the approval can't say what \
      it approved; nothing ran. Ask for the run again: its plan will be shown fresh.";
 const CANCELLED: &str = "the run was cancelled; this step's tool didn't run";
+/// Appended to the plan's ask when an earlier ask for the same call, not
+/// yet approved, came in a batch whose other output tripped Picket.
+const STILL_TAINTED: &str = "\nNote: an earlier ask for this same run, not yet approved, \
+     came after a tool output flagged by the injection scan (Picket), so this run starts \
+     tainted: its network, outbound and command steps will ask on their own first.\n";
 
 /// Bases that reach the network or send something out, beyond the `net.*`
 /// and `web.*` areas (Rampart's network tools, `egress.rs`) and the
@@ -226,8 +231,16 @@ struct ShownPlan {
 }
 
 impl ShownPlans {
-    fn record(&self, call: [u8; 32], text: &str, turn: TurnId) {
-        let Ok(mut s) = self.0.lock() else { return };
+    /// Record `text` as the plan shown for `call` (replacing an earlier
+    /// record of the same call). A taint on the earlier record is kept: a
+    /// clean re-ask of the same call (a routine firing again, the model
+    /// repeating it) can't untaint an approval still pending for it. Returns
+    /// whether the new record is tainted.
+    fn record(&self, call: [u8; 32], text: &str, turn: TurnId) -> bool {
+        let Ok(mut s) = self.0.lock() else {
+            return false;
+        };
+        let tainted = s.records.iter().any(|r| r.call == call && r.tainted);
         s.records.retain(|r| r.call != call);
         s.made += 1;
         let seq = s.made;
@@ -236,11 +249,12 @@ impl ShownPlans {
             text: hash(text),
             turn,
             seq,
-            tainted: false,
+            tainted,
         });
         while s.records.len() > SHOWN_PLANS_KEPT {
             s.records.pop_front();
         }
+        tainted
     }
 
     /// A mark to pass to [`Self::taint_since`]: records made after it.
@@ -820,9 +834,12 @@ impl ConcreteAgent {
         // A value typed into the file itself is shown as its handle too.
         let text = scrubber.scrub_str(&plan.approval_text());
         if !approved {
-            self.playbook_approvals.record(call, &text, env.turn_id);
+            let mut reason = text.clone();
+            if self.playbook_approvals.record(call, &text, env.turn_id) {
+                reason.push_str(STILL_TAINTED);
+            }
             return ToolOutcome::RequiresEscalation {
-                reason: text,
+                reason,
                 scope: None,
             };
         }
@@ -1021,6 +1038,19 @@ mod tests {
         assert_eq!(s.take([3; 32], "old"), Some((true, false)));
         assert_eq!(s.take([4; 32], "new"), Some((true, true)));
         assert_eq!(s.take([5; 32], "other turn"), Some((true, false)));
+        // A taint is sticky per call: a clean re-ask of the same call (a
+        // routine firing again) keeps it until the record is taken.
+        let mark = s.mark();
+        s.record([6; 32], "plan", turn);
+        s.taint_since(turn, mark);
+        s.record([6; 32], "plan", TurnId::new());
+        assert_eq!(s.take([6; 32], "plan"), Some((true, true)));
+        s.record([6; 32], "plan", TurnId::new());
+        assert_eq!(
+            s.take([6; 32], "plan"),
+            Some((true, false)),
+            "spent with the record"
+        );
         for i in 0..=SHOWN_PLANS_KEPT {
             s.record([i as u8; 32], "x", turn);
         }

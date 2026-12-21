@@ -100,8 +100,14 @@ reached only where no runner is attached, and refuses.
      (parked and resolved through `ResolveParkedStep`, or the operator's
      reply on a channel that can't ask) still starts the run tainted, and
      the plan's ask (so a parked entry and the refusal) carries a note
-     saying so. A restart loses the record and the approval fails closed,
-     as before. A Picket hit ends the turn escalated after its batch, so
+     saying so. The taint is sticky per call digest: a later ask for the
+     same call (a routine firing again, the model repeating it) replaces
+     the record but keeps its taint, and its ask says so, so a clean
+     re-ask can't untaint an approval still pending (it fails safe: the
+     re-asked run starts tainted too). The taint lasts exactly as long as
+     a record for the call exists: spent by the approval that takes it,
+     lost on a restart or eviction (and the approval then fails closed,
+     as before). A Picket hit ends the turn escalated after its batch, so
      no earlier batch of the turn can carry one, and pa keeps no
      session-level injection flag. Outbound means the step's required scope base is in
      the `net.*` or `web.*` area (Rampart's network tools), or an
@@ -160,8 +166,9 @@ reached only where no runner is attached, and refuses.
    printed by `aivyx-pa playbook check`, warns about that (a step with a
    `path` and a `{{var:…}}` in another field, then a `shell.exec` /
    `shell.spawn` step whose input names the path or its file name) and
-   about a capture regex that takes "anything" (an unescaped `.`, `\S` or
-   negated class repeated by `+`, `*` or `{`) feeding a command step.
+   about a capture regex that takes "anything" (an unescaped `.` outside
+   a class, `\S` or a negated class repeated by `+`, `*` or `{`) feeding
+   a command step.
    Warnings never block a run (they are not `playbook_problems`).
 
 A step that names `playbook.run` is refused (no nesting); a step refuses
