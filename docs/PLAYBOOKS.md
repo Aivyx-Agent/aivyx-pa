@@ -162,7 +162,8 @@ in a `supervised` area. A step whose tool would still ask fails instead
 capability check, role tool list, rate limits, secret bindings, the
 tool's own guards, checkpoints and the audit log still apply. So set
 `unattended = true` only on a playbook whose every step you would approve,
-unseen, every time the schedule fires.
+unseen, every time the schedule fires. The two exceptions in "What the one
+approval covers" below are never skipped: on a schedule, such a step fails.
 
 ## What the one approval covers
 
@@ -173,6 +174,34 @@ not use fails. The approval stands in for the prompts the steps would
 otherwise raise (overwriting a file under `confirm_destructive`, sending
 through an integration, manual areas), because you approved those calls
 when you approved the plan. So read the plan before approving it.
+
+Two kinds of step are not covered, because the plan you read couldn't show
+what they will do. Such a step asks you on its own, showing its input as
+it will run and why:
+
+- **A network or outbound step after an injection warning.** If an earlier
+  step's output in this run was flagged by the injection scan (Picket),
+  the run is tainted (that step's report line says so), and any later step
+  that reaches the network or sends something out asks first: `net.*` and
+  `web.*` tools, integration sends and writes (email, messages, Drive,
+  Notion, Obsidian, n8n, contacts, calendar, another pa instance),
+  `channel.send`, `notify.*`, MCP tools, kitchen orders, and any tool
+  aimed at a URL or host.
+- **A captured value going somewhere that runs code later.** If a step's
+  input uses `{{var:…}}` and it writes (any tool that isn't read-only)
+  to a shell rc file, autostart, systemd, cron, git hooks,
+  `authorized_keys` or pa's own config, it asks first, even if
+  `[access]` allows writing there.
+
+Everything else stays covered: a network step in an untainted run (even
+with a captured value), a captured value written anywhere else, a
+persistence path written literally in the file (the plan showed it).
+Approve and the step runs (its retries too); decline, and it fails and the
+run stops unless that step says `on_fail = "continue"`. If no one can be
+asked (a channel that can't ask, a run from the terminal or the Studio
+with no prompt, a schedule), the step fails with a line saying it needed
+your approval and why. A parked approval doesn't hold the run: the step
+fails, and the parked call runs on its own if you approve it later.
 
 A run pauses the chat turn's 120-second limit. It is bounded instead by
 the playbook's own limits (50 steps, 600 seconds of retry waits per step),

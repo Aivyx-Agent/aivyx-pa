@@ -34,6 +34,18 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ### Security
 
+- Playbooks: the one approval no longer covers what the plan couldn't show
+  (A28, "What the one approval covers"). A run whose earlier step's output
+  tripped the injection scan (Picket) is now marked tainted (the step's
+  report line says so; the finding was dropped before), and a later step
+  that reaches the network or sends something out (`net.*`, `web.*`,
+  integration sends and writes, `channel.send`, `notify.*`, `mcp.call`,
+  kitchen orders, any tool aimed at a URL or host) asks on its own,
+  showing its input as it will run. A step whose input holds a captured
+  value (`{{var:…}}`) and writes to a persistence target (shell rc files,
+  autostart, systemd, cron, git hooks, `authorized_keys`, pa's config)
+  asks too. With no one to ask (a schedule, a channel that can't ask) the
+  step fails and the run stops per its `on_fail`; it never runs unasked.
 - Playbook runs: the one approval is bound to the exact plan shown (by
   hash); a plan that changed while you decided (file, params or a field
   note), or an approval with no record of what was shown (pa restarted),

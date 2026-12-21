@@ -316,6 +316,28 @@ fn read_sensitive_reason(canonical: &Path) -> Option<String> {
     None
 }
 
+/// Chapter Portcullis's persistence rule on its own, for text that may name
+/// a path (a file path, a shell command, any string a tool takes): the first
+/// word in `text` that names a place where a write plants code that runs
+/// later (shell rc files, autostart, systemd/cron, git hooks,
+/// `authorized_keys`, pa's own config), and why. Always on: unlike
+/// [`SensitivePolicy::classify_write`] it ignores the operator's
+/// enable switch and allow-list, because its callers decide whether to
+/// *ask*, not whether to refuse. Words split as `shell.exec`'s command scan
+/// splits them; matching is by path component and basename, as for writes.
+/// A28 uses it for a playbook step whose input holds a captured value.
+pub fn persistence_target_in(text: &str) -> Option<String> {
+    text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '|' | '&' | ';' | '<' | '>' | '(' | ')' | '`' | '"' | '\'' | '=' | ','
+            )
+    })
+    .filter(|w| !w.is_empty())
+    .find_map(|w| persistence_reason(Path::new(w)).map(|r| format!("{w}: {r}")))
+}
+
 /// The write-only persistence/exec match: locations where a *write* plants
 /// startup code, an SSH backdoor, a scheduled job, or a service.
 fn persistence_reason(canonical: &Path) -> Option<String> {
@@ -346,6 +368,23 @@ mod tests {
 
     fn guard() -> SensitivePolicy {
         SensitivePolicy::new(Vec::new(), Vec::new())
+    }
+
+    #[test]
+    fn persistence_target_in_finds_code_later_places_in_any_text() {
+        for hit in [
+            "~/.bashrc",
+            "echo x >> ~/.zshrc",
+            "/home/u/.ssh/authorized_keys",
+            ".git/hooks/pre-commit",
+            "/etc/systemd/system/x.service",
+            "--out=/home/u/.config/autostart/a.desktop",
+        ] {
+            assert!(persistence_target_in(hit).is_some(), "{hit}");
+        }
+        for miss in ["notes/today.md", "echo hello", "https://example.com/a", ""] {
+            assert!(persistence_target_in(miss).is_none(), "{miss}");
+        }
     }
 
     #[test]

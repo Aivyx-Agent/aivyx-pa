@@ -157,7 +157,10 @@ frontend crate outside `default-members`.
   `docs/FIELD_NOTES.md`). Since A28: an approved `playbook.run` runs a
   playbook's fixed steps, each through `run_tool_call` with
   `operator_approved`, under one approval whose text is the plan (bound to
-  the plan shown; none recorded → refused); the run pauses the turn
+  the plan shown; none recorded → refused), except that a step asks on its
+  own (or fails, with no one to ask) when it is outbound after a step's
+  output tripped Picket, or writes a captured value to a Portcullis
+  persistence target; the run pauses the turn
   deadline (bounded by the playbook's limits and cancellation) and its
   steps don't count toward `MAX_STEPS_PER_TURN` or the loop breakers; four
   playbook audit events; peers and team specialists refused, role-switch

@@ -8,9 +8,20 @@
 //! step still gets the schema check, role allowlist, capability check, rate
 //! gate, secret substitution and scrubbing, checkpoint and audit of any other
 //! call. A step can't start another playbook.
+//!
+//! What the one approval doesn't cover: a step falls back to its own ask
+//! (the operator sees it with its input as it will run) when the run is
+//! injection-tainted (an earlier step's output tripped Picket) and the step
+//! reaches the network or sends something out, or when its input holds a
+//! value captured at run time (`{{var:…}}`, which the plan text never
+//! showed) and it writes to a place where code runs later (Portcullis's
+//! persistence targets). A run with no one to ask (a schedule, or a channel
+//! that can't) fails that step instead. See [`Steps::why_ask`].
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
+
+use aivyx_playbooks::template::walk_strings;
 
 use aivyx_playbooks::{Check, CheckWord, Plan, RunOutcome, StepExecutor, StepOutcome};
 use serde_json::Value;
@@ -34,6 +45,116 @@ const NOT_SHOWN: &str = "there's no record of the plan you were shown for this r
      restarted, or many other runs were asked for meanwhile), so the approval can't say what \
      it approved; nothing ran. Ask for the run again: its plan will be shown fresh.";
 const CANCELLED: &str = "the run was cancelled; this step's tool didn't run";
+
+/// Bases that reach the network or send something out, beyond the `net.*`
+/// and `web.*` areas (Rampart's network tools, `egress.rs`) and the
+/// integration sends and writes ([`aivyx_capability::is_withheld_integration_base`]):
+/// notices and messages leaving pa, an MCP server's tools (any of which may
+/// be remote), and an order leaving the building (`IRREVERSIBLE_BASES`).
+const OUTBOUND_BASES: &[&str] = &[
+    "channel.send",
+    "notify.send",
+    "notify.dispatch",
+    "mcp.call",
+    "kitchen.order.send",
+];
+
+/// Whether a call needing `base` (aimed at `target`) reaches the network
+/// or sends something out of this machine.
+fn is_outbound(base: &str, target: Option<&aivyx_secrets::SecretTarget>) -> bool {
+    use aivyx_secrets::SecretTarget;
+    matches!(target, Some(SecretTarget::Url(_) | SecretTarget::Host(_)))
+        || base.starts_with("net.")
+        || base.starts_with("web.")
+        || aivyx_capability::is_withheld_integration_base(base)
+        || OUTBOUND_BASES.contains(&base)
+}
+
+/// Where a call's input says to write code that runs later, if anywhere:
+/// any string in it (a path, a command, an argument) or its target path
+/// naming a Portcullis persistence location.
+fn code_later_target(
+    input: &Value,
+    target: Option<&aivyx_secrets::SecretTarget>,
+) -> Option<String> {
+    let mut hit = None;
+    walk_strings(input, &mut |s| {
+        if hit.is_none() {
+            hit = crate::sensitive_paths::persistence_target_in(s);
+        }
+    });
+    hit.or_else(|| match target {
+        Some(aivyx_secrets::SecretTarget::Path(p)) => {
+            crate::sensitive_paths::persistence_target_in(&p.to_string_lossy())
+        }
+        _ => None,
+    })
+}
+
+/// Whether `got` (a step's input as the crate's runner substituted it)
+/// could come from `template` (the planned input): the same shape, every
+/// string equal but for its `{{var:…}}` placeholders, each standing for a
+/// non-empty value (a capture is never empty and never holds `{{`).
+fn could_be(template: &Value, got: &Value) -> bool {
+    match (template, got) {
+        (Value::String(t), Value::String(g)) => string_could_be(t, g),
+        (Value::Array(t), Value::Array(g)) => {
+            t.len() == g.len() && t.iter().zip(g).all(|(t, g)| could_be(t, g))
+        }
+        (Value::Object(t), Value::Object(g)) => {
+            t.len() == g.len()
+                && t
+                    .iter()
+                    .all(|(k, t)| g.get(k).is_some_and(|g| could_be(t, g)))
+        }
+        (t, g) => t == g,
+    }
+}
+
+/// The literal pieces of `t` between its `{{var:…}}` placeholders.
+fn var_literals(t: &str) -> Vec<&str> {
+    let mut pieces = Vec::new();
+    let mut rest = t;
+    while let Some(start) = rest.find("{{var:") {
+        let Some(len) = rest[start..].find("}}") else {
+            break;
+        };
+        pieces.push(&rest[..start]);
+        rest = &rest[start + len + 2..];
+    }
+    pieces.push(rest);
+    pieces
+}
+
+fn string_could_be(t: &str, g: &str) -> bool {
+    let pieces = var_literals(t);
+    if pieces.len() == 1 {
+        return t == g;
+    }
+    let (first, last) = (pieces[0], pieces[pieces.len() - 1]);
+    let Some(mut rest) = g.strip_prefix(first) else {
+        return false;
+    };
+    // Each placeholder takes at least one character; the leftmost place
+    // for each following literal leaves the most room for the rest.
+    for piece in &pieces[1..pieces.len() - 1] {
+        let Some(c) = rest.chars().next() else {
+            return false;
+        };
+        let after = &rest[c.len_utf8()..];
+        let Some(at) = after.find(piece) else {
+            return false;
+        };
+        rest = &after[at + piece.len()..];
+    }
+    rest.len() > last.len() && rest.ends_with(last)
+}
+
+fn uses_capture(input: &Value) -> bool {
+    let mut found = false;
+    walk_strings(input, &mut |s| found |= s.contains("{{var:"));
+    found
+}
 
 /// The plan text each escalated `playbook.run` call showed, by call digest
 /// (`confirm::call_digest`: tool, arguments, scope). The approved re-run
@@ -140,6 +261,146 @@ fn step_outcome(outcome: ToolOutcome, untrusted: bool) -> StepOutcome {
 struct Steps<'a, 'e> {
     agent: &'a ConcreteAgent,
     env: &'a TurnCallEnv<'e>,
+    plan: &'a Plan,
+    /// Whether a step that needs its own approval may ask the channel
+    /// (`false` for a schedule run: nobody is there to answer).
+    may_ask: bool,
+    state: Mutex<RunState>,
+}
+
+/// What the step loop learns as the run goes.
+#[derive(Default)]
+struct RunState {
+    /// The plan index of the step last run (the runner goes in order, a
+    /// retry runs the same step again).
+    cursor: usize,
+    /// The first step whose output tripped Picket: the run is tainted.
+    tainted: Option<usize>,
+    /// Steps whose output tripped Picket, for their report lines.
+    flagged: Vec<(usize, String)>,
+    /// A step's own approval, decided once for all its attempts: `Ok`
+    /// approved, `Err` why it can't run.
+    decided: BTreeMap<usize, Result<(), String>>,
+}
+
+impl Steps<'_, '_> {
+    /// Which planned step this call is (index, number) and whether its
+    /// input holds a captured value. The runner gives only the tool and the
+    /// substituted input: the step is the first, from the last one run, whose
+    /// planned input could have become this one. If more than one could,
+    /// any of them holding a capture counts; if none could, it counts as
+    /// capture-fed (fail safe).
+    fn locate(&self, tool: &str, input: &Value) -> (Option<(usize, usize)>, bool) {
+        let cursor = self.state.lock().map(|s| s.cursor).unwrap_or(0);
+        let candidates: Vec<usize> = (cursor..self.plan.steps.len())
+            .filter(|&i| {
+                let p = &self.plan.steps[i];
+                p.step.tool == tool && could_be(&p.step.input, input)
+            })
+            .collect();
+        let Some(&first) = candidates.first() else {
+            return (None, true);
+        };
+        if let Ok(mut s) = self.state.lock() {
+            s.cursor = first;
+        }
+        let fed = candidates
+            .iter()
+            .any(|&i| uses_capture(&self.plan.steps[i].step.input));
+        (Some((first, self.plan.steps[first].n)), fed)
+    }
+
+    /// Why this step needs the operator's own approval on top of the plan's,
+    /// if it does (A28, what the one approval covers):
+    ///
+    /// - the run is tainted (an earlier step's output tripped Picket) and
+    ///   the step reaches the network or sends something out
+    ///   ([`is_outbound`]); or
+    /// - its input holds a captured value and it writes to a place where
+    ///   code runs later ([`code_later_target`]; a read-only base never
+    ///   writes).
+    fn why_ask(&self, tool: &dyn crate::Tool, input: &Value, fed: bool) -> Option<String> {
+        let base = tool.required_scope(input).base().to_string();
+        let target = tool.secret_target(input);
+        let tainted = self.state.lock().ok().and_then(|s| s.tainted);
+        if let Some(n) = tainted
+            && is_outbound(&base, target.as_ref())
+        {
+            let earlier = match n {
+                0 => "an earlier step".to_string(),
+                n => format!("step {n}"),
+            };
+            return Some(format!(
+                "{earlier}'s output was flagged by the injection scan (Picket) as a likely \
+                 prompt injection, and this step reaches the network or sends something \
+                 out (`{base}`)"
+            ));
+        }
+        if fed
+            && !aivyx_capability::is_read_only_base(&base)
+            && let Some(hit) = code_later_target(input, target.as_ref())
+        {
+            return Some(format!(
+                "its input holds a value captured from an earlier step's output at run \
+                 time (not shown in the plan you approved), and it writes where code runs \
+                 later ({hit})"
+            ));
+        }
+        None
+    }
+
+    /// Ask for this step's own approval, once per step. `Err`: why it can't
+    /// run.
+    async fn approve(
+        &self,
+        tool: &dyn crate::Tool,
+        input: &Value,
+        at: Option<(usize, usize)>,
+        why: &str,
+    ) -> Result<(), String> {
+        if let Some((i, _)) = at
+            && let Some(d) = self.state.lock().ok().and_then(|s| s.decided.get(&i).cloned())
+        {
+            return d;
+        }
+        let step = at.map_or("this step".to_string(), |(_, n)| format!("step {n}"));
+        let name = tool.name();
+        let decision = if !self.may_ask {
+            Err(format!(
+                "{step} ({name}) needs your approval because {why}; a schedule run has no one \
+                 to ask, so it didn't run"
+            ))
+        } else {
+            let reason = format!(
+                "Playbook {}: {step} ({name}) needs your approval on its own because {why}.",
+                self.plan.name
+            );
+            match self.agent.ask_operator(self.env, tool, input, &reason).await {
+                Some(crate::Approval::Approved) => Ok(()),
+                Some(crate::Approval::Parked { id }) => Err(format!(
+                    "{step} ({name}) needs your approval because {why}; {}",
+                    crate::parked_message(&id)
+                )),
+                Some(crate::Approval::TimedOut) => Err(format!(
+                    "{step} ({name}) needs your approval because {why}; {}",
+                    super::approval_timed_out_detail()
+                )),
+                Some(_) => Err(format!(
+                    "{step} ({name}) needs your approval because {why}; you declined it"
+                )),
+                None => Err(format!(
+                    "{step} ({name}) needs your approval because {why}; no one could be \
+                     asked on this channel, so it didn't run"
+                )),
+            }
+        };
+        if let Some((i, _)) = at
+            && let Ok(mut s) = self.state.lock()
+        {
+            s.decided.insert(i, decision.clone());
+        }
+        decision
+    }
 }
 
 #[async_trait::async_trait]
@@ -162,23 +423,39 @@ impl StepExecutor for Steps<'_, '_> {
         let Some(tool_id) = self.agent.tools.find_by_name(tool) else {
             return refuse(&format!("no tool named {tool}"));
         };
-        let untrusted = self
-            .agent
-            .tools
-            .get(tool_id)
-            .is_some_and(|t| t.output_is_untrusted());
+        let Some(the_tool) = self.agent.tools.get(tool_id) else {
+            return refuse(&format!("no tool named {tool}"));
+        };
+        let untrusted = the_tool.output_is_untrusted();
+        let (at, fed) = self.locate(tool, &input);
+        // Not covered by the plan's approval: the step's own ask first.
+        if let Some(why) = self.why_ask(the_tool.as_ref(), &input, fed)
+            && let Err(e) = self.approve(the_tool.as_ref(), &input, at, &why).await
+        {
+            return refuse(&e);
+        }
         let req = crate::planner::ToolCallRequest {
             tool_id,
             input,
             auto_corrected_from: None,
             extracted_from_text: None,
-            // The operator approved the whole plan, this step included.
+            // The operator approved the whole plan, this step included (or,
+            // above, this step on its own).
             operator_approved: true,
         };
-        // Boxed: `run_tool_call` is what runs `playbook.run` itself. The
-        // inner Picket reason is dropped: no model reads a step's output, only
-        // the run's report, which is scanned and fenced as `playbook.run`'s.
-        let (_, outcome, _) = Box::pin(self.agent.run_tool_call(self.env, req)).await;
+        // Boxed: `run_tool_call` is what runs `playbook.run` itself.
+        let (_, outcome, injection) = Box::pin(self.agent.run_tool_call(self.env, req)).await;
+        // Picket flagged this step's output: the run is tainted from here
+        // on (its later network steps ask), and its report line says so.
+        if let Some(reason) = injection
+            && let Ok(mut s) = self.state.lock()
+        {
+            let n = at.map_or(0, |(_, n)| n);
+            s.tainted.get_or_insert(n);
+            if !s.flagged.iter().any(|(m, _)| *m == n) {
+                s.flagged.push((n, reason));
+            }
+        }
         step_outcome(outcome, untrusted)
     }
 }
@@ -266,7 +543,7 @@ impl ConcreteAgent {
             Some(false) => return failed(tool_id, CHANGED),
             None => return failed(tool_id, NOT_SHOWN),
         }
-        let report = self.run_plan(env, &plan, &scrubber).await;
+        let report = self.run_plan(env, &plan, &scrubber, true).await;
         ToolOutcome::Completed {
             output: Value::String(report.text),
             verified: Verification::NotApplicable,
@@ -276,12 +553,14 @@ impl ConcreteAgent {
     /// The step loop every run shares (the approved `playbook.run` and an
     /// operator's [`crate::Agent::run_playbook`]): audit the start, run
     /// each step through the normal per-call path, audit every step and
-    /// the finish, and give back the scrubbed report.
+    /// the finish, and give back the scrubbed report. `may_ask`: a step the
+    /// plan's approval doesn't cover may ask the channel (not a schedule).
     async fn run_plan(
         &self,
         env: &TurnCallEnv<'_>,
         plan: &Plan,
         scrubber: &aivyx_secrets::Scrubber,
+        may_ask: bool,
     ) -> crate::PlaybookReport {
         let run_id = uuid::Uuid::new_v4().to_string();
         self.audit.on_event(AuditTag::PlaybookRunStarted {
@@ -300,9 +579,27 @@ impl ConcreteAgent {
         let steps = Steps {
             agent: self,
             env: &step_env,
+            plan,
+            may_ask,
+            state: Mutex::default(),
         };
         let cancelled = || env.cancellation.is_cancelled();
-        let report = aivyx_playbooks::run(plan, &steps, scrubber, &cancelled).await;
+        let mut report = aivyx_playbooks::run(plan, &steps, scrubber, &cancelled).await;
+        // Picket's finding on a step's output is kept: its report line says
+        // so (the matched phrase stays out of the report the model reads).
+        let flagged = steps
+            .state
+            .lock()
+            .map(|s| s.flagged.clone())
+            .unwrap_or_default();
+        for s in &mut report.steps {
+            if flagged.iter().any(|(n, _)| *n == s.n) {
+                s.detail.push_str(
+                    "; its output was flagged by the injection scan (Picket) as a likely \
+                     prompt injection, so later network steps in this run ask first",
+                );
+            }
+        }
         for s in &report.steps {
             let opted_out = plan
                 .steps
@@ -397,7 +694,10 @@ impl ConcreteAgent {
             message_origin: MessageOrigin::Operator,
             playbook_step: false,
         };
-        Ok(self.run_plan(&env, &plan, &scrubber).await)
+        // A schedule run has no one to ask: a step that needs its own
+        // approval fails instead (`Steps::approve`).
+        let may_ask = by != PlaybookRunBy::Schedule;
+        Ok(self.run_plan(&env, &plan, &scrubber, may_ask).await)
     }
 }
 
@@ -418,6 +718,39 @@ mod tests {
             s.record([i as u8; 32], "x");
         }
         assert_eq!(s.take([0; 32], "x"), None, "the oldest is dropped");
+    }
+
+    #[test]
+    fn a_substituted_input_is_matched_to_its_planned_template() {
+        let t = json!({"path": "out/{{var:f}}.txt", "n": 1});
+        assert!(could_be(&t, &json!({"path": "out/a.txt", "n": 1})));
+        assert!(!could_be(&t, &json!({"path": "out/.txt", "n": 1})), "a capture is never empty");
+        assert!(!could_be(&t, &json!({"path": "in/a.txt", "n": 1})));
+        assert!(!could_be(&t, &json!({"path": "out/a.txt", "n": 2})));
+        assert!(!could_be(&t, &json!({"path": "out/a.txt"})));
+        let two = json!("{{var:a}}-{{var:b}}");
+        assert!(could_be(&two, &json!("x-y-z")));
+        assert!(!could_be(&two, &json!("x-")));
+        assert!(could_be(&json!("plain"), &json!("plain")));
+        assert!(!could_be(&json!("plain"), &json!("plainer")));
+        assert!(uses_capture(&json!({"a": ["{{var:x}}"]})));
+        assert!(!uses_capture(&json!({"a": "{{secret:x}}"})));
+    }
+
+    #[test]
+    fn outbound_and_code_later_classification() {
+        use aivyx_secrets::SecretTarget;
+        for b in ["net.post", "net.fetch", "web.search", "email.send", "mcp.call", "notify.send"] {
+            assert!(is_outbound(b, None), "{b}");
+        }
+        assert!(is_outbound("x.y", Some(&SecretTarget::Url("https://a/".into()))));
+        assert!(!is_outbound("fs.write", None));
+        assert!(!is_outbound("shell.exec", Some(&SecretTarget::Command("ls".into()))));
+        assert!(code_later_target(&json!({"path": "~/.zshrc"}), None).is_some());
+        assert!(code_later_target(&json!({"cmd": "tee -a .git/hooks/post-merge"}), None).is_some());
+        let p = SecretTarget::Path("/home/u/.config/systemd/user/x.service".into());
+        assert!(code_later_target(&json!({}), Some(&p)).is_some());
+        assert!(code_later_target(&json!({"path": "notes.txt"}), None).is_none());
     }
 
     #[test]
