@@ -68,6 +68,10 @@ A routine can run a playbook instead of a prompt, with no model involved:
 
 It runs only if the playbook says `unattended = true`; otherwise it is
 refused and you are told to check it. A frozen draft is never unattended.
+A scheduled run asks nobody: every step runs as if you had approved it
+(no `manual` or `confirm_destructive` prompt, no approval for sending
+email, nothing parked for review), so set `unattended = true` only on a
+playbook whose every step you'd approve unseen.
 
 ## Learn more
 

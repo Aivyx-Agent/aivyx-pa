@@ -22,9 +22,20 @@ pub fn render(summary: &str, reason: &str, input: &serde_json::Value) -> String 
     format!(
         "\n⚑ Approval needed — {}\n  why: {}\n  args:\n{}\n  Approve? {choices} (10 min) ",
         neutralise(summary),
-        neutralise(reason),
+        reason_lines(reason),
         args.text
     )
+}
+
+/// The reason, one line per line (a playbook's plan has many), each
+/// neutralised on its own and indented under `why: `.
+fn reason_lines(reason: &str) -> String {
+    use aivyx_capability::display::neutralise;
+    reason
+        .split('\n')
+        .map(neutralise)
+        .collect::<Vec<_>>()
+        .join("\n       ")
 }
 
 /// The whole of every argument, for the "show all" answer.
@@ -102,6 +113,18 @@ mod tests {
         for a in ["", "\n", "n", "no", "yep", "sure"] {
             assert!(!is_yes(a), "{a:?}");
         }
+    }
+
+    /// A multi-line reason (a playbook's plan) shows one line per line,
+    /// each indented under `why:` and neutralised on its own.
+    #[test]
+    fn a_multi_line_reason_shows_one_line_per_line() {
+        let reason = "Run playbook three (2 steps)\n1. shell.exec\n2. fs.write \u{202e}x";
+        let text = render("playbook.run three", reason, &serde_json::json!({}));
+        assert!(!text.contains("\\n"), "no literal \\n: {text}");
+        assert!(text.contains("  why: Run playbook three (2 steps)\n"), "{text}");
+        assert!(text.contains("\n       1. shell.exec\n"), "{text}");
+        assert!(text.contains("\n       2. fs.write \\u{202e}x\n"), "{text}");
     }
 
     #[test]

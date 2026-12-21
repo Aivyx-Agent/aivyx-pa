@@ -202,8 +202,10 @@ pub enum AuditEvent {
         outcome: String,
     },
 
-    /// An operator or a schedule started a playbook run outside a model turn
-    /// (`by` is "operator" or "schedule"). Additive. Never carries a value.
+    /// A playbook run outside a model turn that an operator or a schedule
+    /// asked for (`by` is "operator" or "schedule"), recorded once it is
+    /// over: `outcome` is how it finished, or why it never started.
+    /// Additive. Never carries a value.
     PlaybookRun {
         name: String,
         run_id: String,

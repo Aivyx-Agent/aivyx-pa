@@ -57,10 +57,31 @@ impl PlaybookLibrary {
         Ok(self.dir.join(format!("{name}.toml")))
     }
 
-    fn read(&self, name: &str) -> Result<Playbook, String> {
+    /// The file's text, refusing one over the crate's 64 KB limit before
+    /// reading it whole (the size is checked first, and the read is bounded
+    /// in case the file grows meanwhile).
+    fn read_text(&self, name: &str) -> Result<String, String> {
+        use std::io::Read;
         let path = self.file(name)?;
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| format!("can't read playbook {name:?}: {e}"))?;
+        let cant = |e: std::io::Error| format!("can't read playbook {name:?}: {e}");
+        let too_big = || format!("playbook {name:?} is larger than 64 KB");
+        let limit = aivyx_playbooks::MAX_FILE_BYTES;
+        let f = std::fs::File::open(&path).map_err(cant)?;
+        if f.metadata().map_err(cant)?.len() > limit as u64 {
+            return Err(too_big());
+        }
+        let mut bytes = Vec::new();
+        f.take(limit as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(cant)?;
+        if bytes.len() > limit {
+            return Err(too_big());
+        }
+        String::from_utf8(bytes).map_err(|_| format!("playbook {name:?} is not UTF-8 text"))
+    }
+
+    fn read(&self, name: &str) -> Result<Playbook, String> {
+        let text = self.read_text(name)?;
         Playbook::from_toml(&text, name).map_err(|e| e.to_string())
     }
 
@@ -104,11 +125,13 @@ impl PlaybookLibrary {
 
     /// The file's text as written (for `aivyx-pa playbook show`).
     pub fn text(&self, name: &str) -> Result<String, String> {
-        let path = self.file(name)?;
-        std::fs::read_to_string(&path).map_err(|e| format!("can't read playbook {name:?}: {e}"))
+        self.read_text(name)
     }
 
-    /// Writes a new file; an existing one is never overwritten.
+    /// Writes `toml` as a new file, as given: it is not parsed or checked
+    /// (a frozen draft's `TODO` checks are expected; `check` and `list`
+    /// report them). An existing file is never overwritten. Unix: the file
+    /// is created with mode 0600 (a draft holds the calls' inputs).
     pub fn save_draft(&self, name: &str, toml: &str) -> Result<PathBuf, String> {
         use std::io::Write;
         let path = self.file(name)?;
@@ -117,9 +140,14 @@ impl PlaybookLibrary {
         }
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| format!("can't create the playbook directory: {e}"))?;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
             .open(&path)
             .map_err(|e| {
                 if e.kind() == std::io::ErrorKind::AlreadyExists {
@@ -280,12 +308,16 @@ pub fn select_calls(
 
 /// A draft playbook `name` from `range` of `session`'s recorded calls
 /// (`aivyx_playbooks::freeze`: inputs as the model wrote them, secret
-/// handles kept, every check `TODO`, never `unattended`).
+/// handles kept, every check `TODO`, never `unattended`). Every input is
+/// run through `scrubber` first, so a secret's value the model typed
+/// literally becomes its `{{secret:NAME}}` handle and never reaches the
+/// draft (or the file the CLI saves it to).
 pub fn freeze_draft(
     log: &aivyx_core::call_log::CallLog,
     session: &str,
     range: aivyx_ipc::protocol::PlaybookFreezeRange,
     name: &str,
+    scrubber: &aivyx_secrets::Scrubber,
 ) -> Result<String, String> {
     if !is_slug(name) {
         return Err(format!("{name:?} is not a valid playbook name"));
@@ -299,9 +331,13 @@ pub fn freeze_draft(
     );
     let recorded: Vec<aivyx_playbooks::RecordedCall> = calls[picked]
         .iter()
-        .map(|c| aivyx_playbooks::RecordedCall {
-            tool: c.tool.clone(),
-            input: c.input.clone(),
+        .map(|c| {
+            let mut input = c.input.clone();
+            scrubber.scrub_value(&mut input);
+            aivyx_playbooks::RecordedCall {
+                tool: c.tool.clone(),
+                input,
+            }
         })
         .collect();
     let toml = aivyx_playbooks::freeze(name, &description, &recorded);
@@ -476,6 +512,35 @@ check = "TODO"
         let err = lib.save_draft("draft", GOOD).unwrap_err();
         assert!(err.contains("already exists"), "{err}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), TODO);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_draft_creates_the_file_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_t, lib) = lib();
+        let path = lib.save_draft("draft", TODO).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{mode:o}");
+    }
+
+    #[test]
+    fn a_file_over_the_size_limit_is_refused_before_it_is_read() {
+        let (_t, lib) = lib();
+        let big = format!("{GOOD}\n# {}\n", "x".repeat(aivyx_playbooks::MAX_FILE_BYTES));
+        put(&lib, "big.toml", &big);
+        let err = lib.load("big").unwrap_err();
+        assert!(err.contains("larger than 64 KB"), "{err}");
+        let err = lib.text("big").map(|t| t.len()).unwrap_err();
+        assert!(err.contains("larger than 64 KB"), "{err}");
+        let listed = lib.list();
+        assert!(listed[0].problems[0].contains("larger than 64 KB"), "{listed:?}");
+        // At the limit is fine.
+        let named = GOOD.replace("name = \"good\"", "name = \"big\"");
+        let pad = aivyx_playbooks::MAX_FILE_BYTES - named.len() - 3;
+        put(&lib, "big.toml", &format!("{named}# {}\n", "x".repeat(pad)));
+        assert_eq!(lib.text("big").unwrap().len(), aivyx_playbooks::MAX_FILE_BYTES);
+        lib.load("big").map(|_| ()).unwrap();
     }
 
     #[test]

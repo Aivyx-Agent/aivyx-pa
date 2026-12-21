@@ -2350,6 +2350,8 @@ struct PlaybookRunTask {
     channel_factory: ChannelFactory,
     audit_log: Option<Arc<PersistentAuditLog>>,
     call_log: Option<Arc<aivyx_core::call_log::CallLog>>,
+    /// See `PlaybookQueryCtx::secrets`.
+    user_secrets: Option<Arc<dyn aivyx_secrets::SecretStore>>,
     /// A child of the connection's token: closing the connection or
     /// stopping the daemon still cancels the run between steps.
     cancel: CancellationToken,
@@ -2375,6 +2377,7 @@ fn spawn_playbook_run(
             channel_factory,
             audit_log,
             call_log,
+            user_secrets,
             cancel,
         } = task;
         crate::playbooks::ipc::handle_playbook_query(
@@ -2386,6 +2389,7 @@ fn spawn_playbook_run(
                 channel_factory: &channel_factory,
                 audit: audit_log.as_deref(),
                 call_log: call_log.as_deref(),
+                secrets: user_secrets.as_ref(),
                 cancel,
             },
         )
@@ -3464,6 +3468,7 @@ async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
                                             channel_factory: Arc::clone(&channel_factory),
                                             audit_log: audit_log.clone(),
                                             call_log: playbook_calls.clone(),
+                                            user_secrets: user_secrets.clone(),
                                             cancel: connection_gone.child_token(),
                                         },
                                         run_done_tx.clone(),
@@ -3551,6 +3556,7 @@ async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
                                         channel_factory: &channel_factory,
                                         audit: audit_log.as_deref(),
                                         call_log: playbook_calls.as_deref(),
+                                        secrets: user_secrets.as_ref(),
                                         // A run never gets here (`spawn_playbook_run`).
                                         cancel: connection_gone.child_token(),
                                     },

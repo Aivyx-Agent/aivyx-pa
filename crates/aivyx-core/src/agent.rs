@@ -1797,7 +1797,10 @@ impl ConcreteAgent {
     /// Run one step's batch (audits AL3): calls that change files under
     /// `fs_root` run one after another, so their checkpoints and writes never
     /// overlap; every other call runs in parallel alongside them. Results
-    /// come back in batch order.
+    /// come back in batch order. A `playbook.run` (A28) takes the
+    /// one-at-a-time lane too: its steps can change files (it isn't
+    /// `mutates_fs_root` itself, so asking for its approval takes no
+    /// checkpoint; each file-changing step takes its own).
     async fn run_batch(
         &self,
         env: &TurnCallEnv<'_>,
@@ -1805,7 +1808,9 @@ impl ConcreteAgent {
     ) -> Vec<(StepObservation, ToolOutcome, Option<String>)> {
         let (serial, parallel): (Vec<_>, Vec<_>) =
             batch.into_iter().enumerate().partition(|(_, r)| {
-                self.tools.get(r.tool_id).is_some_and(|t| t.mutates_fs_root())
+                self.tools.get(r.tool_id).is_some_and(|t| {
+                    t.mutates_fs_root() || t.name() == crate::PLAYBOOK_RUN_TOOL
+                })
             });
         let parallel = join_all(
             parallel
@@ -4377,6 +4382,32 @@ mod tests {
         assert_eq!(w_runs.load(Ordering::SeqCst), 3);
         assert_eq!(w_peak.load(Ordering::SeqCst), 1, "writes overlapped");
         assert!(r_peak.load(Ordering::SeqCst) > 1, "reads should still run in parallel");
+    }
+
+    /// A28 — a `playbook.run` in a batch (a ledger-approved one runs at
+    /// once) runs its steps, file-changing ones included, so it takes the
+    /// one-at-a-time lane: it never overlaps a sibling that changes files.
+    #[tokio::test]
+    async fn a_playbook_run_in_a_batch_never_overlaps_a_file_changing_call() {
+        let audit = RecordingAudit::new();
+        let writer = Arc::new(OverlapTool::new("probe.write", true));
+        // `mutates_fs_root` false: the run's own steps do the writing.
+        let mut run = OverlapTool::new(crate::PLAYBOOK_RUN_TOOL, false);
+        run.active = Arc::clone(&writer.active);
+        run.peak = Arc::clone(&writer.peak);
+        let run = Arc::new(run);
+        let peak = Arc::clone(&writer.peak);
+        let mut batch = batch_of(run.id, 1);
+        batch.extend(batch_of(writer.id, 2));
+        let plan = vec![NextStep::ToolCalls(batch), NextStep::FinalMessage("done".into())];
+        let caps = CapabilitySet::from_scopes([Scope::parse("memory.read").unwrap()]);
+        let agent = make_agent(caps, vec![run, writer], audit.clone(), plan);
+        let channel = FakeChannel::new(ChannelPlatform::Local, TrustTier::Trusted);
+        let outcome = agent
+            .turn(Message::text(channel.session, "go"), &channel)
+            .await;
+        assert!(matches!(outcome, TurnOutcome::Completed { tool_calls_made: 3, .. }), "{outcome:?}");
+        assert_eq!(peak.load(Ordering::SeqCst), 1, "the run overlapped a write");
     }
 
     /// Audit AL5 — a turn future dropped mid-turn (a caller's timeout, a
@@ -11726,6 +11757,14 @@ check = "none"
         };
         tokio::join!(r.go(), cancel);
         assert_eq!(r.says(), ["one"], "no attempt after the cancel");
+        // The step "failed" only because its retry was refused by the
+        // cancel: the run is reported and audited as cancelled.
+        assert!(r.audit.snapshot().iter().any(|e| matches!(e,
+            AuditTag::PlaybookRunFinished { outcome, .. } if outcome == "cancelled at step 1")),
+            "{:?}", r.audit.snapshot());
+        let report = r.report();
+        assert!(report.contains("Playbook retry was cancelled at step 1"), "{report}");
+        assert!(!report.contains("step 1 failed"), "{report}");
     }
 
     // ---- Playbooks (B4): an operator run (CLI, IPC, schedule) ----

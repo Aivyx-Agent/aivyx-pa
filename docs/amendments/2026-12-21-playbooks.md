@@ -103,7 +103,10 @@ A19 precedent of `federation.task`): `playbook.run` returns `true` from
 own limits (at most 50 steps; `retries` ≤ 10 and `retries ×
 retry_delay_secs` ≤ 600 s per step), each tool's own timeout, and
 cancellation (`/cancel`, the connection closing, daemon shutdown), which
-stops it before its next step. A run's steps are not planner steps: they
+stops it before its next step. A cancel during a step's retry wait takes
+effect after that wait (up to the step's `retry_delay_secs`); no tool
+starts after the cancel, and the run is reported as `cancelled at step
+N`. (A change to the crate's runner will make the wait interruptible.) A run's steps are not planner steps: they
 don't count toward `MAX_STEPS_PER_TURN`, and the repeated-call and
 small-cycle breakers don't see them.
 
@@ -133,6 +136,22 @@ adapter sessions). Federation peers are refused by name.
   (`refused: not unattended` or `refused: couldn't start`); the schedule's
   notify targets and log get a fixed notice pointing at
   `aivyx-pa playbook check <name>`, never the raw reason.
+- **What `unattended = true` pre-approves.** A schedule run, like every
+  operator run, gives each step `operator_approved`, so no step asks: the
+  `manual`-area gate, the integration-write gate (`email.send` and other
+  withheld outbound bases, under `confirm_destructive`) and a channel's
+  every-change gate don't fire, and a confirm-first tool gets
+  `confirmed: true` (so `confirm_destructive`'s prompts in `fs`, `git`
+  and `shell.exec`, for an overwrite, a delete or a destructive command,
+  don't fire either). Nothing parks for review: a
+  `supervised` area parks a call only when it asks, and a step never asks
+  (one whose tool still answers `RequiresEscalation` fails, and the run
+  stops unless the step says `on_fail = "continue"`). What still applies
+  to each step is the ordinary per-call path: schema, role allowlist,
+  capability check, rate gate, secret bindings, the tool's own guards
+  (sandbox, Ward/Portcullis), checkpoint and audit. Setting
+  `unattended = true` is therefore approving every step for every future
+  scheduled run, with the params the schedule gives.
 
 ## Freeze
 
@@ -144,8 +163,12 @@ secret resolution, so a handle stays a handle. A peer's calls,
 --session <id> (--last N | --from I --to J) --out <name>` (IPC
 `PlaybookFreeze`) drafts a playbook from them. Every draft step has
 `check = "TODO"`, which never validates, and a draft is never
-`unattended`: it can't run until the operator writes each check. The CLI
-never overwrites an existing file.
+`unattended`: it can't run until the operator writes each check. Before
+drafting, the daemon scrubs every recorded input with a scrubber over the
+operator's secret store (`aivyx_fieldnotes::scrubber_from`), so a value
+the model typed literally becomes its `{{secret:NAME}}` handle; if the
+store can't be read, the freeze is refused (fail closed). The CLI never
+overwrites an existing file and creates the draft with mode 0600.
 
 ## Audit events
 

@@ -4,8 +4,9 @@
 //! run, so it is its own approval: the agent plans it and runs every step
 //! through the normal per-call path (`Agent::run_playbook`), and the run is
 //! audited as `PlaybookRun { by: "operator" }`. `PlaybookFreeze` drafts a
-//! playbook from a session's recorded tool calls (`CallLog`); the daemon
-//! writes nothing, the CLI saves the draft.
+//! playbook from a session's recorded tool calls (`CallLog`), every secret
+//! value in them turned into its handle; the daemon writes nothing, the CLI
+//! saves the draft.
 
 use std::sync::Arc;
 
@@ -77,6 +78,10 @@ pub struct PlaybookQueryCtx<'a> {
     /// The tool calls each session made, for `PlaybookFreeze`. `None` ⇒
     /// nothing is recorded, so there is nothing to freeze.
     pub call_log: Option<&'a CallLog>,
+    /// The operator's secret store: a freeze turns any value of it typed
+    /// into a recorded call into its `{{secret:NAME}}` handle. `None` ⇒ a
+    /// daemon not wired for secrets (nothing to scrub).
+    pub secrets: Option<&'a Arc<dyn aivyx_secrets::SecretStore>>,
     /// Cancelled when the daemon shuts down or the asking client goes away
     /// (the connection's token): an IPC run stops between steps.
     pub cancel: CancellationToken,
@@ -103,6 +108,7 @@ pub async fn handle_playbook_query(
         channel_factory,
         audit,
         call_log,
+        secrets,
         cancel,
     } = ctx;
     let Some(library) = library else {
@@ -150,7 +156,23 @@ pub async fn handle_playbook_query(
                     "this daemon doesn't record tool calls",
                 ));
             };
-            match freeze_draft(log, session, *range, name) {
+            // Fail closed: a store that can't be read can't say which
+            // values to scrub, so nothing is frozen. Its own error text
+            // isn't passed on (see `NotesCatalog`).
+            let scrubber = match secrets {
+                Some(store) => match aivyx_fieldnotes::scrubber_from(store.as_ref()).await {
+                    Ok(s) => s,
+                    Err(_) => {
+                        return Some(error(
+                            "playbook_freeze_refused",
+                            "the secret store can't be read, so the recorded calls can't be \
+                             checked for secret values; nothing was frozen",
+                        ));
+                    }
+                },
+                None => aivyx_secrets::Scrubber::default(),
+            };
+            match freeze_draft(log, session, *range, name, &scrubber) {
                 Ok(toml) => QueryResponsePayload::PlaybookDraft { toml },
                 Err(e) => error("playbook_freeze_refused", e),
             }
@@ -236,6 +258,7 @@ pub(crate) mod tests {
                 channel_factory: &factory(),
                 audit,
                 call_log: None,
+                secrets: None,
                 cancel: CancellationToken::new(),
             },
         )
@@ -483,6 +506,7 @@ check = "none"
                 channel_factory: &factory(),
                 audit: None,
                 call_log: None,
+                secrets: None,
                 cancel: conn.clone(),
             },
         )
@@ -518,6 +542,17 @@ check = "none"
         range: aivyx_ipc::protocol::PlaybookFreezeRange,
         name: &str,
     ) -> QueryResponsePayload {
+        freeze_with(lib, log, session, range, name, None).await
+    }
+
+    async fn freeze_with(
+        lib: &PlaybookLibrary,
+        log: &CallLog,
+        session: &str,
+        range: aivyx_ipc::protocol::PlaybookFreezeRange,
+        name: &str,
+        secrets: Option<&Arc<dyn aivyx_secrets::SecretStore>>,
+    ) -> QueryResponsePayload {
         let agent: Arc<dyn Agent> = RunRecorder::new(Ok(report("succeeded")));
         // Over the wire and back, as the CLI sends it.
         let wire = serde_json::to_string(&QueryPayload::PlaybookFreeze {
@@ -536,12 +571,131 @@ check = "none"
                 channel_factory: &factory(),
                 audit: None,
                 call_log: Some(log),
+                secrets,
                 cancel: CancellationToken::new(),
             },
         )
         .await
         .unwrap();
         serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap()
+    }
+
+    const NAS_PW: &str = "hunter2-correct-horse";
+
+    async fn store_with_nas_pw() -> Arc<dyn aivyx_secrets::SecretStore> {
+        use aivyx_secrets::SecretStore;
+        let store = aivyx_secrets::MemoryStore::default();
+        store
+            .set(
+                "nas-pw",
+                aivyx_secrets::SecretValue::new(NAS_PW.into()).unwrap(),
+                aivyx_secrets::Binding {
+                    tools: vec!["shell.exec".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        Arc::new(store)
+    }
+
+    #[tokio::test]
+    async fn freeze_turns_a_typed_secret_value_into_its_handle() {
+        use aivyx_ipc::protocol::PlaybookFreezeRange;
+        let (_t, lib) = library(&[]);
+        let log = CallLog::default();
+        // The model typed the value itself, in a value and in a key.
+        log.record(
+            "s-1",
+            "shell.exec",
+            &serde_json::json!({"command": format!("curl -u admin:{NAS_PW} http://nas"),
+                                "env": {NAS_PW: "x"}}),
+        );
+        let secrets = store_with_nas_pw().await;
+        let r = freeze_with(
+            &lib,
+            &log,
+            "s-1",
+            PlaybookFreezeRange::Last { n: 1 },
+            "probe-nas",
+            Some(&secrets),
+        )
+        .await;
+        let QueryResponsePayload::PlaybookDraft { toml } = r else {
+            panic!("{r:?}")
+        };
+        assert!(!toml.contains(NAS_PW), "{toml}");
+        let pb = aivyx_playbooks::Playbook::from_toml(&toml, "probe-nas").unwrap();
+        assert_eq!(
+            pb.steps[0].input["command"],
+            "curl -u admin:{{secret:nas-pw}} http://nas"
+        );
+    }
+
+    /// Reads fail: the freeze can't be checked for secret values, so it is
+    /// refused (fail closed) and no draft comes back.
+    struct UnreadableStore;
+    #[async_trait::async_trait]
+    impl aivyx_secrets::SecretStore for UnreadableStore {
+        async fn list(&self) -> Result<Vec<aivyx_secrets::SecretInfo>, aivyx_secrets::StoreError> {
+            Err(aivyx_secrets::StoreError::Backend("locked".into()))
+        }
+        async fn get(
+            &self,
+            _: &str,
+        ) -> Result<
+            Option<(aivyx_secrets::SecretInfo, aivyx_secrets::SecretValue)>,
+            aivyx_secrets::StoreError,
+        > {
+            Err(aivyx_secrets::StoreError::Backend("locked".into()))
+        }
+        async fn set(
+            &self,
+            _: &str,
+            _: aivyx_secrets::SecretValue,
+            _: aivyx_secrets::Binding,
+        ) -> Result<(), aivyx_secrets::StoreError> {
+            Err(aivyx_secrets::StoreError::Backend("locked".into()))
+        }
+        async fn bind(
+            &self,
+            _: &str,
+            _: aivyx_secrets::Binding,
+        ) -> Result<(), aivyx_secrets::StoreError> {
+            Err(aivyx_secrets::StoreError::Backend("locked".into()))
+        }
+        async fn remove(&self, _: &str) -> Result<bool, aivyx_secrets::StoreError> {
+            Err(aivyx_secrets::StoreError::Backend("locked".into()))
+        }
+        async fn touch(&self, _: &str) -> Result<(), aivyx_secrets::StoreError> {
+            Err(aivyx_secrets::StoreError::Backend("locked".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn freeze_refuses_when_the_secret_store_cant_be_read() {
+        use aivyx_ipc::protocol::PlaybookFreezeRange;
+        let (_t, lib) = library(&[]);
+        let log = CallLog::default();
+        logged(&log, "s-1");
+        let secrets: Arc<dyn aivyx_secrets::SecretStore> = Arc::new(UnreadableStore);
+        let r = freeze_with(
+            &lib,
+            &log,
+            "s-1",
+            PlaybookFreezeRange::Last { n: 1 },
+            "p",
+            Some(&secrets),
+        )
+        .await;
+        match r {
+            QueryResponsePayload::QueryError { code, message } => {
+                assert_eq!(code, "playbook_freeze_refused");
+                assert!(message.contains("secret store"), "{message}");
+                assert!(!message.contains("locked"), "the store's own text stays out");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[tokio::test]

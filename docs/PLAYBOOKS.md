@@ -27,7 +27,7 @@ tools and its confined shell can't write to this directory.
 ```toml
 name = "write-and-read"                 # must match the file name
 description = "Write a line to notes/frozen.txt and read it back"
-unattended = false                       # may a schedule run it?
+unattended = false                       # may a schedule run it, with every step pre-approved?
 
 [[param]]
 name = "line"
@@ -96,12 +96,14 @@ a draft:
 Calls are numbered from 1, oldest first. The session id: `aivyx-pa
 --headless` prints it on standard error (`aivyx-pa --headless: session
 <id>`), and the Studio's **Sessions** page lists the open ones. Calls are
-kept as the model wrote them, so a secret handle stays a handle. Calls that
+kept as the model wrote them, so a secret handle stays a handle, and any
+stored secret's value the model typed out is turned into its handle in the
+draft (if the secret store can't be read, the freeze is refused). Calls that
 failed, a federation peer's calls, and `playbook.run` and its steps are
 not kept.
 
 The draft is saved in the playbook directory (never over an existing
-file), is never `unattended`, and every step has `check = "TODO"`, which
+file; readable only by you), is never `unattended`, and every step has `check = "TODO"`, which
 never passes. Open it, write a real check for each step, turn fixed values
 into params, and check it:
 
@@ -150,6 +152,18 @@ it doesn't, the run is refused and audited as `refused: not unattended`;
 the schedule's notify targets get a fixed notice pointing at `aivyx-pa
 playbook check <name>`.
 
+**What `unattended = true` means.** A scheduled run asks nobody: every
+step runs as if you had approved it. Steps skip `manual` areas' prompts,
+`confirm_destructive` (overwriting or deleting files, destructive shell
+commands), and the approval
+for integration writes such as `email.send`; nothing is parked for review
+in a `supervised` area. A step whose tool would still ask fails instead
+(and the run stops, unless that step says `on_fail = "continue"`). The
+capability check, role tool list, rate limits, secret bindings, the
+tool's own guards, checkpoints and the audit log still apply. So set
+`unattended = true` only on a playbook whose every step you would approve,
+unseen, every time the schedule fires.
+
 ## What the one approval covers
 
 Each step runs as an ordinary tool call: the capability check, the role's
@@ -197,6 +211,8 @@ as an ordinary tool call.
 - Freezing needs the session id; the daemon's record is lost when it
   restarts.
 - Checks see the output after secrets are scrubbed.
+- A cancel during a step's retry wait takes effect after that wait (up to
+  the step's `retry_delay_secs`); no tool starts after the cancel.
 - The step and finish events are written when the run ends, so a crash
   during a run leaves only the start event and the steps' tool-call events.
 - A run you start from the terminal or the Studio needs no approval:

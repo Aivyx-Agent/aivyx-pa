@@ -4681,6 +4681,13 @@ fn approval_args_preview(input: &serde_json::Value) -> aivyx_ipc::display::Descr
     aivyx_ipc::display::describe_args(input, Some(2000))
 }
 
+/// The reason as the card shows it: one line per line (a playbook's plan
+/// has many), each neutralised on its own, as `playbooks_view::display_text`
+/// does.
+fn approval_reason_lines(reason: &str) -> Vec<String> {
+    reason.split('\n').map(aivyx_ipc::display::neutralise).collect()
+}
+
 /// Chat approvals — the paused call, with Approve / Deny. The answer goes to
 /// the daemon, which runs the exact call (or tells the model it was
 /// declined) and continues the turn.
@@ -4693,12 +4700,16 @@ fn ApprovalCard(p: PendingApproval) -> Element {
     let args = approval_args_preview(&p.input);
     let full = aivyx_ipc::display::describe_args(&p.input, None).text;
     let summary_shown = aivyx_ipc::display::neutralise(&p.summary);
-    let reason_shown = aivyx_ipc::display::neutralise(&p.reason);
+    let reason_lines = approval_reason_lines(&p.reason);
     let (p_yes, p_no) = (p.clone(), p.clone());
     rsx! {
         div { class: "glass-card approval-card",
             h4 { "⚑ Approval needed — {summary_shown}" }
-            p { class: "muted", "{reason_shown}" }
+            div { class: "muted approval-reason",
+                for line in reason_lines {
+                    div { "{line}" }
+                }
+            }
             details { open: true,
                 summary { "Arguments" }
                 pre { class: "approval-args", "{args.text}" }
@@ -4742,6 +4753,13 @@ fn ApprovalCard(p: PendingApproval) -> Element {
 
 #[cfg(test)]
 mod approval_card_tests {
+    #[test]
+    fn the_reason_shows_one_line_per_line_each_neutralised() {
+        let lines = super::approval_reason_lines("Run playbook p (2 steps)\n1. a\n2. b\u{202e}");
+        assert_eq!(lines, ["Run playbook p (2 steps)", "1. a", "2. b\\u{202e}"]);
+        assert_eq!(super::approval_reason_lines("one line"), ["one line"]);
+    }
+
     #[test]
     fn args_preview_lists_everything_and_counts_what_it_cuts() {
         let small = super::approval_args_preview(&serde_json::json!({"path": "todo.md"}));

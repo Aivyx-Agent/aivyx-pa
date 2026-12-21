@@ -323,21 +323,44 @@ impl ConcreteAgent {
                 attempts: s.attempts,
             });
         }
-        let outcome = match report.outcome {
-            RunOutcome::Succeeded => "succeeded".to_string(),
-            RunOutcome::FailedAt(n) => format!("failed at step {n}"),
-            RunOutcome::CancelledAt(n) => format!("cancelled at step {n}"),
+        // A step whose last attempt was refused because the run was
+        // cancelled (during its retry wait, say) "failed" only through the
+        // cancel: the run is reported and audited as cancelled at that step.
+        let cancelled_in_step = match report.outcome {
+            RunOutcome::FailedAt(n)
+                if env.cancellation.is_cancelled()
+                    && report.steps.last().is_some_and(|s| {
+                        s.n == n && !s.passed && s.output_tail.contains(CANCELLED)
+                    }) =>
+            {
+                Some(n)
+            }
+            _ => None,
+        };
+        let outcome = match (report.outcome.clone(), cancelled_in_step) {
+            (_, Some(n)) | (RunOutcome::CancelledAt(n), None) => format!("cancelled at step {n}"),
+            (RunOutcome::Succeeded, None) => "succeeded".to_string(),
+            (RunOutcome::FailedAt(n), None) => format!("failed at step {n}"),
         };
         self.audit.on_event(AuditTag::PlaybookRunFinished {
             turn_id: env.turn_id,
             run_id: run_id.clone(),
             outcome: outcome.clone(),
         });
+        let mut text = report.text();
+        if let Some(n) = cancelled_in_step {
+            // The crate's head line says the step failed.
+            let rest = text.split_once('\n').map_or("", |(_, r)| r).to_string();
+            text = format!(
+                "Playbook {} was cancelled at step {n}: no tool started after the cancel.\n{rest}",
+                plan.name
+            );
+        }
         crate::PlaybookReport {
             run_id,
             // Output tails are scrubbed by the step loop; inputs as written
             // in the file could still hold a literal value.
-            text: scrubber.scrub_str(&report.text()),
+            text: scrubber.scrub_str(&text),
             outcome,
         }
     }
@@ -346,8 +369,8 @@ impl ConcreteAgent {
     /// for this run, so there is no approval prompt; the plan, the step
     /// loop, the scrubbing and the report are the approved
     /// `playbook.run`'s ([`Self::run_plan`]). No turn deadline applies: the
-    /// run is bounded by the playbook's own limits and `channel`'s
-    /// cancellation, as a run inside a turn (which pauses the deadline) is.
+    /// run is bounded by the playbook's own limits and the `cancellation`
+    /// token, as a run inside a turn (which pauses the deadline) is.
     pub(super) async fn operator_playbook_run(
         &self,
         name: &str,

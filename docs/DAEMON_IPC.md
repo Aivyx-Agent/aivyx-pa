@@ -664,7 +664,9 @@ approval of its plan).
   connection closes (Ctrl-C in `aivyx-pa playbook run`) or the daemon shuts
   down: its cancellation token is a child of the connection's, which the
   connection's reader cancels when it sees EOF (or the connection loop
-  ends for any reason). The run doesn't hold up its connection: it runs on
+  ends for any reason). So a client that half-closes its write side
+  (`shutdown(SHUT_WR)`) to wait for the response cancels its own run: keep
+  the write side open until the `PlaybookReport` arrives. The run doesn't hold up its connection: it runs on
   its own task and its response is written when it ends, so chat, other
   queries and approvals on the same connection are answered meanwhile (a
   run that ends during a chat turn on the same connection is answered when
@@ -682,7 +684,10 @@ approval of its plan).
   nested playbook). `range` is `{ "by": "last", "n": N }` or `{ "by": "span",
   "from": I, "to": J }`: calls are numbered from 1, oldest first, both ends
   included. The draft (`aivyx_playbooks::freeze`) has every check `TODO`
-  and is never `unattended`. The daemon writes nothing; the CLI saves the
+  and is never `unattended`. Every input is scrubbed against the operator's
+  secret store first, so a secret's value the model typed becomes its
+  `{{secret:NAME}}` handle; a store that can't be read refuses the freeze
+  (`playbook_freeze_refused`, nothing drafted). The daemon writes nothing; the CLI saves the
   draft and never over an existing file. A bad name, an unknown session or
   a range outside the recorded calls is a `QueryError` with `code`
   `playbook_freeze_refused`; `playbook_freeze_unavailable` means the daemon
