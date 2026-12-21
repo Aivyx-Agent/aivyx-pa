@@ -143,33 +143,6 @@ ignore = [
     # vulnerable). Removable only when pdf-extract drops/replaces it.
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser unmaintained, not vulnerable; transitive under pdf-extract (data.pdf); arrived with the lopdf-DoS fix; awaiting upstream" },
 
-    # libsqlite3-sys — RUSTSEC-2026-0459 (CVE-2026-119375, accepted
-    # 2026-11-11). The bundled SQLite before 3.54.0 can return stale
-    # page-cache memory when a database is opened with a crafted `-wal` file
-    # of a different page size. The fix (libsqlite3-sys 0.39 / rusqlite
-    # 0.41) is unreachable here: matrix-sdk-sqlite 0.19.1 (aivyx-matrix's
-    # crypto store, the latest release) requires rusqlite ^0.40.2, and only
-    # one libsqlite3-sys may be linked (`links = "sqlite3"`). For the same
-    # reason aivyx-kvcache is pinned to its `pa-sqlite-0.40` branch
-    # (dd6adc8: 4ec85e4, rusqlite 0.40, plus the no-proxy fix); master
-    # moved to 0.41. Exposure: pa opens only its own SQLite files (the
-    # kvcache manifest, the Matrix crypto store) inside its private data
-    # directory; planting a crafted -wal there already needs write access
-    # to pa's state. Remove this entry, and pin aivyx-kvcache back to
-    # master, when matrix-sdk-sqlite accepts rusqlite 0.41.
-    { id = "RUSTSEC-2026-0459", reason = "bundled SQLite -wal memory exposure; fix blocked by matrix-sdk-sqlite 0.19.1 (rusqlite ^0.40.2); pa opens only its own DB files in its data dir; revisit on the next matrix-sdk release" },
-
-    # ruma-identifiers-validation — RUSTSEC-2026-0588 / RUSTSEC-2026-0589
-    # (accepted 2026-11-23): validating a Matrix content URI or key ID can
-    # panic; fixed in 0.13 / 0.14. matrix-sdk 0.19.1 (the latest release)
-    # pins ruma 0.17 -> ruma-common/ruma-macros 0.20 -> 0.12.1, so the fix
-    # is unreachable without a fork. Reachable only through the Matrix
-    # channel (aivyx-matrix), an opt-in preview that is off unless the
-    # operator configures it. Remove when matrix-sdk moves to ruma with
-    # ruma-identifiers-validation >= 0.14.
-    { id = "RUSTSEC-2026-0588", reason = "Matrix content-URI validation panic; fix blocked by matrix-sdk 0.19.1 (ruma 0.17); Matrix channel is opt-in preview; revisit on the next matrix-sdk release" },
-    { id = "RUSTSEC-2026-0589", reason = "Matrix key-ID validation panic; fix blocked by matrix-sdk 0.19.1 (ruma 0.17); Matrix channel is opt-in preview; revisit on the next matrix-sdk release" },
-
     # chrono — RUSTSEC-2026-0543 (accepted 2026-11-18): the crate is
     # unmaintained (chronotope/chrono#1768); every version is affected and
     # there is no replacement release. An unmaintained notice, not a
@@ -217,11 +190,6 @@ ignore = [
     { id = "RUSTSEC-2026-0368", reason = "zip 7.2.0 via candle-core (mistralrs, aivyx-llm local provider); the advisory is about ZipArchive::extract, which candle never calls (it reads npz/pth archives in memory); fixed only in zip 9, revisit when candle-core/mistralrs move" },
     { id = "RUSTSEC-2026-0369", reason = "zip 7.2.0 via candle-core (mistralrs, aivyx-llm local provider); the advisory is about ZipArchive::extract, which candle never calls (it reads npz/pth archives in memory); fixed only in zip 9, revisit when candle-core/mistralrs move" },
     { id = "RUSTSEC-2026-0429", reason = "zip 7.2.0 via candle-core (mistralrs, aivyx-llm local provider); the advisory is about ZipArchive::extract sizing a symlink-target buffer, and candle never calls extract (it reads npz/pth archives in memory); fixed only in zip 9, revisit when candle-core/mistralrs move" },
-
-    # anymap2 — RUSTSEC-2026-0319 (unmaintained). Pulled via
-    #   anymap2 → matrix-sdk 0.19.1 → aivyx-matrix. Not a direct dep;
-    # matrix-sdk 0.19.1 is the latest release. Not vulnerable.
-    { id = "RUSTSEC-2026-0319", reason = "anymap2 unmaintained, not vulnerable; transitive under matrix-sdk 0.19.1 (aivyx-matrix), the latest release; revisit when matrix-sdk drops it" },
 
     # pin-utils — RUSTSEC-2026-0441 (unmaintained). Pulled via
     #   pin-utils → async-imap 0.11.3 → aivyx-proton (Proton Bridge preview).

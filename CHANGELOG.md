@@ -83,6 +83,19 @@ All notable changes to Aivyx are recorded here. This project adheres to
   `unattended = true` on the copy it plans from, and its refusal notices
   never carry the raw reason. A CLI, IPC or Studio run needs no approval:
   reaching the daemon socket counts as the operator (THREAT_MODEL §5.11).
+- matrix-sdk and matrix-sdk-crypto 0.20.1 for the Matrix channel
+  (RUSTSEC-2026-0699 to RUSTSEC-2026-0704): a malicious homeserver could
+  slip an extra key into a user identity as a master signing key, swap an
+  in-progress emoji verification for another, inject its own master
+  signing key during QR verification of your own devices, have a
+  homeserver-supplied cross-signing identity marked verified when the
+  recovery key is entered, use in-room verification invites to reach
+  encrypted room history, and have messages sent unencrypted in a newly
+  created encrypted room. The upgrade also brings ruma 0.18 with
+  ruma-identifiers-validation 0.14.1 (RUSTSEC-2026-0588/0589, a panic on
+  validating a content URI or key ID) and rusqlite 0.41 with the bundled
+  SQLite fix (RUSTSEC-2026-0459), so those accepted advisories are closed.
+  0.21 is not used yet: its SQLite store needs rusqlite 0.43.
 
 ## [2.4.2] - 2026-12-21
 

@@ -8,8 +8,8 @@ relaxed to `>= 1.0, < 2`.
 
 Why: `mistralrs-core` 0.8.1 (the in-process mistral.rs engine behind
 `aivyx-llm`'s `mistralrs` feature) pins `serde-saphyr` 0.0.16, whose `< 1.13`
-cap conflicts with `matrix-sdk` 0.19 (the Matrix channel), which needs
-`regex` 1.13.1 or newer. The cap is conservative pinning, not a known
+cap conflicts with `matrix-sdk` 0.20 (the Matrix channel), which needs
+`regex` 1.13.2 or newer. The cap is conservative pinning, not a known
 incompatibility: the crate uses only `regex::Regex::new` / `is_match`, whose
 API is unchanged in 1.13.
 
