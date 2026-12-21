@@ -274,6 +274,9 @@ pub struct AgentStackSpec {
         Arc<aivyx_fieldnotes::CitationLog>,
         crate::field_notes::NotesCatalog,
     )>,
+    /// Playbooks (A28) — where the agent plans and runs `playbook.run`.
+    /// `None`: the tool refuses. Set it where `field_notes` is set.
+    pub playbooks: Option<Arc<dyn aivyx_core::PlaybookHost>>,
 }
 
 impl AgentStackSpec {
@@ -304,6 +307,7 @@ impl AgentStackSpec {
             conversation_seeder: None,
             secrets: None,
             field_notes: None,
+            playbooks: None,
         }
     }
 }
@@ -353,6 +357,7 @@ pub fn build_agent_stack(
         conversation_seeder,
         secrets,
         field_notes,
+        playbooks,
     } = spec;
     let (secret_store, secret_catalog) = match secrets {
         Some((store, catalog)) => (Some(store), Some(catalog)),
@@ -424,6 +429,7 @@ pub fn build_agent_stack(
     .with_checkpointer(checkpointer)
     .with_secrets(secret_store)
     .with_citations(citation_log)
+    .with_playbooks(playbooks)
     // Task 4 fix round 1 — same `[access] confirm_destructive` posture as
     // the tool-level fs.write/fs.delete/git.commit gate; without this the
     // agent-level confirm-destructive gate in `run_tool_call` (D1) never
@@ -1149,6 +1155,7 @@ mod tests {
             conversation_seeder: None,
             secrets: None,
             field_notes,
+            playbooks: None,
         }
     }
 

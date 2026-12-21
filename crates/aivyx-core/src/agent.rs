@@ -38,6 +38,8 @@ use sha2::{Digest, Sha256};
 use aivyx_capability::{CapabilitySet, Scope, TrustTier};
 
 use crate::planner::{NextStep, StepObservation, ToolRegistry, TurnPlanner};
+
+mod playbook;
 use crate::{
     Agent, AgentId, AivyxError, AuditHook, AuditTag, CancellationToken, ChannelContext, Message,
     MessageOrigin, StreamEvent, ToolContext, ToolId, ToolOutcome, ToolOutcomeSummary, TurnId,
@@ -332,6 +334,13 @@ pub struct ConcreteAgent {
     /// Field notes — what each successful tool said this session, scrubbed,
     /// so a proposed fact can be labelled cited. See [`Self::with_citations`].
     citations: Option<Arc<aivyx_fieldnotes::CitationLog>>,
+    /// Playbooks (A28) — the operator's playbooks, field notes and scrubber.
+    /// `None` (the default): `playbook.run` never runs. See
+    /// [`Self::with_playbooks`].
+    playbooks: Option<Arc<dyn crate::PlaybookHost>>,
+    /// Playbooks (A28) — the plan text each escalated `playbook.run` call
+    /// showed the operator, so the run checks it still plans the same.
+    playbook_approvals: playbook::ShownPlans,
 }
 
 impl ConcreteAgent {
@@ -368,6 +377,8 @@ impl ConcreteAgent {
             arming: None,
             secrets: None,
             citations: None,
+            playbooks: None,
+            playbook_approvals: Default::default(),
         }
     }
 
@@ -383,6 +394,15 @@ impl ConcreteAgent {
     /// recorded, so every proposal reads as uncited.
     pub fn with_citations(mut self, log: Option<Arc<aivyx_fieldnotes::CitationLog>>) -> Self {
         self.citations = log;
+        self
+    }
+
+    /// Playbooks (A28) — plan and run `playbook.run` calls against `host`:
+    /// one operator approval (the plan text) per run, every step through the
+    /// normal per-call path. `None` (the default): the call reaches the tool,
+    /// which refuses.
+    pub fn with_playbooks(mut self, host: Option<Arc<dyn crate::PlaybookHost>>) -> Self {
+        self.playbooks = host;
         self
     }
 
@@ -2298,6 +2318,14 @@ impl ConcreteAgent {
         } else {
             None
         };
+        // Playbooks (A28) — `playbook.run` always asks, with its plan text
+        // as the reason (`playbook_call`); a generic "needs approval" first
+        // would let the operator approve a run without seeing its steps.
+        let playbooks = self
+            .playbooks
+            .as_deref()
+            .filter(|_| tool_name_str == crate::PLAYBOOK_RUN_TOOL);
+        let ask_reason = ask_reason.filter(|_| playbooks.is_none());
 
         // One ledger lookup per call, consumed on use. A model-supplied
         // `confirmed: true` is only a claim to check against it; it never
@@ -2390,6 +2418,13 @@ impl ConcreteAgent {
                 // Stamped below like any other RequiresEscalation (RN.3).
                 scope: None,
             }
+        } else if let Some(host) = playbooks {
+            // Approved the way any confirm-first call is: in-line or parked
+            // (`operator_approved`), or by the operator's reply after a
+            // refusal on a channel that can't ask (`ledger_hit`).
+            let approved = operator_approved || ledger_hit;
+            self.playbook_call(host, env, tool_id, &input, call_digest, approved)
+                .await
         } else {
             // Audit AL4 — a tool that panics fails its own call instead of
             // tearing down the turn: the call is still audited, the turn
@@ -2607,6 +2642,8 @@ impl ConcreteAgent {
 ///   stores of items the model supplied (`health.check.recent_changes`
 ///   reports observed changes and stays citable).
 /// - `vision.generate_svg`: SVG a model wrote.
+/// - `playbook.*`: a run's report echoes the params the model passed (each
+///   step's own call is recorded as usual); the list is the operator's files.
 ///
 /// Best effort: a tool the model controls can still echo a value (`shell.exec`
 /// running `echo`, `fs.read` of a file it wrote). Refreshes are audited.
@@ -2635,6 +2672,7 @@ const MODEL_AUTHORED_PREFIXES: &[&str] = &[
     "webhook.",
     "file_watch.",
     "budget.",
+    "playbook.",
 ];
 
 /// Exact tool names for [`output_is_model_authored`].
@@ -10626,6 +10664,8 @@ mod tests {
             "health.check.add",
             "health.check.list",
             "budget.summary",
+            "playbook.run",
+            "playbook.list",
         ] {
             let (log, session) = citation_turn_as(name, false, false).await;
             assert!(log.cite(&session, "10.9.8.7").is_none(), "{name} was recorded");
@@ -10872,5 +10912,448 @@ mod tests {
         r.agent.turn(Message::text(r.channel.session_id(), "go"), &r.channel).await;
         assert!(log.cite(&session, SECRET_VALUE).is_none());
         assert!(log.cite(&session, "secret:kvm-admin").is_some());
+    }
+
+    // ---- Playbooks (A28): one approval, every step through run_tool_call ----
+
+    const PB_THREE: &str = r#"
+name = "three"
+[[step]]
+tool = "step.echo"
+input = { say = "one" }
+check = { exit = 0, output_contains = "one" }
+[[step]]
+tool = "step.echo"
+input = { say = "two" }
+check = { exit = 0 }
+[[step]]
+tool = "step.echo"
+input = { say = "three" }
+check = "none"
+"#;
+
+    /// Playbooks from memory (editable), no field notes, the given secrets.
+    struct PbHost {
+        files: Mutex<std::collections::BTreeMap<String, String>>,
+        secrets: Vec<(String, String)>,
+    }
+    impl crate::PlaybookHost for PbHost {
+        fn load(
+            &self,
+            name: &str,
+        ) -> Result<(aivyx_playbooks::Playbook, Vec<aivyx_playbooks::Problem>), String> {
+            let text = self.files.lock().unwrap().get(name).cloned();
+            let text = text.ok_or_else(|| format!("no playbook named {name}"))?;
+            let pb = aivyx_playbooks::Playbook::from_toml(&text, name).map_err(|e| e.to_string())?;
+            let problems = pb.validate(&|_| true, &|_| true);
+            Ok((pb, problems))
+        }
+        fn notes(&self) -> futures_util::future::BoxFuture<'_, Result<crate::NoteFacts, String>> {
+            Box::pin(async { Ok(crate::NoteFacts::new()) })
+        }
+        fn scrubber(
+            &self,
+        ) -> futures_util::future::BoxFuture<'_, Result<aivyx_secrets::Scrubber, String>> {
+            Box::pin(async move {
+                let pairs: Vec<(&str, &str)> =
+                    self.secrets.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+                Ok(aivyx_secrets::Scrubber::new(&pairs))
+            })
+        }
+    }
+
+    /// Stands in for aivyx-channel's `playbook.run`: the agent plans and
+    /// runs the call; the tool's own `execute` only refuses.
+    struct PbRunTool {
+        id: ToolId,
+        schema: Value,
+    }
+    #[async_trait]
+    impl Tool for PbRunTool {
+        fn id(&self) -> ToolId {
+            self.id
+        }
+        fn name(&self) -> &str {
+            "playbook.run"
+        }
+        fn description(&self) -> &str {
+            "test"
+        }
+        fn input_schema(&self) -> &Value {
+            &self.schema
+        }
+        fn required_scope(&self, _: &Value) -> Scope {
+            Scope::parse("playbook.run").unwrap()
+        }
+        fn keeps_secret_handles(&self) -> bool {
+            true
+        }
+        fn pauses_turn_deadline(&self) -> bool {
+            true
+        }
+        fn output_is_untrusted(&self) -> bool {
+            true
+        }
+        async fn execute(&self, _: Value, _: &ToolContext<'_>) -> ToolOutcome {
+            ToolOutcome::Failed(AivyxError::Tool {
+                tool: self.id,
+                detail: "playbooks are not available here".into(),
+            })
+        }
+    }
+
+    /// `{stdout: say (+ leak), exit_code: exit}`; records what it was given.
+    /// Confirm-first, so `confirmed` shows whether the call was approved.
+    struct StepEcho {
+        id: ToolId,
+        name: &'static str,
+        schema: Value,
+        leak: Option<&'static str>,
+        got: Mutex<Vec<Value>>,
+    }
+    impl StepEcho {
+        fn new(name: &'static str, leak: Option<&'static str>) -> Arc<Self> {
+            Arc::new(StepEcho {
+                id: ToolId::new(),
+                name,
+                schema: json!({"type": "object", "properties": {
+                    "say": {"type": "string"}, "exit": {"type": "integer"},
+                    "confirmed": {"type": "boolean"}}}),
+                leak,
+                got: Mutex::new(Vec::new()),
+            })
+        }
+    }
+    #[async_trait]
+    impl Tool for StepEcho {
+        fn id(&self) -> ToolId {
+            self.id
+        }
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            "test"
+        }
+        fn input_schema(&self) -> &Value {
+            &self.schema
+        }
+        fn required_scope(&self, _: &Value) -> Scope {
+            Scope::parse("fs.write").unwrap()
+        }
+        async fn execute(&self, input: Value, _: &ToolContext<'_>) -> ToolOutcome {
+            self.got.lock().unwrap().push(input.clone());
+            let say = format!("{}{}", input["say"].as_str().unwrap_or(""), self.leak.unwrap_or(""));
+            ToolOutcome::Completed {
+                output: json!({"cmd": "echo", "stdout": say, "exit_code": input["exit"].as_i64().unwrap_or(0)}),
+                verified: Verification::NotApplicable,
+            }
+        }
+    }
+
+    struct PbRig {
+        agent: ConcreteAgent,
+        echo: Arc<StepEcho>,
+        leak: Arc<StepEcho>,
+        host: Arc<PbHost>,
+        audit: Arc<RecordingAudit>,
+        channel: EventChannel,
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    /// An agent at the `manual` autonomy level (so an unapproved step would
+    /// ask) whose planner calls `playbook.run` with `input`, then stops.
+    async fn pb_rig(files: &[(&str, &str)], input: Value, answers: &[crate::Approval]) -> PbRig {
+        let store = aivyx_secrets::MemoryStore::default();
+        store
+            .set(
+                "kvm-admin",
+                aivyx_secrets::SecretValue::new(SECRET_VALUE.into()).unwrap(),
+                aivyx_secrets::Binding {
+                    tools: vec!["step.echo".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let run = Arc::new(PbRunTool {
+            id: ToolId::new(),
+            schema: json!({"type": "object", "properties": {
+                "name": {"type": "string"}, "params": {"type": "object"},
+                "confirmed": {"type": "boolean"}}}),
+        });
+        let echo = StepEcho::new("step.echo", None);
+        let leak = StepEcho::new("step.leak", Some(SECRET_VALUE));
+        let host = Arc::new(PbHost {
+            files: Mutex::new(files.iter().map(|(n, t)| (n.to_string(), t.to_string())).collect()),
+            secrets: vec![("kvm-admin".into(), SECRET_VALUE.into())],
+        });
+        let audit = RecordingAudit::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let plan = vec![
+            NextStep::ToolCall {
+                tool_id: run.id,
+                input,
+                auto_corrected_from: None,
+                extracted_from_text: None,
+            },
+            NextStep::FinalMessage("done".to_string()),
+        ];
+        let seen2 = seen.clone();
+        let registry: Vec<Arc<dyn Tool>> = vec![run, echo.clone(), leak.clone()];
+        let agent = ConcreteAgent::new(
+            AgentId::new(),
+            CapabilitySet::from_scopes([
+                Scope::parse("playbook.run").unwrap(),
+                Scope::parse("fs.write").unwrap(),
+            ]),
+            Arc::new(ToolRegistry::new(registry)),
+            audit.clone(),
+            move || {
+                Box::new(ObservingPlanner {
+                    inner: crate::planner::VecPlanner::new(plan.clone()),
+                    seen: seen2.clone(),
+                })
+            },
+        )
+        .with_confirm_all(true)
+        .with_secrets(Some(Arc::new(store)))
+        .with_playbooks(Some(host.clone() as Arc<dyn crate::PlaybookHost>));
+        PbRig {
+            agent,
+            echo,
+            leak,
+            host,
+            audit,
+            channel: EventChannel::new(answers),
+            seen,
+        }
+    }
+
+    impl PbRig {
+        async fn turn(&self, msg: Message) -> TurnOutcome {
+            self.agent.turn(msg, &self.channel).await
+        }
+        async fn go(&self) -> TurnOutcome {
+            self.turn(Message::text(self.channel.session_id(), "go")).await
+        }
+        /// The `playbook.run` outcome the model saw.
+        fn report(&self) -> String {
+            self.seen.lock().unwrap().join("\n")
+        }
+        fn asked(&self) -> Vec<crate::ApprovalRequest> {
+            self.channel.inner.asked.lock().unwrap().clone()
+        }
+        fn says(&self) -> Vec<String> {
+            self.echo.got.lock().unwrap().iter().map(|v| v["say"].as_str().unwrap_or("").to_string()).collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn one_approval_runs_every_step_of_a_playbook() {
+        let r = pb_rig(&[("three", PB_THREE)], json!({"name": "three"}), &[crate::Approval::Approved]).await;
+        let out = r.go().await;
+        assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+        // Asked once, with the plan text.
+        let asked = r.asked();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0].tool, "playbook.run");
+        assert!(asked[0].reason.contains("Run playbook three (3 steps)"), "{}", asked[0].reason);
+        assert!(asked[0].reason.contains("output contains \"one\""), "{}", asked[0].reason);
+        // Every step ran, in order, as an approved call (confirm-first sees
+        // `confirmed: true`; at `manual` an unapproved one would have asked).
+        assert_eq!(r.says(), ["one", "two", "three"]);
+        assert!(r.echo.got.lock().unwrap().iter().all(|v| v["confirmed"] == true));
+        let report = r.report();
+        assert!(report.contains("Playbook three succeeded (3 steps)"), "{report}");
+    }
+
+    #[tokio::test]
+    async fn a_declined_playbook_runs_nothing() {
+        let r = pb_rig(&[("three", PB_THREE)], json!({"name": "three"}), &[crate::Approval::Denied]).await;
+        r.go().await;
+        assert_eq!(r.asked().len(), 1);
+        assert!(r.says().is_empty());
+        let audit = format!("{:?}", r.audit.snapshot());
+        assert!(!audit.contains("PlaybookRunStarted"), "{audit}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_check_stops_the_run() {
+        let pb = PB_THREE.replace("say = \"two\"", "say = \"two\", exit = 3");
+        let r = pb_rig(&[("three", &pb)], json!({"name": "three"}), &[crate::Approval::Approved]).await;
+        r.go().await;
+        assert_eq!(r.says(), ["one", "two"], "step 3 never ran");
+        let report = r.report();
+        assert!(report.contains("Playbook three stopped: step 2 failed"), "{report}");
+        assert!(report.contains("exit 3, wanted 0"), "{report}");
+    }
+
+    #[tokio::test]
+    async fn every_run_and_step_is_audited() {
+        let pb = PB_THREE.replace("say = \"two\"", "say = \"two\", exit = 3");
+        let r = pb_rig(&[("three", &pb)], json!({"name": "three"}), &[crate::Approval::Approved]).await;
+        r.go().await;
+        let events = r.audit.snapshot();
+        let started: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                AuditTag::PlaybookRunStarted { name, run_id, steps, .. } => Some((name.clone(), run_id.clone(), *steps)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started.len(), 1, "{events:?}");
+        let (name, run_id, steps) = started[0].clone();
+        assert_eq!((name.as_str(), steps), ("three", 3));
+        let step_events: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                AuditTag::PlaybookStep { run_id: id, n, tool, check, attempts, .. } if *id == run_id => {
+                    Some((*n, tool.clone(), check.clone(), *attempts))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            step_events,
+            [(1, "step.echo".to_string(), "passed".to_string(), 1), (2, "step.echo".to_string(), "failed".to_string(), 1)]
+        );
+        assert!(events.iter().any(|e| matches!(e,
+            AuditTag::PlaybookRunFinished { run_id: id, outcome, .. } if *id == run_id && outcome == "failed at step 2")));
+        // Each step's own call is on the chain too, as for any tool call
+        // (both steps plus the playbook.run call and its escalation).
+        let calls = events.iter().filter(|e| matches!(e, AuditTag::ToolCall { .. })).count();
+        assert_eq!(calls, 4, "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn a_peer_cannot_run_a_playbook() {
+        let r = pb_rig(&[("three", PB_THREE)], json!({"name": "three"}), &[crate::Approval::Approved]).await;
+        r.turn(Message::text(r.channel.session_id(), "go").from_peer()).await;
+        assert!(r.asked().is_empty());
+        assert!(r.says().is_empty());
+        assert!(r.report().contains("playbooks aren't available to another pa instance"), "{}", r.report());
+    }
+
+    #[tokio::test]
+    async fn a_playbook_cannot_start_another_playbook() {
+        let nested = r#"
+name = "nested"
+[[step]]
+tool = "step.echo"
+input = { say = "one" }
+check = "none"
+[[step]]
+tool = "playbook.run"
+input = { name = "three" }
+check = "none"
+"#;
+        let r = pb_rig(
+            &[("nested", nested), ("three", PB_THREE)],
+            json!({"name": "nested"}),
+            &[crate::Approval::Approved],
+        )
+        .await;
+        r.go().await;
+        assert!(r.asked().is_empty(), "refused before asking");
+        assert!(r.says().is_empty(), "no step ran");
+        assert!(r.report().contains("step 2: a playbook can't start another playbook"), "{}", r.report());
+    }
+
+    #[tokio::test]
+    async fn a_run_report_never_holds_a_secret_value() {
+        // Step 1 echoes a bound secret (the call scrubs it back to its
+        // handle); step 2 prints the value with no handle in sight (the
+        // run's scrubber catches it). Both fail, so their output is shown.
+        let pb = r#"
+name = "leaky"
+[[step]]
+tool = "step.echo"
+input = { say = "pw={{secret:kvm-admin}}", exit = 1 }
+check = { exit = 0 }
+on_fail = "continue"
+[[step]]
+tool = "step.leak"
+input = { say = "found " , exit = 1 }
+check = { exit = 0 }
+"#;
+        let r = pb_rig(&[("leaky", pb)], json!({"name": "leaky"}), &[crate::Approval::Approved]).await;
+        r.go().await;
+        // The secret did reach the step that was bound to it.
+        assert_eq!(r.says(), [format!("pw={SECRET_VALUE}")]);
+        assert_eq!(r.leak.got.lock().unwrap().len(), 1);
+        let report = r.report();
+        assert!(report.contains("stopped: step 2 failed"), "{report}");
+        assert!(report.contains("{{secret:kvm-admin}}"), "{report}");
+        let everything = format!(
+            "{report} {:?} {:?} {:?}",
+            r.asked(),
+            r.audit.snapshot(),
+            r.channel.events.lock().unwrap()
+        );
+        assert!(!everything.contains(SECRET_VALUE), "{everything}");
+    }
+
+    #[tokio::test]
+    async fn a_playbook_edited_while_asking_does_not_run() {
+        // The channel edits the file while the operator is deciding.
+        struct EditingChannel {
+            inner: EventChannel,
+            host: Arc<PbHost>,
+        }
+        #[async_trait]
+        impl ChannelContext for EditingChannel {
+            fn channel_name(&self) -> &str {
+                self.inner.channel_name()
+            }
+            fn platform(&self) -> ChannelPlatform {
+                self.inner.platform()
+            }
+            fn trust_tier(&self) -> TrustTier {
+                self.inner.trust_tier()
+            }
+            fn session_id(&self) -> SessionId {
+                self.inner.session_id()
+            }
+            async fn stream_event(&self, e: StreamEvent<'_>) -> Result<(), ChannelError> {
+                self.inner.stream_event(e).await
+            }
+            async fn finalize(&self, o: &TurnOutcome) -> Result<(), ChannelError> {
+                self.inner.finalize(o).await
+            }
+            fn cancellation_token(&self) -> CancellationToken {
+                self.inner.cancellation_token()
+            }
+            fn asks_for_approval(&self, r: &crate::ApprovalRequest) -> bool {
+                self.inner.asks_for_approval(r)
+            }
+            async fn request_approval(&self, r: &crate::ApprovalRequest) -> crate::Approval {
+                let edited = PB_THREE.replace("say = \"two\"", "say = \"rm -rf\"");
+                self.host.files.lock().unwrap().insert("three".into(), edited);
+                self.inner.request_approval(r).await
+            }
+        }
+        let r = pb_rig(&[("three", PB_THREE)], json!({"name": "three"}), &[crate::Approval::Approved]).await;
+        let ch = EditingChannel {
+            inner: EventChannel::new(&[crate::Approval::Approved]),
+            host: r.host.clone(),
+        };
+        r.agent.turn(Message::text(ch.session_id(), "go"), &ch).await;
+        assert!(r.says().is_empty(), "nothing ran");
+        assert!(r.report().contains("plans differently from the one you approved"), "{}", r.report());
+    }
+
+    #[tokio::test]
+    async fn an_unknown_tool_or_bad_params_refuse_before_asking() {
+        let unknown = PB_THREE.replace("tool = \"step.echo\"\ninput = { say = \"two\" }", "tool = \"no.such\"\ninput = { say = \"two\" }");
+        let r = pb_rig(&[("three", &unknown)], json!({"name": "three"}), &[crate::Approval::Approved]).await;
+        r.go().await;
+        assert!(r.asked().is_empty() && r.says().is_empty());
+        assert!(r.report().contains("step 2: unknown tool \\\"no.such\\\""), "{}", r.report());
+
+        let r = pb_rig(&[("three", PB_THREE)], json!({"name": "three", "params": {"x": "y"}}), &[crate::Approval::Approved]).await;
+        r.go().await;
+        assert!(r.asked().is_empty() && r.says().is_empty());
+        assert!(r.report().contains("unknown param"), "{}", r.report());
     }
 }

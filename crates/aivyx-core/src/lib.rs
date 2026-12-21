@@ -1451,6 +1451,40 @@ impl TaintSink for AuditedTaintSink {
 }
 
 // ---------------------------------------------------------------------------
+// PlaybookHost — playbooks (A28)
+// ---------------------------------------------------------------------------
+
+/// The tool name the agent runs a playbook for (see [`PlaybookHost`]).
+pub const PLAYBOOK_RUN_TOOL: &str = "playbook.run";
+
+/// Field-note facts a playbook can substitute, by `(target, key)`.
+pub type NoteFacts = std::collections::BTreeMap<(String, String), aivyx_playbooks::NoteFact>;
+
+/// Playbooks (A28) — where the agent finds the operator's playbooks, the
+/// field notes they substitute and the scrubber over every secret value.
+///
+/// Forward-declared here, like [`TaintSink`], so the agent can plan and run
+/// a playbook without depending on pa's storage; the implementation is
+/// `aivyx_channel::playbooks::PaPlaybookHost`. An agent built with one
+/// (`ConcreteAgent::with_playbooks`) plans every `playbook.run` call itself:
+/// the plan text is the approval, and each step goes through the normal
+/// per-call path.
+pub trait PlaybookHost: Send + Sync {
+    /// The playbook named `name` and the crate's validation problems with
+    /// every tool counted as known (the agent checks tools itself).
+    fn load(
+        &self,
+        name: &str,
+    ) -> Result<(aivyx_playbooks::Playbook, Vec<aivyx_playbooks::Problem>), String>;
+    /// Every approved field-note fact, read once per plan.
+    fn notes(&self) -> futures_util::future::BoxFuture<'_, Result<NoteFacts, String>>;
+    /// A scrubber over every secret value; a run is refused without one.
+    fn scrubber(
+        &self,
+    ) -> futures_util::future::BoxFuture<'_, Result<aivyx_secrets::Scrubber, String>>;
+}
+
+// ---------------------------------------------------------------------------
 // EscalationArming — model routing Part 3b (A16, on_failure escalation)
 // ---------------------------------------------------------------------------
 

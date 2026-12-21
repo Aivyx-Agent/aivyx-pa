@@ -901,6 +901,8 @@ A20 (2026-11-18) adds `board.write` (the work board): **102 -> 103**. The test n
 
 A27 (2026-12-01) adds `field_notes.read` and `field_notes.propose` (field notes): **103 -> 105**. The test now pins **105**.
 
+A28 (2026-12-21) adds `playbook.list` and `playbook.run` (playbooks): **105 -> 107**. The test now pins **107**.
+
 ## Phase 129 addendum — Chapter F #3 Google Drive (2026-06-01)
 
 > *Added at Phase 129 exit. Chapter F's third integration —

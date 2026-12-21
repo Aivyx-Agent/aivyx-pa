@@ -9542,6 +9542,16 @@ async fn run_async(
     // proposal refreshes a fact (and, from the operator surfaces, after ops).
     let notes_catalog = aivyx_channel::field_notes::NotesCatalog::default();
     notes_catalog.refresh(field_notes_store.as_ref()).await;
+    // Playbooks (A28) — the instance's playbook files, listed by
+    // `playbook.list` and planned and run by every agent that has
+    // `with_playbooks` (substituting field notes, scrubbing every secret).
+    let playbook_library = Arc::new(aivyx_channel::playbooks::PlaybookLibrary::current());
+    let playbook_host: Arc<dyn aivyx_core::PlaybookHost> =
+        Arc::new(aivyx_channel::playbooks::PaPlaybookHost::new(
+            Arc::clone(&playbook_library),
+            Arc::clone(&field_notes_store),
+            Arc::clone(&user_secrets),
+        ));
     let memory_read = MemoryReadTool::new(Arc::clone(&memory));
     // Phase 7 task 5 — per-topic GC tripwire. Phase 9 Task 3 moved
     // resolution into `aivyx-config`; the cap arrives pre-parsed
@@ -9627,6 +9637,10 @@ async fn run_async(
             Arc::clone(&user_secrets),
         )
         .with_catalog(notes_catalog.clone())) as Arc<dyn Tool>,
+        Arc::new(aivyx_channel::playbooks::PlaybookListTool::new(Arc::clone(
+            &playbook_library,
+        ))) as Arc<dyn Tool>,
+        Arc::new(aivyx_channel::playbooks::PlaybookRunTool::new()) as Arc<dyn Tool>,
     ];
     let shell_exec_scope: Option<Scope> = match build_shell_exec_for_channel(
         channel_kind,
@@ -11005,6 +11019,7 @@ async fn run_async(
     let child_notes_catalog = notes_catalog.clone();
     let child_user_secrets = Arc::clone(&user_secrets);
     let child_citation_log = Arc::clone(&citation_log);
+    let child_playbook_host = Arc::clone(&playbook_host);
     let provider_for_factory = Arc::clone(&provider);
     // Model routing — child turns are tagged like the parent's.
     let routed_for_factory = routed.clone();
@@ -11248,6 +11263,7 @@ async fn run_async(
         )
         .with_secrets(Some(Arc::clone(&child_user_secrets)))
         .with_citations(Some(Arc::clone(&child_citation_log)))
+        .with_playbooks(Some(Arc::clone(&child_playbook_host)))
         .with_tool_allowlist(child_tool_allowlist)
         .with_memory_topic_prefix(child_memory_topic_prefix)
         .with_checkpointer(checkpointer_for_factory.clone())
@@ -11830,6 +11846,7 @@ async fn run_async(
             ConcreteAgent::new(AgentId::new(), capabilities, tools, audit, planner_factory)
                 .with_secrets(Some(Arc::clone(&user_secrets)))
                 .with_citations(Some(Arc::clone(&citation_log)))
+                .with_playbooks(Some(Arc::clone(&playbook_host)))
                 .with_tool_allowlist(daemon_tool_allowlist.clone())
                 .with_memory_topic_prefix(memory_topic_prefix)
                 .with_budget_gate(daemon_budget_gate)
@@ -13616,6 +13633,7 @@ async fn run_async(
                     conversation_seeder: None,
                     secrets: Some((Arc::clone(&user_secrets), secret_catalog.clone())),
                     field_notes: Some((Arc::clone(&citation_log), notes_catalog.clone())),
+                    playbooks: Some(Arc::clone(&playbook_host)),
                 };
                 let agent = aivyx_channel::build_agent_stack(
                     Arc::clone(&provider),

@@ -413,6 +413,7 @@ dependencies = [
  "aivyx-injection-guard",
  "aivyx-kvcache",
  "aivyx-llm",
+ "aivyx-playbooks",
  "aivyx-route",
  "aivyx-secrets",
  "aivyx-skills",

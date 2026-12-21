@@ -403,6 +403,11 @@ const KNOWN_BASES: &[&str] = &[
     // operator's approval (it is never a fact until approved). Unqualified.
     "field_notes.read",
     "field_notes.propose",
+    // A28 — playbooks: `playbook.list` lists the operator's playbooks;
+    // `playbook.run` runs one after the operator approves its plan (each
+    // step still needs its own scope). Unqualified.
+    "playbook.list",
+    "playbook.run",
     // role mutation (Phase 30 — PRODUCT.md P8 completion)
     "role.update",
     // ollama model management (Phase 36 — local LLM story completion)
@@ -635,6 +640,7 @@ const READ_ONLY_BASES: &[&str] = &[
     "obsidian.read",
     "ollama.list",
     "ollama.show",
+    "playbook.list",
     "remind.read",
     "routing.read",
     "routing.status",
@@ -1279,6 +1285,9 @@ static CEILING_TRUSTED: LazyLock<CapabilitySet> = LazyLock::new(|| {
         // A27 — field notes (Trusted only; the propose half only queues).
         "field_notes.read",
         "field_notes.propose",
+        // A28 — playbooks (Trusted only; a run asks the operator first).
+        "playbook.list",
+        "playbook.run",
         "role.update",
         "ollama.list",
         "ollama.show",
@@ -1654,6 +1663,21 @@ mod tests {
         }
         assert!(READ_ONLY_BASES.contains(&"field_notes.read"));
         assert!(!READ_ONLY_BASES.contains(&"field_notes.propose"));
+    }
+
+    // ---- A28 — playbooks ----
+
+    #[test]
+    fn playbook_bases_are_known_and_trusted_only() {
+        for base in ["playbook.list", "playbook.run"] {
+            assert!(KNOWN_BASES.contains(&base));
+            let s = Scope::parse(base).expect("known base");
+            assert!(TrustTier::Trusted.default_ceiling().grants(&s));
+            assert!(!TrustTier::SemiTrusted.default_ceiling().grants(&s));
+            assert!(!IRREVERSIBLE_BASES.contains(&base));
+        }
+        assert!(READ_ONLY_BASES.contains(&"playbook.list"));
+        assert!(!READ_ONLY_BASES.contains(&"playbook.run"));
     }
 
     // ---- Scope::parse ----
@@ -2620,11 +2644,12 @@ mod tests {
         // gate (Trusted-only, irreversible); recorded in A19 itself.
         // A20 adds board.write (102 -> 103).
         // A27 adds field_notes.read + field_notes.propose (103 -> 105).
+        // A28 adds playbook.list + playbook.run (105 -> 107).
         // Any change here means updating the addendum's
         // "Current full enumeration" section in the same PR.
         assert_eq!(
             KNOWN_BASES.len(),
-            105,
+            107,
             "If KNOWN_BASES grew, also update the A3 addendum's \
              latest count + per-base list."
         );

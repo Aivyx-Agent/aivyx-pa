@@ -1,10 +1,15 @@
 //! pa's playbook library: `<instance dir>/playbooks/<name>.toml`, read on
 //! every call so a hand edit takes effect at once.
 
+mod tools;
+pub use tools::{PlaybookListTool, PlaybookRunTool};
+
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use aivyx_instance::InstancePaths;
-use aivyx_playbooks::{Playbook, Problem, is_slug};
+use aivyx_playbooks::{NoteFact, Playbook, Problem, is_slug};
+use futures_util::future::BoxFuture;
 
 /// One library file, as listed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +32,17 @@ impl PlaybookLibrary {
     pub fn open(paths: &InstancePaths) -> Self {
         Self {
             dir: paths.playbooks_dir().unwrap_or_default(),
+        }
+    }
+
+    /// The library of the current instance; one with no directory (lists
+    /// nothing, refuses every load) when the instance can't be resolved.
+    pub fn current() -> Self {
+        match InstancePaths::current() {
+            Ok(paths) => Self::open(&paths),
+            Err(_) => Self {
+                dir: PathBuf::new(),
+            },
         }
     }
 
@@ -123,6 +139,73 @@ impl PlaybookLibrary {
         notes_visible: &dyn Fn(&str) -> bool,
     ) -> Vec<Problem> {
         pb.validate(known_tool, notes_visible)
+    }
+}
+
+/// The agent's view of pa's playbooks (`aivyx_core::PlaybookHost`): the
+/// library, the approved field notes and the scrubber over every secret.
+pub struct PaPlaybookHost {
+    library: Arc<PlaybookLibrary>,
+    notes: Arc<dyn aivyx_fieldnotes::NotesStore>,
+    secrets: Arc<dyn aivyx_secrets::SecretStore>,
+}
+
+impl PaPlaybookHost {
+    pub fn new(
+        library: Arc<PlaybookLibrary>,
+        notes: Arc<dyn aivyx_fieldnotes::NotesStore>,
+        secrets: Arc<dyn aivyx_secrets::SecretStore>,
+    ) -> Self {
+        Self {
+            library,
+            notes,
+            secrets,
+        }
+    }
+}
+
+impl aivyx_core::PlaybookHost for PaPlaybookHost {
+    fn load(&self, name: &str) -> Result<(Playbook, Vec<Problem>), String> {
+        let pb = self.library.load(name)?;
+        // Every target is visible in pa (`Visibility::All`); the agent checks
+        // tool names against its own registry.
+        let problems = self.library.problems(&pb, &|_| true, &|_| true);
+        Ok((pb, problems))
+    }
+
+    fn notes(&self) -> BoxFuture<'_, Result<aivyx_core::NoteFacts, String>> {
+        Box::pin(async move {
+            // The store's error text is not passed on (see `NotesCatalog`).
+            let nb = self
+                .notes
+                .load()
+                .await
+                .map_err(|_| "the field notes can't be read".to_string())?;
+            let now = aivyx_fieldnotes::now_secs();
+            Ok(nb
+                .targets
+                .iter()
+                .flat_map(|(t, target)| {
+                    target.facts.iter().map(move |(k, f)| {
+                        (
+                            (t.clone(), k.clone()),
+                            NoteFact {
+                                value: f.value.clone(),
+                                stale: f.is_stale(now),
+                            },
+                        )
+                    })
+                })
+                .collect())
+        })
+    }
+
+    fn scrubber(&self) -> BoxFuture<'_, Result<aivyx_secrets::Scrubber, String>> {
+        Box::pin(async move {
+            aivyx_fieldnotes::scrubber_from(self.secrets.as_ref())
+                .await
+                .map_err(|_| "the secret store can't be read".to_string())
+        })
     }
 }
 

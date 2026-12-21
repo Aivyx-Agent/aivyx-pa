@@ -240,6 +240,20 @@ request. Both bases are unqualified, Trusted-tier, not irreversible;
 the default agent holds both; a role that declares its own `capability_scopes`
 must list them. Amendment A27.
 
+## Playbooks (A28, preview)
+
+| Tool | Scope | Min tier | Notes |
+|---|---|---|---|
+| `playbook.list` | `playbook.list` | Trusted | the operator's playbooks, their params and problems (read-only) |
+| `playbook.run` | `playbook.run` | Trusted | runs one after the operator approves its plan; each step needs its own scope |
+
+`playbook.run` always asks first, with the plan text (every step's tool, input
+and check) as the reason; one approval covers the run, and each step then goes
+through the normal per-call path (capability check, audit, secrets, scrubbing).
+A step can't start another playbook. Both refuse a federation peer's request.
+Both bases are unqualified, Trusted-tier, not irreversible; `playbook.list` is
+read-only. The tools opt into the backcompat floor. Amendment A28.
+
 ## Local-model management (infrastructure)
 
 | Tool | Scope | Min tier | Notes |
@@ -380,6 +394,7 @@ user-facing; the scope base groups capabilities):
 | `git.commit` | `git.write` | the destructive write base (A13b, Chapter Forge); separate from `git.read` by invariant |
 | `board.comment`, `board.subtask` | `board.write` | one write base for the two things a board run adds to its own task (A20) |
 | `field_notes.read`, `field_notes.propose` | `field_notes.read`, `field_notes.propose` | one base per tool: reading approved notes and queueing a proposal are separate grants (A27) |
+| `playbook.list`, `playbook.run` | `playbook.list`, `playbook.run` | one base per tool: listing playbooks and running one are separate grants (A28) |
 | `web.search` | `web.search` | (matches — listed for completeness) |
 
 ---
