@@ -104,21 +104,21 @@ refuses anything that needs approval.
       contains a param value ("agent live check", "scheduled live check",
       "broken run": 0 matches).
 
-## Studio Playbooks page (operator, not yet run)
+## Studio Playbooks page (operator, passed 2026-12-22)
 
-- [ ] Sidebar **Playbooks** lists each playbook with its description; a
+- [x] Sidebar **Playbooks** lists each playbook with its description; a
       draft shows its `TODO` problems and no Run.
-- [ ] **Show file** shows the file as written; **Hide file** closes it.
-- [ ] The run form has one field per param; an empty field says "Fill in
+- [x] **Show file** shows the file as written; **Hide file** closes it.
+- [x] The run form has one field per param; an empty field says "Fill in
       <param>"; **Run** shows "Running <name>…", then the report and a
       badge (Succeeded / Failed at step N).
-- [ ] Break a step: the report says which step failed; the badge is
+- [x] Break a step: the report says which step failed; the badge is
       "Failed at step 2".
-- [ ] Close or reload the tab during a run with a slow step (`sleep 20`):
+- [x] Close or reload the tab during a run with a slow step (`sleep 20`):
       the run stops before its next step (`cancelled at step N` in the
       audit), and the page, on reconnect, stops waiting and says so.
-- [ ] The topbar "?" on the Playbooks page opens the Playbooks guide page.
-- [ ] Chat and other pages keep working while a run is in progress.
+- [x] The topbar "?" on the Playbooks page opens the Playbooks guide page.
+- [x] Chat and other pages keep working while a run is in progress.
 
 ## Not covered here
 
