@@ -37,6 +37,13 @@ const ONE_SHOT_CONSENT_HINT: &str = "aivyx-pa --headless: a one-shot run can't g
      (each run is a new conversation). Allow it in `aivyx-pa` chat or the Studio, or pipe both \
      lines into one conversation: printf '/allow-shared\\n<task>\\n' | aivyx-pa --headless";
 
+/// The stderr line naming the conversation's session id, printed once
+/// after connecting: `aivyx-pa playbook freeze --session <id>` needs it,
+/// and no other terminal surface shows it.
+fn session_line(session_id: &str) -> String {
+    format!("aivyx-pa --headless: session {session_id}")
+}
+
 /// The process exit code for one headless turn: a shared-consent stop is
 /// the refusal code (3) even though its outcome reads `completed:`;
 /// otherwise [`headless_exit_code`].
@@ -91,6 +98,7 @@ pub async fn run_headless(task: &str) -> Result<(), String> {
                 socket_path.display(),
             )
         })?;
+    eprintln!("{}", session_line(&session.session_id));
 
     let (events, outcome) = session
         .submit_input_headless(task.to_string())
@@ -159,6 +167,7 @@ pub async fn run_headless_stdin() -> Result<(), String> {
                 socket_path.display(),
             )
         })?;
+    eprintln!("{}", session_line(&session.session_id));
 
     let stdin = std::io::stdin();
     for line in stdin.lock().lines() {
@@ -218,11 +227,21 @@ fn headless_exit_code(outcome: &str) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{headless_exit_code, stdout_tail, turn_exit_code};
+    use super::{headless_exit_code, session_line, stdout_tail, turn_exit_code};
     use aivyx_channel::daemon_ipc::StreamEventPayload;
 
     fn text(t: &str) -> StreamEventPayload {
         StreamEventPayload::Text { text: t.into() }
+    }
+
+    /// Playbooks (A28): the session id goes to stderr, so stdout stays the
+    /// agent's answer, and `playbook freeze --session` can be given it.
+    #[test]
+    fn the_session_line_names_the_session_id() {
+        assert_eq!(
+            session_line("0f3c-ab"),
+            "aivyx-pa --headless: session 0f3c-ab"
+        );
     }
 
     /// Review fix (5f): a turn note on a completed turn — the truncation

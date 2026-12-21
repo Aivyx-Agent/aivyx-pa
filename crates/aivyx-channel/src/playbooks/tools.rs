@@ -179,7 +179,9 @@ impl Tool for PlaybookRunTool {
     }
 
     fn name(&self) -> &str {
-        aivyx_core::PLAYBOOK_RUN_TOOL
+        // A literal (= `aivyx_core::PLAYBOOK_RUN_TOOL`, pinned by a test) so
+        // `scripts/gen-tools-reference.py` can read it.
+        "playbook.run"
     }
 
     fn description(&self) -> &str {
@@ -294,6 +296,11 @@ mod tests {
             ToolOutcome::Failed(e) => e.to_string(),
             other => format!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn the_run_tool_is_named_as_the_agent_expects() {
+        assert_eq!(PlaybookRunTool::new().name(), aivyx_core::PLAYBOOK_RUN_TOOL);
     }
 
     const GOOD: &str = r#"
