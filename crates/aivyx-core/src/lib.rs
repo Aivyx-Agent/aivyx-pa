@@ -358,6 +358,12 @@ pub struct ApprovalRequest {
     /// The trust tier of the channel the call ran on. An approved parked
     /// call runs at this tier again.
     pub trust_tier: aivyx_capability::TrustTier,
+    /// Ask now or not at all: a channel that would park the call for later
+    /// review (`supervised` areas) hands it to the operator in-line instead,
+    /// or answers as a channel that can't ask. Set for a playbook step's own
+    /// approval (A28): a parked step could later run outside its run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_park: bool,
 }
 
 /// The operator's answer to an [`ApprovalRequest`].

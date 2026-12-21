@@ -46,6 +46,19 @@ All notable changes to Aivyx are recorded here. This project adheres to
   autostart, systemd, cron, git hooks, `authorized_keys`, pa's config)
   asks too. With no one to ask (a schedule, a channel that can't ask) the
   step fails and the run stops per its `on_fail`; it never runs unasked.
+- Playbooks (A28 fix wave 1): a `playbook.run` in the same batch as a tool
+  call whose output tripped Picket starts its run tainted (it used to run
+  untainted). After taint, a command step (`shell.exec`, `shell.spawn`)
+  asks too, and a command step fed a captured value asks unless every
+  captured value in it is a plain word (`^[A-Za-z0-9._@:+/=,-]+$`, not
+  starting with `-`). A step's own ask is never parked for later review
+  (a parked step could have run outside its run): it is asked in-line or
+  fails. A declined, timed-out or unaskable step fails at once instead of
+  waiting out its retries.
+- Portcullis: a repository's `.git/config` (`core.hooksPath`,
+  `core.fsmonitor` run a program on the next git command) and
+  `/var/spool/cron/crontabs` are persistence targets, like git hooks and
+  cron: `fs.write` and `shell.exec`'s scan refuse them when the guard is on.
 - Playbook runs: the one approval is bound to the exact plan shown (by
   hash); a plan that changed while you decided (file, params or a field
   note), or an approval with no record of what was shown (pa restarted),

@@ -85,40 +85,65 @@ reached only where no runner is attached, and refuses.
    time, so the plan text never showed it, and a step can read injected
    content mid-run. So a step is *not* pre-approved, and asks on its own,
    when either:
-   - **(a) the run is injection-tainted and the step is outbound.** An
-     earlier step's output in this run tripped Picket (`run_tool_call`'s
-     injection reason, no longer dropped: the run is marked tainted and
-     that step's report line says its output was flagged). Outbound means
-     the step's required scope base is in the `net.*` or `web.*` area
-     (Rampart's network tools), or an integration send or write
+   - **(a) the run is injection-tainted and the step is outbound or runs
+     a command.** An earlier step's output in this run tripped Picket
+     (`run_tool_call`'s injection reason, no longer dropped: the run is
+     marked tainted and that step's report line says its output was
+     flagged), or a tool output in the same batch as the `playbook.run`
+     call did (the turn loop computes this over the batch's results before
+     asking about the `playbook.run`, and passes it through
+     `seek_approval` → `run_tool_call` → `playbook_call` → `run_plan` in
+     the call env, so the run starts tainted; its report says so). A
+     Picket hit ends the turn escalated after its batch, so no earlier
+     batch of the turn can carry one, and pa keeps no session-level
+     injection flag. Outbound means the step's required scope base is in
+     the `net.*` or `web.*` area (Rampart's network tools), or an
+     integration send or write
      (`aivyx_capability::is_withheld_integration_base`), or one of
      `channel.send`, `notify.send`, `notify.dispatch`, `mcp.call`,
-     `kitchen.order.send`, or its `secret_target` is a URL or host. pa keeps
-     no session-level injection taint: a Picket hit in a turn already ends
-     that turn escalated, so only the run's own steps can taint it.
-   - **(b) the step's planned input holds a capture and it writes where
+     `kitchen.order.send`, or its `secret_target` is a URL or host. A
+     command is `shell.exec`, `shell.spawn` or a `secret_target` command
+     (user decision 2026-12-21: a command can reach the network too). With
+     `injection_scan_enabled = false`, or for a tool in
+     `injection_scan_exempt`, Picket records nothing, so this rule never
+     applies to that output.
+   - **(b) the step runs a command with a captured value that isn't a
+     plain word** (user decision 2026-12-21). The values substituted into
+     a capture-fed command step are recovered by aligning its input with
+     its planned template (each placeholder takes the shortest value, as
+     in matching); every one must match `^[A-Za-z0-9._@:+/=,-]+$` and not
+     start with `-`, or the step asks. A command step the plan can't place
+     asks (its values can't be recovered).
+   - **(c) the step's planned input holds a capture and it writes where
      code runs later.** Its base is not read-only
      (`aivyx_capability::is_read_only_base`) and a string in its
      substituted input, or its `secret_target` path, names a Portcullis
      persistence target (`sensitive_paths::persistence_target_in`: shell
-     rc files, autostart, systemd, cron, git hooks, `authorized_keys`,
-     pa's own config), always on, whatever `[access]` allows.
+     rc files, autostart, systemd, cron including
+     `/var/spool/cron/crontabs`, git hooks and a repository's
+     `.git/config` (`core.hooksPath`, `core.fsmonitor`),
+     `authorized_keys`, pa's own config), always on, whatever `[access]`
+     allows.
 
-   Everything else stays pre-approved: a network step in an untainted run
-   (captures included), a capture-fed write elsewhere, a literal
-   persistence path the plan showed. The runner gives the executor only
-   the substituted input, so the executor finds the planned step by
-   matching it against the plan's templates from the last step run
-   (a step it can't place counts as capture-fed). The ask goes through
-   the channel like any other (`ApprovalRequested`/`ApprovalResolved`
-   audited), showing the step's substituted input and why; approved, the
-   step runs with `operator_approved` (one answer covers its retries).
-   Declined, timed out, parked (a parked call can still be approved and
-   then runs on its own, outside the run), or with no one to ask (a
-   channel that can't, an operator run over IPC with no approver), the
-   step fails with a report line saying it needed approval and why, and
-   the run stops per its `on_fail`. A schedule run never asks: the step
-   fails. Never silently allowed.
+   Everything else stays pre-approved: a network or command step in an
+   untainted run whose captures (if any) are plain words, a capture-fed
+   write elsewhere, a literal persistence path the plan showed. The runner
+   gives the executor only the substituted input, so the executor finds
+   the planned step by matching it against the plan's templates from the
+   last step run (a step it can't place counts as capture-fed, and its
+   decision is cached by tool and input). The ask goes through the
+   channel like any other (`ApprovalRequested`/`ApprovalResolved`
+   audited), showing the step's substituted input and why, and it is
+   never parked: the request carries `no_park`, which `ParkingChannel`
+   honours by handing it to its inner channel (user decision 2026-12-21:
+   a parked step could later run through `ResolveParkedStep` outside its
+   run). Approved, the step runs with `operator_approved` (one answer
+   covers its retries). Declined, timed out, or with no one to ask (a
+   channel that can't, a `supervised` area's unattended run, an operator
+   run over IPC with no approver), the step fails at once (no retries,
+   no retry waits) with a report line saying it needed approval and why,
+   and the run stops per its `on_fail`. A schedule run never asks: the
+   step fails. Never silently allowed.
 
 A step that names `playbook.run` is refused (no nesting); a step refuses
 to start once the turn is cancelled. A federation peer is refused both
@@ -183,7 +208,8 @@ adapter sessions). Federation peers are refused by name.
   `confirmed: true` (so `confirm_destructive`'s prompts in `fs`, `git`
   and `shell.exec`, for an overwrite, a delete or a destructive command,
   don't fire either). Nothing parks for review: a
-  `supervised` area parks a call only when it asks, and a step never asks
+  `supervised` area parks a call only when it asks, a step's own A28 ask
+  is never parked, and otherwise a step never asks
   (one whose tool still answers `RequiresEscalation` fails, and the run
   stops unless the step says `on_fail = "continue"`). What still applies
   to each step is the ordinary per-call path: schema, role allowlist,

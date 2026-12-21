@@ -10,13 +10,16 @@
 //! call. A step can't start another playbook.
 //!
 //! What the one approval doesn't cover: a step falls back to its own ask
-//! (the operator sees it with its input as it will run) when the run is
-//! injection-tainted (an earlier step's output tripped Picket) and the step
-//! reaches the network or sends something out, or when its input holds a
-//! value captured at run time (`{{var:…}}`, which the plan text never
-//! showed) and it writes to a place where code runs later (Portcullis's
+//! (the operator sees it with its input as it will run, and the ask is
+//! never parked) when the run is injection-tainted (an earlier step's
+//! output, or a tool output earlier in the same turn, tripped Picket) and
+//! the step reaches the network, sends something out or runs a command;
+//! when it runs a command with a value captured at run time (`{{var:…}}`,
+//! which the plan text never showed) that isn't a plain word; or when it
+//! writes a captured value to a place where code runs later (Portcullis's
 //! persistence targets). A run with no one to ask (a schedule, or a channel
-//! that can't) fails that step instead. See [`Steps::why_ask`].
+//! that can't) fails that step instead, at once (no retries). See
+//! [`Steps::why_ask`].
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
@@ -70,6 +73,24 @@ fn is_outbound(base: &str, target: Option<&aivyx_secrets::SecretTarget>) -> bool
         || OUTBOUND_BASES.contains(&base)
 }
 
+/// Whether a call needing `base` (aimed at `target`) runs a command: a
+/// shell command or a spawned process.
+fn is_command(base: &str, target: Option<&aivyx_secrets::SecretTarget>) -> bool {
+    matches!(target, Some(aivyx_secrets::SecretTarget::Command(_)))
+        || base == "shell.exec"
+        || base == "shell.spawn"
+}
+
+/// Whether a captured value is a plain word a command can take as it is:
+/// letters, digits and `._@:+/=,-` only (no quote, space, `$`, backtick,
+/// glob, redirect or separator), and not starting with `-` (an option).
+fn is_plain_token(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._@:+/=,-".contains(c))
+}
+
 /// Where a call's input says to write code that runs later, if anywhere:
 /// any string in it (a path, a command, an argument) or its target path
 /// naming a Portcullis persistence location.
@@ -96,16 +117,34 @@ fn code_later_target(
 /// string equal but for its `{{var:…}}` placeholders, each standing for a
 /// non-empty value (a capture is never empty and never holds `{{`).
 fn could_be(template: &Value, got: &Value) -> bool {
+    captured_values(template, got).is_some()
+}
+
+/// The values `got` holds in place of `template`'s `{{var:…}}`
+/// placeholders, in order, if `got` could come from `template` (see
+/// [`could_be`]). Where a value could be split more than one way, each
+/// placeholder takes the shortest (the alignment [`could_be`] uses).
+fn captured_values(template: &Value, got: &Value) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    collect_values(template, got, &mut out).then_some(out)
+}
+
+fn collect_values(template: &Value, got: &Value, out: &mut Vec<String>) -> bool {
     match (template, got) {
-        (Value::String(t), Value::String(g)) => string_could_be(t, g),
+        (Value::String(t), Value::String(g)) => match string_values(t, g) {
+            Some(v) => {
+                out.extend(v.into_iter().map(str::to_string));
+                true
+            }
+            None => false,
+        },
         (Value::Array(t), Value::Array(g)) => {
-            t.len() == g.len() && t.iter().zip(g).all(|(t, g)| could_be(t, g))
+            t.len() == g.len() && t.iter().zip(g).all(|(t, g)| collect_values(t, g, out))
         }
         (Value::Object(t), Value::Object(g)) => {
             t.len() == g.len()
-                && t
-                    .iter()
-                    .all(|(k, t)| g.get(k).is_some_and(|g| could_be(t, g)))
+                && t.iter()
+                    .all(|(k, t)| g.get(k).is_some_and(|g| collect_values(t, g, out)))
         }
         (t, g) => t == g,
     }
@@ -126,28 +165,31 @@ fn var_literals(t: &str) -> Vec<&str> {
     pieces
 }
 
-fn string_could_be(t: &str, g: &str) -> bool {
+/// The values in `g` standing for `t`'s placeholders, if `g` could come
+/// from `t`.
+fn string_values<'g>(t: &str, g: &'g str) -> Option<Vec<&'g str>> {
     let pieces = var_literals(t);
     if pieces.len() == 1 {
-        return t == g;
+        return (t == g).then(Vec::new);
     }
     let (first, last) = (pieces[0], pieces[pieces.len() - 1]);
-    let Some(mut rest) = g.strip_prefix(first) else {
-        return false;
-    };
+    let mut rest = g.strip_prefix(first)?;
+    let mut values = Vec::with_capacity(pieces.len() - 1);
     // Each placeholder takes at least one character; the leftmost place
     // for each following literal leaves the most room for the rest.
     for piece in &pieces[1..pieces.len() - 1] {
-        let Some(c) = rest.chars().next() else {
-            return false;
-        };
+        let c = rest.chars().next()?;
         let after = &rest[c.len_utf8()..];
-        let Some(at) = after.find(piece) else {
-            return false;
-        };
+        let at = after.find(piece)?;
+        values.push(&rest[..c.len_utf8() + at]);
         rest = &after[at + piece.len()..];
     }
-    rest.len() > last.len() && rest.ends_with(last)
+    if rest.len() > last.len() && rest.ends_with(last) {
+        values.push(&rest[..rest.len() - last.len()]);
+        Some(values)
+    } else {
+        None
+    }
 }
 
 fn uses_capture(input: &Value) -> bool {
@@ -268,29 +310,65 @@ struct Steps<'a, 'e> {
     state: Mutex<RunState>,
 }
 
+/// Which call a step's own approval was decided for.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Decided {
+    /// The planned step at this index (all its attempts).
+    Step(usize),
+    /// A call no planned step could have become: its tool and input.
+    Call(String),
+}
+
 /// What the step loop learns as the run goes.
 #[derive(Default)]
 struct RunState {
     /// The plan index of the step last run (the runner goes in order, a
     /// retry runs the same step again).
     cursor: usize,
-    /// The first step whose output tripped Picket: the run is tainted.
-    tainted: Option<usize>,
-    /// Steps whose output tripped Picket, for their report lines.
-    flagged: Vec<(usize, String)>,
+    /// Whose output tripped Picket first ("step 2", "a tool call earlier in
+    /// this turn"): the run is tainted.
+    tainted: Option<String>,
+    /// Steps whose output tripped Picket, by number, for their report lines.
+    flagged: Vec<usize>,
+    /// A call no planned step could have become tripped Picket: a run-level
+    /// note says so.
+    flagged_unplaced: bool,
     /// A step's own approval, decided once for all its attempts: `Ok`
     /// approved, `Err` why it can't run.
-    decided: BTreeMap<usize, Result<(), String>>,
+    decided: BTreeMap<Decided, Result<(), String>>,
+    /// Attempts so far, by plan index.
+    attempts: BTreeMap<usize, u32>,
+    /// The step just refused for want of approval would be retried: the
+    /// runner's next `cancelled()` check (its retry check) says stop.
+    stop_retry: bool,
+}
+
+/// Where a call sits in the plan, as far as the executor can tell.
+struct Place {
+    /// The planned step (index, number), if one could have become it.
+    at: Option<(usize, usize)>,
+    /// Every planned step from the cursor that could have become it.
+    candidates: Vec<usize>,
+}
+
+impl Place {
+    /// Whether the call's input holds a captured value: any candidate's
+    /// planned input holds a `{{var:…}}`; a call no planned step could have
+    /// become counts too (fail safe).
+    fn fed(&self, plan: &Plan) -> bool {
+        self.at.is_none()
+            || self
+                .candidates
+                .iter()
+                .any(|&i| uses_capture(&plan.steps[i].step.input))
+    }
 }
 
 impl Steps<'_, '_> {
-    /// Which planned step this call is (index, number) and whether its
-    /// input holds a captured value. The runner gives only the tool and the
-    /// substituted input: the step is the first, from the last one run, whose
-    /// planned input could have become this one. If more than one could,
-    /// any of them holding a capture counts; if none could, it counts as
-    /// capture-fed (fail safe).
-    fn locate(&self, tool: &str, input: &Value) -> (Option<(usize, usize)>, bool) {
+    /// Which planned step this call is. The runner gives only the tool and
+    /// the substituted input: the step is the first, from the last one run,
+    /// whose planned input could have become this one.
+    fn locate(&self, tool: &str, input: &Value) -> Place {
         let cursor = self.state.lock().map(|s| s.cursor).unwrap_or(0);
         let candidates: Vec<usize> = (cursor..self.plan.steps.len())
             .filter(|&i| {
@@ -298,46 +376,66 @@ impl Steps<'_, '_> {
                 p.step.tool == tool && could_be(&p.step.input, input)
             })
             .collect();
-        let Some(&first) = candidates.first() else {
-            return (None, true);
-        };
-        if let Ok(mut s) = self.state.lock() {
-            s.cursor = first;
+        let at = candidates.first().map(|&i| (i, self.plan.steps[i].n));
+        if let Some((i, _)) = at
+            && let Ok(mut s) = self.state.lock()
+        {
+            s.cursor = i;
         }
-        let fed = candidates
-            .iter()
-            .any(|&i| uses_capture(&self.plan.steps[i].step.input));
-        (Some((first, self.plan.steps[first].n)), fed)
+        Place { at, candidates }
     }
 
     /// Why this step needs the operator's own approval on top of the plan's,
     /// if it does (A28, what the one approval covers):
     ///
-    /// - the run is tainted (an earlier step's output tripped Picket) and
-    ///   the step reaches the network or sends something out
-    ///   ([`is_outbound`]); or
+    /// - the run is tainted (an earlier step's output, or a tool output
+    ///   earlier in the turn, tripped Picket) and the step reaches the
+    ///   network or sends something out ([`is_outbound`]) or runs a command
+    ///   ([`is_command`]); or
+    /// - it runs a command and a value captured into its input is not a
+    ///   plain word ([`is_plain_token`]; a call the plan can't place counts,
+    ///   its values unknown); or
     /// - its input holds a captured value and it writes to a place where
     ///   code runs later ([`code_later_target`]; a read-only base never
     ///   writes).
-    fn why_ask(&self, tool: &dyn crate::Tool, input: &Value, fed: bool) -> Option<String> {
+    fn why_ask(&self, tool: &dyn crate::Tool, input: &Value, place: &Place) -> Option<String> {
         let base = tool.required_scope(input).base().to_string();
         let target = tool.secret_target(input);
-        let tainted = self.state.lock().ok().and_then(|s| s.tainted);
-        if let Some(n) = tainted
-            && is_outbound(&base, target.as_ref())
-        {
-            let earlier = match n {
-                0 => "an earlier step".to_string(),
-                n => format!("step {n}"),
+        let command = is_command(&base, target.as_ref());
+        let tainted = self.state.lock().ok().and_then(|s| s.tainted.clone());
+        if let Some(by) = tainted {
+            let what = if command {
+                Some("runs a command")
+            } else if is_outbound(&base, target.as_ref()) {
+                Some("reaches the network or sends something out")
+            } else {
+                None
             };
-            return Some(format!(
-                "{earlier}'s output was flagged by the injection scan (Picket) as a likely \
-                 prompt injection, and this step reaches the network or sends something \
-                 out (`{base}`)"
-            ));
+            if let Some(what) = what {
+                return Some(format!(
+                    "the output of {by} was flagged by the injection scan (Picket) as a \
+                     likely prompt injection, and this step {what} (`{base}`)"
+                ));
+            }
         }
-        if fed
-            && !aivyx_capability::is_read_only_base(&base)
+        if !place.fed(self.plan) {
+            return None;
+        }
+        if command {
+            let plain = place.at.is_some()
+                && place.candidates.iter().all(|&i| {
+                    captured_values(&self.plan.steps[i].step.input, input)
+                        .is_some_and(|v| v.iter().all(|v| is_plain_token(v)))
+                });
+            if !plain {
+                return Some(format!(
+                    "its input holds a value captured from an earlier step's output at run \
+                     time (not shown in the plan you approved) that isn't a plain word, and \
+                     it runs a command (`{base}`)"
+                ));
+            }
+        }
+        if !aivyx_capability::is_read_only_base(&base)
             && let Some(hit) = code_later_target(input, target.as_ref())
         {
             return Some(format!(
@@ -349,8 +447,10 @@ impl Steps<'_, '_> {
         None
     }
 
-    /// Ask for this step's own approval, once per step. `Err`: why it can't
-    /// run.
+    /// Ask for this step's own approval, once per step (or, for a call the
+    /// plan can't place, once per tool and input). `Err`: why it can't run.
+    /// The ask is never parked: a parked step could later run on its own,
+    /// outside its run.
     async fn approve(
         &self,
         tool: &dyn crate::Tool,
@@ -358,8 +458,15 @@ impl Steps<'_, '_> {
         at: Option<(usize, usize)>,
         why: &str,
     ) -> Result<(), String> {
-        if let Some((i, _)) = at
-            && let Some(d) = self.state.lock().ok().and_then(|s| s.decided.get(&i).cloned())
+        let key = match at {
+            Some((i, _)) => Decided::Step(i),
+            None => Decided::Call(format!("{} {input}", tool.name())),
+        };
+        if let Some(d) = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|s| s.decided.get(&key).cloned())
         {
             return d;
         }
@@ -375,31 +482,103 @@ impl Steps<'_, '_> {
                 "Playbook {}: {step} ({name}) needs your approval on its own because {why}.",
                 self.plan.name
             );
-            match self.agent.ask_operator(self.env, tool, input, &reason).await {
+            match self
+                .agent
+                .ask_operator(self.env, tool, input, &reason, true)
+                .await
+            {
                 Some(crate::Approval::Approved) => Ok(()),
-                Some(crate::Approval::Parked { id }) => Err(format!(
-                    "{step} ({name}) needs your approval because {why}; {}",
-                    crate::parked_message(&id)
-                )),
                 Some(crate::Approval::TimedOut) => Err(format!(
                     "{step} ({name}) needs your approval because {why}; {}",
                     super::approval_timed_out_detail()
                 )),
-                Some(_) => Err(format!(
+                Some(crate::Approval::Denied) => Err(format!(
                     "{step} ({name}) needs your approval because {why}; you declined it"
                 )),
-                None => Err(format!(
-                    "{step} ({name}) needs your approval because {why}; no one could be \
-                     asked on this channel, so it didn't run"
-                )),
+                // Asked not to park, a channel answers in-line or not at
+                // all; a parked answer is treated as no answer.
+                Some(crate::Approval::Parked { .. } | crate::Approval::Unavailable) | None => {
+                    Err(format!(
+                        "{step} ({name}) needs your approval because {why}; no one could be \
+                         asked on this channel, so it didn't run"
+                    ))
+                }
             }
         };
-        if let Some((i, _)) = at
-            && let Ok(mut s) = self.state.lock()
-        {
-            s.decided.insert(i, decision.clone());
+        if let Ok(mut s) = self.state.lock() {
+            s.decided.insert(key, decision.clone());
         }
         decision
+    }
+
+    /// Picket flagged the output of the call placed at `at` (`tool`): the
+    /// run is tainted from here on, and the step's report line (or, when
+    /// no step can be named, a run-level note) says so.
+    fn taint(&self, tool: &str, at: Option<(usize, usize)>) {
+        let Ok(mut s) = self.state.lock() else { return };
+        // Not placed by its input: the next step from the cursor with this
+        // tool is the best guess at its report line.
+        let n = at.map(|(_, n)| n).or_else(|| {
+            self.plan.steps[s.cursor.min(self.plan.steps.len())..]
+                .iter()
+                .find(|p| p.step.tool == tool)
+                .map(|p| p.n)
+        });
+        match n {
+            Some(n) => {
+                s.tainted.get_or_insert_with(|| format!("step {n}"));
+                if !s.flagged.contains(&n) {
+                    s.flagged.push(n);
+                }
+            }
+            None => {
+                s.tainted
+                    .get_or_insert_with(|| "a step of this run".to_string());
+                s.flagged_unplaced = true;
+            }
+        }
+    }
+
+    /// The runner's `cancelled()` check right after a refused step: `true`
+    /// once, so a step refused for want of approval isn't retried.
+    fn take_stop_retry(&self) -> bool {
+        self.state
+            .lock()
+            .map(|mut s| std::mem::take(&mut s.stop_retry))
+            .unwrap_or(false)
+    }
+
+    /// Mark the flagged steps' report lines; the run-level note, if any
+    /// (the run started tainted, or an unplaced call tripped Picket).
+    fn taint_notes(&self, report: &mut aivyx_playbooks::Report) -> String {
+        let Ok(s) = self.state.lock() else {
+            return String::new();
+        };
+        for line in &mut report.steps {
+            if s.flagged.contains(&line.n) {
+                line.detail.push_str(
+                    "; its output was flagged by the injection scan (Picket) as a likely \
+                     prompt injection, so later network and command steps in this run ask \
+                     first",
+                );
+            }
+        }
+        let mut notes = String::new();
+        if self.env.injection_tainted {
+            notes.push_str(
+                "Note: a tool output earlier in this turn was flagged by the injection scan \
+                 (Picket) as a likely prompt injection, so this run's network and command \
+                 steps asked first.\n",
+            );
+        }
+        if s.flagged_unplaced {
+            notes.push_str(
+                "Note: a step's output in this run was flagged by the injection scan \
+                 (Picket) as a likely prompt injection, so later network and command steps \
+                 in this run asked first.\n",
+            );
+        }
+        notes
     }
 }
 
@@ -427,11 +606,28 @@ impl StepExecutor for Steps<'_, '_> {
             return refuse(&format!("no tool named {tool}"));
         };
         let untrusted = the_tool.output_is_untrusted();
-        let (at, fed) = self.locate(tool, &input);
+        let place = self.locate(tool, &input);
+        let at = place.at;
+        // This attempt's number, for a placed step.
+        let attempt = at.and_then(|(i, _)| {
+            let mut s = self.state.lock().ok()?;
+            let a = s.attempts.entry(i).or_default();
+            *a += 1;
+            Some(*a)
+        });
         // Not covered by the plan's approval: the step's own ask first.
-        if let Some(why) = self.why_ask(the_tool.as_ref(), &input, fed)
+        if let Some(why) = self.why_ask(the_tool.as_ref(), &input, &place)
             && let Err(e) = self.approve(the_tool.as_ref(), &input, at, &why).await
         {
+            // No retry would change the answer: the runner's retry check
+            // (its next `cancelled()`, made only when a retry is left)
+            // stops the step now.
+            if let (Some((i, _)), Some(a)) = (at, attempt)
+                && a <= self.plan.steps[i].step.retries
+                && let Ok(mut s) = self.state.lock()
+            {
+                s.stop_retry = true;
+            }
             return refuse(&e);
         }
         let req = crate::planner::ToolCallRequest {
@@ -446,18 +642,44 @@ impl StepExecutor for Steps<'_, '_> {
         // Boxed: `run_tool_call` is what runs `playbook.run` itself.
         let (_, outcome, injection) = Box::pin(self.agent.run_tool_call(self.env, req)).await;
         // Picket flagged this step's output: the run is tainted from here
-        // on (its later network steps ask), and its report line says so.
-        if let Some(reason) = injection
-            && let Ok(mut s) = self.state.lock()
-        {
-            let n = at.map_or(0, |(_, n)| n);
-            s.tainted.get_or_insert(n);
-            if !s.flagged.iter().any(|(m, _)| *m == n) {
-                s.flagged.push((n, reason));
-            }
+        // on (its later network and command steps ask), and its report
+        // line says so. The matched phrase stays out of the report.
+        if injection.is_some() {
+            self.taint(tool, at);
         }
         step_outcome(outcome, untrusted)
     }
+}
+
+/// Run `calls` through a fresh run's step loop as the crate's runner would
+/// (one `execute` each), and give back their outcomes and the run's
+/// run-level taint notes.
+#[cfg(test)]
+pub(super) async fn run_calls_for_test(
+    agent: &ConcreteAgent,
+    env: &TurnCallEnv<'_>,
+    plan: &Plan,
+    may_ask: bool,
+    calls: &[(&str, Value)],
+) -> (Vec<StepOutcome>, String) {
+    let steps = Steps {
+        agent,
+        env,
+        plan,
+        may_ask,
+        state: Mutex::default(),
+    };
+    let mut outs = Vec::new();
+    for (tool, input) in calls {
+        outs.push(steps.execute(tool, input.clone()).await);
+    }
+    let mut report = aivyx_playbooks::Report {
+        name: plan.name.clone(),
+        outcome: RunOutcome::Succeeded,
+        steps: Vec::new(),
+    };
+    let notes = steps.taint_notes(&mut report);
+    (outs, notes)
 }
 
 impl ConcreteAgent {
@@ -576,30 +798,28 @@ impl ConcreteAgent {
             playbook_step: true,
             ..*env
         };
+        // A tool output earlier in this turn (the batch `playbook.run` came
+        // in) tripped Picket: the run starts tainted.
+        let state = RunState {
+            tainted: env
+                .injection_tainted
+                .then(|| "a tool call earlier in this turn".to_string()),
+            ..RunState::default()
+        };
         let steps = Steps {
             agent: self,
             env: &step_env,
             plan,
             may_ask,
-            state: Mutex::default(),
+            state: Mutex::new(state),
         };
-        let cancelled = || env.cancellation.is_cancelled();
+        // A step refused for want of approval isn't retried: the step loop
+        // answers the runner's retry check with "stop" once.
+        let cancelled = || env.cancellation.is_cancelled() || steps.take_stop_retry();
         let mut report = aivyx_playbooks::run(plan, &steps, scrubber, &cancelled).await;
         // Picket's finding on a step's output is kept: its report line says
         // so (the matched phrase stays out of the report the model reads).
-        let flagged = steps
-            .state
-            .lock()
-            .map(|s| s.flagged.clone())
-            .unwrap_or_default();
-        for s in &mut report.steps {
-            if flagged.iter().any(|(n, _)| *n == s.n) {
-                s.detail.push_str(
-                    "; its output was flagged by the injection scan (Picket) as a likely \
-                     prompt injection, so later network steps in this run ask first",
-                );
-            }
-        }
+        let notes = steps.taint_notes(&mut report);
         for s in &report.steps {
             let opted_out = plan
                 .steps
@@ -645,6 +865,7 @@ impl ConcreteAgent {
             outcome: outcome.clone(),
         });
         let mut text = report.text();
+        text.push_str(&notes);
         if let Some(n) = cancelled_in_step {
             // The crate's head line says the step failed.
             let rest = text.split_once('\n').map_or("", |(_, r)| r).to_string();
@@ -693,6 +914,7 @@ impl ConcreteAgent {
             effective: &effective,
             message_origin: MessageOrigin::Operator,
             playbook_step: false,
+            injection_tainted: false,
         };
         // A schedule run has no one to ask: a step that needs its own
         // approval fails instead (`Steps::approve`).
@@ -751,6 +973,32 @@ mod tests {
         let p = SecretTarget::Path("/home/u/.config/systemd/user/x.service".into());
         assert!(code_later_target(&json!({}), Some(&p)).is_some());
         assert!(code_later_target(&json!({"path": "notes.txt"}), None).is_none());
+    }
+
+    #[test]
+    fn captured_values_are_recovered_and_checked_as_plain_tokens() {
+        let t = json!({"cmd": "cat {{var:f}} | grep {{var:g}}", "n": 1});
+        let got = json!({"cmd": "cat a.txt | grep x-y", "n": 1});
+        assert_eq!(
+            captured_values(&t, &got),
+            Some(vec!["a.txt".into(), "x-y".into()])
+        );
+        assert_eq!(captured_values(&t, &json!({"cmd": "ls", "n": 1})), None);
+        for ok in ["a.txt", "user@host:/srv/a,b+c=d", "v1.2.3", "x-y"] {
+            assert!(is_plain_token(ok), "{ok}");
+        }
+        for bad in [
+            "", "-rf", "--x", "a b", "$(id)", "`id`", "a;b", "a|b", "a&b", "*", "~/x", "a'b",
+        ] {
+            assert!(!is_plain_token(bad), "{bad}");
+        }
+        assert!(is_command("shell.exec", None));
+        assert!(is_command("shell.spawn", None));
+        assert!(is_command(
+            "x.y",
+            Some(&aivyx_secrets::SecretTarget::Command("ls".into()))
+        ));
+        assert!(!is_command("fs.write", None));
     }
 
     #[test]

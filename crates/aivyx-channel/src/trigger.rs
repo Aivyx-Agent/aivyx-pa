@@ -1406,6 +1406,7 @@ mod tests {
                         reason: "deleting can't be undone".into(),
                         scope_base: "fs.delete".into(),
                         trust_tier: channel.trust_tier(),
+                        no_park: false,
                     })
                     .await;
                 *self.answer.lock().unwrap() = Some(answer);

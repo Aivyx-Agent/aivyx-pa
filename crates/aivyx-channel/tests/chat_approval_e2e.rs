@@ -65,6 +65,7 @@ impl Agent for AskingAgent {
                 reason: "deleting can't be undone".into(),
                 scope_base: "fs.delete".into(),
                 trust_tier: aivyx_capability::TrustTier::Trusted,
+                no_park: false,
             })
             .await;
         *self.answer.lock().unwrap() = Some(answer.clone());

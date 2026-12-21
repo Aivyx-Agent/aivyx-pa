@@ -545,6 +545,7 @@ async fn run_task(
         reason,
         scope_base: "federation.relay".into(),
         trust_tier: TrustTier::Trusted,
+        no_park: false,
     };
     match ctx.request_approval(&up_front).await {
         Approval::Approved => {}

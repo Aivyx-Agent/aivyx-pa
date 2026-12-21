@@ -114,6 +114,7 @@ mod tests {
             reason: "can't be undone".into(),
             scope_base: "fs.delete".into(),
             trust_tier: aivyx_capability::TrustTier::Trusted,
+            no_park: false,
         }
     }
 

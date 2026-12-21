@@ -692,12 +692,15 @@ impl ChannelContext for ParkingChannel {
         self.inner.cancellation_token()
     }
 
+    // A `no_park` request (a playbook step's own approval, A28) is never
+    // parked: it goes to the inner channel, which asks in-line or can't.
     fn asks_for_approval(&self, request: &ApprovalRequest) -> bool {
-        self.parker.parks(&request.scope_base) || self.inner.asks_for_approval(request)
+        (!request.no_park && self.parker.parks(&request.scope_base))
+            || self.inner.asks_for_approval(request)
     }
 
     async fn request_approval(&self, request: &ApprovalRequest) -> Approval {
-        if self.parker.parks(&request.scope_base) {
+        if !request.no_park && self.parker.parks(&request.scope_base) {
             self.parker.park(request, &self.origin).await
         } else {
             self.inner.request_approval(request).await
@@ -824,6 +827,7 @@ mod tests {
             reason: "deleting can't be undone".into(),
             scope_base: base.into(),
             trust_tier: TrustTier::Trusted,
+            no_park: false,
         }
     }
 
@@ -1071,6 +1075,21 @@ mod tests {
         let steps = p.list().await.unwrap();
         assert_eq!(steps.len(), 1);
         assert_eq!(steps[0].origin, "webhook deploy");
+    }
+
+    /// A28: a playbook step's own approval (`no_park`) is never parked: it
+    /// goes straight to the inner channel, which here can't ask.
+    #[tokio::test]
+    async fn a_no_park_request_is_never_parked() {
+        let s = Scratch::new();
+        let (p, _store) = parker(&s).await;
+        let p = Arc::new(p);
+        let ch = ParkingChannel::new(Arc::new(CantAsk), Arc::clone(&p), "playbook");
+        let mut r = req("fs.delete", "fs.delete", "a.txt");
+        r.no_park = true;
+        assert!(!ch.asks_for_approval(&r), "the inner channel can't ask");
+        assert_eq!(ch.request_approval(&r).await, Approval::Unavailable);
+        assert!(p.list().await.unwrap().is_empty(), "nothing parked");
     }
 
     /// A19: the daemon builds a parker whenever `[federation]` is configured,

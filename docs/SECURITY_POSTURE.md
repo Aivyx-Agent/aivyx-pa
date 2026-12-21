@@ -237,7 +237,8 @@ security failure:
 - **Write-to-persist — guarded (Chapter Portcullis).** `fs.write` now hard-
   refuses writes to secret + *persistence* locations — shell rc files
   (`.bashrc`/`.zshrc`/`.profile`), `~/.ssh/authorized_keys`, `~/.config/
-  autostart` & `systemd`, `cron.*`, git hooks — even inside the sandbox and
+  autostart` & `systemd`, `cron.*` and `crontabs`, git hooks and a
+  repository's `.git/config` — even inside the sandbox and
   even at `full`. This closes the backdoor/persistence vector that
   `confirm_destructive` only *soft*-gated (the confirm is model-cooperative and
   self-confirmable; this is a hard refusal). Same `[access]

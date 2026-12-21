@@ -879,6 +879,7 @@ async fn a_cancelled_context_never_asks() {
         reason: "r".into(),
         scope_base: "fs.write".into(),
         trust_tier: TrustTier::Trusted,
+        no_park: false,
     };
     assert_eq!(ctx.request_approval(&req).await, Approval::Denied);
 }

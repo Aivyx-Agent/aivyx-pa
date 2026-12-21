@@ -98,6 +98,7 @@ const PERSISTENCE_DIR_SEGMENTS: &[&str] = &[
     "cron.d",
     "cron.daily",
     "cron.hourly",
+    "crontabs", // /var/spool/cron/crontabs/<user>
     "init.d",
     "hooks", // .git/hooks/*
     "LaunchAgents",
@@ -358,6 +359,20 @@ fn persistence_reason(canonical: &Path) -> Option<String> {
                  code that runs later"
             ));
         }
+        // A repository's own config: `core.hooksPath` and `core.fsmonitor`
+        // name a program git runs on the next command (like `hooks` above).
+        if name == "config"
+            && canonical
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|p| p == ".git")
+        {
+            return Some(
+                "a git repository's config (.git/config) — core.hooksPath or \
+                 core.fsmonitor set there runs a program on the next git command"
+                    .to_string(),
+            );
+        }
     }
     None
 }
@@ -379,10 +394,14 @@ mod tests {
             ".git/hooks/pre-commit",
             "/etc/systemd/system/x.service",
             "--out=/home/u/.config/autostart/a.desktop",
+            // core.hooksPath / core.fsmonitor run a program on git commands.
+            "repo/.git/config",
+            "tee .git/config",
+            "/var/spool/cron/crontabs/root",
         ] {
             assert!(persistence_target_in(hit).is_some(), "{hit}");
         }
-        for miss in ["notes/today.md", "echo hello", "https://example.com/a", ""] {
+        for miss in ["notes/today.md", "echo hello", "https://example.com/a", "", "app/config", ".git/HEAD"] {
             assert!(persistence_target_in(miss).is_none(), "{miss}");
         }
     }

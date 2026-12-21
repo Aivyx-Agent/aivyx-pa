@@ -158,9 +158,11 @@ frontend crate outside `default-members`.
   playbook's fixed steps, each through `run_tool_call` with
   `operator_approved`, under one approval whose text is the plan (bound to
   the plan shown; none recorded → refused), except that a step asks on its
-  own (or fails, with no one to ask) when it is outbound after a step's
-  output tripped Picket, or writes a captured value to a Portcullis
-  persistence target; the run pauses the turn
+  own (never parked; or fails at once, with no one to ask) when it is
+  outbound or a command after a step's output (or a tool output in the
+  same batch as the `playbook.run`) tripped Picket, runs a command with a
+  captured value that isn't a plain word, or writes a captured value to a
+  Portcullis persistence target; the run pauses the turn
   deadline (bounded by the playbook's limits and cancellation) and its
   steps don't count toward `MAX_STEPS_PER_TURN` or the loop breakers; four
   playbook audit events; peers and team specialists refused, role-switch

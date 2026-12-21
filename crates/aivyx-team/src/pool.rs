@@ -581,6 +581,7 @@ mod tests {
                 reason: "deleting can't be undone".into(),
                 scope_base: "fs.delete".into(),
                 trust_tier: TrustTier::SemiTrusted,
+                no_park: false,
             })
             .await;
         assert_eq!(answer, aivyx_core::Approval::Parked { id: "lead-parked".into() });
