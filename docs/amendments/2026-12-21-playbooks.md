@@ -107,7 +107,9 @@ reached only where no runner is attached, and refuses.
      re-asked run starts tainted too). The taint lasts exactly as long as
      a record for the call exists: spent by the approval that takes it,
      lost on a restart or eviction (and the approval then fails closed,
-     as before). A Picket hit ends the turn escalated after its batch, so
+     as before, unless the same call has been asked again since: that
+     newer ask's record, and its taint or lack of one, then applies; the
+     run is exactly what approving the newer ask would run). A Picket hit ends the turn escalated after its batch, so
      no earlier batch of the turn can carry one, and pa keeps no
      session-level injection flag. Outbound means the step's required scope base is in
      the `net.*` or `web.*` area (Rampart's network tools), or an
