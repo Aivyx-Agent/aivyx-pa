@@ -10634,7 +10634,7 @@ async fn ws_task(
     board_ui: Signal<board_view::BoardUi>,
     secrets_ui: Signal<secrets_view::SecretsUi>,
     field_notes_ui: Signal<field_notes_view::FieldNotesUi>,
-    playbooks_ui: Signal<playbooks_view::PlaybooksUi>,
+    mut playbooks_ui: Signal<playbooks_view::PlaybooksUi>,
     notify_config_ui: Signal<NotifyConfigUi>,
     audit_page: Signal<AuditState>,
     sessions_page: Signal<SessionsState>,
@@ -10676,6 +10676,18 @@ async fn ws_task(
         connected.set(true);
         attempt = 0;
         let (mut write, read) = ws.split();
+
+        // A playbook run waiting on the old connection was cancelled with
+        // it (no report will come), unless its send failed and it goes out
+        // again below.
+        let resending = unsent
+            .as_deref()
+            .and_then(|j| serde_json::from_str::<FrontendMessage>(j).ok())
+            .and_then(|m| match m {
+                FrontendMessage::Query { id, .. } => Some(id),
+                _ => None,
+            });
+        playbooks_ui.write().on_reconnect(resending.as_deref());
 
         spawn(read_task(
             read, missions, running_overlay, dashboard, memory, memory_ui, wiki, lattice, settings, agents,
@@ -11271,9 +11283,9 @@ async fn read_task(
                     field_notes_ui.write().on_error(message);
                 }
                 DaemonEnvelope::QueryResponse {
+                    id,
                     payload: QueryResponsePayload::Playbooks { playbooks },
-                    ..
-                } => {
+                } if id == "playbook-list" => {
                     playbooks_ui.write().on_list(playbooks);
                 }
                 DaemonEnvelope::QueryResponse {

@@ -6,9 +6,10 @@
 //! never writes a playbook.
 //!
 //! A run is one `PlaybookRun` query that the daemon answers when the run
-//! ends, and the daemon handles it in the connection's read loop, so while
-//! one runs this Studio connection receives nothing else. The page says so
-//! while it waits and does not poll.
+//! ends. The daemon runs it on its own task, so chat and other pages keep
+//! working meanwhile; it allows one run per connection, and the page runs
+//! one at a time. A dropped connection cancels the run: on reconnect the
+//! page stops waiting and says so (`PlaybooksUi::on_reconnect`).
 
 use std::collections::BTreeMap;
 
@@ -86,6 +87,26 @@ impl PlaybooksUi {
             }
             self.reports.insert(name.to_string(), RunReport { text, outcome });
         }
+    }
+
+    /// The Studio reconnected to the daemon. A run waiting on the old
+    /// connection got no report and won't: the daemon cancels a run when its
+    /// connection closes (between steps). `resending` is the id of a message
+    /// the old connection refused and that goes out again on the new one;
+    /// a run that never left is still waiting.
+    pub fn on_reconnect(&mut self, resending: Option<&str>) {
+        let Some(name) = self.running.clone() else {
+            return;
+        };
+        if resending == Some(format!("{RUN_PREFIX}{name}").as_str()) {
+            return;
+        }
+        self.running = None;
+        self.error = Some(format!(
+            "The connection to the daemon dropped while {name} was running, so the daemon \
+             cancelled it between steps. Its report never arrived: steps before the cut may \
+             have run. See the Audit page for what ran."
+        ));
     }
 
     /// A failed query. A refused run leaves no report: `error` says why.
@@ -214,7 +235,7 @@ pub fn PlaybooksPanel() -> Element {
             }
             if let Some(name) = s.running.clone() {
                 div { class: "notice", role: "status",
-                    "Running {name}. This Studio connection waits for it: chat and other pages answer again when the run ends. Closing the tab cancels it between steps."
+                    "Running {name}… Its report appears here when it ends. One run at a time; closing the tab cancels it between steps."
                 }
             }
             if s.loaded && s.playbooks.is_empty() {
@@ -456,6 +477,33 @@ mod tests {
         ui.begin_run("b");
         ui.on_error("playbook-show-a", "gone".into());
         assert_eq!(ui.running.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn a_reconnect_ends_a_waiting_run_as_cancelled_without_a_report() {
+        let mut ui = PlaybooksUi::default();
+        ui.on_list(vec![entry("a", &[])]);
+        ui.begin_run("a");
+        ui.on_reconnect(None);
+        assert_eq!(ui.running, None);
+        let msg = ui.error.clone().expect("the operator is told");
+        assert!(msg.contains("a") && msg.contains("cancel"), "{msg}");
+        assert!(!msg.contains("succeeded"));
+        assert!(ui.reports.is_empty(), "no result is claimed");
+        // Nothing waiting: a reconnect says nothing.
+        let mut idle = PlaybooksUi::default();
+        idle.on_reconnect(None);
+        assert_eq!(idle.error, None);
+        // The run never left (its send failed) and is being sent again on
+        // the new connection: it is still waiting.
+        ui.error = None;
+        ui.begin_run("a");
+        ui.on_reconnect(Some("playbook-run-a"));
+        assert_eq!(ui.running.as_deref(), Some("a"));
+        assert_eq!(ui.error, None);
+        // Another message being re-sent doesn't save it.
+        ui.on_reconnect(Some("playbook-list"));
+        assert_eq!(ui.running, None);
     }
 
     #[test]

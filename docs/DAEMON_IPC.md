@@ -663,7 +663,15 @@ approval of its plan).
   The run stops between steps (`cancelled at step N`) when the client's
   connection closes (Ctrl-C in `aivyx-pa playbook run`) or the daemon shuts
   down: its cancellation token is a child of the connection's, which the
-  connection's reader cancels when it sees EOF.
+  connection's reader cancels when it sees EOF (or the connection loop
+  ends for any reason). The run doesn't hold up its connection: it runs on
+  its own task and its response is written when it ends, so chat, other
+  queries and approvals on the same connection are answered meanwhile (a
+  run that ends during a chat turn on the same connection is answered when
+  that turn ends).
+  One run per connection at a time: a second `PlaybookRun` on a connection
+  whose run hasn't answered yet is a `QueryError` with `code`
+  `playbook_run_busy`, and no step runs.
 - **`PlaybookFreeze { session, range, name }`** -> `PlaybookDraft { toml }`.
   Drafts playbook `name` from `session`'s recorded tool calls. The daemon
   agent records, per session and in memory only (lost on restart), the last
@@ -681,9 +689,10 @@ approval of its plan).
   records no calls.
 
 Errors are `QueryError` with `code` `playbooks_unavailable` (no library on
-this daemon), `playbook_show_refused`, `playbook_refused`, `playbook_freeze_refused` or
-`playbook_freeze_unavailable`. `PlaybookRun` and `PlaybookFreeze` count as
-**operator activity**; `PlaybookList` doesn't. Each run records the step loop's
+this daemon), `playbook_show_refused`, `playbook_refused`, `playbook_run_busy`,
+`playbook_freeze_refused` or `playbook_freeze_unavailable`. `PlaybookRun` and
+`PlaybookFreeze` count as **operator activity**; `PlaybookList` and
+`PlaybookShow` don't. Each run records the step loop's
 `PlaybookRunStarted`, `PlaybookStep` and `PlaybookRunFinished`, then the
 operator event `PlaybookRun { name, run_id, outcome, by: "operator" }`.
 

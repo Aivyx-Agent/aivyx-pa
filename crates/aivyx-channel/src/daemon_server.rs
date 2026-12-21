@@ -2341,6 +2341,68 @@ struct ConnectionContext {
     card_unlock: Option<Arc<crate::card_unlock::CardUnlockContext>>,
 }
 
+/// A playbook run answered on its own task, so its connection keeps
+/// answering chat, queries and approvals while it runs (B5).
+struct PlaybookRunTask {
+    library: Option<Arc<crate::playbooks::PlaybookLibrary>>,
+    tool_descriptors: Arc<[ToolDescriptor]>,
+    agent: Arc<dyn Agent>,
+    channel_factory: ChannelFactory,
+    audit_log: Option<Arc<PersistentAuditLog>>,
+    call_log: Option<Arc<aivyx_core::call_log::CallLog>>,
+    /// A child of the connection's token: closing the connection or
+    /// stopping the daemon still cancels the run between steps.
+    cancel: CancellationToken,
+}
+
+/// The code a second `PlaybookRun` on a connection gets while one runs.
+const PLAYBOOK_RUN_BUSY: &str = "playbook_run_busy";
+
+/// Runs `payload` (a `PlaybookRun`) on a spawned task and sends its answer
+/// to `done`, which the connection loop writes. A run that panics still
+/// answers, so the connection's one-run slot is always freed.
+fn spawn_playbook_run(
+    id: String,
+    payload: QueryPayload,
+    task: PlaybookRunTask,
+    done: tokio::sync::mpsc::UnboundedSender<(String, QueryResponsePayload)>,
+) {
+    let run = tokio::spawn(async move {
+        let PlaybookRunTask {
+            library,
+            tool_descriptors,
+            agent,
+            channel_factory,
+            audit_log,
+            call_log,
+            cancel,
+        } = task;
+        crate::playbooks::ipc::handle_playbook_query(
+            &payload,
+            crate::playbooks::ipc::PlaybookQueryCtx {
+                library: library.as_deref(),
+                known_tool: &|t: &str| tool_descriptors.iter().any(|d| d.name == t),
+                agent: &agent,
+                channel_factory: &channel_factory,
+                audit: audit_log.as_deref(),
+                call_log: call_log.as_deref(),
+                cancel,
+            },
+        )
+        .await
+    });
+    tokio::spawn(async move {
+        let answer = match run.await {
+            Ok(Some(answer)) => answer,
+            Ok(None) | Err(_) => QueryResponsePayload::QueryError {
+                code: "playbook_refused".into(),
+                message: "the playbook run stopped unexpectedly".into(),
+            },
+        };
+        let _ = done.send((id, answer));
+    });
+}
+
 async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
     let ConnectionContext {
         stream,
@@ -2449,8 +2511,8 @@ async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
     let reader_activity = Arc::clone(&activity);
     // Playbooks (A28) — cancelled when the client goes away (the reader
     // sees EOF or an error) or the daemon stops: an operator's playbook run
-    // over this connection (awaited inline below) stops between steps, so
-    // Ctrl-C in `aivyx-pa playbook run` stops it.
+    // over this connection (on its own task, see `spawn_playbook_run`)
+    // stops between steps, so Ctrl-C in `aivyx-pa playbook run` stops it.
     let connection_gone = shutdown.child_token();
     let reader_gone = connection_gone.clone();
     let reader_task = tokio::spawn(async move {
@@ -2486,6 +2548,14 @@ async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
     });
     let mut deferred: std::collections::VecDeque<FrontendMessage> = Default::default();
     let mut approvals_enabled = false;
+    // Playbooks (B5) — a `PlaybookRun` runs on its own task (see
+    // `spawn_playbook_run`) and its answer comes back here to be written;
+    // one run at a time per connection. Any way out of this function also
+    // cancels a run still going.
+    let (run_done_tx, mut run_done) =
+        tokio::sync::mpsc::unbounded_channel::<(String, QueryResponsePayload)>();
+    let mut playbook_running = false;
+    let _cancel_run_on_exit = connection_gone.clone().drop_guard();
 
     loop {
         let next = match deferred.pop_front() {
@@ -2495,6 +2565,12 @@ async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
                     Some(f) => f,
                     None => break, // Frontend disconnected.
                 },
+                Some((id, payload)) = run_done.recv() => {
+                    playbook_running = false;
+                    let frame = encode_frame(&DaemonMessage::QueryResponse { id, payload })?;
+                    writer.write_all(&frame).await?;
+                    continue;
+                }
                 _ = shutdown.cancelled() => {
                     send_shutting_down(&mut writer, "shutdown requested").await;
                     reader_task.abort();
@@ -3361,6 +3437,40 @@ async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
                             writer.write_all(&frame).await?;
                         }
                         FrontendMessage::Query { id, payload } => {
+                            // Playbooks (B5) — a run is answered from its
+                            // own task, so this connection keeps answering;
+                            // a second run while one goes is refused.
+                            if matches!(payload, QueryPayload::PlaybookRun { .. }) {
+                                if playbook_running {
+                                    let resp = DaemonMessage::QueryResponse {
+                                        id,
+                                        payload: QueryResponsePayload::QueryError {
+                                            code: PLAYBOOK_RUN_BUSY.into(),
+                                            message: "a playbook is already running on this \
+                                                      connection; wait for its report"
+                                                .into(),
+                                        },
+                                    };
+                                    writer.write_all(&encode_frame(&resp)?).await?;
+                                } else {
+                                    playbook_running = true;
+                                    spawn_playbook_run(
+                                        id,
+                                        payload,
+                                        PlaybookRunTask {
+                                            library: playbooks.clone(),
+                                            tool_descriptors: Arc::clone(&tool_descriptors),
+                                            agent: Arc::clone(&agent),
+                                            channel_factory: Arc::clone(&channel_factory),
+                                            audit_log: audit_log.clone(),
+                                            call_log: playbook_calls.clone(),
+                                            cancel: connection_gone.child_token(),
+                                        },
+                                        run_done_tx.clone(),
+                                    );
+                                }
+                                continue;
+                            }
                             // Phase 47 — inspection queries. Read-only; no
                             // capability check (IPC socket auth is the
                             // authorization boundary, per Q2).
@@ -3441,8 +3551,7 @@ async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
                                         channel_factory: &channel_factory,
                                         audit: audit_log.as_deref(),
                                         call_log: playbook_calls.as_deref(),
-                                        // Cancelled when the client goes
-                                        // away or the daemon stops.
+                                        // A run never gets here (`spawn_playbook_run`).
                                         cancel: connection_gone.child_token(),
                                     },
                                 )
