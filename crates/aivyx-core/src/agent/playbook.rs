@@ -184,12 +184,22 @@ impl StepExecutor for Steps<'_, '_> {
 
 impl ConcreteAgent {
     /// Load and plan the call's playbook, or say why it can't run.
-    async fn plan_playbook(&self, host: &dyn PlaybookHost, input: &Value) -> Result<Plan, String> {
+    async fn plan_call(&self, host: &dyn PlaybookHost, input: &Value) -> Result<Plan, String> {
         let name = input
             .get("name")
             .and_then(Value::as_str)
             .ok_or("name is required")?;
         let params = params_of(input)?;
+        self.plan_playbook(host, name, &params).await
+    }
+
+    /// Load and plan playbook `name` with `params`, or say why it can't run.
+    async fn plan_playbook(
+        &self,
+        host: &dyn PlaybookHost,
+        name: &str,
+        params: &BTreeMap<String, String>,
+    ) -> Result<Plan, String> {
         let (pb, crate_problems) = host.load(name)?;
         let mut problems: Vec<String> = crate_problems.iter().map(|p| p.to_string()).collect();
         for (i, step) in pb.steps.iter().enumerate() {
@@ -206,7 +216,7 @@ impl ConcreteAgent {
             ));
         }
         let notes = host.notes().await?;
-        pb.plan(&[], &params, &|t: &str, k: &str| {
+        pb.plan(&[], params, &|t: &str, k: &str| {
             notes.get(&(t.to_string(), k.to_string())).cloned()
         })
         .map_err(|r| format!("playbook {name} can't run: {r}"))
@@ -228,7 +238,7 @@ impl ConcreteAgent {
         if env.message_origin == MessageOrigin::Peer {
             return failed(tool_id, PLAYBOOK_PEER_REFUSAL);
         }
-        let plan = match self.plan_playbook(host, input).await {
+        let plan = match self.plan_call(host, input).await {
             Ok(p) => p,
             Err(e) => return failed(tool_id, e),
         };
@@ -253,6 +263,23 @@ impl ConcreteAgent {
             Some(false) => return failed(tool_id, CHANGED),
             None => return failed(tool_id, NOT_SHOWN),
         }
+        let report = self.run_plan(env, &plan, &scrubber).await;
+        ToolOutcome::Completed {
+            output: Value::String(report.text),
+            verified: Verification::NotApplicable,
+        }
+    }
+
+    /// The step loop every run shares (the approved `playbook.run` and an
+    /// operator's [`crate::Agent::run_playbook`]): audit the start, run
+    /// each step through the normal per-call path, audit every step and
+    /// the finish, and give back the scrubbed report.
+    async fn run_plan(
+        &self,
+        env: &TurnCallEnv<'_>,
+        plan: &Plan,
+        scrubber: &aivyx_secrets::Scrubber,
+    ) -> crate::PlaybookReport {
         let run_id = uuid::Uuid::new_v4().to_string();
         self.audit.on_event(AuditTag::PlaybookRunStarted {
             turn_id: env.turn_id,
@@ -262,7 +289,7 @@ impl ConcreteAgent {
         });
         let steps = Steps { agent: self, env };
         let cancelled = || env.cancellation.is_cancelled();
-        let report = aivyx_playbooks::run(&plan, &steps, &scrubber, &cancelled).await;
+        let report = aivyx_playbooks::run(plan, &steps, scrubber, &cancelled).await;
         for s in &report.steps {
             let opted_out = plan
                 .steps
@@ -290,15 +317,49 @@ impl ConcreteAgent {
         };
         self.audit.on_event(AuditTag::PlaybookRunFinished {
             turn_id: env.turn_id,
-            run_id,
-            outcome,
+            run_id: run_id.clone(),
+            outcome: outcome.clone(),
         });
-        ToolOutcome::Completed {
+        crate::PlaybookReport {
+            run_id,
             // Output tails are scrubbed by the step loop; inputs as written
             // in the file could still hold a literal value.
-            output: Value::String(scrubber.scrub_str(&report.text())),
-            verified: Verification::NotApplicable,
+            text: scrubber.scrub_str(&report.text()),
+            outcome,
         }
+    }
+
+    /// [`crate::Agent::run_playbook`]: the operator (or a schedule) asked
+    /// for this run, so there is no approval prompt; the plan, the step
+    /// loop, the scrubbing and the report are the approved
+    /// `playbook.run`'s ([`Self::run_plan`]). No turn deadline applies: the
+    /// run is bounded by the playbook's own limits and `channel`'s
+    /// cancellation, as a run inside a turn (which pauses the deadline) is.
+    pub(super) async fn operator_playbook_run(
+        &self,
+        name: &str,
+        params: BTreeMap<String, String>,
+        channel: &dyn crate::ChannelContext,
+    ) -> Result<crate::PlaybookReport, String> {
+        let host = self
+            .playbooks
+            .as_deref()
+            .ok_or("playbooks aren't available on this agent")?;
+        let plan = self.plan_playbook(host, name, &params).await?;
+        let scrubber = host
+            .scrubber()
+            .await
+            .map_err(|e| format!("the playbook can't run: {e}"))?;
+        let effective = self.effective_for(channel);
+        let cancellation = channel.cancellation_token();
+        let env = TurnCallEnv {
+            turn_id: crate::TurnId::new(),
+            channel,
+            cancellation: &cancellation,
+            effective: &effective,
+            message_origin: MessageOrigin::Operator,
+        };
+        Ok(self.run_plan(&env, &plan, &scrubber).await)
     }
 }
 

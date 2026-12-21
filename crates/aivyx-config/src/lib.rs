@@ -2501,6 +2501,13 @@ pub struct ScheduleConfig {
     /// Chapter Muster — mutually exclusive with `role`/`prompt`. `None`
     /// -> an ordinary single-agent-turn schedule.
     pub team_mission: Option<ScheduledTeamMissionConfig>,
+    /// Playbooks (A28) — run this playbook (a file stem in the instance's
+    /// playbook directory) instead of a prompt or a team mission. It runs
+    /// only if the playbook says `unattended = true`. `None` -> not a
+    /// playbook schedule.
+    pub playbook: Option<String>,
+    /// The playbook's params, as strings. Empty unless `playbook` is set.
+    pub params: std::collections::BTreeMap<String, String>,
 }
 
 /// One reflection-schedule entry loaded from
@@ -5004,6 +5011,26 @@ struct RawSchedule {
     /// exclusive with `role`/`prompt` at the loader level (Step 6).
     #[serde(default)]
     team_mission: Option<RawScheduledTeamMission>,
+    /// Run a playbook from your playbook directory (its file name without
+    /// `.toml`) instead of a prompt; it runs only if the playbook has
+    /// `unattended = true`. Not with `prompt` or `[schedule.team_mission]`.
+    #[serde(default)]
+    playbook: Option<String>,
+    /// The playbook's params, as strings: `params = { host = "nas01" }`.
+    /// Only with `playbook`.
+    #[serde(default)]
+    params: std::collections::BTreeMap<String, String>,
+}
+
+/// A playbook name as the library accepts it (the file stem):
+/// `[a-z0-9][a-z0-9._-]{0,63}`.
+fn is_playbook_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit())
+        && name.len() <= 64
+        && chars.all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-')
+        })
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -8784,6 +8811,61 @@ impl AivyxConfig {
                     r.notify_targets.clone(),
                     r.notify_when.as_deref(),
                 )?;
+            // Playbooks (A28) — a third kind of schedule, exclusive with
+            // the other two; the playbook's own checks run at fire time.
+            if let Some(pb) = &r.playbook {
+                if !r.prompt.trim().is_empty() || r.team_mission.is_some() {
+                    return Err(ConfigError::Invalid {
+                        field: "schedule.playbook",
+                        reason: format!(
+                            "schedule {:?} sets `playbook` and also `{}` -- a schedule runs \
+                             one of `prompt`, `playbook` or `[schedule.team_mission]`",
+                            r.name,
+                            if r.team_mission.is_some() {
+                                "[schedule.team_mission]"
+                            } else {
+                                "prompt"
+                            }
+                        ),
+                    });
+                }
+                if !is_playbook_name(pb) {
+                    return Err(ConfigError::Invalid {
+                        field: "schedule.playbook",
+                        reason: format!(
+                            "schedule {:?}: {pb:?} is not a playbook name (lowercase letters, \
+                             digits, `.`, `_` and `-`, at most 64 characters)",
+                            r.name
+                        ),
+                    });
+                }
+                schedules.push(ScheduleConfig {
+                    name: r.name,
+                    cron: r.cron,
+                    role: trigger_role(r.role, &active_role.value),
+                    prompt: String::new(),
+                    enabled: true,
+                    wrap_mission: r.wrap_mission,
+                    notify_target: r.notify_target,
+                    notify_targets,
+                    notify_when,
+                    report_kind: r.report_kind,
+                    team_mission: None,
+                    playbook: r.playbook,
+                    params: r.params,
+                });
+                continue;
+            }
+            if !r.params.is_empty() {
+                return Err(ConfigError::Invalid {
+                    field: "schedule.params",
+                    reason: format!(
+                        "schedule {:?} sets `params` without a `playbook` -- params are \
+                         a playbook's",
+                        r.name
+                    ),
+                });
+            }
             let team_mission = match &r.team_mission {
                 Some(tm) => {
                     if !r.prompt.trim().is_empty() {
@@ -8815,8 +8897,8 @@ impl AivyxConfig {
                         return Err(ConfigError::Invalid {
                             field: "schedule.prompt",
                             reason: format!(
-                                "schedule {:?} has neither a `prompt` nor a \
-                                 `[schedule.team_mission]` -- it needs one or the other",
+                                "schedule {:?} has no `prompt`, `playbook` or \
+                                 `[schedule.team_mission]` -- it needs one of them",
                                 r.name
                             ),
                         });
@@ -8836,6 +8918,8 @@ impl AivyxConfig {
                 notify_when,
                 report_kind: r.report_kind,
                 team_mission,
+                playbook: None,
+                params: Default::default(),
             });
         }
 

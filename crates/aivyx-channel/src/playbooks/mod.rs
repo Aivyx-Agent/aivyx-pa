@@ -1,6 +1,7 @@
 //! pa's playbook library: `<instance dir>/playbooks/<name>.toml`, read on
 //! every call so a hand edit takes effect at once.
 
+pub mod ipc;
 mod tools;
 pub use tools::{PlaybookListTool, PlaybookRunTool};
 
@@ -105,6 +106,12 @@ impl PlaybookLibrary {
         self.read(name)
     }
 
+    /// The file's text as written (for `aivyx-pa playbook show`).
+    pub fn text(&self, name: &str) -> Result<String, String> {
+        let path = self.file(name)?;
+        std::fs::read_to_string(&path).map_err(|e| format!("can't read playbook {name:?}: {e}"))
+    }
+
     /// Writes a new file; an existing one is never overwritten.
     pub fn save_draft(&self, name: &str, toml: &str) -> Result<PathBuf, String> {
         use std::io::Write;
@@ -140,6 +147,63 @@ impl PlaybookLibrary {
     ) -> Vec<Problem> {
         pb.validate(known_tool, notes_visible)
     }
+}
+
+/// `PlaybookRun`'s `by`: the operator asked (CLI, Studio).
+pub const BY_OPERATOR: &str = "operator";
+/// `PlaybookRun`'s `by`: a `[[schedule]]` fired.
+pub const BY_SCHEDULE: &str = "schedule";
+/// `PlaybookRun`'s `outcome` for a schedule naming a playbook without
+/// `unattended = true`.
+pub const NOT_UNATTENDED: &str = "refused: not unattended";
+/// `PlaybookRun`'s `outcome` for a run that couldn't start (unknown
+/// playbook, problems, a missing or bad param); the reason goes to whoever
+/// asked, not to the audit chain.
+pub const NOT_STARTED: &str = "refused: couldn't start";
+
+/// Append the operator event `PlaybookRun` (names only, never a value).
+pub fn audit_run(
+    audit: Option<&aivyx_audit::PersistentAuditLog>,
+    name: &str,
+    run_id: &str,
+    outcome: &str,
+    by: &str,
+) {
+    use aivyx_audit::AuditWriter;
+    if let Some(log) = audit
+        && let Err(e) = log.append(aivyx_audit::AuditEvent::PlaybookRun {
+            name: name.to_string(),
+            run_id: run_id.to_string(),
+            outcome: outcome.to_string(),
+            by: by.to_string(),
+        })
+    {
+        eprintln!("aivyx-pa playbooks: couldn't audit a run: {e}");
+    }
+}
+
+/// Run playbook `name` through `agent` (`Agent::run_playbook`: no prompt,
+/// every step through the normal per-call path) and audit it as
+/// `PlaybookRun { by }`, a run that can't start included.
+pub async fn run_audited(
+    agent: &dyn aivyx_core::Agent,
+    name: &str,
+    params: std::collections::BTreeMap<String, String>,
+    channel: &dyn aivyx_core::ChannelContext,
+    by: &str,
+    audit: Option<&aivyx_audit::PersistentAuditLog>,
+) -> Result<aivyx_core::PlaybookReport, String> {
+    let result = agent.run_playbook(name, params, channel).await;
+    match &result {
+        Ok(report) => audit_run(audit, name, &report.run_id, &report.outcome, by),
+        // The reason stays out of the chain: a parse error can quote a line
+        // of the file, and the file could hold a literal value.
+        Err(_) => {
+            let run_id = uuid::Uuid::new_v4().to_string();
+            audit_run(audit, name, &run_id, NOT_STARTED, by);
+        }
+    }
+    result
 }
 
 /// The agent's view of pa's playbooks (`aivyx_core::PlaybookHost`): the
@@ -303,6 +367,15 @@ check = "TODO"
         let err = lib.save_draft("draft", GOOD).unwrap_err();
         assert!(err.contains("already exists"), "{err}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), TODO);
+    }
+
+    #[test]
+    fn text_is_the_file_as_written() {
+        let (_t, lib) = lib();
+        put(&lib, "good.toml", GOOD);
+        assert_eq!(lib.text("good").unwrap(), GOOD);
+        assert!(lib.text("absent").is_err());
+        assert!(lib.text("../evil").is_err());
     }
 
     #[test]

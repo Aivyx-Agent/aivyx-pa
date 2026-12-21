@@ -1316,6 +1316,21 @@ pub trait Agent: Send + Sync {
     ) -> Result<String, String> {
         Err("this agent can't run approved calls".into())
     }
+
+    /// Run the playbook `name` with `params` because the operator (CLI,
+    /// Studio) or a schedule asked for it: no approval prompt, every step
+    /// through the normal per-call path, as the approved `playbook.run`
+    /// does. `Err` says why it couldn't start (unknown playbook, problems,
+    /// a missing or bad param); a run that started is `Ok`, whatever its
+    /// outcome. Never offered to a peer: only the daemon calls it.
+    async fn run_playbook(
+        &self,
+        _name: &str,
+        _params: std::collections::BTreeMap<String, String>,
+        _channel: &dyn ChannelContext,
+    ) -> Result<PlaybookReport, String> {
+        Err("this agent can't run playbooks".into())
+    }
 }
 
 /// Shared-ownership agent handle. The turn loop's idiomatic "one agent,
@@ -1460,6 +1475,16 @@ pub const PLAYBOOK_RUN_TOOL: &str = "playbook.run";
 /// What a federation peer is told when it asks for a playbook (either
 /// playbook tool, or the agent's run of `playbook.run`).
 pub const PLAYBOOK_PEER_REFUSAL: &str = "playbooks aren't available to another pa instance";
+
+/// A playbook run the operator (or a schedule) started through
+/// [`Agent::run_playbook`]: its audit run id, the scrubbed report text and
+/// the outcome (`succeeded`, `failed at step N`, `cancelled at step N`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaybookReport {
+    pub run_id: String,
+    pub text: String,
+    pub outcome: String,
+}
 
 /// Field-note facts a playbook can substitute, by `(target, key)`.
 pub type NoteFacts = std::collections::BTreeMap<(String, String), aivyx_playbooks::NoteFact>;

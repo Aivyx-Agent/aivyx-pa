@@ -836,6 +836,8 @@ Routines: run a prompt on a cron schedule. See [Autonomy and routines](../../gui
 | `notify_targets` | list of string | `["phone"]` | Explicit list of notify target names for multi-target fan-out. Empty + a default-marked `[[notify_target]]` exists → loader resolves the default. |
 | `notify_when` | string | `"on_completed_non_empty"` | Conditional dispatch gate. Default `"always"`. |
 | `report_kind` | string |  | `report_kind = "digest"` → deterministic report. |
+| `playbook` | string |  | Run a playbook from your playbook directory (its file name without `.toml`) instead of a prompt; it runs only if the playbook has `unattended = true`. Not with `prompt` or `[schedule.team_mission]`. |
+| `params` | table of string |  | The playbook's params, as strings: `params = { host = "nas01" }`. Only with `playbook`. |
 
 #### `[schedule.team_mission]`
 

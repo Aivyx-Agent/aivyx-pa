@@ -153,6 +153,11 @@ persona
   aivyx-pa persona conflicts
   aivyx-pa persona resolve <id> --remove <a|b>
   aivyx-pa persona dismiss <id>
+playbook
+  aivyx-pa playbook list
+  aivyx-pa playbook show <name>
+  aivyx-pa playbook check <name>
+  aivyx-pa playbook run <name> [<param>=<value>...]
 profile
   aivyx-pa profile show
   aivyx-pa profile edit

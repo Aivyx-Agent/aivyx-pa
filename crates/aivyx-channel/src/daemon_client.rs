@@ -2935,6 +2935,35 @@ pub async fn notes_export(socket_path: &Path) -> Result<String, DaemonError> {
     }
 }
 
+/// Playbooks (A28) — the operator's library, each entry with its problems.
+pub async fn playbook_list(
+    socket_path: &Path,
+) -> Result<Vec<aivyx_ipc::protocol::PlaybookEntryWire>, DaemonError> {
+    match send_query(socket_path, "playbook-list", QueryPayload::PlaybookList).await? {
+        QueryResponsePayload::Playbooks { playbooks } => Ok(playbooks),
+        QueryResponsePayload::QueryError { code, message } => Err(board_err(code, message)),
+        other => Err(DaemonError::Protocol(format!("expected Playbooks, got {other:?}"))),
+    }
+}
+
+/// Playbooks (A28) — run one as the operator; answers when the run ends
+/// with `(report text, outcome)`. A run that can't start is the `Err`.
+pub async fn playbook_run(
+    socket_path: &Path,
+    name: String,
+    params: std::collections::BTreeMap<String, String>,
+) -> Result<(String, String), DaemonError> {
+    match send_query(socket_path, "playbook-run", QueryPayload::PlaybookRun { name, params })
+        .await?
+    {
+        QueryResponsePayload::PlaybookReport { text, outcome } => Ok((text, outcome)),
+        QueryResponsePayload::QueryError { code, message } => Err(board_err(code, message)),
+        other => Err(DaemonError::Protocol(format!(
+            "expected PlaybookReport, got {other:?}"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

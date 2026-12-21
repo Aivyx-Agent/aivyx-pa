@@ -225,6 +225,14 @@ const NOTES_USAGE: &[&str] = &[
     "aivyx-pa notes import <file> [--yes]",
 ];
 
+/// `playbook`'s usage lines.
+const PLAYBOOK_USAGE: &[&str] = &[
+    "aivyx-pa playbook list",
+    "aivyx-pa playbook show <name>",
+    "aivyx-pa playbook check <name>",
+    "aivyx-pa playbook run <name> [<param>=<value>...]",
+];
+
 pub const COMMANDS: &[CommandHelp] = &[
     // ---- Chat and front ends ----------------------------------------
     CommandHelp {
@@ -434,6 +442,12 @@ pub const COMMANDS: &[CommandHelp] = &[
         group: Group::Agent,
         summary: "Field notes: approve, set, expire, import, export facts",
         usage: NOTES_USAGE,
+    },
+    CommandHelp {
+        name: "playbook",
+        group: Group::Agent,
+        summary: "Playbooks: list, show, check and run tool-call sequences",
+        usage: PLAYBOOK_USAGE,
     },
     CommandHelp {
         name: "memory",

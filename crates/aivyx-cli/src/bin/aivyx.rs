@@ -165,6 +165,8 @@ mod board;
 mod secret;
 #[path = "aivyx_modules/notes.rs"]
 mod notes;
+#[path = "aivyx_modules/playbook.rs"]
+mod playbook;
 #[path = "aivyx_modules/review.rs"]
 mod review;
 #[path = "aivyx_modules/pack_check.rs"]
@@ -1164,6 +1166,13 @@ fn run() -> Result<(), String> {
             .build()
             .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
         return rt.block_on(async move { notes::run_notes(cmd).await });
+    }
+    if let CliMode::Playbook(cmd) = mode {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
+        return rt.block_on(async move { playbook::run_playbook(cmd).await });
     }
     if let CliMode::Review(cmd) = mode {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -2720,6 +2729,8 @@ enum CliMode {
     /// `aivyx-pa secret ...`: the operator's secret handles.
     Secret(secret::SecretCommand),
     Notes(notes::NotesCommand),
+    /// `aivyx-pa playbook ...`: the operator's playbooks (A28).
+    Playbook(playbook::PlaybookCommand),
     /// `aivyx-pa tools [--window <secs>]`: Phase 102 read-only
     /// tool-observability view — every registered tool
     /// annotated with audit-derived call/outcome stats.
@@ -4202,6 +4213,20 @@ fn parse_cli_args_from(args: &[String]) -> Result<CliArgs, String> {
     if !args.is_empty() && args[0] == "notes" {
         return Ok(CliArgs {
             mode: CliMode::Notes(notes::parse(&args[1..])?),
+            channel: ChannelKind::Local,
+            role: None,
+            no_daemon: false,
+            mcp_servers: vec![],
+            mcp_sse_servers: vec![],
+            provider: None,
+            web_ui_port: None,
+        });
+    }
+
+    // `aivyx-pa playbook ...`: the operator's playbooks (A28).
+    if !args.is_empty() && args[0] == "playbook" {
+        return Ok(CliArgs {
+            mode: CliMode::Playbook(playbook::parse(&args[1..])?),
             channel: ChannelKind::Local,
             role: None,
             no_daemon: false,
@@ -12331,6 +12356,8 @@ async fn run_async(
             secret_catalog: secret_catalog.clone(),
             field_notes_store: Some(Arc::clone(&field_notes_store)),
             notes_catalog: notes_catalog.clone(),
+            // Playbooks (A28) — the `Playbook*` queries and playbook schedules.
+            playbooks: Some(Arc::clone(&playbook_library)),
             // Chapter H — the daemon's default gate posture. Interactive for
             // now; the `--headless` flag + operator-absent drivers (H.4/H.5)
             // set RejectAndAbort per run.

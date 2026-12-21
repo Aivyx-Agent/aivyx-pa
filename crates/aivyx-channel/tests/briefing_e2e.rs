@@ -237,6 +237,7 @@ async fn operator_actions_are_stamped_over_ipc_but_looking_is_not() {
         user_secrets: None,
         secret_catalog: Default::default(),
         field_notes_store: None,
+        playbooks: None,
         notes_catalog: Default::default(),
         gate_policy: aivyx_core::GatePolicy::default(),
         confine_options: None,

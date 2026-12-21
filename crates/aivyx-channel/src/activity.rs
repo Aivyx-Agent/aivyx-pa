@@ -142,6 +142,7 @@ pub fn is_operator_action(msg: &FrontendMessage) -> bool {
                 | QueryPayload::SecretBind { .. }
                 | QueryPayload::SecretRemove { .. }
                 | QueryPayload::NotesOp { .. }
+                | QueryPayload::PlaybookRun { .. }
         ),
         _ => false,
     }
@@ -172,6 +173,16 @@ mod tests {
         assert!(is_operator_action(&q(QueryPayload::SecretBind { name: "k".into(), binding: b })));
         assert!(is_operator_action(&q(QueryPayload::SecretRemove { name: "k".into() })));
         assert!(!is_operator_action(&q(QueryPayload::SecretList)));
+    }
+
+    #[test]
+    fn a_playbook_run_is_an_operator_action_and_listing_is_not() {
+        let q = |payload| FrontendMessage::Query { id: "x".into(), payload };
+        assert!(is_operator_action(&q(QueryPayload::PlaybookRun {
+            name: "probe".into(),
+            params: Default::default(),
+        })));
+        assert!(!is_operator_action(&q(QueryPayload::PlaybookList)));
     }
 
     #[test]

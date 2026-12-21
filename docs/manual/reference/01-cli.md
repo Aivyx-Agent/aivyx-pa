@@ -466,6 +466,25 @@ non-zero), and never changes an existing target's metadata. Values containing a 
 secret are refused: use a `{{secret:NAME}}` handle. See
 [Field notes](../../guide/21-field-notes.md).
 
+### `aivyx-pa playbook`
+
+Playbooks: fixed, checked sequences of tool calls kept as
+`<name>.toml` in your instance's playbooks directory. `show` reads the
+file; `list`, `check` and `run` need a running daemon (`check` without one
+checks everything but tool names).
+
+```
+aivyx-pa playbook list
+aivyx-pa playbook show <name>
+aivyx-pa playbook check <name>
+aivyx-pa playbook run <name> [<param>=<value>...]
+```
+
+A run you start here is its own approval: nothing is asked, every step
+still goes through the normal tool path (capabilities, audit, secrets), and
+the report is printed. A missing or bad param stops the run before any
+step; a run that doesn't succeed exits non-zero.
+
 ### `aivyx-pa board`
 
 The work board (preview): goals hold projects, projects hold tasks. You

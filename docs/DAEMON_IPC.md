@@ -625,7 +625,40 @@ secret value): a run the agent makes after its one approval records
 outcome }`. A run the operator or a schedule starts records the operator
 event `PlaybookRun { name, run_id, outcome, by }` (`by` is `operator` or
 `schedule`; a schedule that names a playbook without `unattended = true`
-records `outcome` `refused: not unattended`).
+records `outcome` `refused: not unattended`; a run that can't start, from
+either, records `refused: couldn't start`, with the reason left out of the
+chain).
+
+### Playbooks
+
+The operator's playbooks (A28): `<name>.toml` files in the instance's
+playbooks directory. Two queries, answered by the connection loop before
+`handle_query`, and **operator-only**: no tool reaches them (the model has
+`playbook.list` and `playbook.run`, whose run waits for the operator's
+approval of its plan).
+
+- **`PlaybookList`** -> `Playbooks { playbooks }`, sorted by name. Each is a
+  `PlaybookEntryWire { name, description, unattended, params, problems }`;
+  `params` is `PlaybookParamWire { name, pattern }` (`pattern` may be
+  null); `problems` lists, as text, everything that stops it from running:
+  a parse error, the validation problems (`check = "TODO"` included), a tool
+  this daemon doesn't have, and a step that would start another playbook.
+  Empty means ready to run.
+- **`PlaybookRun { name, params }`** -> `PlaybookReport { text, outcome }`.
+  `params` is an object of strings (defaults to empty). Asking is the
+  approval: nothing is asked, and every step still goes through the normal
+  per-call path (capability check, audit, secret substitution and
+  scrubbing). The response comes when the run ends; `text` is the scrubbed
+  report and `outcome` is `succeeded`, `failed at step N` or `cancelled at
+  step N`. A run that can't start (unknown playbook, problems, a missing,
+  unknown or bad param, a field note that is missing) is a `QueryError`
+  with `code` `playbook_refused` and the reason as `message`; no step ran.
+
+Errors are `QueryError` with `code` `playbooks_unavailable` (no library on
+this daemon) or `playbook_refused`. `PlaybookRun` counts as **operator
+activity**; `PlaybookList` doesn't. Each run records the step loop's
+`PlaybookRunStarted`, `PlaybookStep` and `PlaybookRunFinished`, then the
+operator event `PlaybookRun { name, run_id, outcome, by: "operator" }`.
 
 ### Operator activity
 
@@ -640,8 +673,8 @@ decisions `BoardStart`, `BoardApprove`, `BoardSendBack` and `BoardCancel`,
 and its agent changes `BoardCreateAgent`, `BoardEditAgent`, `BoardPauseAgent`,
 `BoardResumeAgent`, `BoardRemoveAgent` and `BoardWakeAgent`, and its
 workspace changes `BoardAddWorkspace` and `BoardRemoveWorkspace`, and the
-secret changes `SecretSet`, `SecretBind` and `SecretRemove`, and the field-note
-changes `NotesOp`.
+secret changes `SecretSet`, `SecretBind` and `SecretRemove`, the field-note
+changes `NotesOp`, and `PlaybookRun`.
 Everything else, `GetBriefing`, `GetReminders`, the board's reads and its
 task creates, assigns and comments included, never touches the clock.
 

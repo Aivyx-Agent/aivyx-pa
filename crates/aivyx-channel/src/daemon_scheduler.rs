@@ -120,6 +120,10 @@ pub fn llm_probe(provider: Arc<dyn aivyx_llm::LlmProvider>, model: String) -> Mo
 /// Whether a routine's run goes through the model. A deterministic digest
 /// (with its builder wired) doesn't.
 fn needs_model(sched: &ScheduleRecord, has_report_ctx: bool) -> bool {
+    if sched.playbook.is_some() {
+        // A playbook's steps are fixed tool calls: no model in the run.
+        return false;
+    }
     !(sched.team_mission.is_none() && sched.report_kind.as_deref() == Some("digest") && has_report_ctx)
 }
 
@@ -153,14 +157,20 @@ pub fn config_to_records(
     configs
         .iter()
         .map(|c| {
-            let mut built = match &c.team_mission {
-                Some(tm) => ScheduleRecord::new_team_mission(
+            let mut built = match (&c.team_mission, &c.playbook) {
+                (Some(tm), _) => ScheduleRecord::new_team_mission(
                     format!("cfg-{}", c.name),
                     c.cron.clone(),
                     tm.goal.clone(),
                     tm.pack_config.clone(),
                 ),
-                None => ScheduleRecord::new(
+                (None, Some(pb)) => ScheduleRecord::new_playbook(
+                    format!("cfg-{}", c.name),
+                    c.cron.clone(),
+                    pb.clone(),
+                    c.params.clone(),
+                ),
+                (None, None) => ScheduleRecord::new(
                     format!("cfg-{}", c.name),
                     c.cron.clone(),
                     c.role.clone(),
@@ -460,6 +470,28 @@ async fn fire_schedule(
         return;
     }
 
+    // Playbooks (A28) — run the playbook (no model), only if it says
+    // `unattended = true`; a refusal is audited by `fire_playbook`.
+    if let Some(pb) = &sched.playbook {
+        if let Err(e) = dispatch
+            .fire_playbook(
+                &sched.schedule_id,
+                &pb.name,
+                &pb.params,
+                &sched.notify_targets,
+                sched.notify_when,
+            )
+            .await
+        {
+            eprintln!(
+                "aivyx-pa scheduler: schedule {:?} didn't run playbook {:?}: {e}",
+                sched.schedule_id, pb.name
+            );
+        }
+        update_last_fired(store, sched).await;
+        return;
+    }
+
     // Chapter Ledger — a `report_kind = "digest"` routine runs a deterministic
     // daemon-assembled digest instead of an LLM turn, so it cannot confabulate
     // (#6). Falls through to the normal LLM path if no builder is wired.
@@ -719,6 +751,8 @@ mod tests {
             notify_targets: Vec::new(),
             notify_when: aivyx_config::NotifyWhen::Always,
             report_kind: None,
+            playbook: None,
+            params: Default::default(),
             team_mission: None,
         }];
         let records = config_to_records(&configs).unwrap();
@@ -741,6 +775,8 @@ mod tests {
             notify_targets: Vec::new(),
             notify_when: aivyx_config::NotifyWhen::Always,
             report_kind: None,
+            playbook: None,
+            params: Default::default(),
             team_mission: None,
         }];
         assert!(config_to_records(&configs).is_err());
@@ -759,6 +795,8 @@ mod tests {
             notify_targets: Vec::new(),
             notify_when: aivyx_config::NotifyWhen::Always,
             report_kind: None,
+            playbook: None,
+            params: Default::default(),
             team_mission: None,
         }];
         let records = config_to_records(&configs).unwrap();
@@ -778,6 +816,8 @@ mod tests {
             notify_targets: Vec::new(),
             notify_when: aivyx_config::NotifyWhen::Always,
             report_kind: None,
+            playbook: None,
+            params: Default::default(),
             team_mission: None,
         }];
         let records = config_to_records(&configs).unwrap();
@@ -894,6 +934,39 @@ mod tests {
     }
 
     #[test]
+    fn config_to_records_builds_a_playbook_record_that_needs_no_model() {
+        let cfg = aivyx_config::ScheduleConfig {
+            name: "probe".to_string(),
+            cron: "0 0 2 * * * *".to_string(),
+            role: "default".to_string(),
+            prompt: String::new(),
+            enabled: true,
+            wrap_mission: false,
+            notify_target: None,
+            notify_targets: vec!["phone".into()],
+            notify_when: aivyx_config::NotifyWhen::OnFailed,
+            report_kind: None,
+            team_mission: None,
+            playbook: Some("probe-nas".into()),
+            params: [("host".to_string(), "nas01".to_string())].into_iter().collect(),
+        };
+        let records = config_to_records(&[cfg]).expect("valid");
+        let r = &records[0];
+        assert_eq!(r.schedule_id, "cfg-probe");
+        assert_eq!(r.prompt, "");
+        let pb = r.playbook.as_ref().expect("playbook set");
+        assert_eq!(pb.name, "probe-nas");
+        assert_eq!(pb.params["host"], "nas01");
+        assert_eq!(r.notify_targets, ["phone"]);
+        assert!(!needs_model(r, false), "a playbook runs no model");
+        // An older record (no `playbook` key) still loads.
+        let mut json = serde_json::to_value(r).unwrap();
+        json.as_object_mut().unwrap().remove("playbook");
+        let old: ScheduleRecord = serde_json::from_value(json).unwrap();
+        assert!(old.playbook.is_none());
+    }
+
+    #[test]
     fn config_to_records_builds_a_team_mission_record() {
         let cfg = aivyx_config::ScheduleConfig {
             name: "nightly-boh-close".to_string(),
@@ -906,6 +979,8 @@ mod tests {
             notify_targets: vec![],
             notify_when: aivyx_config::NotifyWhen::Always,
             report_kind: None,
+            playbook: None,
+            params: Default::default(),
             team_mission: Some(aivyx_config::ScheduledTeamMissionConfig {
                 goal: "run the overnight close".to_string(),
                 pack_config: None,

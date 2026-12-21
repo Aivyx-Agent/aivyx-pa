@@ -5737,6 +5737,105 @@ goal = "run the overnight close"
 }
 
 #[test]
+fn schedule_playbook_loads_with_params_and_no_prompt() {
+    let env = EnvScope::new();
+    let cfg = load_with_toml(
+        r#"
+[[schedule]]
+name = "nightly-probe"
+cron = "0 0 2 * * * *"
+playbook = "probe-nas"
+params = { host = "nas01", port = "22" }
+"#,
+        "playbook-loads",
+    );
+    let s = &cfg.schedules[0];
+    assert_eq!(s.playbook.as_deref(), Some("probe-nas"));
+    assert_eq!(s.params.get("host").map(String::as_str), Some("nas01"));
+    assert_eq!(s.params.len(), 2);
+    assert!(s.prompt.is_empty());
+    assert!(s.team_mission.is_none());
+    drop(env);
+}
+
+#[test]
+fn schedule_rejects_a_playbook_with_a_prompt_naming_the_schedule() {
+    let env = EnvScope::new();
+    let err = load_with_toml_result(
+        r#"
+[[schedule]]
+name = "both-kinds"
+cron = "0 0 2 * * * *"
+prompt = "do a thing"
+playbook = "probe-nas"
+"#,
+        "playbook-and-prompt",
+    )
+    .unwrap_err();
+    match err {
+        ConfigError::Invalid { field: "schedule.playbook", reason } => {
+            assert!(reason.contains("\"both-kinds\""), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let err = load_with_toml_result(
+        r#"
+[[schedule]]
+name = "mission-too"
+cron = "0 0 2 * * * *"
+playbook = "probe-nas"
+[schedule.team_mission]
+goal = "run the overnight close"
+"#,
+        "playbook-and-mission",
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, ConfigError::Invalid { field: "schedule.playbook", reason }
+            if reason.contains("mission-too")),
+        "{err:?}"
+    );
+    drop(env);
+}
+
+#[test]
+fn schedule_params_without_a_playbook_or_a_bad_name_are_errors() {
+    let env = EnvScope::new();
+    let err = load_with_toml_result(
+        r#"
+[[schedule]]
+name = "stray"
+cron = "0 0 2 * * * *"
+prompt = "do a thing"
+params = { host = "nas01" }
+"#,
+        "params-without-playbook",
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, ConfigError::Invalid { field: "schedule.params", reason }
+            if reason.contains("stray")),
+        "{err:?}"
+    );
+    let err = load_with_toml_result(
+        r#"
+[[schedule]]
+name = "bad-name"
+cron = "0 0 2 * * * *"
+playbook = "../etc/passwd"
+"#,
+        "playbook-bad-name",
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, ConfigError::Invalid { field: "schedule.playbook", reason }
+            if reason.contains("bad-name")),
+        "{err:?}"
+    );
+    drop(env);
+}
+
+#[test]
 fn schedule_rejects_neither_prompt_nor_team_mission() {
     let env = EnvScope::new();
     let err = load_with_toml_result(

@@ -44,6 +44,16 @@ impl ScheduleProvenance {
 /// struct, via `ScheduleRecord::new_team_mission`). The two are mutually
 /// exclusive: a team-mission record's `role_name`/`prompt` are always
 /// empty strings, never read by `fire_schedule`'s team-mission branch.
+/// Playbooks (A28) — a schedule whose fire runs an operator's playbook
+/// (no model), and only if it says `unattended = true`. Exclusive with
+/// `prompt` and `team_mission`, like a team-mission record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScheduledPlaybook {
+    pub name: String,
+    #[serde(default)]
+    pub params: std::collections::BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScheduledTeamMission {
     pub goal: String,
@@ -99,6 +109,11 @@ pub struct ScheduleRecord {
     /// pre-existing persisted record deserializes unchanged.
     #[serde(default)]
     pub team_mission: Option<ScheduledTeamMission>,
+    /// Playbooks (A28) — `Some` makes this a playbook schedule (`role_name`
+    /// and `prompt` empty). `#[serde(default)]` so every older record
+    /// deserializes unchanged.
+    #[serde(default)]
+    pub playbook: Option<ScheduledPlaybook>,
 }
 
 impl ScheduleRecord {
@@ -124,6 +139,7 @@ impl ScheduleRecord {
             report_kind: None,
             created_by: ScheduleProvenance::Config,
             team_mission: None,
+            playbook: None,
         })
     }
 
@@ -157,7 +173,22 @@ impl ScheduleRecord {
             report_kind: None,
             created_by: ScheduleProvenance::Config,
             team_mission: Some(ScheduledTeamMission { goal, pack_config }),
+            playbook: None,
         })
+    }
+
+    /// Playbooks (A28) — a schedule that runs playbook `name` with
+    /// `params`. `role_name`/`prompt` are empty, as on a team-mission
+    /// record.
+    pub fn new_playbook(
+        schedule_id: String,
+        cron_expr: String,
+        name: String,
+        params: std::collections::BTreeMap<String, String>,
+    ) -> Result<Self, String> {
+        let mut record = Self::new(schedule_id, cron_expr, String::new(), String::new())?;
+        record.playbook = Some(ScheduledPlaybook { name, params });
+        Ok(record)
     }
 
     /// Builder-style provenance override for operator/agent creations.

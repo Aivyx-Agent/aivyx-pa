@@ -182,6 +182,9 @@ pub struct TriggerDispatch {
     /// instead of refusing it. `None` (no area is supervised) ⇒ refused as
     /// before.
     step_parker: Option<Arc<crate::parked_steps::StepParker>>,
+    /// Playbooks (A28) — the library a playbook schedule's `unattended` is
+    /// read from. `None` ⇒ every playbook schedule is refused.
+    playbooks: Option<Arc<crate::playbooks::PlaybookLibrary>>,
 }
 
 /// Phase 73 — per-target retry + rate-limit policy snapshot.
@@ -300,7 +303,101 @@ impl TriggerDispatch {
             gate_policy: GatePolicy::RejectAndAbort,
             arming: None,
             step_parker: None,
+            playbooks: None,
         }
+    }
+
+    /// Playbooks (A28) — the library [`Self::fire_playbook`] checks.
+    pub fn with_playbooks(mut self, library: Arc<crate::playbooks::PlaybookLibrary>) -> Self {
+        self.playbooks = Some(library);
+        self
+    }
+
+    /// Playbooks (A28) — a `[[schedule]] playbook = ...` fire. Nobody is
+    /// there to approve, so the playbook must say `unattended = true`;
+    /// otherwise nothing runs and `PlaybookRun { outcome: "refused: not
+    /// unattended", by: "schedule" }` is audited. An unattended one runs
+    /// through `Agent::run_playbook` (every step through the normal
+    /// per-call path, no model), under the turn lock, and is audited as
+    /// `by: "schedule"`. The report goes to the notify targets as a turn's
+    /// reply would (`notify_when`: a failed or cancelled run is a failure).
+    pub async fn fire_playbook(
+        &self,
+        trigger_id: &str,
+        name: &str,
+        params: &std::collections::BTreeMap<String, String>,
+        notify_targets: &[String],
+        notify_when: aivyx_config::NotifyWhen,
+    ) -> Result<aivyx_core::PlaybookReport, String> {
+        use crate::playbooks::{BY_SCHEDULE, NOT_STARTED, NOT_UNATTENDED, audit_run};
+        eprintln!("aivyx-pa trigger: firing cron {trigger_id:?} (playbook={name:?})");
+        let session_id = SessionId::new();
+        let refuse = |outcome: &str, why: String| {
+            audit_run(
+                self.audit_log.as_deref(),
+                name,
+                &uuid::Uuid::new_v4().to_string(),
+                outcome,
+                BY_SCHEDULE,
+            );
+            why
+        };
+        let Some(library) = &self.playbooks else {
+            let why = refuse(NOT_STARTED, "playbooks aren't available on this daemon".into());
+            return Err(why);
+        };
+        let result = match library.load(name) {
+            Err(e) => Err(refuse(NOT_STARTED, e)),
+            Ok(pb) if !pb.unattended => Err(refuse(
+                NOT_UNATTENDED,
+                format!(
+                    "playbook {name} doesn't say `unattended = true`, so a schedule can't run it"
+                ),
+            )),
+            Ok(_) => {
+                let channel = (self.channel_factory)(FrontendType::Local);
+                let _guard = self.turn_lock.lock().await;
+                crate::playbooks::run_audited(
+                    self.agent.as_ref(),
+                    name,
+                    params.clone(),
+                    channel.as_ref(),
+                    BY_SCHEDULE,
+                    self.audit_log.as_deref(),
+                )
+                .await
+            }
+        };
+        let (body, failed) = match &result {
+            Ok(r) => (r.text.clone(), r.outcome != "succeeded"),
+            Err(e) => (format!("Playbook {name} didn't run: {e}"), true),
+        };
+        eprintln!(
+            "aivyx-pa trigger: cron {trigger_id:?} playbook {name:?}: {}",
+            match &result {
+                Ok(r) => r.outcome.as_str(),
+                Err(_) => "refused",
+            }
+        );
+        use aivyx_config::NotifyWhen;
+        let gate = match notify_when {
+            NotifyWhen::Always => true,
+            NotifyWhen::OnFailed => failed,
+            NotifyWhen::OnCompletedNonEmpty | NotifyWhen::OnCompletedGrounded => {
+                !failed && !body.trim().is_empty()
+            }
+        };
+        self.notify_body(
+            session_id,
+            TriggerSource::Cron,
+            trigger_id,
+            body,
+            gate,
+            notify_targets,
+            notify_when,
+        )
+        .await;
+        result
     }
 
     /// A20 — the lock that serializes fired turns, so the board's role runs
@@ -644,19 +741,46 @@ impl TriggerDispatch {
         // the live default target (covers Studio/agent-created
         // schedules and any trigger source that never had a chance to
         // bake a default in at config-load time).
+        let body = render_notify_body(&outcome);
+        let gate_passes = condition_gate_passes(notify_when, &outcome, &body);
+        self.notify_body(
+            session_id,
+            source,
+            trigger_id,
+            body,
+            gate_passes,
+            notify_targets,
+            notify_when,
+        )
+        .await;
+
+        elapsed
+    }
+
+    /// The auto-notify half of a fire (Phase 63/67/72/73): send `body` to
+    /// the trigger's targets (or the live default) when `gate_passes`,
+    /// with per-target rate limits, retries and audit.
+    #[allow(clippy::too_many_arguments)]
+    async fn notify_body(
+        &self,
+        session_id: SessionId,
+        source: TriggerSource,
+        trigger_id: &str,
+        body: String,
+        gate_passes: bool,
+        notify_targets: &[String],
+        notify_when: aivyx_config::NotifyWhen,
+    ) {
         let notify_targets: Vec<String> =
             resolve_notify_targets(notify_targets, self.default_notify_target.as_deref());
         if !notify_targets.is_empty() {
             if let Some(dispatcher) = self.notify_dispatcher.clone() {
-                let body = render_notify_body(&outcome);
                 let subject = format!("{source}: {trigger_id}");
-                // Phase 72 — evaluate the conditional gate (Q3(a)).
-                // A gate that returns false skips the dispatch
-                // for every target and records SkippedByCondition
-                // per-target so forensic searches can grep across
-                // targets uniformly.
-                let gate_passes =
-                    condition_gate_passes(notify_when, &outcome, &body);
+                // Phase 72 — the conditional gate (Q3(a)), evaluated by
+                // the caller. A gate that returns false skips the
+                // dispatch for every target and records
+                // SkippedByCondition per-target so forensic searches
+                // can grep across targets uniformly.
                 if !gate_passes {
                     let condition = notify_when.condition_label().to_string();
                     eprintln!(
@@ -807,8 +931,6 @@ impl TriggerDispatch {
                 }
             }
         }
-
-        elapsed
     }
 
     /// Phase 67 — emit an `AuditEvent::AutoNotifyDispatched`
@@ -1051,6 +1173,99 @@ mod tests {
     // only: webhook now observes `Untrusted`, while another
     // operator-configured source (`Cron`) is unaffected and still
     // observes `Trusted`.
+
+    mod playbook_schedule_tests {
+        use super::*;
+        use crate::playbooks::ipc::tests::{
+            PROBE, RunRecorder, audit_log, factory, library, report, runs,
+        };
+        use aivyx_config::NotifyWhen;
+        use std::collections::BTreeMap;
+
+        fn dispatch(
+            agent: Arc<RunRecorder>,
+            lib: crate::playbooks::PlaybookLibrary,
+            log: PersistentAuditLog,
+        ) -> TriggerDispatch {
+            TriggerDispatch::new(agent, factory())
+                .with_playbooks(Arc::new(lib))
+                .with_audit_log(Arc::new(log))
+        }
+
+        fn host() -> BTreeMap<String, String> {
+            [("host".to_string(), "nas01".to_string())].into_iter().collect()
+        }
+
+        #[tokio::test]
+        async fn a_schedule_naming_an_attended_playbook_is_refused_and_audited() {
+            let (_t, lib) = library(&[("probe", PROBE)]);
+            let (log, _d) = audit_log().await;
+            let agent = RunRecorder::new(Ok(report("succeeded")));
+            let d = dispatch(agent.clone(), lib, log);
+            let err = d
+                .fire_playbook("cfg-probe", "probe", &host(), &[], NotifyWhen::Always)
+                .await
+                .unwrap_err();
+            assert!(err.contains("unattended = true"), "{err}");
+            assert!(agent.calls.lock().unwrap().is_empty(), "nothing ran");
+            let audited = runs(d.audit_log.as_deref().unwrap());
+            assert_eq!(audited.len(), 1, "{audited:?}");
+            assert_eq!(audited[0].0, "probe");
+            assert_eq!(audited[0].2, "refused: not unattended");
+            assert_eq!(audited[0].3, "schedule");
+        }
+
+        #[tokio::test]
+        async fn a_schedule_runs_an_unattended_playbook_through_the_agent() {
+            let unattended = PROBE.replace(
+                "description = \"Probe the NAS\"",
+                "description = \"Probe the NAS\"\nunattended = true",
+            );
+            let (_t, lib) = library(&[("probe", &unattended)]);
+            let (log, _d) = audit_log().await;
+            let agent = RunRecorder::new(Ok(report("failed at step 1")));
+            let d = dispatch(agent.clone(), lib, log);
+            let r = d
+                .fire_playbook("cfg-probe", "probe", &host(), &[], NotifyWhen::Always)
+                .await
+                .unwrap();
+            assert_eq!(r.outcome, "failed at step 1");
+            assert_eq!(
+                agent.calls.lock().unwrap().clone(),
+                vec![("probe".to_string(), host())]
+            );
+            assert_eq!(
+                runs(d.audit_log.as_deref().unwrap()),
+                vec![(
+                    "probe".to_string(),
+                    "run-1".to_string(),
+                    "failed at step 1".to_string(),
+                    "schedule".to_string()
+                )]
+            );
+        }
+
+        #[tokio::test]
+        async fn a_schedule_without_a_library_or_file_runs_nothing() {
+            let (log, _d) = audit_log().await;
+            let agent = RunRecorder::new(Ok(report("succeeded")));
+            let d = TriggerDispatch::new(agent.clone(), factory()).with_audit_log(Arc::new(log));
+            assert!(
+                d.fire_playbook("cfg-probe", "probe", &host(), &[], NotifyWhen::Always)
+                    .await
+                    .is_err()
+            );
+            let (_t, lib) = library(&[]);
+            let (log, _d2) = audit_log().await;
+            let d = dispatch(agent.clone(), lib, log);
+            assert!(
+                d.fire_playbook("cfg-probe", "absent", &host(), &[], NotifyWhen::Always)
+                    .await
+                    .is_err()
+            );
+            assert!(agent.calls.lock().unwrap().is_empty());
+        }
+    }
 
     mod parking_tests {
         use super::*;

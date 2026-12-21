@@ -144,6 +144,30 @@ pub struct SecretInfoWire {
     pub last_used: Option<u64>,
 }
 
+/// One playbook param as listed: its name and optional pattern.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaybookParamWire {
+    pub name: String,
+    #[serde(default)]
+    pub pattern: Option<String>,
+}
+
+/// One playbook in the operator's library (A28), as `PlaybookList` lists
+/// it. `problems` is empty when the playbook is ready to run (parse error,
+/// validation problems and unknown tool names, as text).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaybookEntryWire {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub unattended: bool,
+    #[serde(default)]
+    pub params: Vec<PlaybookParamWire>,
+    #[serde(default)]
+    pub problems: Vec<String>,
+}
+
 /// The tail of the daemon's refusal for a field-notes proposal id that is
 /// not in the queue (`Refusal::UnknownProposal`): since aivyx-fieldnotes
 /// 0.1.4 a re-proposal of the same fact replaces a pending one under a new
@@ -203,7 +227,8 @@ impl From<String> for SecretText {
 /// the existing turn-loop / gate-resolution paths. The exceptions are the
 /// operator-initiated `Secret*` queries (`SecretSet`, `SecretBind`,
 /// `SecretRemove`), which change the secret store and are audited as
-/// operator actions.
+/// operator actions, and `PlaybookRun`, which runs an operator's playbook
+/// (audited as `PlaybookRun { by: "operator" }`).
 ///
 /// **Authorization:** none at the query layer. The daemon IPC socket
 /// is `mode 0600` owned by the operator's UID (`PRODUCT.md` P6 /
@@ -677,6 +702,19 @@ pub enum QueryPayload {
     /// Field notes — the notebook as a TOML export. Responds with
     /// `NotesExported`.
     NotesExport,
+    /// Playbooks (A28) — the operator's playbook library, each with its
+    /// problems (unknown tools included). Responds with `Playbooks`.
+    PlaybookList,
+    /// Playbooks (A28) — run one now, as the operator: no approval prompt
+    /// (asking is the approval), every step through the normal per-call
+    /// path. Answers when the run ends with `PlaybookReport`; a run that
+    /// can't start (unknown playbook, problems, a missing or bad param) is
+    /// a `QueryError`.
+    PlaybookRun {
+        name: String,
+        #[serde(default)]
+        params: std::collections::BTreeMap<String, String>,
+    },
     /// Chapter Belay — request that a running mission halt at its next wave
     /// boundary. Responds with [`QueryResponsePayload::TeamMissionAborted`].
     AbortTeamMission {
@@ -1689,6 +1727,11 @@ pub enum QueryResponsePayload {
     },
     /// Response to [`QueryPayload::NotesExport`].
     NotesExported { toml: String },
+    /// Response to [`QueryPayload::PlaybookList`], sorted by name.
+    Playbooks { playbooks: Vec<PlaybookEntryWire> },
+    /// Response to [`QueryPayload::PlaybookRun`]: the scrubbed report and
+    /// the outcome (`succeeded`, `failed at step N`, `cancelled at step N`).
+    PlaybookReport { text: String, outcome: String },
     /// Response to [`QueryPayload::BoardWorkspaces`].
     BoardWorkspaces { workspaces: Vec<crate::board::Workspace> },
     /// A21 — response to [`QueryPayload::BoardAgents`].
@@ -4037,6 +4080,11 @@ mod tests {
             },
             QueryPayload::NotesImportPreview { toml: "version = 1\n".into() },
             QueryPayload::NotesExport,
+            QueryPayload::PlaybookList,
+            QueryPayload::PlaybookRun {
+                name: "probe-nas".into(),
+                params: [("host".to_string(), "nas01".to_string())].into_iter().collect(),
+            },
         ];
         for q in queries {
             let json = serde_json::to_string(&q).unwrap();
@@ -4079,6 +4127,19 @@ mod tests {
                 }],
             },
             QueryResponsePayload::NotesExported { toml: "version = 1\n".into() },
+            QueryResponsePayload::Playbooks {
+                playbooks: vec![PlaybookEntryWire {
+                    name: "probe-nas".into(),
+                    description: "Probe the NAS".into(),
+                    unattended: true,
+                    params: vec![PlaybookParamWire { name: "host".into(), pattern: None }],
+                    problems: vec!["step 1: check = \"TODO\"".into()],
+                }],
+            },
+            QueryResponsePayload::PlaybookReport {
+                text: "Playbook probe-nas succeeded (1 steps).".into(),
+                outcome: "succeeded".into(),
+            },
         ];
         for r in responses {
             let json = serde_json::to_string(&r).unwrap();

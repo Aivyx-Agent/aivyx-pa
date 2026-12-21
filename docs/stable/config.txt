@@ -338,6 +338,8 @@ schedule[].name: str
 schedule[].notify_target: str? (deprecated)
 schedule[].notify_targets: [str]
 schedule[].notify_when: str? (one of: always | on_failed | on_completed_non_empty | on_completed_grounded)
+schedule[].params: {str: str}
+schedule[].playbook: str?
 schedule[].prompt: str
 schedule[].report_kind: str?
 schedule[].role: str

@@ -766,6 +766,17 @@ impl Agent for ConcreteAgent {
             ToolOutcome::Failed(e) => Err(e.to_string()),
         }
     }
+
+    /// Playbooks (A28) — an operator or schedule run: see
+    /// `playbook::operator_playbook_run`.
+    async fn run_playbook(
+        &self,
+        name: &str,
+        params: std::collections::BTreeMap<String, String>,
+        channel: &dyn ChannelContext,
+    ) -> Result<crate::PlaybookReport, String> {
+        self.operator_playbook_run(name, params, channel).await
+    }
 }
 
 impl ConcreteAgent {
@@ -11676,5 +11687,120 @@ check = "none"
         };
         tokio::join!(r.go(), cancel);
         assert_eq!(r.says(), ["one"], "no attempt after the cancel");
+    }
+
+    // ---- Playbooks (B4): an operator run (CLI, IPC, schedule) ----
+
+    fn pb_params(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[tokio::test]
+    async fn run_playbook_runs_every_step_with_no_approval_prompt() {
+        let r = pb_rig(&[("three", PB_THREE)], json!({}), &[]).await;
+        let report = r
+            .agent
+            .run_playbook("three", pb_params(&[]), &r.channel)
+            .await
+            .unwrap();
+        assert_eq!(report.outcome, "succeeded");
+        assert!(
+            report.text.contains("Playbook three succeeded (3 steps)"),
+            "{}",
+            report.text
+        );
+        // The operator asked for the run: nothing is asked, and every step
+        // still went through the approved per-call path.
+        assert!(r.asked().is_empty(), "{:?}", r.asked());
+        assert_eq!(r.says(), ["one", "two", "three"]);
+        assert!(
+            r.echo
+                .got
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|v| v["confirmed"] == true)
+        );
+        let events = r.audit.snapshot();
+        assert!(events.iter().any(|e| matches!(e,
+            AuditTag::PlaybookRunStarted { name, run_id, steps: 3, .. }
+                if name == "three" && *run_id == report.run_id)));
+        assert!(events.iter().any(|e| matches!(e,
+            AuditTag::PlaybookRunFinished { run_id, outcome, .. }
+                if *run_id == report.run_id && outcome == "succeeded")));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, AuditTag::PlaybookStep { .. }))
+                .count(),
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn run_playbook_refuses_a_missing_param_before_any_step() {
+        let r = pb_rig(&[("greet", PB_PARAM)], json!({}), &[]).await;
+        let err = r
+            .agent
+            .run_playbook("greet", pb_params(&[]), &r.channel)
+            .await
+            .unwrap_err();
+        assert!(err.contains("missing param \"who\""), "{err}");
+        assert!(r.says().is_empty());
+        let audit = format!("{:?}", r.audit.snapshot());
+        assert!(!audit.contains("PlaybookRunStarted"), "{audit}");
+        let ok = r
+            .agent
+            .run_playbook("greet", pb_params(&[("who", "ann")]), &r.channel)
+            .await
+            .unwrap();
+        assert_eq!(ok.outcome, "succeeded");
+        assert_eq!(r.says(), ["hi ann"]);
+    }
+
+    #[tokio::test]
+    async fn run_playbook_reports_a_failed_step_and_scrubs_secrets() {
+        let pb = PB_THREE
+            .replacen("tool = \"step.echo\"", "tool = \"step.leak\"", 1)
+            .replace("say = \"two\"", "say = \"two\", exit = 3");
+        let r = pb_rig(&[("three", &pb)], json!({}), &[]).await;
+        let report = r
+            .agent
+            .run_playbook("three", pb_params(&[]), &r.channel)
+            .await
+            .unwrap();
+        assert_eq!(report.outcome, "failed at step 2");
+        assert!(!report.text.contains(SECRET_VALUE), "{}", report.text);
+        assert_eq!(r.says(), ["two"], "step 3 never ran");
+    }
+
+    #[tokio::test]
+    async fn run_playbook_unknown_or_unavailable_is_an_error() {
+        let r = pb_rig(&[("three", PB_THREE)], json!({}), &[]).await;
+        let err = r
+            .agent
+            .run_playbook("absent", pb_params(&[]), &r.channel)
+            .await
+            .unwrap_err();
+        assert!(err.contains("no playbook named absent"), "{err}");
+        let bare = make_agent(fs_read_caps(), vec![], RecordingAudit::new(), vec![]);
+        let err = bare
+            .run_playbook("three", pb_params(&[]), &r.channel)
+            .await
+            .unwrap_err();
+        assert!(err.contains("playbooks aren't available"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn run_playbook_stops_on_cancel() {
+        let pb = PB_THREE.replacen("tool = \"step.echo\"", "tool = \"step.stop\"", 1);
+        let r = pb_rig(&[("three", &pb)], json!({}), &[]).await;
+        let report = r
+            .agent
+            .run_playbook("three", pb_params(&[]), &r.channel)
+            .await
+            .unwrap();
+        assert_eq!(report.outcome, "cancelled at step 2");
+        assert!(r.says().is_empty(), "steps 2 and 3 never ran");
     }
 }

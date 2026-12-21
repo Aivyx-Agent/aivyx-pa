@@ -672,10 +672,12 @@ pub async fn gather(src: &BriefingSources<'_>, last_here: Option<i64>, now: i64)
                     // without ever creating a mission, even when
                     // `wrap_mission` is set, so they'd otherwise vanish.
                     // Team-mission routines likewise run as a team mission,
-                    // never a `trg-` mission record.
+                    // never a `trg-` mission record, and playbook routines
+                    // never create one at all.
                     if (!r.wrap_mission
                         || r.report_kind.as_deref() == Some("digest")
-                        || r.team_mission.is_some())
+                        || r.team_mission.is_some()
+                        || r.playbook.is_some())
                         && let Some(ms) = r.last_fired_at
                         && (ms / 1000) as i64 >= window_start
                     {
