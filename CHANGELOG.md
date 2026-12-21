@@ -5,6 +5,8 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-22
+
 ### Added
 
 - Playbooks, a preview (Amendment A28, `docs/amendments/2026-12-21-playbooks.md`,
