@@ -250,9 +250,19 @@ must list them. Amendment A27.
 `playbook.run` always asks first, with the plan text (every step's tool, input
 and check) as the reason; one approval covers the run, and each step then goes
 through the normal per-call path (capability check, audit, secrets, scrubbing).
-A step can't start another playbook. Both refuse a federation peer's request.
+The approval stands in for the steps' own prompts (`confirm_destructive`,
+integration writes, manual areas); a plan that changed since it was shown, or
+an approval with no record of what was shown (after a restart), runs nothing.
+A step can't start another playbook. The run pauses the turn deadline (bounded
+by the playbook's 50 steps, 600 s of retry waits per step, each tool's own
+timeout, and cancellation); its steps don't count toward
+`MAX_STEPS_PER_TURN`. Its params keep `{{secret:…}}` handles unresolved (and
+the plan refuses them); its report is scrubbed, scanned and fenced as
+untrusted. Both refuse a federation peer's request; team specialists have no
+runner and are refused; role-switch agents keep them.
 Both bases are unqualified, Trusted-tier, not irreversible; `playbook.list` is
-read-only. The tools opt into the backcompat floor. Amendment A28.
+read-only. The tools opt into the backcompat floor. See `docs/PLAYBOOKS.md`.
+Amendment A28.
 
 ## Local-model management (infrastructure)
 

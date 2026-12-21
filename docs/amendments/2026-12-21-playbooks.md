@@ -1,0 +1,182 @@
+# Amendment A28 — Playbooks
+
+**Date:** 2026-12-21
+**Phase:** Playbooks (preview; aivyx-pa 2.5.0; spec `2026-12-03-playbooks-design.md` in
+`aivyx-ecosystem`; crate `aivyx-playbooks` from aivyx-blocks v1.2.3).
+**Amends:** **D1** (the turn loop contract): an approved `playbook.run`
+runs a fixed list of tool calls, each through `run_tool_call` with
+operator approval, under **one** approval for the whole run; the run
+pauses the turn deadline. Adds four audit events. Amends the A26 dispatch
+rule for one more tool (`keeps_secret_handles`).
+**Leaves unchanged:** D2–D7 (no new storage domain: playbooks are plain
+files), the outcome types, and the other amendments. The capability
+taxonomy grows 105 -> 107 (see the A28 line in
+`2026-04-17-capability-taxonomy-growth.md`).
+
+---
+
+## Why
+
+A task the agent has done once (write a config, restart a service, check
+it came back) normally has to be reasoned through by the model again next
+time, and a small local model can get it wrong the second time. A
+**playbook** is that task frozen: ordered tool calls, each with a check,
+params for what changes between runs, and values passed from step to step
+through validated captures. It runs without the model.
+
+## The library
+
+Playbooks are `<name>.toml` files in the instance's playbook directory
+(`InstancePaths::playbooks_dir`: `~/.aivyx-pa/playbooks/` for the default
+instance, `~/.aivyx-pa/instances/<name>/playbooks/` for a named one). The
+directory is read on every call, so a hand edit takes effect at once. The
+file format, placeholders (`{{param:…}}`, `{{note:T.key}}`, `{{var:…}}`,
+`{{secret:…}}`), checks, captures and limits are the crate's (see
+`docs/PLAYBOOKS.md`).
+
+Only the operator writes there. The agent's file tools refuse the
+directory (it is on the Ward/Portcullis write list), and confined
+`shell.exec` and `git.*` can't write it (Landlock deny list); a test pins
+both. An agent that could write a playbook could set `unattended = true`
+for a schedule to run, or change a plan between the operator's look and
+the run.
+
+## D1: the two tools
+
+- `playbook.list` (scope `playbook.list`, Trusted, read-only) lists the
+  playbooks, their params and what stops each one from running.
+- `playbook.run` (scope `playbook.run`, Trusted) runs one by name with
+  string params.
+
+Both bases are Trusted-only and unqualified; both opt into the backcompat
+floor (a read of the operator's own files; a run that always asks first).
+
+## D1: one approval per run
+
+The agent plans `playbook.run` itself (`ConcreteAgent::playbook_call`,
+`crates/aivyx-core/src/agent/playbook.rs`); the tool's own `execute` is
+reached only where no runner is attached, and refuses.
+
+1. **Unapproved**, the call is a `RequiresEscalation` whose reason is the
+   plan text: every step's tool, input (with `{{secret:…}}` handles and
+   `{{var:…}}` placeholders, never a secret value; the text is scrubbed)
+   and check. The generic "needs approval" reasons (manual areas,
+   `confirm_every_action`) are suppressed for this tool, so an approval
+   always shows the steps.
+2. **Approved** (in-line, parked, or by the operator's reply on a channel
+   that can't ask), the agent plans again and requires the plan text to
+   be the one shown, by hash, recorded per call digest (the last 64).
+   A plan that changed (the file, a param or a field note changed while
+   the operator decided) is refused: nothing runs. With no record of what
+   was shown (the daemon restarted, or the record was evicted) the run is
+   refused too, and the operator asks again. A parked approval never
+   survives a restart.
+3. Each step then runs through `run_tool_call` with `operator_approved`
+   set: the schema check, role allowlist, capability check against the
+   agent's effective (tier-capped) capabilities, rate gate, secret
+   substitution and scrubbing, checkpoint, Picket/Bulwark and audit of any
+   other call all still apply. The one approval stands in only for the
+   per-step prompts (`confirm_destructive`, the integration-write gate,
+   manual areas, `confirm_every_action`): the operator approved those
+   calls when approving the plan. A capability the agent lacks still fails
+   its step.
+
+A step that names `playbook.run` is refused (no nesting); a step refuses
+to start once the turn is cancelled. A federation peer is refused both
+tools (`PLAYBOOK_PEER_REFUSAL`). The run's report (which step failed,
+output tails of at most 2 KB, captures) is scrubbed, then treated as
+untrusted output: scanned (Picket) and fenced (Bulwark) like a web page.
+
+**A26 dispatch.** `playbook.run` returns `true` from
+`keeps_secret_handles()`, like `field_notes.propose` (A27): its params
+reach the plan unresolved, and the plan refuses any substituted value
+(param, field note, capture) that contains `{{`, so a value can never
+bring in a handle the approval didn't show. Handles written in the file
+itself are shown in the plan and resolved per step at dispatch, under the
+step tool's own binding.
+
+## D1: bounds
+
+**The turn deadline pauses during a run** (user decision 2026-12-21; the
+A19 precedent of `federation.task`): `playbook.run` returns `true` from
+`pauses_turn_deadline()`. The run is bounded instead by the playbook's
+own limits (at most 50 steps; `retries` ≤ 10 and `retries ×
+retry_delay_secs` ≤ 600 s per step), each tool's own timeout, and
+cancellation (`/cancel`, the connection closing, daemon shutdown), which
+stops it before its next step. A run's steps are not planner steps: they
+don't count toward `MAX_STEPS_PER_TURN`, and the repeated-call and
+small-cycle breakers don't see them.
+
+## Who gets the tools
+
+`playbook.run` runs where the agent has a playbook runner
+(`with_playbooks`): the daemon agent (Studio and CLI chat, `--headless`,
+the autonomous loop, standing agents and board work run by pa itself),
+voice, and **role-switch agents** (user decision 2026-12-21: a role
+switch is the same operator conversation, so they keep the tools).
+**Team specialists** have no runner and are refused ("playbooks can't run
+here"), as are other agents built without one (the local REPL, chat-app
+adapter sessions). Federation peers are refused by name.
+
+## Operator runs and schedules
+
+- **CLI / IPC.** `aivyx-pa playbook run <name> [k=v…]`, IPC `PlaybookRun`,
+  and the Studio's Playbooks page run through `Agent::run_playbook`, the
+  same plan, step loop, scrubbing and report as an approved
+  `playbook.run`. Asking is the approval: no prompt. An IPC run runs off
+  its connection (one per connection, else `playbook_run_busy`) and is
+  cancelled when the connection closes or the daemon shuts down.
+- **Schedules.** `[[schedule]] playbook = "<name>"`, `params = {…}` runs
+  the playbook with no model, and only if it says `unattended = true`.
+  The agent checks that on the copy it plans from, so an edit after the
+  scheduler looked can't run an attended playbook. A refusal is audited
+  (`refused: not unattended` or `refused: couldn't start`); the schedule's
+  notify targets and log get a fixed notice pointing at
+  `aivyx-pa playbook check <name>`, never the raw reason.
+
+## Freeze
+
+The daemon agent records, per session and in memory only (lost on
+restart), the last 50 completed tool calls (32 sessions, inputs up to 64
+KiB) as the model wrote them: before the loop's own keys and before
+secret resolution, so a handle stays a handle. A peer's calls,
+`playbook.run` and its steps are not recorded. `aivyx-pa playbook freeze
+--session <id> (--last N | --from I --to J) --out <name>` (IPC
+`PlaybookFreeze`) drafts a playbook from them. Every draft step has
+`check = "TODO"`, which never validates, and a draft is never
+`unattended`: it can't run until the operator writes each check. The CLI
+never overwrites an existing file.
+
+## Audit events
+
+| Event | When |
+|---|---|
+| `PlaybookRunStarted` | a run starts (turn id, name, run id, step count) |
+| `PlaybookStep` | per step (run id, n, tool, check `passed`, `failed` or `none`, attempts) |
+| `PlaybookRunFinished` | the run ends (run id, outcome `succeeded`, `failed at step N`, `cancelled at step N`) |
+| `PlaybookRun` | an operator or schedule run (name, run id, outcome, `by` `operator` or `schedule`) |
+
+No event holds an input, output or value. Every step also records the
+normal tool-call events, as any call does. `PlaybookStep` and
+`PlaybookRunFinished` are written after the run ends, so a crash during a
+run leaves `PlaybookRunStarted` and the steps' own tool-call events, but
+no step summary.
+
+## Who can start a run without asking
+
+A run from the CLI, IPC or Studio has no prompt: reaching the daemon
+socket is the approval. That holds while nothing the model drives can
+open the socket (`docs/THREAT_MODEL.md` §5.11): Linux with the default
+`[sandbox]`, not macOS, `allow_unix_sockets = true`, `insecure_no_auth =
+true`, or an unconfined MCP stdio server or tool process. A run still
+can't do more than the agent's capabilities allow.
+
+## Surfaces
+
+- Tools: `playbook.list`, `playbook.run` (`docs/TOOLS.md`).
+- CLI: `aivyx-pa playbook list|show|check|run|freeze`.
+- IPC: `PlaybookList`, `PlaybookShow`, `PlaybookRun`, `PlaybookFreeze`,
+  operator-only (`docs/DAEMON_IPC.md`).
+- Config: `[[schedule]] playbook`, `params`.
+- Studio: a Playbooks page (list with problems, the file, a run form, the
+  last report).

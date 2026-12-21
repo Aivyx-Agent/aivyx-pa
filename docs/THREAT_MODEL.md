@@ -648,6 +648,49 @@ PIN and the touch, not PA. Studio never relays unlock, lock or enrollment
 requests from a browser (they are CLI-only), so a stolen Studio token
 can't spend the card's PIN tries.
 
+### 4.14 A playbook runs something the operator didn't approve (A28)
+
+A playbook (`docs/PLAYBOOKS.md`) is a fixed list of tool calls that runs
+under **one** approval. The risks are that what runs differs from what was
+approved, that the model steers a run, or that a schedule runs an attended
+playbook.
+
+**Mitigations:**
+- **The approval is the plan.** `playbook.run` always asks, and the
+  approval text is the whole plan: every step's tool, input (secret handles,
+  never values) and check. Generic "needs approval" texts are suppressed for
+  it, so no approval is given without the steps on screen.
+- **Bound to what was shown.** The approved run plans again and must match
+  the shown plan's hash; an edit to the file, a param or a field note while
+  the operator decided means nothing runs. With no record of what was shown
+  (a restart, an evicted record) the run is refused, so an approval parked
+  across a restart never runs.
+- **No new authority.** Each step is a normal `run_tool_call`: capability
+  check against the tier-capped capabilities, role allowlist, rate gate,
+  secret bindings, scrubbing, checkpoint and audit. The approval replaces
+  only the per-step prompts.
+- **Values can't smuggle handles.** A param, field note or captured value
+  containing `{{` is refused, so no substituted value brings in a
+  `{{secret:…}}` the plan didn't show; captures must be one line, at most
+  256 characters, and unchanged by the scrubber.
+- **The model can't write playbooks.** The playbook directory is on the
+  file tools' write deny list (Portcullis) and the confined shell's
+  Landlock deny list; otherwise the model could set `unattended = true` or
+  rewrite a step between look and run.
+- **Schedules run only `unattended = true` playbooks**, checked on the copy
+  the agent plans from. Frozen drafts are never unattended and their
+  `TODO` checks never pass.
+- **Contained.** No nesting; federation peers and team specialists are
+  refused; the report is scrubbed, scanned (Picket) and fenced (Bulwark).
+  The paused turn deadline is replaced by the playbook's limits (50 steps,
+  600 s of retry waits per step), each tool's timeout and cancellation.
+
+**Residual:** the operator approves a plan, not its effects: a plan that
+looks harmless can still do damage within the agent's capabilities, and
+the approval also covers the steps' own confirm prompts. A run from the
+CLI, IPC or Studio has no prompt at all (§5.11). Checks see scrubbed
+output, and a check is only as good as what the operator wrote.
+
 ## 5. Threats we explicitly do not defend against
 
 The honest section. These are out-of-scope by design; if they
@@ -999,7 +1042,8 @@ webview model changes for other reasons.
 The daemon socket's `0600` mode is the operator boundary (§3): anything
 that can connect to it is treated as the operator. The operator-only
 operations behind it (approving or rejecting field-notes proposals,
-setting secrets and their bindings, access and autonomy changes) are
+setting secrets and their bindings, access and autonomy changes, running
+a playbook with no approval prompt) are
 therefore only out of the model's reach while nothing the model drives
 can open that socket. "Only the operator approves" (field notes, A27)
 and "only the operator sets secrets and their bindings" (A26) hold only

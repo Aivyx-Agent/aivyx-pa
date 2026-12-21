@@ -113,6 +113,8 @@ Missions, routines, reminders, skills, reflection and the like — the agent man
 | `ollama.list` | List locally available Ollama models. No input parameters. |
 | `ollama.pull` | Pull (download) a model from the Ollama registry. |
 | `ollama.show` | Show metadata for an Ollama model. |
+| `playbook.list` | List the operator's playbooks: fixed, checked sequences of tool calls, with their params and anything that stops one from running. |
+| `playbook.run` | Run one of the operator's playbooks by name, with its params as strings. |
 | `reflection.apply` | Apply an approved reflection proposal. Takes the proposal_id from reflection.propose, verifies the associated mission gate is approved, then executes the proposed memory writes. |
 | `reflection.propose` | Analyze recent turn outcomes and propose behavioral adjustments. Reads the audit chain to identify patterns (repeated failures, timeouts, denied scopes) and emits a structured proposal with memory writes. |
 | `remind.cancel` | Cancel a pending reminder by id. |

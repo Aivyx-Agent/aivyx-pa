@@ -27,6 +27,7 @@ layout is used on Linux, macOS and WSL.
 | Your files at the `sandbox` access level | `~/aivyx-pa-sandbox` | `aivyx-pa access`, `[access]`, `[fs] root` |
 | The agent's own workspace (journal, notes, plans) | `~/.aivyx-pa/workspace` | `[workspace] path`, `AIVYX_PA_WORKSPACE` |
 | Integration settings (Gmail, Obsidian, toolkit…) | `~/.aivyx-pa/tool-processes/<tool>/` | — |
+| Playbooks (preview): one `<name>.toml` each; the agent can't write here | `~/.aivyx-pa/playbooks/` | — |
 | KV-cache slots (local llama.cpp) | Linux: `~/.local/share/aivyx-pa/kvcache`; macOS: `~/Library/Application Support/aivyx-pa/kvcache` | `[kvcache] store_path`, `AIVYX_PA_KVCACHE_STORE_PATH` |
 | Generated images | `~/.local/share/aivyx-pa/vision/` | the vision tool's own config |
 | Studio | `http://127.0.0.1:7843` | `[studio] port`, `host` |
@@ -47,7 +48,7 @@ of everything. The default instance's paths never change.
 | Federation keys (preview) | `~/.local/share/aivyx-pa/instances/<n>/federation/` |
 | Daemon socket, PID file, log | `$XDG_RUNTIME_DIR/aivyx-pa/instances/<n>/` — else `~/.local/share/aivyx-pa/instances/<n>/` |
 | Your files at `sandbox` | `~/aivyx-pa-sandbox-<n>` |
-| Workspace, integration settings | `~/.aivyx-pa/instances/<n>/` |
+| Workspace, integration settings, playbooks | `~/.aivyx-pa/instances/<n>/` |
 | KV-cache slots | `…/aivyx-pa/instances/<n>/kvcache` under the same base as above |
 | Generated images | `~/.local/share/aivyx-pa/instances/<n>/vision/` |
 | Studio | the port `aivyx-pa instances create` picked, from 7844 up |

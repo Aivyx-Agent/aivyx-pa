@@ -5,9 +5,50 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ## [Unreleased]
 
-- New audit events for playbooks: `playbook_run_started`, `playbook_step`,
-  `playbook_run_finished` and `playbook_run` (names, run ids and tool names,
-  never inputs, outputs or values).
+### Added
+
+- Playbooks, a preview (Amendment A28, `docs/amendments/2026-12-21-playbooks.md`,
+  guide in `docs/PLAYBOOKS.md`). A playbook is a task frozen into a fixed
+  list of tool calls, each with a check, kept as `<name>.toml` in the
+  instance's playbook directory (`~/.aivyx-pa/playbooks/`); the format comes
+  from the shared `aivyx-playbooks` crate (aivyx-blocks v1.2.3). Params,
+  field notes (`{{note:target.key}}`), values captured from earlier steps and
+  secret handles fill the inputs; a substituted value containing `{{` is
+  refused. `aivyx-pa playbook list|show|check|run|freeze`: `run` needs no
+  model and asks nothing (asking is the approval); `freeze` drafts a
+  playbook from a session's recent tool calls (the last 50 per session, in
+  memory until the daemon restarts; handles stay handles), with every check
+  `TODO` so a draft can't run until you write them. The agent gets
+  `playbook.list` and `playbook.run` (two new Trusted scope bases, 107 in
+  all): a run asks once, showing the whole plan, then each step goes
+  through the normal tool path (capability check, audit, secrets,
+  scrubbing). A Studio Playbooks page lists, shows and runs them. A
+  `[[schedule]]` can name a `playbook` with `params` and runs it with no
+  model, only if the playbook says `unattended = true`. New IPC queries
+  `PlaybookList`, `PlaybookShow`, `PlaybookRun` and `PlaybookFreeze`
+  (operator-only). New audit events `playbook_run_started`, `playbook_step`,
+  `playbook_run_finished` and `playbook_run` (names, run ids, tool names and
+  outcomes, never inputs, outputs or values).
+- `aivyx-pa --headless` prints the conversation's session id on standard
+  error (`aivyx-pa --headless: session <id>`), for `playbook freeze --session`.
+
+### Security
+
+- Playbook runs: the one approval is bound to the exact plan shown (by
+  hash); a plan that changed while you decided (file, params or a field
+  note), or an approval with no record of what was shown (pa restarted),
+  runs nothing. The approval stands in for the steps' own prompts
+  (`confirm_destructive`, integration writes, manual areas) but not for
+  capabilities: a step the agent may not run fails. A run pauses the turn's
+  120 s deadline, bounded by the playbook's own limits (50 steps, 600 s of
+  retry waits per step), each tool's timeout and cancellation. The agent's
+  file tools and confined shell can't write the playbook directory. A step
+  can't start another playbook; federation peers and team specialists are
+  refused (role-switch agents keep the tools). The report is scrubbed and
+  treated as untrusted (scanned and fenced). A schedule checks
+  `unattended = true` on the copy it plans from, and its refusal notices
+  never carry the raw reason. A CLI, IPC or Studio run needs no approval:
+  reaching the daemon socket counts as the operator (THREAT_MODEL §5.11).
 
 ## [2.4.2] - 2026-12-21
 

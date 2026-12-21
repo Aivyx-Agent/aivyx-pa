@@ -1991,7 +1991,8 @@ fn guide_page_for(v: View) -> usize {
         View::Chat | View::Missions => "chat-and-missions",
         View::Board => "board",
         View::Secrets => "access-and-settings",
-        View::FieldNotes | View::Playbooks => "access-and-settings",
+        View::FieldNotes => "access-and-settings",
+        View::Playbooks => "playbooks",
         View::Memory | View::Wiki | View::Lattice => "memory",
         View::Skills | View::Agents => "skills-and-persona",
         View::Teams => "teams",
@@ -2014,6 +2015,7 @@ mod guide_page_tests {
     fn the_board_opens_its_own_guide_page() {
         assert_eq!(guide::PAGES[guide_page_for(View::Board)].id, "board");
         assert_eq!(guide::PAGES[guide_page_for(View::Missions)].id, "chat-and-missions");
+        assert_eq!(guide::PAGES[guide_page_for(View::Playbooks)].id, "playbooks");
     }
 }
 

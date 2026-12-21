@@ -54,6 +54,8 @@ starts one); the result is printed and the command exits. Actions that need
 your approval are refused rather than waiting for an answer nobody can give.
 Exit codes: `0` completed, `3` refused at an approval gate or stopped for
 consent to use a less-trusted server, `1` anything else.
+Standard error starts with `aivyx-pa --headless: session <id>`, the
+conversation's id, which `aivyx-pa playbook freeze --session` takes.
 
 ## Setup and the daemon
 
@@ -489,8 +491,10 @@ before its next step.
 
 `freeze` drafts a new playbook `<name>` from tool calls a session made
 (the daemon keeps the last 50 per session, in memory, until it restarts;
-calls are numbered from 1, oldest first). Secret handles stay handles,
+calls are numbered from 1, oldest first). `--headless` prints a session's
+id; the Studio's Sessions page lists open ones. Secret handles stay handles,
 every check is `TODO`, and an existing playbook is never overwritten.
+See [Playbooks](../../guide/23-playbooks.md) and `docs/PLAYBOOKS.md`.
 
 ### `aivyx-pa board`
 

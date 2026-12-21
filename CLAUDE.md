@@ -108,6 +108,7 @@ socket is the operator").
 | `aivyx-pack` *(own repo, `Aivyx-Agent/aivyx-pack`, pinned git dep)* | Signed pack-bundle format (build/sign/verify/unpack) underlying vertical packs (Chapter Freight); shared with aivyx-coder |
 | `aivyx-fieldnotes` *(own repo, `Aivyx-Agent/aivyx-fieldnotes`, pinned git dep)* | Field notes: operator-approved keyed facts, proposal queue, citations, export/import (A27) |
 | `aivyx-secrets` *(own repo, `Aivyx-Agent/aivyx-secrets`, pinned git dep)* | Secret handles: catalog, bindings, resolve and scrub (A26) |
+| `aivyx-playbooks` *(from `aivyx-blocks`, pinned by tag)* | Playbooks: file format, validation, plan, step runner, freeze; pa's library, tools and IPC are in `aivyx-channel/src/playbooks/` (A28) |
 | `aivyx-dataread` | Structured-data readers (csv/xlsx/pdf) layered over `fs.read`'s sandbox (Chapter Sheaf) |
 | `aivyx-apps` | Opt-in desktop-app control (Linux/X11 via `xdotool`), a sandboxed tool subprocess (Chapter Deckhand) |
 | `aivyx-team` / `aivyx-team-types` | Multi-agent "Nonagon" team missions (lead decomposes → delegates → verifies → synthesizes) |
@@ -153,7 +154,15 @@ frontend crate outside `default-members`.
   labels `field_notes.propose`
   proposals cited or uncited; the model reads and proposes field notes,
   only the operator approves (`aivyx-fieldnotes`, own repo; see
-  `docs/FIELD_NOTES.md`).
+  `docs/FIELD_NOTES.md`). Since A28: an approved `playbook.run` runs a
+  playbook's fixed steps, each through `run_tool_call` with
+  `operator_approved`, under one approval whose text is the plan (bound to
+  the plan shown; none recorded → refused); the run pauses the turn
+  deadline (bounded by the playbook's limits and cancellation) and its
+  steps don't count toward `MAX_STEPS_PER_TURN` or the loop breakers; four
+  playbook audit events; peers and team specialists refused, role-switch
+  agents keep the tools (`aivyx-playbooks` from aivyx-blocks; see
+  `docs/PLAYBOOKS.md`).
 - **D3 Agent trait + outcome types** — `Verification` / `ToolOutcome` /
   `TurnOutcome` model every possible turn result explicitly.
 - **D4 Capability Taxonomy** — `Scope` (`aivyx-capability/src/lib.rs`) is a
