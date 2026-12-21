@@ -1457,6 +1457,10 @@ impl TaintSink for AuditedTaintSink {
 /// The tool name the agent runs a playbook for (see [`PlaybookHost`]).
 pub const PLAYBOOK_RUN_TOOL: &str = "playbook.run";
 
+/// What a federation peer is told when it asks for a playbook (either
+/// playbook tool, or the agent's run of `playbook.run`).
+pub const PLAYBOOK_PEER_REFUSAL: &str = "playbooks aren't available to another pa instance";
+
 /// Field-note facts a playbook can substitute, by `(target, key)`.
 pub type NoteFacts = std::collections::BTreeMap<(String, String), aivyx_playbooks::NoteFact>;
 

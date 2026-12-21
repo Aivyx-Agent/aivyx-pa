@@ -10944,7 +10944,8 @@ check = "none"
         ) -> Result<(aivyx_playbooks::Playbook, Vec<aivyx_playbooks::Problem>), String> {
             let text = self.files.lock().unwrap().get(name).cloned();
             let text = text.ok_or_else(|| format!("no playbook named {name}"))?;
-            let pb = aivyx_playbooks::Playbook::from_toml(&text, name).map_err(|e| e.to_string())?;
+            let pb =
+                aivyx_playbooks::Playbook::from_toml(&text, name).map_err(|e| e.to_string())?;
             let problems = pb.validate(&|_| true, &|_| true);
             Ok((pb, problems))
         }
@@ -10955,8 +10956,11 @@ check = "none"
             &self,
         ) -> futures_util::future::BoxFuture<'_, Result<aivyx_secrets::Scrubber, String>> {
             Box::pin(async move {
-                let pairs: Vec<(&str, &str)> =
-                    self.secrets.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+                let pairs: Vec<(&str, &str)> = self
+                    .secrets
+                    .iter()
+                    .map(|(n, v)| (n.as_str(), v.as_str()))
+                    .collect();
                 Ok(aivyx_secrets::Scrubber::new(&pairs))
             })
         }
@@ -11004,15 +11008,25 @@ check = "none"
 
     /// `{stdout: say (+ leak), exit_code: exit}`; records what it was given.
     /// Confirm-first, so `confirmed` shows whether the call was approved.
+    /// `cancels`: the turn's token, cancelled when the tool runs (/cancel
+    /// arriving while this step works).
     struct StepEcho {
         id: ToolId,
         name: &'static str,
         schema: Value,
         leak: Option<&'static str>,
+        cancels: Option<CancellationToken>,
         got: Mutex<Vec<Value>>,
     }
     impl StepEcho {
         fn new(name: &'static str, leak: Option<&'static str>) -> Arc<Self> {
+            Self::with_cancel(name, leak, None)
+        }
+        fn with_cancel(
+            name: &'static str,
+            leak: Option<&'static str>,
+            cancels: Option<CancellationToken>,
+        ) -> Arc<Self> {
             Arc::new(StepEcho {
                 id: ToolId::new(),
                 name,
@@ -11020,6 +11034,7 @@ check = "none"
                     "say": {"type": "string"}, "exit": {"type": "integer"},
                     "confirmed": {"type": "boolean"}}}),
                 leak,
+                cancels,
                 got: Mutex::new(Vec::new()),
             })
         }
@@ -11043,9 +11058,20 @@ check = "none"
         }
         async fn execute(&self, input: Value, _: &ToolContext<'_>) -> ToolOutcome {
             self.got.lock().unwrap().push(input.clone());
-            let say = format!("{}{}", input["say"].as_str().unwrap_or(""), self.leak.unwrap_or(""));
+            if let Some(token) = &self.cancels {
+                token.cancel();
+            }
+            let say = format!(
+                "{}{}",
+                input["say"].as_str().unwrap_or(""),
+                self.leak.unwrap_or("")
+            );
             ToolOutcome::Completed {
-                output: json!({"cmd": "echo", "stdout": say, "exit_code": input["exit"].as_i64().unwrap_or(0)}),
+                output: json!({
+                    "cmd": "echo",
+                    "stdout": say,
+                    "exit_code": input["exit"].as_i64().unwrap_or(0),
+                }),
                 verified: Verification::NotApplicable,
             }
         }
@@ -11055,6 +11081,8 @@ check = "none"
         agent: ConcreteAgent,
         echo: Arc<StepEcho>,
         leak: Arc<StepEcho>,
+        /// `step.stop`: echoes, and cancels the turn while it runs.
+        stop: Arc<StepEcho>,
         host: Arc<PbHost>,
         audit: Arc<RecordingAudit>,
         channel: EventChannel,
@@ -11064,6 +11092,16 @@ check = "none"
     /// An agent at the `manual` autonomy level (so an unapproved step would
     /// ask) whose planner calls `playbook.run` with `input`, then stops.
     async fn pb_rig(files: &[(&str, &str)], input: Value, answers: &[crate::Approval]) -> PbRig {
+        pb_rig_turns(files, vec![input], answers).await
+    }
+
+    /// As [`pb_rig`], with the planner's `playbook.run` input per turn
+    /// (`inputs[n]` in turn `n`; the last one for every later turn).
+    async fn pb_rig_turns(
+        files: &[(&str, &str)],
+        inputs: Vec<Value>,
+        answers: &[crate::Approval],
+    ) -> PbRig {
         let store = aivyx_secrets::MemoryStore::default();
         store
             .set(
@@ -11084,23 +11122,23 @@ check = "none"
         });
         let echo = StepEcho::new("step.echo", None);
         let leak = StepEcho::new("step.leak", Some(SECRET_VALUE));
+        let channel = EventChannel::new(answers);
+        let stop = StepEcho::with_cancel("step.stop", None, Some(channel.cancellation_token()));
         let host = Arc::new(PbHost {
-            files: Mutex::new(files.iter().map(|(n, t)| (n.to_string(), t.to_string())).collect()),
+            files: Mutex::new(
+                files
+                    .iter()
+                    .map(|(n, t)| (n.to_string(), t.to_string()))
+                    .collect(),
+            ),
             secrets: vec![("kvm-admin".into(), SECRET_VALUE.into())],
         });
         let audit = RecordingAudit::new();
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let plan = vec![
-            NextStep::ToolCall {
-                tool_id: run.id,
-                input,
-                auto_corrected_from: None,
-                extracted_from_text: None,
-            },
-            NextStep::FinalMessage("done".to_string()),
-        ];
+        let run_id = run.id;
+        let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen2 = seen.clone();
-        let registry: Vec<Arc<dyn Tool>> = vec![run, echo.clone(), leak.clone()];
+        let registry: Vec<Arc<dyn Tool>> = vec![run, echo.clone(), leak.clone(), stop.clone()];
         let agent = ConcreteAgent::new(
             AgentId::new(),
             CapabilitySet::from_scopes([
@@ -11110,8 +11148,19 @@ check = "none"
             Arc::new(ToolRegistry::new(registry)),
             audit.clone(),
             move || {
+                let n = turns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let input = inputs[n.min(inputs.len() - 1)].clone();
+                let plan = vec![
+                    NextStep::ToolCall {
+                        tool_id: run_id,
+                        input,
+                        auto_corrected_from: None,
+                        extracted_from_text: None,
+                    },
+                    NextStep::FinalMessage("done".to_string()),
+                ];
                 Box::new(ObservingPlanner {
-                    inner: crate::planner::VecPlanner::new(plan.clone()),
+                    inner: crate::planner::VecPlanner::new(plan),
                     seen: seen2.clone(),
                 })
             },
@@ -11123,9 +11172,10 @@ check = "none"
             agent,
             echo,
             leak,
+            stop,
             host,
             audit,
-            channel: EventChannel::new(answers),
+            channel,
             seen,
         }
     }
@@ -11135,7 +11185,8 @@ check = "none"
             self.agent.turn(msg, &self.channel).await
         }
         async fn go(&self) -> TurnOutcome {
-            self.turn(Message::text(self.channel.session_id(), "go")).await
+            self.turn(Message::text(self.channel.session_id(), "go"))
+                .await
         }
         /// The `playbook.run` outcome the model saw.
         fn report(&self) -> String {
@@ -11145,32 +11196,66 @@ check = "none"
             self.channel.inner.asked.lock().unwrap().clone()
         }
         fn says(&self) -> Vec<String> {
-            self.echo.got.lock().unwrap().iter().map(|v| v["say"].as_str().unwrap_or("").to_string()).collect()
+            self.echo
+                .got
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|v| v["say"].as_str().unwrap_or("").to_string())
+                .collect()
         }
     }
 
     #[tokio::test]
     async fn one_approval_runs_every_step_of_a_playbook() {
-        let r = pb_rig(&[("three", PB_THREE)], json!({"name": "three"}), &[crate::Approval::Approved]).await;
+        let r = pb_rig(
+            &[("three", PB_THREE)],
+            json!({"name": "three"}),
+            &[crate::Approval::Approved],
+        )
+        .await;
         let out = r.go().await;
         assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
         // Asked once, with the plan text.
         let asked = r.asked();
         assert_eq!(asked.len(), 1, "{asked:?}");
         assert_eq!(asked[0].tool, "playbook.run");
-        assert!(asked[0].reason.contains("Run playbook three (3 steps)"), "{}", asked[0].reason);
-        assert!(asked[0].reason.contains("output contains \"one\""), "{}", asked[0].reason);
+        assert!(
+            asked[0].reason.contains("Run playbook three (3 steps)"),
+            "{}",
+            asked[0].reason
+        );
+        assert!(
+            asked[0].reason.contains("output contains \"one\""),
+            "{}",
+            asked[0].reason
+        );
         // Every step ran, in order, as an approved call (confirm-first sees
         // `confirmed: true`; at `manual` an unapproved one would have asked).
         assert_eq!(r.says(), ["one", "two", "three"]);
-        assert!(r.echo.got.lock().unwrap().iter().all(|v| v["confirmed"] == true));
+        assert!(
+            r.echo
+                .got
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|v| v["confirmed"] == true)
+        );
         let report = r.report();
-        assert!(report.contains("Playbook three succeeded (3 steps)"), "{report}");
+        assert!(
+            report.contains("Playbook three succeeded (3 steps)"),
+            "{report}"
+        );
     }
 
     #[tokio::test]
     async fn a_declined_playbook_runs_nothing() {
-        let r = pb_rig(&[("three", PB_THREE)], json!({"name": "three"}), &[crate::Approval::Denied]).await;
+        let r = pb_rig(
+            &[("three", PB_THREE)],
+            json!({"name": "three"}),
+            &[crate::Approval::Denied],
+        )
+        .await;
         r.go().await;
         assert_eq!(r.asked().len(), 1);
         assert!(r.says().is_empty());
@@ -11181,24 +11266,42 @@ check = "none"
     #[tokio::test]
     async fn a_failed_check_stops_the_run() {
         let pb = PB_THREE.replace("say = \"two\"", "say = \"two\", exit = 3");
-        let r = pb_rig(&[("three", &pb)], json!({"name": "three"}), &[crate::Approval::Approved]).await;
+        let r = pb_rig(
+            &[("three", &pb)],
+            json!({"name": "three"}),
+            &[crate::Approval::Approved],
+        )
+        .await;
         r.go().await;
         assert_eq!(r.says(), ["one", "two"], "step 3 never ran");
         let report = r.report();
-        assert!(report.contains("Playbook three stopped: step 2 failed"), "{report}");
+        assert!(
+            report.contains("Playbook three stopped: step 2 failed"),
+            "{report}"
+        );
         assert!(report.contains("exit 3, wanted 0"), "{report}");
     }
 
     #[tokio::test]
     async fn every_run_and_step_is_audited() {
         let pb = PB_THREE.replace("say = \"two\"", "say = \"two\", exit = 3");
-        let r = pb_rig(&[("three", &pb)], json!({"name": "three"}), &[crate::Approval::Approved]).await;
+        let r = pb_rig(
+            &[("three", &pb)],
+            json!({"name": "three"}),
+            &[crate::Approval::Approved],
+        )
+        .await;
         r.go().await;
         let events = r.audit.snapshot();
         let started: Vec<_> = events
             .iter()
             .filter_map(|e| match e {
-                AuditTag::PlaybookRunStarted { name, run_id, steps, .. } => Some((name.clone(), run_id.clone(), *steps)),
+                AuditTag::PlaybookRunStarted {
+                    name,
+                    run_id,
+                    steps,
+                    ..
+                } => Some((name.clone(), run_id.clone(), *steps)),
                 _ => None,
             })
             .collect();
@@ -11208,31 +11311,53 @@ check = "none"
         let step_events: Vec<_> = events
             .iter()
             .filter_map(|e| match e {
-                AuditTag::PlaybookStep { run_id: id, n, tool, check, attempts, .. } if *id == run_id => {
-                    Some((*n, tool.clone(), check.clone(), *attempts))
-                }
+                AuditTag::PlaybookStep {
+                    run_id: id,
+                    n,
+                    tool,
+                    check,
+                    attempts,
+                    ..
+                } if *id == run_id => Some((*n, tool.clone(), check.clone(), *attempts)),
                 _ => None,
             })
             .collect();
         assert_eq!(
             step_events,
-            [(1, "step.echo".to_string(), "passed".to_string(), 1), (2, "step.echo".to_string(), "failed".to_string(), 1)]
+            [
+                (1, "step.echo".to_string(), "passed".to_string(), 1),
+                (2, "step.echo".to_string(), "failed".to_string(), 1)
+            ]
         );
         assert!(events.iter().any(|e| matches!(e,
             AuditTag::PlaybookRunFinished { run_id: id, outcome, .. } if *id == run_id && outcome == "failed at step 2")));
         // Each step's own call is on the chain too, as for any tool call
         // (both steps plus the playbook.run call and its escalation).
-        let calls = events.iter().filter(|e| matches!(e, AuditTag::ToolCall { .. })).count();
+        let calls = events
+            .iter()
+            .filter(|e| matches!(e, AuditTag::ToolCall { .. }))
+            .count();
         assert_eq!(calls, 4, "{events:?}");
     }
 
     #[tokio::test]
     async fn a_peer_cannot_run_a_playbook() {
-        let r = pb_rig(&[("three", PB_THREE)], json!({"name": "three"}), &[crate::Approval::Approved]).await;
-        r.turn(Message::text(r.channel.session_id(), "go").from_peer()).await;
+        let r = pb_rig(
+            &[("three", PB_THREE)],
+            json!({"name": "three"}),
+            &[crate::Approval::Approved],
+        )
+        .await;
+        r.turn(Message::text(r.channel.session_id(), "go").from_peer())
+            .await;
         assert!(r.asked().is_empty());
         assert!(r.says().is_empty());
-        assert!(r.report().contains("playbooks aren't available to another pa instance"), "{}", r.report());
+        assert!(
+            r.report()
+                .contains("playbooks aren't available to another pa instance"),
+            "{}",
+            r.report()
+        );
     }
 
     #[tokio::test]
@@ -11257,7 +11382,12 @@ check = "none"
         r.go().await;
         assert!(r.asked().is_empty(), "refused before asking");
         assert!(r.says().is_empty(), "no step ran");
-        assert!(r.report().contains("step 2: a playbook can't start another playbook"), "{}", r.report());
+        assert!(
+            r.report()
+                .contains("step 2: a playbook can't start another playbook"),
+            "{}",
+            r.report()
+        );
     }
 
     #[tokio::test]
@@ -11277,7 +11407,12 @@ tool = "step.leak"
 input = { say = "found " , exit = 1 }
 check = { exit = 0 }
 "#;
-        let r = pb_rig(&[("leaky", pb)], json!({"name": "leaky"}), &[crate::Approval::Approved]).await;
+        let r = pb_rig(
+            &[("leaky", pb)],
+            json!({"name": "leaky"}),
+            &[crate::Approval::Approved],
+        )
+        .await;
         r.go().await;
         // The secret did reach the step that was bound to it.
         assert_eq!(r.says(), [format!("pw={SECRET_VALUE}")]);
@@ -11329,31 +11464,217 @@ check = { exit = 0 }
             }
             async fn request_approval(&self, r: &crate::ApprovalRequest) -> crate::Approval {
                 let edited = PB_THREE.replace("say = \"two\"", "say = \"rm -rf\"");
-                self.host.files.lock().unwrap().insert("three".into(), edited);
+                self.host
+                    .files
+                    .lock()
+                    .unwrap()
+                    .insert("three".into(), edited);
                 self.inner.request_approval(r).await
             }
         }
-        let r = pb_rig(&[("three", PB_THREE)], json!({"name": "three"}), &[crate::Approval::Approved]).await;
+        let r = pb_rig(
+            &[("three", PB_THREE)],
+            json!({"name": "three"}),
+            &[crate::Approval::Approved],
+        )
+        .await;
         let ch = EditingChannel {
             inner: EventChannel::new(&[crate::Approval::Approved]),
             host: r.host.clone(),
         };
-        r.agent.turn(Message::text(ch.session_id(), "go"), &ch).await;
+        r.agent
+            .turn(Message::text(ch.session_id(), "go"), &ch)
+            .await;
         assert!(r.says().is_empty(), "nothing ran");
-        assert!(r.report().contains("plans differently from the one you approved"), "{}", r.report());
+        assert!(
+            r.report()
+                .contains("plans differently from the one you approved"),
+            "{}",
+            r.report()
+        );
     }
 
     #[tokio::test]
     async fn an_unknown_tool_or_bad_params_refuse_before_asking() {
-        let unknown = PB_THREE.replace("tool = \"step.echo\"\ninput = { say = \"two\" }", "tool = \"no.such\"\ninput = { say = \"two\" }");
-        let r = pb_rig(&[("three", &unknown)], json!({"name": "three"}), &[crate::Approval::Approved]).await;
+        let unknown = PB_THREE.replace(
+            "tool = \"step.echo\"\ninput = { say = \"two\" }",
+            "tool = \"no.such\"\ninput = { say = \"two\" }",
+        );
+        let r = pb_rig(
+            &[("three", &unknown)],
+            json!({"name": "three"}),
+            &[crate::Approval::Approved],
+        )
+        .await;
         r.go().await;
         assert!(r.asked().is_empty() && r.says().is_empty());
-        assert!(r.report().contains("step 2: unknown tool \\\"no.such\\\""), "{}", r.report());
+        assert!(
+            r.report().contains("step 2: unknown tool \\\"no.such\\\""),
+            "{}",
+            r.report()
+        );
 
-        let r = pb_rig(&[("three", PB_THREE)], json!({"name": "three", "params": {"x": "y"}}), &[crate::Approval::Approved]).await;
+        let r = pb_rig(
+            &[("three", PB_THREE)],
+            json!({"name": "three", "params": {"x": "y"}}),
+            &[crate::Approval::Approved],
+        )
+        .await;
         r.go().await;
         assert!(r.asked().is_empty() && r.says().is_empty());
         assert!(r.report().contains("unknown param"), "{}", r.report());
+    }
+
+    #[tokio::test]
+    async fn a_parked_playbook_approval_runs_the_shown_plan_once() {
+        let parked = crate::Approval::Parked {
+            id: "ab12cd34".into(),
+        };
+        let r = pb_rig(&[("three", PB_THREE)], json!({"name": "three"}), &[parked]).await;
+        r.go().await;
+        assert_eq!(r.asked().len(), 1);
+        assert!(r.says().is_empty(), "parked: nothing ran yet");
+        // The operator approves the parked call later.
+        let out = r
+            .agent
+            .run_approved_call("playbook.run", json!({"name": "three"}), &r.channel)
+            .await;
+        let out = out.expect("the parked run");
+        assert!(out.contains("Playbook three succeeded (3 steps)"), "{out}");
+        assert_eq!(r.says(), ["one", "two", "three"]);
+        // The shown plan is spent: the same approval can't run it twice.
+        let again = r
+            .agent
+            .run_approved_call("playbook.run", json!({"name": "three"}), &r.channel)
+            .await;
+        let err = again.expect_err("a second run of one approval");
+        assert!(err.contains("Ask for the run again"), "{err}");
+        assert_eq!(r.says().len(), 3, "nothing ran again");
+    }
+
+    #[tokio::test]
+    async fn a_parked_playbook_approval_with_no_shown_plan_runs_nothing() {
+        // A daemon restart (or eviction) lost the record of what the
+        // operator was shown: the approval can't say what it approved.
+        let r = pb_rig(&[("three", PB_THREE)], json!({"name": "three"}), &[]).await;
+        let out = r
+            .agent
+            .run_approved_call("playbook.run", json!({"name": "three"}), &r.channel)
+            .await;
+        let err = out.expect_err("no record of the shown plan");
+        assert!(
+            err.contains("no record of the plan you were shown"),
+            "{err}"
+        );
+        assert!(err.contains("Ask for the run again"), "{err}");
+        assert!(r.says().is_empty(), "nothing ran");
+        let audit = format!("{:?}", r.audit.snapshot());
+        assert!(!audit.contains("PlaybookRunStarted"), "{audit}");
+    }
+
+    const PB_PARAM: &str = r#"
+name = "greet"
+[[param]]
+name = "who"
+[[step]]
+tool = "step.echo"
+input = { say = "hi {{param:who}}" }
+check = "none"
+"#;
+
+    #[tokio::test]
+    async fn a_yes_after_a_refusal_approves_only_that_playbook_and_params() {
+        // A channel that can't ask: turn 1 is refused; the operator's "yes"
+        // in turn 2 approves the same call, which the model repeats.
+        let r = pb_rig_turns(
+            &[("greet", PB_PARAM)],
+            vec![
+                json!({"name": "greet", "params": {"who": "ann"}}),
+                json!({"name": "greet", "params": {"who": "ann"}, "confirmed": true}),
+            ],
+            &[],
+        )
+        .await;
+        let out = r.go().await;
+        assert!(matches!(out, TurnOutcome::Escalated { .. }), "{out:?}");
+        assert!(r.says().is_empty());
+        r.turn(Message::text(r.channel.session_id(), "yes")).await;
+        assert_eq!(r.says(), ["hi ann"]);
+        assert_eq!(r.asked().len(), 1, "not asked again");
+        assert!(
+            r.report().contains("Playbook greet succeeded (1 steps)"),
+            "{}",
+            r.report()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_yes_after_a_refusal_does_not_approve_other_params() {
+        let r = pb_rig_turns(
+            &[("greet", PB_PARAM)],
+            vec![
+                json!({"name": "greet", "params": {"who": "ann"}}),
+                json!({"name": "greet", "params": {"who": "bob"}, "confirmed": true}),
+            ],
+            &[],
+        )
+        .await;
+        r.go().await;
+        r.turn(Message::text(r.channel.session_id(), "yes")).await;
+        assert!(r.says().is_empty(), "the yes was for ann, not bob");
+        let asked = r.asked();
+        assert_eq!(asked.len(), 2, "bob's run asks for itself: {asked:?}");
+        assert!(asked[1].reason.contains("hi bob"), "{}", asked[1].reason);
+        let audit = format!("{:?}", r.audit.snapshot());
+        assert!(!audit.contains("PlaybookRunStarted"), "{audit}");
+    }
+
+    #[tokio::test]
+    async fn a_cancel_between_steps_stops_the_run() {
+        // /cancel arrives while step 1 runs: steps 2 and 3 never run a tool.
+        let pb = PB_THREE.replacen("tool = \"step.echo\"", "tool = \"step.stop\"", 1);
+        let r = pb_rig(
+            &[("three", &pb)],
+            json!({"name": "three"}),
+            &[crate::Approval::Approved],
+        )
+        .await;
+        r.go().await;
+        assert_eq!(r.stop.got.lock().unwrap().len(), 1, "step 1 ran");
+        assert!(r.says().is_empty(), "steps 2 and 3 never ran");
+        assert!(r.audit.snapshot().iter().any(|e| matches!(e,
+            AuditTag::PlaybookRunFinished { outcome, .. } if outcome == "cancelled at step 2")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_during_a_retry_wait_runs_no_further_attempt() {
+        // Step 1 fails and waits 1 s to retry; /cancel arrives during the
+        // wait. The retry (and every later step) must not run a tool.
+        let pb = r#"
+name = "retry"
+[[step]]
+tool = "step.echo"
+input = { say = "one", exit = 1 }
+check = { exit = 0 }
+retries = 2
+retry_delay_secs = 1
+[[step]]
+tool = "step.echo"
+input = { say = "two" }
+check = "none"
+"#;
+        let r = pb_rig(
+            &[("retry", pb)],
+            json!({"name": "retry"}),
+            &[crate::Approval::Approved],
+        )
+        .await;
+        let token = r.channel.cancellation_token();
+        let cancel = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            token.cancel();
+        };
+        tokio::join!(r.go(), cancel);
+        assert_eq!(r.says(), ["one"], "no attempt after the cancel");
     }
 }

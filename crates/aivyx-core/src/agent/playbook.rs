@@ -18,18 +18,21 @@ use sha2::{Digest, Sha256};
 
 use super::{ConcreteAgent, TurnCallEnv};
 use crate::{
-    AivyxError, AuditTag, MessageOrigin, PLAYBOOK_RUN_TOOL, PlaybookHost, ToolId, ToolOutcome,
-    Verification,
+    AivyxError, AuditTag, MessageOrigin, PLAYBOOK_PEER_REFUSAL, PLAYBOOK_RUN_TOOL, PlaybookHost,
+    ToolId, ToolOutcome, Verification,
 };
 
 /// How many shown plans are remembered (oldest dropped first).
 const SHOWN_PLANS_KEPT: usize = 64;
 
-pub(super) const PEER_REFUSAL: &str = "playbooks aren't available to another pa instance";
 const NESTED: &str = "a playbook can't start another playbook";
 const CHANGED: &str = "the playbook plans differently from the one you approved \
      (its file, params or field notes changed); nothing ran. Ask for the run again to see \
      the new plan.";
+const NOT_SHOWN: &str = "there's no record of the plan you were shown for this run (pa \
+     restarted, or many other runs were asked for meanwhile), so the approval can't say what \
+     it approved; nothing ran. Ask for the run again: its plan will be shown fresh.";
+const CANCELLED: &str = "the run was cancelled; this step's tool didn't run";
 
 /// The plan text each escalated `playbook.run` call showed, by call digest
 /// (`confirm::call_digest`: tool, arguments, scope). The approved re-run
@@ -127,9 +130,8 @@ fn step_outcome(outcome: ToolOutcome, untrusted: bool) -> StepOutcome {
         ToolOutcome::NotInRole { tool_name } => {
             fail(format!("the active role doesn't allow `{tool_name}`"))
         }
-        ToolOutcome::RateLimited { reason, .. } | ToolOutcome::RequiresEscalation { reason, .. } => {
-            fail(reason)
-        }
+        ToolOutcome::RateLimited { reason, .. }
+        | ToolOutcome::RequiresEscalation { reason, .. } => fail(reason),
     }
 }
 
@@ -147,6 +149,12 @@ impl StepExecutor for Steps<'_, '_> {
             exit: None,
             text: text.to_string(),
         };
+        // The run pauses the turn deadline, so /cancel is its only outside
+        // bound: no step's tool starts once the turn is cancelled (the
+        // crate's runner doesn't check again after a retry wait).
+        if self.env.cancellation.is_cancelled() {
+            return refuse(CANCELLED);
+        }
         if tool == PLAYBOOK_RUN_TOOL {
             return refuse(NESTED);
         }
@@ -166,7 +174,9 @@ impl StepExecutor for Steps<'_, '_> {
             // The operator approved the whole plan, this step included.
             operator_approved: true,
         };
-        // Boxed: `run_tool_call` is what runs `playbook.run` itself.
+        // Boxed: `run_tool_call` is what runs `playbook.run` itself. The
+        // inner Picket reason is dropped: no model reads a step's output, only
+        // the run's report, which is scanned and fenced as `playbook.run`'s.
         let (_, outcome, _) = Box::pin(self.agent.run_tool_call(self.env, req)).await;
         step_outcome(outcome, untrusted)
     }
@@ -190,7 +200,10 @@ impl ConcreteAgent {
             }
         }
         if !problems.is_empty() {
-            return Err(format!("playbook {name} can't run: {}", problems.join("; ")));
+            return Err(format!(
+                "playbook {name} can't run: {}",
+                problems.join("; ")
+            ));
         }
         let notes = host.notes().await?;
         pb.plan(&[], &params, &|t: &str, k: &str| {
@@ -213,7 +226,7 @@ impl ConcreteAgent {
         approved: bool,
     ) -> ToolOutcome {
         if env.message_origin == MessageOrigin::Peer {
-            return failed(tool_id, PEER_REFUSAL);
+            return failed(tool_id, PLAYBOOK_PEER_REFUSAL);
         }
         let plan = match self.plan_playbook(host, input).await {
             Ok(p) => p,
@@ -232,8 +245,13 @@ impl ConcreteAgent {
                 scope: None,
             };
         }
-        if self.playbook_approvals.take(call, &text) == Some(false) {
-            return failed(tool_id, CHANGED);
+        // Fail closed: with no record of what the operator was shown (an
+        // approval parked before a restart, or a record evicted), there is
+        // nothing to hold this run to.
+        match self.playbook_approvals.take(call, &text) {
+            Some(true) => {}
+            Some(false) => return failed(tool_id, CHANGED),
+            None => return failed(tool_id, NOT_SHOWN),
         }
         let run_id = uuid::Uuid::new_v4().to_string();
         self.audit.on_event(AuditTag::PlaybookRunStarted {

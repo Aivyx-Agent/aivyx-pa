@@ -8,7 +8,10 @@
 use std::sync::Arc;
 
 use aivyx_capability::Scope;
-use aivyx_core::{AivyxError, MessageOrigin, Tool, ToolContext, ToolId, ToolOutcome, Verification};
+use aivyx_core::{
+    AivyxError, MessageOrigin, PLAYBOOK_PEER_REFUSAL as PEER_REFUSAL, Tool, ToolContext, ToolId,
+    ToolOutcome, Verification,
+};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
@@ -17,7 +20,6 @@ use super::PlaybookLibrary;
 const LIST_DESCRIPTION: &str = "List the operator's playbooks: fixed, checked sequences of tool calls, with their params and anything that stops one from running.";
 const RUN_DESCRIPTION: &str = "Run one of the operator's playbooks by name, with its params as strings. The operator approves the whole plan once; then every step runs exactly as written, its checks decide whether the run goes on, and you get the report. See playbook.list for names and params.";
 
-const PEER_REFUSAL: &str = "playbooks aren't available to another pa instance";
 const NO_RUNNER: &str = "playbooks can't run here";
 
 fn failed(tool: ToolId, detail: impl Into<String>) -> ToolOutcome {
@@ -311,7 +313,12 @@ check = { exit = 0 }
         let lib = PlaybookLibrary::open(&InstancePaths::with_home_or_default(tmp.path()));
         std::fs::create_dir_all(&lib.dir).unwrap();
         std::fs::write(lib.dir.join("restart.toml"), GOOD).unwrap();
-        std::fs::write(lib.dir.join("draft.toml"), GOOD.replace("restart", "draft").replace("{ exit = 0 }", "\"TODO\"")).unwrap();
+        std::fs::write(
+            lib.dir.join("draft.toml"),
+            GOOD.replace("restart", "draft")
+                .replace("{ exit = 0 }", "\"TODO\""),
+        )
+        .unwrap();
         (tmp, Arc::new(lib))
     }
 
@@ -320,9 +327,19 @@ check = { exit = 0 }
         let (_t, lib) = library();
         let tool = PlaybookListTool::new(lib);
         let c = ch();
-        let out = text(&tool.execute(json!({}), &ctx(&c, MessageOrigin::Operator)).await);
-        assert!(out.contains("- restart — Restart the web VM\n  params: host (/[a-z]+/)"), "{out}");
-        assert!(out.contains("- draft") && out.contains("can't run:") && out.contains("TODO"), "{out}");
+        let out = text(
+            &tool
+                .execute(json!({}), &ctx(&c, MessageOrigin::Operator))
+                .await,
+        );
+        assert!(
+            out.contains("- restart — Restart the web VM\n  params: host (/[a-z]+/)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("- draft") && out.contains("can't run:") && out.contains("TODO"),
+            "{out}"
+        );
         let out = text(&tool.execute(json!({}), &ctx(&c, MessageOrigin::Peer)).await);
         assert!(out.contains(PEER_REFUSAL), "{out}");
     }
@@ -330,11 +347,19 @@ check = { exit = 0 }
     #[tokio::test]
     async fn run_never_executes_on_its_own() {
         let tool = PlaybookRunTool::new();
-        assert!(tool.keeps_secret_handles() && tool.pauses_turn_deadline() && tool.output_is_untrusted());
+        assert!(
+            tool.keeps_secret_handles()
+                && tool.pauses_turn_deadline()
+                && tool.output_is_untrusted()
+        );
         assert!(aivyx_core::confirm::declares_confirmed(tool.input_schema()));
         let c = ch();
         let input = json!({"name": "restart", "confirmed": true});
-        let out = text(&tool.execute(input.clone(), &ctx(&c, MessageOrigin::Operator)).await);
+        let out = text(
+            &tool
+                .execute(input.clone(), &ctx(&c, MessageOrigin::Operator))
+                .await,
+        );
         assert!(out.contains(NO_RUNNER), "{out}");
         let out = text(&tool.execute(input, &ctx(&c, MessageOrigin::Peer)).await);
         assert!(out.contains(PEER_REFUSAL), "{out}");
@@ -383,11 +408,18 @@ check = { exit = 0 }
         let facts = host.notes().await.unwrap();
         let fact = &facts[&("web".to_string(), "address".to_string())];
         assert_eq!(fact.value, "10.0.0.9");
-        let params = [("host".to_string(), "web".to_string())].into_iter().collect();
+        let params = [("host".to_string(), "web".to_string())]
+            .into_iter()
+            .collect();
         let plan = pb
-            .plan(&[], &params, &|t: &str, k: &str| facts.get(&(t.into(), k.into())).cloned())
+            .plan(&[], &params, &|t: &str, k: &str| {
+                facts.get(&(t.into(), k.into())).cloned()
+            })
             .unwrap();
-        assert_eq!(plan.steps[0].step.input["command"], "ssh 10.0.0.9 sudo reboot");
+        assert_eq!(
+            plan.steps[0].step.input["command"],
+            "ssh 10.0.0.9 sudo reboot"
+        );
 
         let s = host.scrubber().await.unwrap();
         assert_eq!(s.scrub_str("x s3cret-value-x y"), "x {{secret:pw}} y");
