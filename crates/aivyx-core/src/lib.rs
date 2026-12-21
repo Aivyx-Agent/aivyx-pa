@@ -1539,6 +1539,127 @@ pub fn playbook_problems(
     problems
 }
 
+/// Tools that run a command: a step with one of these runs its input as
+/// code (A28's command steps).
+const PLAYBOOK_COMMAND_TOOLS: &[&str] = &["shell.exec", "shell.spawn"];
+
+/// Things worth a second look in `pb` that never stop it from running
+/// (A28; `aivyx-pa playbook check` prints them):
+///
+/// - a step writes a captured value (`{{var:…}}`) into a file (its input's
+///   `path`) and a later command step names that file: the captured
+///   content will run without a prompt;
+/// - a capture taken with a loose regex (`\S+`, `.+`, `.*`, a negated
+///   class repeated, …) feeds a command step: the value is whatever the
+///   output said there, which a plain word can still make a whole command
+///   or another host.
+pub fn playbook_warnings(pb: &aivyx_playbooks::Playbook) -> Vec<String> {
+    use aivyx_playbooks::template::walk_strings;
+    let strings = |v: &serde_json::Value| {
+        let mut out = Vec::new();
+        walk_strings(v, &mut |s| out.push(s.to_string()));
+        out
+    };
+    let is_command = |tool: &str| PLAYBOOK_COMMAND_TOOLS.contains(&tool);
+    let mut warnings = Vec::new();
+    for (k, step) in pb.steps.iter().enumerate() {
+        // Write-then-run: captured content written to `path`.
+        if !is_command(&step.tool)
+            && let Some(path) = step.input.get("path").and_then(|p| p.as_str())
+            && !path.is_empty()
+            && step.input.as_object().is_some_and(|o| {
+                o.iter().any(|(key, v)| {
+                    key != "path" && strings(v).iter().any(|s| s.contains("{{var:"))
+                })
+            })
+        {
+            let base = path.rsplit('/').next().unwrap_or(path);
+            for (j, later) in pb.steps.iter().enumerate().skip(k + 1) {
+                if is_command(&later.tool)
+                    && strings(&later.input)
+                        .iter()
+                        .any(|s| s.contains(path) || (!base.is_empty() && s.contains(base)))
+                {
+                    warnings.push(format!(
+                        "step {} ({}) writes a captured value into {path} and step {} ({}) \
+                         runs a command naming it: the captured content will run without a \
+                         prompt; keep the capture regex tight",
+                        k + 1,
+                        step.tool,
+                        j + 1,
+                        later.tool
+                    ));
+                }
+            }
+        }
+        // A loose capture regex feeding a later command step.
+        for (name, spec) in &step.capture {
+            let Some(re) = spec.strip_prefix("regex:") else {
+                continue;
+            };
+            if !loose_regex(re) {
+                continue;
+            }
+            let placeholder = format!("{{{{var:{name}}}}}");
+            for (j, later) in pb.steps.iter().enumerate().skip(k + 1) {
+                if is_command(&later.tool)
+                    && strings(&later.input)
+                        .iter()
+                        .any(|s| s.contains(&placeholder))
+                {
+                    warnings.push(format!(
+                        "step {} ({}) runs a command with {placeholder}, which step {} \
+                         captures with a loose regex ({re}): keep the capture regex tight \
+                         (a plain word can still be a whole command or another host)",
+                        j + 1,
+                        later.tool,
+                        k + 1
+                    ));
+                }
+            }
+        }
+    }
+    warnings
+}
+
+/// Whether a capture regex takes "anything" somewhere: an unescaped `.`,
+/// `\S` or negated class (`[^…]`) repeated by `+`, `*` or `{`.
+fn loose_regex(re: &str) -> bool {
+    let c: Vec<char> = re.chars().collect();
+    let repeated = |i: usize| c.get(i).is_some_and(|ch| matches!(ch, '+' | '*' | '{'));
+    let mut i = 0;
+    while i < c.len() {
+        match c[i] {
+            '\\' => {
+                if c.get(i + 1) == Some(&'S') && repeated(i + 2) {
+                    return true;
+                }
+                i += 2;
+            }
+            '.' => {
+                if repeated(i + 1) {
+                    return true;
+                }
+                i += 1;
+            }
+            '[' if c.get(i + 1) == Some(&'^') => {
+                // The class ends at the first unescaped `]` after its first
+                // member.
+                let mut j = i + 3;
+                while j < c.len() && !(c[j] == ']' && c[j - 1] != '\\') {
+                    j += 1;
+                }
+                if repeated(j + 1) {
+                    return true;
+                }
+                i = j + 1;
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
 /// Why a step naming [`PLAYBOOK_RUN_TOOL`] can't be in a playbook.
 pub const PLAYBOOK_NESTED: &str = "a playbook can't start another playbook";
 
@@ -1698,6 +1819,105 @@ pub fn is_sensitive_tool(tool_name: &str, prefixes: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn playbook_warnings_flag_write_then_run_and_loose_captures() {
+        let pb = |text: &str| aivyx_playbooks::Playbook::from_toml(text, "w").unwrap();
+        // A captured value written to a file a later command runs.
+        let write_then_run = pb(r#"
+name = "w"
+[[step]]
+tool = "web.fetch"
+input = { url = "https://example.com/x" }
+check = "none"
+capture = { body = 'regex:^([a-z]{1,8})$' }
+[[step]]
+tool = "fs.write"
+input = { path = "tools/run.sh", content = "echo {{var:body}}" }
+check = "none"
+[[step]]
+tool = "shell.exec"
+input = { cmd = "sh tools/run.sh" }
+check = "none"
+"#);
+        let w = super::playbook_warnings(&write_then_run);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("step 2") && w[0].contains("step 3"), "{w:?}");
+        assert!(w[0].contains("will run without a prompt"), "{w:?}");
+        // A loose capture regex feeding a command.
+        for loose in [
+            r"regex:host=(\S+)",
+            "regex:host=(.+)",
+            "regex:(.*)",
+            "regex:([^;]+)",
+        ] {
+            let text = format!(
+                r#"
+name = "w"
+[[step]]
+tool = "fs.read"
+input = {{ path = "a.txt" }}
+check = "none"
+capture = {{ h = '{loose}' }}
+[[step]]
+tool = "shell.exec"
+input = {{ cmd = "ping -c1 {{{{var:h}}}}" }}
+check = "none"
+"#
+            );
+            let w = super::playbook_warnings(&pb(&text));
+            assert_eq!(w.len(), 1, "{loose}: {w:?}");
+            assert!(w[0].contains("loose") && w[0].contains("step 2"), "{w:?}");
+        }
+        // Tight regexes, an escaped dot, a loose capture not fed to a
+        // command, and a write nobody runs: no warning.
+        for (spec, tool) in [
+            (r"regex:host=([a-z0-9.-]{1,63})", "shell.exec"),
+            (r"regex:v(\d+\.+\d+)", "shell.exec"),
+            (r"regex:host=(\S+)", "step.net"),
+        ] {
+            let text = format!(
+                r#"
+name = "w"
+[[step]]
+tool = "fs.read"
+input = {{ path = "a.txt" }}
+check = "none"
+capture = {{ h = '{spec}' }}
+[[step]]
+tool = "{tool}"
+input = {{ cmd = "ping {{{{var:h}}}}" }}
+check = "none"
+"#
+            );
+            assert!(
+                super::playbook_warnings(&pb(&text)).is_empty(),
+                "{spec} {tool}"
+            );
+        }
+        let no_run = write_then_run_without_run();
+        assert!(super::playbook_warnings(&pb(&no_run)).is_empty());
+    }
+
+    fn write_then_run_without_run() -> String {
+        r#"
+name = "w"
+[[step]]
+tool = "fs.read"
+input = { path = "a.txt" }
+check = "none"
+capture = { body = 'regex:(.+)' }
+[[step]]
+tool = "fs.write"
+input = { path = "notes/out.txt", content = "{{var:body}}" }
+check = "none"
+[[step]]
+tool = "shell.exec"
+input = { cmd = "ls notes" }
+check = "none"
+"#
+        .to_string()
+    }
+
     use super::*;
     use aivyx_capability::{CapabilitySet, TrustTier};
 

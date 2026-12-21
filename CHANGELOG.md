@@ -55,6 +55,13 @@ All notable changes to Aivyx are recorded here. This project adheres to
   (a parked step could have run outside its run): it is asked in-line or
   fails. A declined, timed-out or unaskable step fails at once instead of
   waiting out its retries.
+- Playbooks (A28 fix wave 2): a `playbook.run` from a batch whose other
+  output tripped Picket keeps its taint when approved later (from the
+  review list, or by replying on a channel that can't ask), and its
+  approval prompt says so. A refused step the plan can't place stops its
+  retries too. `aivyx-pa playbook check` warns (never blocks) when a
+  captured value is written to a file a later command runs, and when a
+  loose capture regex (`\S+`, `.+`, `.*`, …) feeds a command step.
 - Portcullis: a repository's `.git/config` (`core.hooksPath`,
   `core.fsmonitor` run a program on the next git command) and
   `/var/spool/cron/crontabs` are persistence targets, like git hooks and

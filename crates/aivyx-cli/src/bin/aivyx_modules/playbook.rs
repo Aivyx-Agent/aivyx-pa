@@ -202,7 +202,14 @@ fn render_list(entries: &[PlaybookEntryWire]) -> String {
     out
 }
 
-fn render_check(name: &str, problems: &[String], tools_checked: bool) -> String {
+/// `check`'s output: the problems that stop the run, then warnings, which
+/// never do (`aivyx_core::playbook_warnings`).
+fn render_check(
+    name: &str,
+    problems: &[String],
+    warnings: &[String],
+    tools_checked: bool,
+) -> String {
     let mut out = if problems.is_empty() {
         format!("{} is ready to run.\n", neutralise(name))
     } else {
@@ -217,6 +224,9 @@ fn render_check(name: &str, problems: &[String], tools_checked: bool) -> String 
         }
         out
     };
+    for w in warnings {
+        out.push_str(&format!("  warning: {}\n", neutralise(w)));
+    }
     if !tools_checked {
         out.push_str("(tool names not checked: no daemon is running)\n");
     }
@@ -247,6 +257,11 @@ pub async fn run_playbook(cmd: PlaybookCommand) -> Result<(), String> {
             print!("{}", render_text(&PlaybookLibrary::current().text(&name)?));
         }
         PlaybookCommand::Check { name } => {
+            // Warnings come from the file itself; they never stop a run.
+            let warnings = PlaybookLibrary::current()
+                .load(&name)
+                .map(|pb| aivyx_core::playbook_warnings(&pb))
+                .unwrap_or_default();
             let (problems, tools_checked) = if daemon_is_running(&socket).await {
                 let entries = playbook_list(&socket).await.map_err(e)?;
                 let entry = entries
@@ -261,7 +276,10 @@ pub async fn run_playbook(cmd: PlaybookCommand) -> Result<(), String> {
                 let pb = library.load(&name)?;
                 (library.check(&pb, &|_| true), false)
             };
-            print!("{}", render_check(&name, &problems, tools_checked));
+            print!(
+                "{}",
+                render_check(&name, &problems, &warnings, tools_checked)
+            );
             if !problems.is_empty() {
                 return Err(format!("{} has problems", neutralise(&name)));
             }
@@ -416,13 +434,29 @@ mod tests {
         );
         assert!(out.contains("draft\n    problem: step 1"), "{out}");
         assert!(render_list(&[]).starts_with("No playbooks yet:"));
-        assert_eq!(render_check("probe", &[], true), "probe is ready to run.\n");
-        let out = render_check("draft", &entries[1].problems, false);
+        assert_eq!(
+            render_check("probe", &[], &[], true),
+            "probe is ready to run.\n"
+        );
+        let out = render_check("draft", &entries[1].problems, &[], false);
         assert!(
             out.starts_with("draft can't run (1 problem):\n  - step 1"),
             "{out}"
         );
         assert!(out.contains("tool names not checked"), "{out}");
+    }
+
+    #[test]
+    fn check_renders_warnings_without_blocking() {
+        let warnings = vec!["step 3 (shell.exec) runs step 2's file".to_string()];
+        let out = render_check("probe", &[], &warnings, true);
+        assert!(out.starts_with("probe is ready to run.\n"), "{out}");
+        assert!(out.contains("  warning: step 3 (shell.exec)"), "{out}");
+        let out = render_check("probe", &["step 1: bad".into()], &warnings, true);
+        assert!(
+            out.contains("can't run (1 problem)") && out.contains("warning:"),
+            "{out}"
+        );
     }
 
     #[test]

@@ -34,7 +34,7 @@ use super::{ConcreteAgent, TurnCallEnv};
 use crate::{
     AivyxError, AuditTag, MessageOrigin, PLAYBOOK_NESTED, PLAYBOOK_NOT_UNATTENDED,
     PLAYBOOK_PEER_REFUSAL, PLAYBOOK_RUN_TOOL, PlaybookHost, PlaybookRunBy, ToolId, ToolOutcome,
-    Verification,
+    TurnId, Verification,
 };
 
 /// How many shown plans are remembered (oldest dropped first).
@@ -202,27 +202,71 @@ fn uses_capture(input: &Value) -> bool {
 /// (`confirm::call_digest`: tool, arguments, scope). The approved re-run
 /// must plan to the same text, so an edit to the playbook file (or a field
 /// note) while the operator was deciding can't change what runs.
+///
+/// Each record also keeps whether the call came in a batch where another
+/// tool output tripped Picket: every way the run can be approved (in-line,
+/// parked, the operator's reply on a channel that can't ask) goes through
+/// [`Self::take`], so the run keeps that taint whenever it is approved.
 #[derive(Default)]
-pub(super) struct ShownPlans(Mutex<VecDeque<([u8; 32], [u8; 32])>>);
+pub(super) struct ShownPlans(Mutex<Shown>);
+
+#[derive(Default)]
+pub(super) struct Shown {
+    records: VecDeque<ShownPlan>,
+    /// How many records were ever made: each record's `seq`.
+    made: u64,
+}
+
+struct ShownPlan {
+    call: [u8; 32],
+    text: [u8; 32],
+    turn: TurnId,
+    seq: u64,
+    tainted: bool,
+}
 
 impl ShownPlans {
-    fn record(&self, call: [u8; 32], text: &str) {
-        let Ok(mut q) = self.0.lock() else { return };
-        q.retain(|(c, _)| *c != call);
-        q.push_back((call, hash(text)));
-        while q.len() > SHOWN_PLANS_KEPT {
-            q.pop_front();
+    fn record(&self, call: [u8; 32], text: &str, turn: TurnId) {
+        let Ok(mut s) = self.0.lock() else { return };
+        s.records.retain(|r| r.call != call);
+        s.made += 1;
+        let seq = s.made;
+        s.records.push_back(ShownPlan {
+            call,
+            text: hash(text),
+            turn,
+            seq,
+            tainted: false,
+        });
+        while s.records.len() > SHOWN_PLANS_KEPT {
+            s.records.pop_front();
         }
     }
 
-    /// Whether `text` is the plan shown for `call`, consuming the entry.
-    /// `None`: nothing was recorded for it here (an approval parked before
-    /// a restart).
-    fn take(&self, call: [u8; 32], text: &str) -> Option<bool> {
-        let mut q = self.0.lock().ok()?;
-        let i = q.iter().position(|(c, _)| *c == call)?;
-        let (_, shown) = q.remove(i)?;
-        Some(shown == hash(text))
+    /// A mark to pass to [`Self::taint_since`]: records made after it.
+    pub(super) fn mark(&self) -> u64 {
+        self.0.lock().map(|s| s.made).unwrap_or(u64::MAX)
+    }
+
+    /// The batch `turn` just ran (records made since `mark`) had a tool
+    /// output that tripped Picket: its `playbook.run` calls keep the taint.
+    pub(super) fn taint_since(&self, turn: TurnId, mark: u64) {
+        let Ok(mut s) = self.0.lock() else { return };
+        for r in s.records.iter_mut() {
+            if r.turn == turn && r.seq > mark {
+                r.tainted = true;
+            }
+        }
+    }
+
+    /// Whether `text` is the plan shown for `call`, and whether that call's
+    /// batch was injection-tainted, consuming the entry. `None`: nothing was
+    /// recorded for it here (an approval parked before a restart).
+    fn take(&self, call: [u8; 32], text: &str) -> Option<(bool, bool)> {
+        let mut s = self.0.lock().ok()?;
+        let i = s.records.iter().position(|r| r.call == call)?;
+        let r = s.records.remove(i)?;
+        Some((r.text == hash(text), r.tainted))
     }
 }
 
@@ -310,13 +354,22 @@ struct Steps<'a, 'e> {
     state: Mutex<RunState>,
 }
 
-/// Which call a step's own approval was decided for.
+/// Which call a step's own approval (and attempt count) is kept for.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Decided {
     /// The planned step at this index (all its attempts).
     Step(usize),
     /// A call no planned step could have become: its tool and input.
     Call(String),
+}
+
+impl Decided {
+    fn of(tool: &str, input: &Value, at: Option<(usize, usize)>) -> Self {
+        match at {
+            Some((i, _)) => Decided::Step(i),
+            None => Decided::Call(format!("{tool} {input}")),
+        }
+    }
 }
 
 /// What the step loop learns as the run goes.
@@ -336,8 +389,8 @@ struct RunState {
     /// A step's own approval, decided once for all its attempts: `Ok`
     /// approved, `Err` why it can't run.
     decided: BTreeMap<Decided, Result<(), String>>,
-    /// Attempts so far, by plan index.
-    attempts: BTreeMap<usize, u32>,
+    /// Attempts so far, by planned step (or, unplaced, by tool and input).
+    attempts: BTreeMap<Decided, u32>,
     /// The step just refused for want of approval would be retried: the
     /// runner's next `cancelled()` check (its retry check) says stop.
     stop_retry: bool,
@@ -458,10 +511,7 @@ impl Steps<'_, '_> {
         at: Option<(usize, usize)>,
         why: &str,
     ) -> Result<(), String> {
-        let key = match at {
-            Some((i, _)) => Decided::Step(i),
-            None => Decided::Call(format!("{} {input}", tool.name())),
-        };
+        let key = Decided::of(tool.name(), input, at);
         if let Some(d) = self
             .state
             .lock()
@@ -511,21 +561,13 @@ impl Steps<'_, '_> {
         decision
     }
 
-    /// Picket flagged the output of the call placed at `at` (`tool`): the
-    /// run is tainted from here on, and the step's report line (or, when
-    /// no step can be named, a run-level note) says so.
-    fn taint(&self, tool: &str, at: Option<(usize, usize)>) {
+    /// Picket flagged the output of the call placed at `at`: the run is
+    /// tainted from here on, and the step's report line (or, for a call no
+    /// planned step could have become, a run-level note) says so.
+    fn taint(&self, at: Option<(usize, usize)>) {
         let Ok(mut s) = self.state.lock() else { return };
-        // Not placed by its input: the next step from the cursor with this
-        // tool is the best guess at its report line.
-        let n = at.map(|(_, n)| n).or_else(|| {
-            self.plan.steps[s.cursor.min(self.plan.steps.len())..]
-                .iter()
-                .find(|p| p.step.tool == tool)
-                .map(|p| p.n)
-        });
-        match n {
-            Some(n) => {
+        match at {
+            Some((_, n)) => {
                 s.tainted.get_or_insert_with(|| format!("step {n}"));
                 if !s.flagged.contains(&n) {
                     s.flagged.push(n);
@@ -537,6 +579,27 @@ impl Steps<'_, '_> {
                 s.flagged_unplaced = true;
             }
         }
+    }
+
+    /// Whether the runner will check `cancelled()` after this refused
+    /// attempt (it does only while a retry is left: `attempts <= retries`).
+    /// A placed step: its own `retries`. A call no planned step could have
+    /// become is still one of the planned steps from the cursor with its
+    /// tool (the runner goes in order and passes the step's own tool): a
+    /// retry is surely left only if every such step has one.
+    fn retry_left(&self, tool: &str, at: Option<(usize, usize)>, attempt: u32) -> bool {
+        let retries = match at {
+            Some((i, _)) => Some(self.plan.steps[i].step.retries),
+            None => {
+                let cursor = self.state.lock().map(|s| s.cursor).unwrap_or(0);
+                self.plan.steps[cursor.min(self.plan.steps.len())..]
+                    .iter()
+                    .filter(|p| p.step.tool == tool)
+                    .map(|p| p.step.retries)
+                    .min()
+            }
+        };
+        retries.is_some_and(|r| attempt <= r)
     }
 
     /// The runner's `cancelled()` check right after a refused step: `true`
@@ -608,13 +671,17 @@ impl StepExecutor for Steps<'_, '_> {
         let untrusted = the_tool.output_is_untrusted();
         let place = self.locate(tool, &input);
         let at = place.at;
-        // This attempt's number, for a placed step.
-        let attempt = at.and_then(|(i, _)| {
-            let mut s = self.state.lock().ok()?;
-            let a = s.attempts.entry(i).or_default();
-            *a += 1;
-            Some(*a)
-        });
+        // This attempt's number (a retry repeats the same call).
+        let key = Decided::of(tool, &input, at);
+        let attempt = self
+            .state
+            .lock()
+            .map(|mut s| {
+                let a = s.attempts.entry(key).or_default();
+                *a += 1;
+                *a
+            })
+            .unwrap_or(u32::MAX);
         // Not covered by the plan's approval: the step's own ask first.
         if let Some(why) = self.why_ask(the_tool.as_ref(), &input, &place)
             && let Err(e) = self.approve(the_tool.as_ref(), &input, at, &why).await
@@ -622,8 +689,7 @@ impl StepExecutor for Steps<'_, '_> {
             // No retry would change the answer: the runner's retry check
             // (its next `cancelled()`, made only when a retry is left)
             // stops the step now.
-            if let (Some((i, _)), Some(a)) = (at, attempt)
-                && a <= self.plan.steps[i].step.retries
+            if self.retry_left(tool, at, attempt)
                 && let Ok(mut s) = self.state.lock()
             {
                 s.stop_retry = true;
@@ -645,15 +711,16 @@ impl StepExecutor for Steps<'_, '_> {
         // on (its later network and command steps ask), and its report
         // line says so. The matched phrase stays out of the report.
         if injection.is_some() {
-            self.taint(tool, at);
+            self.taint(at);
         }
         step_outcome(outcome, untrusted)
     }
 }
 
 /// Run `calls` through a fresh run's step loop as the crate's runner would
-/// (one `execute` each), and give back their outcomes and the run's
-/// run-level taint notes.
+/// (one `execute` each), and give back their outcomes, the run's
+/// run-level taint notes and, per call, whether the runner's next
+/// `cancelled()` check would have said stop.
 #[cfg(test)]
 pub(super) async fn run_calls_for_test(
     agent: &ConcreteAgent,
@@ -661,7 +728,7 @@ pub(super) async fn run_calls_for_test(
     plan: &Plan,
     may_ask: bool,
     calls: &[(&str, Value)],
-) -> (Vec<StepOutcome>, String) {
+) -> (Vec<StepOutcome>, String, Vec<bool>) {
     let steps = Steps {
         agent,
         env,
@@ -670,8 +737,10 @@ pub(super) async fn run_calls_for_test(
         state: Mutex::default(),
     };
     let mut outs = Vec::new();
+    let mut stops = Vec::new();
     for (tool, input) in calls {
         outs.push(steps.execute(tool, input.clone()).await);
+        stops.push(steps.take_stop_retry());
     }
     let mut report = aivyx_playbooks::Report {
         name: plan.name.clone(),
@@ -679,7 +748,7 @@ pub(super) async fn run_calls_for_test(
         steps: Vec::new(),
     };
     let notes = steps.taint_notes(&mut report);
-    (outs, notes)
+    (outs, notes, stops)
 }
 
 impl ConcreteAgent {
@@ -751,7 +820,7 @@ impl ConcreteAgent {
         // A value typed into the file itself is shown as its handle too.
         let text = scrubber.scrub_str(&plan.approval_text());
         if !approved {
-            self.playbook_approvals.record(call, &text);
+            self.playbook_approvals.record(call, &text, env.turn_id);
             return ToolOutcome::RequiresEscalation {
                 reason: text,
                 scope: None,
@@ -760,12 +829,18 @@ impl ConcreteAgent {
         // Fail closed: with no record of what the operator was shown (an
         // approval parked before a restart, or a record evicted), there is
         // nothing to hold this run to.
-        match self.playbook_approvals.take(call, &text) {
-            Some(true) => {}
-            Some(false) => return failed(tool_id, CHANGED),
+        let tainted = match self.playbook_approvals.take(call, &text) {
+            Some((true, tainted)) => tainted,
+            Some((false, _)) => return failed(tool_id, CHANGED),
             None => return failed(tool_id, NOT_SHOWN),
-        }
-        let report = self.run_plan(env, &plan, &scrubber, true).await;
+        };
+        // The call's batch tripped Picket (recorded when it was shown):
+        // however it was approved, the run starts tainted.
+        let env = TurnCallEnv {
+            injection_tainted: env.injection_tainted || tainted,
+            ..*env
+        };
+        let report = self.run_plan(&env, &plan, &scrubber, true).await;
         ToolOutcome::Completed {
             output: Value::String(report.text),
             verified: Verification::NotApplicable,
@@ -931,13 +1006,23 @@ mod tests {
     #[test]
     fn a_shown_plan_must_match_and_is_used_once() {
         let s = ShownPlans::default();
-        s.record([1; 32], "plan a");
-        assert_eq!(s.take([1; 32], "plan b"), Some(false));
+        let turn = TurnId::new();
+        s.record([1; 32], "plan a", turn);
+        assert_eq!(s.take([1; 32], "plan b"), Some((false, false)));
         assert_eq!(s.take([1; 32], "plan a"), None, "consumed");
-        s.record([2; 32], "plan a");
-        assert_eq!(s.take([2; 32], "plan a"), Some(true));
+        s.record([2; 32], "plan a", turn);
+        assert_eq!(s.take([2; 32], "plan a"), Some((true, false)));
+        // A taint marks only this turn's records made since the mark.
+        s.record([3; 32], "old", turn);
+        let mark = s.mark();
+        s.record([4; 32], "new", turn);
+        s.record([5; 32], "other turn", TurnId::new());
+        s.taint_since(turn, mark);
+        assert_eq!(s.take([3; 32], "old"), Some((true, false)));
+        assert_eq!(s.take([4; 32], "new"), Some((true, true)));
+        assert_eq!(s.take([5; 32], "other turn"), Some((true, false)));
         for i in 0..=SHOWN_PLANS_KEPT {
-            s.record([i as u8; 32], "x");
+            s.record([i as u8; 32], "x", turn);
         }
         assert_eq!(s.take([0; 32], "x"), None, "the oldest is dropped");
     }

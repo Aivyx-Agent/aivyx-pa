@@ -93,10 +93,17 @@ reached only where no runner is attached, and refuses.
      call did (the turn loop computes this over the batch's results before
      asking about the `playbook.run`, and passes it through
      `seek_approval` → `run_tool_call` → `playbook_call` → `run_plan` in
-     the call env, so the run starts tainted; its report says so). A
-     Picket hit ends the turn escalated after its batch, so no earlier
-     batch of the turn can carry one, and pa keeps no session-level
-     injection flag. Outbound means the step's required scope base is in
+     the call env, so the run starts tainted; its report says so). The
+     taint is also kept in the call's shown-plan record (`ShownPlans`,
+     marked after the batch for each `playbook.run` that stopped to ask),
+     the choke point every approval path takes: an approval given later
+     (parked and resolved through `ResolveParkedStep`, or the operator's
+     reply on a channel that can't ask) still starts the run tainted, and
+     the plan's ask (so a parked entry and the refusal) carries a note
+     saying so. A restart loses the record and the approval fails closed,
+     as before. A Picket hit ends the turn escalated after its batch, so
+     no earlier batch of the turn can carry one, and pa keeps no
+     session-level injection flag. Outbound means the step's required scope base is in
      the `net.*` or `web.*` area (Rampart's network tools), or an
      integration send or write
      (`aivyx_capability::is_withheld_integration_base`), or one of
@@ -138,12 +145,24 @@ reached only where no runner is attached, and refuses.
    honours by handing it to its inner channel (user decision 2026-12-21:
    a parked step could later run through `ResolveParkedStep` outside its
    run). Approved, the step runs with `operator_approved` (one answer
-   covers its retries). Declined, timed out, or with no one to ask (a
+   covers its retries). A Picket hit on a call the executor can't place
+   is noted at run level, not on a guessed step's line. Declined, timed out, or with no one to ask (a
    channel that can't, a `supervised` area's unattended run, an operator
    run over IPC with no approver), the step fails at once (no retries,
    no retry waits) with a report line saying it needed approval and why,
    and the run stops per its `on_fail`. A schedule run never asks: the
    step fails. Never silently allowed.
+
+   **Warnings** (user decision 2026-12-21). The rules judge each step on
+   its own, so a playbook that writes a captured value into a file and
+   later runs a command naming that file (write, then run) runs the
+   captured content without a prompt. `aivyx_core::playbook_warnings`,
+   printed by `aivyx-pa playbook check`, warns about that (a step with a
+   `path` and a `{{var:…}}` in another field, then a `shell.exec` /
+   `shell.spawn` step whose input names the path or its file name) and
+   about a capture regex that takes "anything" (an unescaped `.`, `\S` or
+   negated class repeated by `+`, `*` or `{`) feeding a command step.
+   Warnings never block a run (they are not `playbook_problems`).
 
 A step that names `playbook.run` is refused (no nesting); a step refuses
 to start once the turn is cancelled. A federation peer is refused both

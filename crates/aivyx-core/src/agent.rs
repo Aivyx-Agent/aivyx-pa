@@ -92,6 +92,13 @@ pub const DEFAULT_REPEAT_CALL_LIMIT: usize = 3;
 /// model as failed, so it can ask again in a later step.
 pub const MAX_BATCH_CALLS: usize = 8;
 
+/// Appended to a `playbook.run` call's plan text when another tool output
+/// in its batch tripped Picket (A28): the run will start tainted, whenever
+/// it is approved.
+const PLAYBOOK_TAINTED_BATCH: &str = "\nNote: another tool output in this step was flagged by \
+     the injection scan (Picket) as a likely prompt injection, so this run starts tainted: its \
+     network, outbound and command steps will ask on their own first.\n";
+
 /// Wall-clock deadline for a single turn. Phase 3 task 4 adds the first
 /// code path that emits `TurnOutcome::TimedOut`. A background task
 /// spawned by the turn loop cancels the channel's cancellation token
@@ -1059,6 +1066,7 @@ impl ConcreteAgent {
             if pause {
                 deadline.pause();
             }
+            let shown_mark = self.playbook_approvals.mark();
             let results = self.run_batch(&env, batch).await;
             if pause {
                 deadline.resume();
@@ -1070,28 +1078,40 @@ impl ConcreteAgent {
             // escalated after it, so no earlier step of the turn can have):
             // a `playbook.run` approved below starts its run tainted. pa
             // keeps no session-level injection flag.
+            let batch_tainted = results.iter().any(|(_, _, r)| r.is_some());
             let approval_env = TurnCallEnv {
-                injection_tainted: results.iter().any(|(_, _, r)| r.is_some()),
+                injection_tainted: batch_tainted,
                 ..env
             };
+            // The batch's `playbook.run` calls that stopped to ask keep the
+            // taint in their shown-plan record, so an approval given later
+            // (parked, or the operator's reply) runs tainted too.
+            if batch_tainted {
+                self.playbook_approvals.taint_since(env.turn_id, shown_mark);
+            }
 
             for ((observation, outcome, injection_reason), (call_id, call_input)) in
                 results.into_iter().zip(inputs)
             {
                 let (mut observation, mut outcome, mut injection_reason) =
                     (observation, outcome, injection_reason);
+                // The plan's ask (and a parked entry or the refusal the
+                // operator replies to) says the run will start tainted.
+                if batch_tainted
+                    && let ToolOutcome::RequiresEscalation { reason, .. } = &mut outcome
+                    && self
+                        .tools
+                        .get(call_id)
+                        .is_some_and(|t| t.name() == crate::PLAYBOOK_RUN_TOOL)
+                {
+                    reason.push_str(PLAYBOOK_TAINTED_BATCH);
+                }
                 if let ToolOutcome::RequiresEscalation { reason, .. } = &outcome
                     && injection_reason.is_none()
                 {
                     let reason = reason.clone();
                     if let Some(resolved) = self
-                        .seek_approval(
-                            &approval_env,
-                            &mut deadline,
-                            call_id,
-                            call_input,
-                            &reason,
-                        )
+                        .seek_approval(&approval_env, &mut deadline, call_id, call_input, &reason)
                         .await
                     {
                         (observation, outcome, injection_reason) = resolved;
@@ -11254,9 +11274,9 @@ check = "none"
         pb_rig_full(files, inputs, answers, false).await
     }
 
-    /// As [`pb_rig_turns`]; `batch_read`: the model's first step is one
-    /// batch, a direct `step.read` call (its output trips Picket) and then
-    /// the `playbook.run` call.
+    /// As [`pb_rig_turns`]; `batch_read`: the model's first step in the
+    /// first turn is one batch, a direct `step.read` call (its output trips
+    /// Picket) and then the `playbook.run` call.
     async fn pb_rig_full(
         files: &[(&str, &str)],
         inputs: Vec<Value>,
@@ -11339,7 +11359,7 @@ check = "none"
                     extracted_from_text: None,
                     operator_approved: false,
                 };
-                let first = if batch_read {
+                let first = if batch_read && n == 0 {
                     NextStep::ToolCalls(vec![
                         call(read_id, json!({"say": "page"})),
                         call(run_id, input),
@@ -12272,7 +12292,10 @@ check = "none"
         let asked = r.asked();
         assert_eq!(asked.len(), 2, "{asked:?}");
         assert_eq!(asked[1].tool, "step.write");
-        assert_eq!(asked[1].input["path"], ".bashrc", "the substituted input is shown");
+        assert_eq!(
+            asked[1].input["path"], ".bashrc",
+            "the substituted input is shown"
+        );
         assert!(asked[1].reason.contains("captured"), "{}", asked[1].reason);
         // Step 2 after its approval, step 3 (a literal the plan showed) without.
         assert_eq!(r.write.got.lock().unwrap().len(), 2);
@@ -12344,10 +12367,90 @@ check = "none"
         assert_eq!(asked.len(), 2, "the plan, then step 2: {asked:?}");
         assert_eq!(asked[0].tool, "playbook.run");
         assert_eq!(asked[1].tool, "step.net");
-        assert!(asked[1].reason.contains("injection scan"), "{}", asked[1].reason);
-        assert!(asked[1].reason.contains("earlier in this turn"), "{}", asked[1].reason);
+        assert!(
+            asked[1].reason.contains("injection scan"),
+            "{}",
+            asked[1].reason
+        );
+        assert!(
+            asked[1].reason.contains("earlier in this turn"),
+            "{}",
+            asked[1].reason
+        );
         assert!(r.net.got.lock().unwrap().is_empty(), "the post never ran");
-        assert!(r.report().contains("stopped: step 2 failed"), "{}", r.report());
+        assert!(
+            r.report().contains("stopped: step 2 failed"),
+            "{}",
+            r.report()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tainted_batch_playbook_run_parked_then_approved_runs_tainted() {
+        let parked = crate::Approval::Parked {
+            id: "ab12cd34".into(),
+        };
+        let pb = pb_taint("step.fetch");
+        let r = pb_rig_full(
+            &[("taint", &pb)],
+            vec![json!({"name": "taint"})],
+            &[parked],
+            true,
+        )
+        .await;
+        r.go().await;
+        let asked = r.asked();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        // The parked entry says the batch was flagged.
+        assert!(
+            asked[0].reason.contains("injection scan"),
+            "{}",
+            asked[0].reason
+        );
+        // Approved later, outside the batch: the run keeps its taint, so
+        // step 2 asks (no one answers) and fails.
+        let out = r
+            .agent
+            .run_approved_call("playbook.run", json!({"name": "taint"}), &r.channel)
+            .await
+            .expect("the parked run");
+        assert!(out.contains("stopped: step 2 failed"), "{out}");
+        assert!(r.net.got.lock().unwrap().is_empty(), "the post never ran");
+        assert_eq!(r.asked().last().unwrap().tool, "step.net");
+    }
+
+    #[tokio::test]
+    async fn a_tainted_batch_playbook_run_approved_by_a_reply_runs_tainted() {
+        let pb = pb_taint("step.fetch");
+        for tainted in [true, false] {
+            // A channel that can't ask: turn 1 is refused; the operator's
+            // "yes" in turn 2 approves the call the model repeats.
+            let r = pb_rig_full(
+                &[("taint", &pb)],
+                vec![
+                    json!({"name": "taint"}),
+                    json!({"name": "taint", "confirmed": true}),
+                ],
+                &[],
+                tainted,
+            )
+            .await;
+            let out = r.go().await;
+            assert!(matches!(out, TurnOutcome::Escalated { .. }), "{out:?}");
+            r.turn(Message::text(r.channel.session_id(), "yes")).await;
+            let net = r.net.got.lock().unwrap().len();
+            if tainted {
+                assert_eq!(net, 0, "{}", r.report());
+                assert!(
+                    r.report().contains("stopped: step 2 failed"),
+                    "{}",
+                    r.report()
+                );
+            } else {
+                assert_eq!(net, 1, "an untainted batch stays untainted: {}", r.report());
+                assert!(r.report().contains("succeeded (3 steps)"), "{}", r.report());
+            }
+        }
     }
 
     #[tokio::test]
@@ -12394,7 +12497,10 @@ check = "none"
         assert!(!report.outcome.contains("cancelled"), "{}", report.text);
         assert_eq!(r.says(), ["after"], "{}", report.text);
         // The same for no one to ask, and on a schedule.
-        for by in [crate::PlaybookRunBy::Operator, crate::PlaybookRunBy::Schedule] {
+        for by in [
+            crate::PlaybookRunBy::Operator,
+            crate::PlaybookRunBy::Schedule,
+        ] {
             let pb = pb.replace("name = \"sh\"", "name = \"sh\"\nunattended = true");
             let r = pb_rig(&[("sh", &pb)], json!({}), &[]).await;
             let report = tokio::time::timeout(
@@ -12403,7 +12509,11 @@ check = "none"
             )
             .await
             .expect("no retry wait");
-            assert!(report.text.contains("1 attempt,"), "{by:?}: {}", report.text);
+            assert!(
+                report.text.contains("1 attempt,"),
+                "{by:?}: {}",
+                report.text
+            );
         }
     }
 
@@ -12413,7 +12523,11 @@ check = "none"
         let r = pb_rig(&[("sh", &pb)], json!({}), &[]).await;
         let report = pb_operator_run(&r, "sh", crate::PlaybookRunBy::Operator).await;
         assert_eq!(report.outcome, "failed at step 2", "{}", report.text);
-        assert!(report.text.contains("needs your approval"), "{}", report.text);
+        assert!(
+            report.text.contains("needs your approval"),
+            "{}",
+            report.text
+        );
         assert!(r.sh.got.lock().unwrap().is_empty());
         let asked = r.asked();
         assert_eq!(asked.len(), 1);
@@ -12445,7 +12559,11 @@ check = "none"
             let pb = pb_capture(value, "step.sh", "cmd");
             let r = pb_rig(&[("cap", &pb)], json!({}), &[]).await;
             let report = pb_operator_run(&r, "cap", crate::PlaybookRunBy::Operator).await;
-            assert_eq!(report.outcome, "failed at step 2", "{value}: {}", report.text);
+            assert_eq!(
+                report.outcome, "failed at step 2",
+                "{value}: {}",
+                report.text
+            );
             assert!(report.text.contains("captured"), "{value}: {}", report.text);
             assert!(r.sh.got.lock().unwrap().is_empty(), "{value}");
             assert_eq!(r.asked().len(), 1, "{value}");
@@ -12481,17 +12599,90 @@ check = "none"
             // ... and a later network step asks.
             ("step.net", json!({"say": "zzz"})),
         ];
-        let (outs, notes) = playbook::run_calls_for_test(&r.agent, &env, &plan, true, &calls).await;
-        assert!(!outs[0].ok && outs[0].text.contains("captured"), "{:?}", outs[0]);
-        assert!(!outs[1].ok && outs[1].text.contains("declined"), "{:?}", outs[1]);
+        let (outs, notes, _) =
+            playbook::run_calls_for_test(&r.agent, &env, &plan, true, &calls).await;
+        assert!(
+            !outs[0].ok && outs[0].text.contains("captured"),
+            "{:?}",
+            outs[0]
+        );
+        assert!(
+            !outs[1].ok && outs[1].text.contains("declined"),
+            "{:?}",
+            outs[1]
+        );
         assert!(outs[2].ok, "{:?}", outs[2]);
-        assert!(!outs[3].ok && outs[3].text.contains("injection scan"), "{:?}", outs[3]);
+        assert!(
+            !outs[3].ok && outs[3].text.contains("injection scan"),
+            "{:?}",
+            outs[3]
+        );
         let asked = r.asked();
         assert_eq!(asked.len(), 2, "{asked:?}");
         assert_eq!(asked[0].input["path"], ".zshrc");
         assert_eq!(asked[1].tool, "step.net");
         assert!(r.write.got.lock().unwrap().is_empty());
         assert!(notes.contains("injection scan"), "{notes}");
+    }
+
+    /// `text` parsed and planned with no params or notes.
+    fn pb_parse(text: &str, name: &str) -> aivyx_playbooks::Plan {
+        aivyx_playbooks::Playbook::from_toml(text, name)
+            .unwrap()
+            .plan(&[], &Default::default(), &|_: &str, _: &str| None)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_unplaced_refused_step_is_not_retried_and_its_taint_is_noted_at_run_level() {
+        let pb = r#"
+name = "unplaced"
+[[step]]
+tool = "step.read"
+input = { say = "fetched" }
+check = "none"
+[[step]]
+tool = "step.write"
+input = { say = "x", path = "notes.txt" }
+check = "none"
+retries = 2
+retry_delay_secs = 100
+"#;
+        let r = pb_rig(&[], json!({}), &[crate::Approval::Denied]).await;
+        let plan = pb_parse(pb, "unplaced");
+        let cancel = CancellationToken::new();
+        let effective = r.agent.effective_for(&r.channel);
+        let env = TurnCallEnv {
+            turn_id: TurnId::new(),
+            channel: &r.channel,
+            cancellation: &cancel,
+            effective: &effective,
+            message_origin: MessageOrigin::Operator,
+            playbook_step: true,
+            injection_tainted: false,
+        };
+        let write = || ("step.write", json!({"say": "zzz", "path": ".zshrc"}));
+        let calls = [
+            // Not step 1's input: an unplaced Picket hit, noted at run level
+            // (no guess at step 1's line).
+            ("step.read", json!({"say": "zzz"})),
+            // An unplaced write the plan can't show: refused, and the
+            // runner's retry checks (2 retries left, then 1) say stop.
+            write(),
+            write(),
+            write(),
+        ];
+        let (outs, notes, stops) =
+            playbook::run_calls_for_test(&r.agent, &env, &plan, true, &calls).await;
+        assert!(outs[0].ok, "{:?}", outs[0]);
+        assert!(notes.contains("injection scan"), "{notes}");
+        assert!(outs[1..].iter().all(|o| !o.ok), "{outs:?}");
+        assert_eq!(
+            stops,
+            [false, true, true, false],
+            "the third attempt has no retry left"
+        );
+        assert_eq!(r.asked().len(), 1, "decided once");
     }
 
     // ---- Playbooks (B4 fix wave 1): the call log behind `freeze` ----

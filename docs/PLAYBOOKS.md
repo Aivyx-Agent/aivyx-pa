@@ -183,7 +183,10 @@ as it will run and why:
   an earlier step's output in this run was flagged by the injection scan
   (Picket), or the agent called the playbook in the same batch as a tool
   whose output was flagged, the run is tainted (the flagged step's report
-  line, or a note at the end of the report, says so), and any later step
+  line, or a note at the end of the report, says so). A run called in
+  such a batch keeps its taint however you approve it: at once, later from
+  the review list (a parked approval), or by replying "yes" on a channel
+  that can't ask; its approval prompt says so. Any later step
   that reaches the network, sends something out or runs a command asks
   first: `net.*` and `web.*` tools, integration sends and writes (email,
   messages, Drive, Notion, Obsidian, n8n, contacts, calendar, another pa
@@ -215,6 +218,18 @@ once (no retries) and the run stops unless that step says `on_fail =
 (a channel that can't ask, a run from the terminal or the Studio with no
 prompt, a schedule), the step fails with a line saying it needed your
 approval and why.
+
+**Write, then run.** The rules above look at each step on its own. A
+playbook that writes a captured value into a file (a script, a config)
+and later runs a command naming that file runs the captured content as
+code without asking: the write is an ordinary write, and the command's
+input is the literal path the plan showed. `aivyx-pa playbook check`
+warns about this, and about a capture taken with a loose regex (`\S+`,
+`.+`, `.*`, `[^;]+` and the like) that feeds a command step. Warnings
+never stop a run. Keep capture regexes tight, matching exactly the shape
+you expect (`regex:version=([0-9]+\.[0-9]+)`, not `regex:version=(\S+)`):
+even a value that passes the plain-word rule can be a whole command name
+or another host.
 
 A run pauses the chat turn's 120-second limit. It is bounded instead by
 the playbook's own limits (50 steps, 600 seconds of retry waits per step),
