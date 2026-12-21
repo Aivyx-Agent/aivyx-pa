@@ -90,6 +90,7 @@ pub async fn handle_playbook_query(
     if !matches!(
         payload,
         QueryPayload::PlaybookList
+            | QueryPayload::PlaybookShow { .. }
             | QueryPayload::PlaybookRun { .. }
             | QueryPayload::PlaybookFreeze { .. }
     ) {
@@ -113,6 +114,10 @@ pub async fn handle_playbook_query(
     Some(match payload {
         QueryPayload::PlaybookList => QueryResponsePayload::Playbooks {
             playbooks: list_entries(library, known_tool),
+        },
+        QueryPayload::PlaybookShow { name } => match library.text(name) {
+            Ok(text) => QueryResponsePayload::PlaybookText { text },
+            Err(e) => error("playbook_show_refused", e),
         },
         QueryPayload::PlaybookRun { name, params } => {
             let channel = channel_factory(FrontendType::Local);
@@ -348,6 +353,31 @@ check = "none"
                 name: "host".into(),
                 pattern: Some("[a-z0-9]+".into())
             }]
+        );
+    }
+
+    #[tokio::test]
+    async fn show_returns_the_file_text_and_refuses_bad_names() {
+        let (_t, lib) = library(&[("probe", PROBE)]);
+        let agent: Arc<dyn Agent> = RunRecorder::new(Ok(report("succeeded")));
+        let show = |name: &str| QueryPayload::PlaybookShow { name: name.into() };
+        let r = ask(&show("probe"), Some(&lib), &|_| true, &agent, None).await;
+        assert_eq!(
+            r,
+            Some(QueryResponsePayload::PlaybookText { text: PROBE.into() })
+        );
+        for bad in ["absent", "../evil"] {
+            let r = ask(&show(bad), Some(&lib), &|_| true, &agent, None).await;
+            assert!(
+                matches!(&r, Some(QueryResponsePayload::QueryError { code, .. })
+                    if code == "playbook_show_refused"),
+                "{bad}: {r:?}"
+            );
+        }
+        let r = ask(&show("probe"), None, &|_| true, &agent, None).await;
+        assert!(
+            matches!(&r, Some(QueryResponsePayload::QueryError { code, .. }) if code == "playbooks_unavailable"),
+            "{r:?}"
         );
     }
 

@@ -38,6 +38,7 @@ use std::collections::{HashMap, HashSet};
 
 mod board_view;
 mod field_notes_view;
+mod playbooks_view;
 mod secrets_view;
 /// The Command Center home screen: a logbook rendered from the daemon's `Briefing`.
 mod command_center;
@@ -151,6 +152,8 @@ enum View {
     Secrets,
     /// Field notes — operator-approved facts about named targets.
     FieldNotes,
+    /// Playbooks — frozen, checked tool-call sequences the operator runs.
+    Playbooks,
     Chat,
     Memory,
     /// Chapter Codex — the knowledge-wiki: synthesized per-topic pages.
@@ -199,7 +202,7 @@ impl View {
     /// `groups`) — reordering this array is a bigger, riskier change than
     /// this comment fix, since other code (e.g. Tab-cycling) may depend on
     /// this exact order.
-    const ALL: [View; 28] = [
+    const ALL: [View; 29] = [
         View::Command,
         View::Chat,
         View::Missions,
@@ -228,6 +231,7 @@ impl View {
         View::Board,
         View::Secrets,
         View::FieldNotes,
+        View::Playbooks,
     ];
 
     /// The URL-hash slug for this view (deep-linking: `…/#memory`).
@@ -261,6 +265,7 @@ impl View {
             View::Board => "board",
             View::Secrets => "secrets",
             View::FieldNotes => "field-notes",
+            View::Playbooks => "playbooks",
         }
     }
 
@@ -300,6 +305,7 @@ impl View {
             View::Board => "Board",
             View::Secrets => "Secrets",
             View::FieldNotes => "Field notes",
+            View::Playbooks => "Playbooks",
         }
     }
 }
@@ -1117,6 +1123,7 @@ fn App() -> Element {
     let board_ui = use_signal(board_view::BoardUi::default);
     let secrets_ui = use_signal(secrets_view::SecretsUi::default);
     let field_notes_ui = use_signal(field_notes_view::FieldNotesUi::default);
+    let playbooks_ui = use_signal(playbooks_view::PlaybooksUi::default);
     let notify_config_ui = use_signal(NotifyConfigUi::default);
     let mut audit_page = use_signal(AuditState::default);
     let sessions_page = use_signal(SessionsState::default);
@@ -1154,7 +1161,7 @@ fn App() -> Element {
         ws_task(
             rx, missions, running_overlay, dashboard, memory, memory_ui, wiki, lattice, settings, agents,
             teams, documents, voice, skills, skills_ui, mcp, mcp_config_ui, tools, gallery, schedules_ui,
-            notifications, loop_ui, reminders_ui, board_ui, secrets_ui, field_notes_ui, notify_config_ui, audit_page, sessions_page, connected, session, transcript, streaming,
+            notifications, loop_ui, reminders_ui, board_ui, secrets_ui, field_notes_ui, playbooks_ui, notify_config_ui, audit_page, sessions_page, connected, session, transcript, streaming,
             gate, mission_ui, server_info, routing, briefing,
         )
     });
@@ -1186,6 +1193,7 @@ fn App() -> Element {
     use_context_provider(|| board_ui);
     use_context_provider(|| secrets_ui);
     use_context_provider(|| field_notes_ui);
+    use_context_provider(|| playbooks_ui);
     use_context_provider(|| notify_config_ui);
     use_context_provider(|| audit_page);
     use_context_provider(|| sessions_page);
@@ -1406,6 +1414,7 @@ fn App() -> Element {
         View::Board => "Board",
         View::Secrets => "Secrets",
         View::FieldNotes => "Field notes",
+        View::Playbooks => "Playbooks",
     };
 
     rsx! {
@@ -1493,6 +1502,7 @@ fn App() -> Element {
                         View::Board => rsx! { board_view::BoardPanel {} },
                         View::Secrets => rsx! { secrets_view::SecretsPanel {} },
                         View::FieldNotes => rsx! { field_notes_view::FieldNotesPanel {} },
+                        View::Playbooks => rsx! { playbooks_view::PlaybooksPanel {} },
                         View::Settings => rsx! { SettingsPanel {} },
                         View::Agents => rsx! { AgentsPanel {} },
                         View::Teams => rsx! { TeamsPanel {} },
@@ -1731,6 +1741,7 @@ fn Sidebar(view: Signal<View>, nav_open: Signal<bool>) -> Element {
         (ICON_SETTINGS, "Settings", View::Settings),
         (ICON_SECURITY, "Secrets", View::Secrets),
         (ICON_DOCUMENTS, "Field notes", View::FieldNotes),
+        (ICON_TOOLS, "Playbooks", View::Playbooks),
     ];
     let more_open = open_groups().contains(nav_state::MORE);
     let mut toggle = move |key: &'static str| {
@@ -1980,7 +1991,7 @@ fn guide_page_for(v: View) -> usize {
         View::Chat | View::Missions => "chat-and-missions",
         View::Board => "board",
         View::Secrets => "access-and-settings",
-        View::FieldNotes => "access-and-settings",
+        View::FieldNotes | View::Playbooks => "access-and-settings",
         View::Memory | View::Wiki | View::Lattice => "memory",
         View::Skills | View::Agents => "skills-and-persona",
         View::Teams => "teams",
@@ -10623,6 +10634,7 @@ async fn ws_task(
     board_ui: Signal<board_view::BoardUi>,
     secrets_ui: Signal<secrets_view::SecretsUi>,
     field_notes_ui: Signal<field_notes_view::FieldNotesUi>,
+    playbooks_ui: Signal<playbooks_view::PlaybooksUi>,
     notify_config_ui: Signal<NotifyConfigUi>,
     audit_page: Signal<AuditState>,
     sessions_page: Signal<SessionsState>,
@@ -10668,7 +10680,7 @@ async fn ws_task(
         spawn(read_task(
             read, missions, running_overlay, dashboard, memory, memory_ui, wiki, lattice, settings, agents,
             teams, documents, voice, skills, skills_ui, mcp, mcp_config_ui, tools, gallery, schedules_ui,
-            notifications, loop_ui, reminders_ui, board_ui, secrets_ui, field_notes_ui, notify_config_ui, audit_page, sessions_page, connected, session, transcript, streaming,
+            notifications, loop_ui, reminders_ui, board_ui, secrets_ui, field_notes_ui, playbooks_ui, notify_config_ui, audit_page, sessions_page, connected, session, transcript, streaming,
             gate, mission_ui, server_info, routing, briefing,
         ));
 
@@ -10776,6 +10788,7 @@ async fn read_task(
     mut board_ui: Signal<board_view::BoardUi>,
     mut secrets_ui: Signal<secrets_view::SecretsUi>,
     mut field_notes_ui: Signal<field_notes_view::FieldNotesUi>,
+    mut playbooks_ui: Signal<playbooks_view::PlaybooksUi>,
     mut notify_config_ui: Signal<NotifyConfigUi>,
     mut audit_page: Signal<AuditState>,
     mut sessions_page: Signal<SessionsState>,
@@ -11256,6 +11269,36 @@ async fn read_task(
                     payload: QueryResponsePayload::QueryError { message, .. },
                 } if id.starts_with("notes-") => {
                     field_notes_ui.write().on_error(message);
+                }
+                DaemonEnvelope::QueryResponse {
+                    payload: QueryResponsePayload::Playbooks { playbooks },
+                    ..
+                } => {
+                    playbooks_ui.write().on_list(playbooks);
+                }
+                DaemonEnvelope::QueryResponse {
+                    id,
+                    payload: QueryResponsePayload::PlaybookText { text },
+                } => {
+                    playbooks_ui.write().on_text(&id, text);
+                }
+                DaemonEnvelope::QueryResponse {
+                    id,
+                    payload: QueryResponsePayload::PlaybookReport { text, outcome },
+                } => {
+                    playbooks_ui.write().on_report(&id, text, outcome);
+                }
+                DaemonEnvelope::QueryResponse {
+                    id,
+                    payload: QueryResponsePayload::QueryError { message, .. },
+                } if id == "playbook-list" => {
+                    playbooks_ui.write().on_list_error(message);
+                }
+                DaemonEnvelope::QueryResponse {
+                    id,
+                    payload: QueryResponsePayload::QueryError { message, .. },
+                } if id.starts_with("playbook-") => {
+                    playbooks_ui.write().on_error(&id, message);
                 }
                 DaemonEnvelope::QueryResponse {
                     payload: QueryResponsePayload::Reminders { reminders },

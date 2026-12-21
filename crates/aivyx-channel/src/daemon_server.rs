@@ -5330,6 +5330,7 @@ async fn handle_query(
             message: "field notes are answered by the connection loop".into(),
         },
         QueryPayload::PlaybookList
+        | QueryPayload::PlaybookShow { .. }
         | QueryPayload::PlaybookRun { .. }
         | QueryPayload::PlaybookFreeze { .. } => {
             QueryResponsePayload::QueryError {

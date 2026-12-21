@@ -718,6 +718,9 @@ pub enum QueryPayload {
     /// Playbooks (A28) — the operator's playbook library, each with its
     /// problems (unknown tools included). Responds with `Playbooks`.
     PlaybookList,
+    /// Playbooks (A28) — the file's text as written, for a read-only view.
+    /// Responds with `PlaybookText`; an unreadable name is a `QueryError`.
+    PlaybookShow { name: String },
     /// Playbooks (A28) — run one now, as the operator: no approval prompt
     /// (asking is the approval), every step through the normal per-call
     /// path. Answers when the run ends with `PlaybookReport`; a run that
@@ -1752,6 +1755,8 @@ pub enum QueryResponsePayload {
     NotesExported { toml: String },
     /// Response to [`QueryPayload::PlaybookList`], sorted by name.
     Playbooks { playbooks: Vec<PlaybookEntryWire> },
+    /// Response to [`QueryPayload::PlaybookShow`]: the file's text.
+    PlaybookText { text: String },
     /// Response to [`QueryPayload::PlaybookRun`]: the scrubbed report and
     /// the outcome (`succeeded`, `failed at step N`, `cancelled at step N`).
     PlaybookReport { text: String, outcome: String },
@@ -4106,6 +4111,7 @@ mod tests {
             QueryPayload::NotesImportPreview { toml: "version = 1\n".into() },
             QueryPayload::NotesExport,
             QueryPayload::PlaybookList,
+            QueryPayload::PlaybookShow { name: "probe-nas".into() },
             QueryPayload::PlaybookRun {
                 name: "probe-nas".into(),
                 params: [("host".to_string(), "nas01".to_string())].into_iter().collect(),
@@ -4171,6 +4177,7 @@ mod tests {
                     problems: vec!["step 1: check = \"TODO\"".into()],
                 }],
             },
+            QueryResponsePayload::PlaybookText { text: "name = \"probe-nas\"\n".into() },
             QueryResponsePayload::PlaybookReport {
                 text: "Playbook probe-nas succeeded (1 steps).".into(),
                 outcome: "succeeded".into(),

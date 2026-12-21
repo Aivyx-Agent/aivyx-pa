@@ -1,0 +1,484 @@
+//! The Studio's Playbooks page: the operator's frozen, checked tool-call
+//! sequences. List them with their problems, show a file read-only, and run
+//! one from a form with one field per param. The report text and outcome of
+//! the last run of each playbook stay in the page's state. Freezing a
+//! session into a draft is a CLI job (`aivyx-pa playbook freeze`); the page
+//! never writes a playbook.
+//!
+//! A run is one `PlaybookRun` query that the daemon answers when the run
+//! ends, and the daemon handles it in the connection's read loop, so while
+//! one runs this Studio connection receives nothing else. The page says so
+//! while it waits and does not poll.
+
+use std::collections::BTreeMap;
+
+use aivyx_capability::display::neutralise;
+use aivyx_ipc::protocol::{FrontendMessage, PlaybookEntryWire, PlaybookParamWire, QueryPayload};
+use dioxus::prelude::*;
+
+use crate::Sender;
+
+const SHOW_PREFIX: &str = "playbook-show-";
+const RUN_PREFIX: &str = "playbook-run-";
+
+/// The last run's report as the daemon sent it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunReport {
+    pub text: String,
+    pub outcome: String,
+}
+
+/// The page's state.
+#[derive(Default, Clone, PartialEq)]
+pub struct PlaybooksUi {
+    pub playbooks: Vec<PlaybookEntryWire>,
+    pub loaded: bool,
+    pub error: Option<String>,
+    /// A list-load error was already shown.
+    pub list_error_shown: bool,
+    /// The playbook whose file is open, with its text.
+    pub shown: Option<(String, String)>,
+    /// The playbook a run is waiting on.
+    pub running: Option<String>,
+    /// The last report per playbook, kept across runs and reloads.
+    pub reports: BTreeMap<String, RunReport>,
+}
+
+impl PlaybooksUi {
+    pub fn on_list(&mut self, playbooks: Vec<PlaybookEntryWire>) {
+        self.playbooks = playbooks;
+        self.loaded = true;
+        self.list_error_shown = false;
+        // A file that was deleted has nothing to show.
+        if let Some((name, _)) = &self.shown
+            && !self.playbooks.iter().any(|p| &p.name == name)
+        {
+            self.shown = None;
+        }
+    }
+
+    pub fn on_list_error(&mut self, message: String) {
+        if !self.list_error_shown {
+            self.list_error_shown = true;
+            self.error = Some(message);
+        }
+    }
+
+    pub fn begin_action(&mut self) {
+        self.error = None;
+    }
+
+    pub fn begin_run(&mut self, name: &str) {
+        self.begin_action();
+        self.running = Some(name.to_string());
+    }
+
+    pub fn on_text(&mut self, id: &str, text: String) {
+        if let Some(name) = id.strip_prefix(SHOW_PREFIX) {
+            self.shown = Some((name.to_string(), text));
+        }
+    }
+
+    pub fn on_report(&mut self, id: &str, text: String, outcome: String) {
+        if let Some(name) = id.strip_prefix(RUN_PREFIX) {
+            if self.running.as_deref() == Some(name) {
+                self.running = None;
+            }
+            self.reports.insert(name.to_string(), RunReport { text, outcome });
+        }
+    }
+
+    /// A failed query. A refused run leaves no report: `error` says why.
+    pub fn on_error(&mut self, id: &str, message: String) {
+        if let Some(name) = id.strip_prefix(RUN_PREFIX)
+            && self.running.as_deref() == Some(name)
+        {
+            self.running = None;
+        }
+        self.error = Some(message);
+    }
+}
+
+pub fn list_query() -> FrontendMessage {
+    FrontendMessage::Query { id: "playbook-list".into(), payload: QueryPayload::PlaybookList }
+}
+
+pub fn show_query(name: &str) -> FrontendMessage {
+    FrontendMessage::Query {
+        id: format!("{SHOW_PREFIX}{name}"),
+        payload: QueryPayload::PlaybookShow { name: name.into() },
+    }
+}
+
+pub fn run_query(name: &str, params: BTreeMap<String, String>) -> FrontendMessage {
+    FrontendMessage::Query {
+        id: format!("{RUN_PREFIX}{name}"),
+        payload: QueryPayload::PlaybookRun { name: name.into(), params },
+    }
+}
+
+/// The run form's values as the `params` map: every declared param, exactly
+/// as typed. A blank field is a missing param, and a value with `{{` is
+/// refused here with the daemon's reason (it could carry a secret handle
+/// the run's plan never showed).
+pub fn params_map(
+    declared: &[PlaybookParamWire],
+    values: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for p in declared {
+        let v = values.get(&p.name).map(String::as_str).unwrap_or("");
+        if v.trim().is_empty() {
+            return Err(format!("Fill in {}", neutralise(&p.name)));
+        }
+        if v.contains("{{") {
+            return Err(format!("{} can't contain \"{{{{\"", neutralise(&p.name)));
+        }
+        out.insert(p.name.clone(), v.to_string());
+    }
+    Ok(out)
+}
+
+/// The badge for an outcome: its label and the notice class to colour it.
+/// `succeeded` is ok, `failed at step N` is an error, anything else
+/// (`cancelled at step N`) a warning.
+pub fn outcome_badge(outcome: &str) -> (String, &'static str) {
+    let shown = neutralise(outcome);
+    let mut label = shown.clone();
+    if let Some(first) = label.get(..1) {
+        label = first.to_uppercase() + &label[1..];
+    }
+    let class = if outcome == "succeeded" {
+        "ok"
+    } else if outcome.starts_with("failed") {
+        "err"
+    } else {
+        "warn"
+    };
+    (label, class)
+}
+
+/// The problems as display rows, each neutralised (the text came from the
+/// daemon, and from files that may hold anything).
+pub fn problem_rows(problems: &[String]) -> Vec<String> {
+    problems.iter().map(|p| neutralise(p)).collect()
+}
+
+/// The list line's status: `"ready"` or `"2 problems"`.
+pub fn status_label(e: &PlaybookEntryWire) -> String {
+    match e.problems.len() {
+        0 => "ready".into(),
+        1 => "1 problem".into(),
+        n => format!("{n} problems"),
+    }
+}
+
+/// Whether the Run button works: no problems, and no other run waiting.
+pub fn can_run(e: &PlaybookEntryWire, running: Option<&str>) -> bool {
+    e.problems.is_empty() && running.is_none()
+}
+
+/// A file or report line by line, each line neutralised (a control or
+/// disguising character shown as its escape), as the CLI prints it.
+pub fn display_text(text: &str) -> String {
+    text.lines().map(neutralise).collect::<Vec<_>>().join("\n")
+}
+
+#[component]
+pub fn PlaybooksPanel() -> Element {
+    let ws = use_context::<Sender>();
+    let mut ui = use_context::<Signal<PlaybooksUi>>();
+
+    use_effect(move || {
+        ws.send(list_query());
+    });
+
+    let s = ui();
+    rsx! {
+        div { class: "settings",
+            div { class: "panel-head",
+                h3 { "Playbooks" }
+                if s.loaded {
+                    span { class: "label-tech", "{s.playbooks.len()} playbooks" }
+                }
+                button { class: "btn-ghost", onclick: move |_| { ws.send(list_query()); }, "Refresh" }
+            }
+            p { class: "help",
+                "Frozen, checked tool-call sequences. Running one is your approval: every step still goes through the normal tool path (permissions, audit, secrets). Make a new one with `aivyx-pa playbook freeze`."
+            }
+            if let Some(err) = s.error.clone() {
+                div { class: "notice err", role: "alert",
+                    "{err} "
+                    button { class: "btn-ghost", onclick: move |_| ui.write().error = None, "Dismiss" }
+                }
+            }
+            if let Some(name) = s.running.clone() {
+                div { class: "notice", role: "status",
+                    "Running {name}. This Studio connection waits for it: chat and other pages answer again when the run ends. Closing the tab cancels it between steps."
+                }
+            }
+            if s.loaded && s.playbooks.is_empty() {
+                div { class: "glass-card", style: "margin-top:16px;",
+                    p { class: "help", "No playbooks yet. Freeze one from a session with `aivyx-pa playbook freeze`." }
+                }
+            }
+            for e in s.playbooks.iter() {
+                PlaybookCard { key: "{e.name}", entry: e.clone() }
+            }
+        }
+    }
+}
+
+#[component]
+fn PlaybookCard(entry: PlaybookEntryWire) -> Element {
+    let ws = use_context::<Sender>();
+    let mut ui = use_context::<Signal<PlaybooksUi>>();
+    let mut values = use_signal(BTreeMap::<String, String>::new);
+    let mut form_error = use_signal(|| Option::<String>::None);
+
+    let s = ui();
+    let name = entry.name.clone();
+    let open = s.shown.as_ref().filter(|(n, _)| *n == name).map(|(_, t)| display_text(t));
+    let report = s.reports.get(&name).cloned();
+    let runnable = can_run(&entry, s.running.as_deref());
+    let rows = problem_rows(&entry.problems);
+    let status = status_label(&entry);
+    let title = neutralise(&entry.name);
+    let desc = neutralise(&entry.description);
+
+    rsx! {
+        div { class: "glass-card", style: "margin-top:16px;",
+            div { style: "display:flex; gap:8px; align-items:baseline; flex-wrap:wrap;",
+                h4 { style: "margin:0;", "{title}" }
+                span { class: "label-tech", "{status}" }
+                if entry.unattended {
+                    span { class: "label-tech", "unattended" }
+                }
+            }
+            if !desc.is_empty() {
+                p { class: "help", "{desc}" }
+            }
+            if !rows.is_empty() {
+                div { class: "notice err", role: "alert",
+                    for (i, r) in rows.iter().enumerate() {
+                        div { key: "{i}", "{r}" }
+                    }
+                }
+            }
+            if !entry.params.is_empty() {
+                div { style: "display:grid; gap:6px; margin-top:8px;",
+                    for p in entry.params.iter() {
+                        label { key: "{p.name}", class: "help",
+                            "{neutralise(&p.name)}"
+                            if let Some(pat) = p.pattern.clone() {
+                                span { class: "label-tech", " must match {neutralise(&pat)}" }
+                            }
+                            input {
+                                class: "input",
+                                "aria-label": "{p.name}",
+                                value: "{values().get(&p.name).cloned().unwrap_or_default()}",
+                                oninput: {
+                                    let key = p.name.clone();
+                                    move |e: FormEvent| { values.write().insert(key.clone(), e.value()); }
+                                },
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(err) = form_error() {
+                div { class: "notice err", role: "alert", "{err}" }
+            }
+            div { style: "display:flex; gap:8px; margin-top:8px;",
+                button {
+                    class: "btn",
+                    disabled: !runnable,
+                    onclick: {
+                        let name = name.clone();
+                        let declared = entry.params.clone();
+                        move |_| match params_map(&declared, &values()) {
+                            Ok(params) => {
+                                form_error.set(None);
+                                ui.write().begin_run(&name);
+                                ws.send(run_query(&name, params));
+                            }
+                            Err(e) => form_error.set(Some(e)),
+                        }
+                    },
+                    "Run"
+                }
+                button {
+                    class: "btn-ghost",
+                    onclick: {
+                        let name = name.clone();
+                        move |_| {
+                            if ui().shown.as_ref().is_some_and(|(n, _)| *n == name) {
+                                ui.write().shown = None;
+                            } else {
+                                ui.write().begin_action();
+                                ws.send(show_query(&name));
+                            }
+                        }
+                    },
+                    if open.is_some() { "Hide file" } else { "Show file" }
+                }
+            }
+            if let Some(text) = open {
+                pre { class: "help", style: "white-space:pre-wrap; margin-top:8px;", "{text}" }
+            }
+            if let Some(r) = report {
+                {
+                    let (label, class) = outcome_badge(&r.outcome);
+                    let body = display_text(&r.text);
+                    rsx! {
+                        div { style: "margin-top:12px;",
+                            strong { "Last run " }
+                            span { class: "notice {class}", style: "padding:2px 8px;", "{label}" }
+                            pre { class: "help", style: "white-space:pre-wrap;", "{body}" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn param(name: &str) -> PlaybookParamWire {
+        PlaybookParamWire { name: name.into(), pattern: None }
+    }
+
+    fn entry(name: &str, problems: &[&str]) -> PlaybookEntryWire {
+        PlaybookEntryWire {
+            name: name.into(),
+            description: String::new(),
+            unattended: false,
+            params: Vec::new(),
+            problems: problems.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn vals(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn params_map_keeps_every_declared_param_exactly_as_typed() {
+        let got = params_map(&[param("host"), param("dir")], &vals(&[("host", " nas01"), ("dir", "/a b"), ("extra", "x")]));
+        assert_eq!(got, Ok(vals(&[("host", " nas01"), ("dir", "/a b")])));
+        assert_eq!(params_map(&[], &BTreeMap::new()), Ok(BTreeMap::new()));
+    }
+
+    #[test]
+    fn params_map_refuses_blank_and_handle_carrying_values() {
+        assert_eq!(params_map(&[param("host")], &vals(&[("host", "  ")])), Err("Fill in host".into()));
+        assert_eq!(params_map(&[param("host")], &BTreeMap::new()), Err("Fill in host".into()));
+        let e = params_map(&[param("host")], &vals(&[("host", "{{secret:pw}}")])).unwrap_err();
+        assert!(e.starts_with("host can't contain"), "{e}");
+    }
+
+    #[test]
+    fn outcome_badges_by_kind() {
+        assert_eq!(outcome_badge("succeeded"), ("Succeeded".into(), "ok"));
+        assert_eq!(outcome_badge("failed at step 2"), ("Failed at step 2".into(), "err"));
+        assert_eq!(outcome_badge("cancelled at step 3"), ("Cancelled at step 3".into(), "warn"));
+        // A hostile outcome is shown as escapes.
+        assert_eq!(outcome_badge("x\u{202e}y").0, "X\\u{202e}y");
+        assert_eq!(outcome_badge("").0, "");
+    }
+
+    #[test]
+    fn problems_become_neutralised_rows_and_a_status() {
+        let rows = problem_rows(&["step 1: check = \"TODO\"".into(), "bad\u{202e}name".into()]);
+        assert_eq!(rows, ["step 1: check = \"TODO\"", "bad\\u{202e}name"]);
+        assert_eq!(status_label(&entry("a", &[])), "ready");
+        assert_eq!(status_label(&entry("a", &["x"])), "1 problem");
+        assert_eq!(status_label(&entry("a", &["x", "y"])), "2 problems");
+    }
+
+    #[test]
+    fn run_needs_no_problems_and_no_run_waiting() {
+        assert!(can_run(&entry("a", &[]), None));
+        assert!(!can_run(&entry("a", &["x"]), None));
+        assert!(!can_run(&entry("a", &[]), Some("b")));
+    }
+
+    #[test]
+    fn display_text_neutralises_per_line_and_keeps_the_lines() {
+        assert_eq!(display_text("a = 1\nb\u{202e} = 2\n"), "a = 1\nb\\u{202e} = 2");
+    }
+
+    #[test]
+    fn queries_carry_the_name_in_payload_and_correlation_id() {
+        match run_query("probe", vals(&[("host", "nas01")])) {
+            FrontendMessage::Query { id, payload: QueryPayload::PlaybookRun { name, params } } => {
+                assert_eq!((id.as_str(), name.as_str()), ("playbook-run-probe", "probe"));
+                assert_eq!(params, vals(&[("host", "nas01")]));
+            }
+            m => panic!("{m:?}"),
+        }
+        match show_query("probe") {
+            FrontendMessage::Query { id, payload: QueryPayload::PlaybookShow { name } } => {
+                assert_eq!((id.as_str(), name.as_str()), ("playbook-show-probe", "probe"));
+            }
+            m => panic!("{m:?}"),
+        }
+    }
+
+    #[test]
+    fn state_keeps_the_last_report_per_playbook_across_reloads() {
+        let mut ui = PlaybooksUi::default();
+        ui.on_list(vec![entry("a", &[]), entry("b", &[])]);
+        ui.begin_run("a");
+        assert_eq!(ui.running.as_deref(), Some("a"));
+        ui.on_report("playbook-run-a", "t1".into(), "succeeded".into());
+        assert_eq!(ui.running, None);
+        ui.begin_run("a");
+        ui.on_report("playbook-run-a", "t2".into(), "failed at step 1".into());
+        ui.on_report("playbook-run-b", "tb".into(), "succeeded".into());
+        ui.on_list(vec![entry("a", &[]), entry("b", &[])]);
+        assert_eq!(ui.reports["a"], RunReport { text: "t2".into(), outcome: "failed at step 1".into() });
+        assert_eq!(ui.reports["b"].text, "tb");
+    }
+
+    #[test]
+    fn a_refused_run_clears_running_and_shows_the_reason_without_a_report() {
+        let mut ui = PlaybooksUi::default();
+        ui.begin_run("a");
+        ui.on_error("playbook-run-a", "playbook a can't run: missing param".into());
+        assert_eq!(ui.running, None);
+        assert!(ui.error.as_deref().unwrap().contains("missing param"));
+        assert!(ui.reports.is_empty());
+        // An error for another query leaves a waiting run alone.
+        ui.begin_run("b");
+        ui.on_error("playbook-show-a", "gone".into());
+        assert_eq!(ui.running.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn show_text_is_kept_until_the_file_leaves_the_list() {
+        let mut ui = PlaybooksUi::default();
+        ui.on_list(vec![entry("a", &[])]);
+        ui.on_text("playbook-show-a", "name = \"a\"".into());
+        assert_eq!(ui.shown, Some(("a".into(), "name = \"a\"".into())));
+        ui.on_list(vec![entry("a", &[])]);
+        assert!(ui.shown.is_some());
+        ui.on_list(vec![]);
+        assert!(ui.shown.is_none());
+    }
+
+    #[test]
+    fn a_list_error_shows_once() {
+        let mut ui = PlaybooksUi::default();
+        ui.on_list_error("down".into());
+        ui.error = None;
+        ui.on_list_error("down".into());
+        assert!(ui.error.is_none());
+        ui.on_list(vec![]);
+        ui.on_list_error("down".into());
+        assert!(ui.error.is_some());
+    }
+}

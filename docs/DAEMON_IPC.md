@@ -634,7 +634,7 @@ pointing at `aivyx-pa playbook check <name>`).
 ### Playbooks
 
 The operator's playbooks (A28): `<name>.toml` files in the instance's
-playbooks directory. Three queries, answered by the connection loop before
+playbooks directory. Four queries, answered by the connection loop before
 `handle_query`, and **operator-only**: no tool reaches them (the model has
 `playbook.list` and `playbook.run`, whose run waits for the operator's
 approval of its plan).
@@ -646,6 +646,11 @@ approval of its plan).
   a parse error, the validation problems (`check = "TODO"` included), a tool
   this daemon doesn't have, and a step that would start another playbook.
   Empty means ready to run.
+- **`PlaybookShow { name }`** -> `PlaybookText { text }`. The file's text as
+  written, for a read-only view (the CLI's `show`; the client neutralises
+  disguising characters before display). A bad or unknown name is a
+  `QueryError` with `code` `playbook_show_refused`. A read, not an operator
+  action.
 - **`PlaybookRun { name, params }`** -> `PlaybookReport { text, outcome }`.
   `params` is an object of strings (defaults to empty). Asking is the
   approval: nothing is asked, and every step still goes through the normal
@@ -676,7 +681,7 @@ approval of its plan).
   records no calls.
 
 Errors are `QueryError` with `code` `playbooks_unavailable` (no library on
-this daemon), `playbook_refused`, `playbook_freeze_refused` or
+this daemon), `playbook_show_refused`, `playbook_refused`, `playbook_freeze_refused` or
 `playbook_freeze_unavailable`. `PlaybookRun` and `PlaybookFreeze` count as
 **operator activity**; `PlaybookList` doesn't. Each run records the step loop's
 `PlaybookRunStarted`, `PlaybookStep` and `PlaybookRunFinished`, then the
