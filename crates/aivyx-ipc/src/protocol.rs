@@ -168,6 +168,18 @@ pub struct PlaybookEntryWire {
     pub problems: Vec<String>,
 }
 
+/// Which of a session's recorded tool calls `PlaybookFreeze` drafts from.
+/// Calls are numbered from 1, oldest first, among the ones the daemon
+/// still holds for the session (the last 50, in memory only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "by", rename_all = "snake_case")]
+pub enum PlaybookFreezeRange {
+    /// The last `n` calls.
+    Last { n: usize },
+    /// Calls `from` to `to`, both included.
+    Span { from: usize, to: usize },
+}
+
 /// The tail of the daemon's refusal for a field-notes proposal id that is
 /// not in the queue (`Refusal::UnknownProposal`): since aivyx-fieldnotes
 /// 0.1.4 a re-proposal of the same fact replaces a pending one under a new
@@ -227,8 +239,9 @@ impl From<String> for SecretText {
 /// the existing turn-loop / gate-resolution paths. The exceptions are the
 /// operator-initiated `Secret*` queries (`SecretSet`, `SecretBind`,
 /// `SecretRemove`), which change the secret store and are audited as
-/// operator actions, and `PlaybookRun`, which runs an operator's playbook
-/// (audited as `PlaybookRun { by: "operator" }`).
+/// operator actions, `PlaybookRun`, which runs an operator's playbook
+/// (audited as `PlaybookRun { by: "operator" }`), and `PlaybookFreeze`,
+/// which reads a session's recorded tool calls into a draft.
 ///
 /// **Authorization:** none at the query layer. The daemon IPC socket
 /// is `mode 0600` owned by the operator's UID (`PRODUCT.md` P6 /
@@ -714,6 +727,16 @@ pub enum QueryPayload {
         name: String,
         #[serde(default)]
         params: std::collections::BTreeMap<String, String>,
+    },
+    /// Playbooks (A28) — draft a playbook named `name` from `range` of
+    /// `session`'s recorded tool calls (inputs as the model wrote them,
+    /// secret handles kept; every check `TODO`). Responds with
+    /// `PlaybookDraft`; the daemon writes nothing (the CLI saves the draft,
+    /// never over an existing file). An operator action.
+    PlaybookFreeze {
+        session: String,
+        range: PlaybookFreezeRange,
+        name: String,
     },
     /// Chapter Belay — request that a running mission halt at its next wave
     /// boundary. Responds with [`QueryResponsePayload::TeamMissionAborted`].
@@ -1732,6 +1755,8 @@ pub enum QueryResponsePayload {
     /// Response to [`QueryPayload::PlaybookRun`]: the scrubbed report and
     /// the outcome (`succeeded`, `failed at step N`, `cancelled at step N`).
     PlaybookReport { text: String, outcome: String },
+    /// Response to [`QueryPayload::PlaybookFreeze`]: the draft file.
+    PlaybookDraft { toml: String },
     /// Response to [`QueryPayload::BoardWorkspaces`].
     BoardWorkspaces { workspaces: Vec<crate::board::Workspace> },
     /// A21 — response to [`QueryPayload::BoardAgents`].
@@ -4085,6 +4110,16 @@ mod tests {
                 name: "probe-nas".into(),
                 params: [("host".to_string(), "nas01".to_string())].into_iter().collect(),
             },
+            QueryPayload::PlaybookFreeze {
+                session: "s-1".into(),
+                range: PlaybookFreezeRange::Last { n: 3 },
+                name: "probe-nas".into(),
+            },
+            QueryPayload::PlaybookFreeze {
+                session: "s-1".into(),
+                range: PlaybookFreezeRange::Span { from: 2, to: 4 },
+                name: "probe-nas".into(),
+            },
         ];
         for q in queries {
             let json = serde_json::to_string(&q).unwrap();
@@ -4140,6 +4175,7 @@ mod tests {
                 text: "Playbook probe-nas succeeded (1 steps).".into(),
                 outcome: "succeeded".into(),
             },
+            QueryResponsePayload::PlaybookDraft { toml: "name = \"probe-nas\"\n".into() },
         ];
         for r in responses {
             let json = serde_json::to_string(&r).unwrap();

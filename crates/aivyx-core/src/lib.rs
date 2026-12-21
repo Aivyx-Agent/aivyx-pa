@@ -31,6 +31,7 @@
 #![allow(dead_code)]
 
 pub mod agent;
+pub mod call_log;
 pub mod claim_check;
 pub mod confirm;
 pub mod egress;
@@ -1323,11 +1324,18 @@ pub trait Agent: Send + Sync {
     /// does. `Err` says why it couldn't start (unknown playbook, problems,
     /// a missing or bad param); a run that started is `Ok`, whatever its
     /// outcome. Never offered to a peer: only the daemon calls it.
+    ///
+    /// `by` says who asked: a [`PlaybookRunBy::Schedule`] run is refused
+    /// unless the copy of the file it plans from says `unattended = true`.
+    /// `cancel` stops the run between steps (daemon shutdown, the client
+    /// going away); the channel's own token is not consulted.
     async fn run_playbook(
         &self,
         _name: &str,
         _params: std::collections::BTreeMap<String, String>,
+        _by: PlaybookRunBy,
         _channel: &dyn ChannelContext,
+        _cancel: CancellationToken,
     ) -> Result<PlaybookReport, String> {
         Err("this agent can't run playbooks".into())
     }
@@ -1486,6 +1494,48 @@ pub struct PlaybookReport {
     pub outcome: String,
 }
 
+/// Who asked for a playbook run through [`Agent::run_playbook`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybookRunBy {
+    /// The operator (CLI, Studio): the request is its own approval.
+    Operator,
+    /// A `[[schedule]]`: nobody is there, so the playbook must say
+    /// `unattended = true`.
+    Schedule,
+}
+
+/// The end of [`Agent::run_playbook`]'s error for a schedule run of a
+/// playbook without `unattended = true` (the daemon audits it as
+/// `refused: not unattended`).
+pub const PLAYBOOK_NOT_UNATTENDED: &str =
+    "doesn't say `unattended = true`, so a schedule can't run it";
+
+/// Every problem that stops `pb` from running, as text: the crate's
+/// validation with `known_tool` (field-note targets are all visible in pa)
+/// and a step that would start another playbook. The one check behind the
+/// daemon's listing, `aivyx-pa playbook check` and the agent's planner
+/// (through `aivyx_channel::playbooks::PlaybookLibrary::check`), so they
+/// agree.
+pub fn playbook_problems(
+    pb: &aivyx_playbooks::Playbook,
+    known_tool: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut problems: Vec<String> = pb
+        .validate(known_tool, &|_| true)
+        .iter()
+        .map(|p| p.to_string())
+        .collect();
+    for (i, step) in pb.steps.iter().enumerate() {
+        if step.tool == PLAYBOOK_RUN_TOOL {
+            problems.push(format!("step {}: {PLAYBOOK_NESTED}", i + 1));
+        }
+    }
+    problems
+}
+
+/// Why a step naming [`PLAYBOOK_RUN_TOOL`] can't be in a playbook.
+pub const PLAYBOOK_NESTED: &str = "a playbook can't start another playbook";
+
 /// Field-note facts a playbook can substitute, by `(target, key)`.
 pub type NoteFacts = std::collections::BTreeMap<(String, String), aivyx_playbooks::NoteFact>;
 
@@ -1499,12 +1549,15 @@ pub type NoteFacts = std::collections::BTreeMap<(String, String), aivyx_playbook
 /// the plan text is the approval, and each step goes through the normal
 /// per-call path.
 pub trait PlaybookHost: Send + Sync {
-    /// The playbook named `name` and the crate's validation problems with
-    /// every tool counted as known (the agent checks tools itself).
+    /// The playbook named `name` and every problem that stops it from
+    /// running, as text: the crate's validation with `known_tool` (the
+    /// agent's registry) and a step that would start another playbook.
+    /// pa's library answers the CLI and the daemon's listing the same way.
     fn load(
         &self,
         name: &str,
-    ) -> Result<(aivyx_playbooks::Playbook, Vec<aivyx_playbooks::Problem>), String>;
+        known_tool: &dyn Fn(&str) -> bool,
+    ) -> Result<(aivyx_playbooks::Playbook, Vec<String>), String>;
     /// Every approved field-note fact, read once per plan.
     fn notes(&self) -> futures_util::future::BoxFuture<'_, Result<NoteFacts, String>>;
     /// A scrubber over every secret value; a run is refused without one.

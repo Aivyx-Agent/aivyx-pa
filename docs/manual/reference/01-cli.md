@@ -478,12 +478,19 @@ aivyx-pa playbook list
 aivyx-pa playbook show <name>
 aivyx-pa playbook check <name>
 aivyx-pa playbook run <name> [<param>=<value>...]
+aivyx-pa playbook freeze --session <id> (--last <n> | --from <i> --to <j>) --out <name>
 ```
 
 A run you start here is its own approval: nothing is asked, every step
 still goes through the normal tool path (capabilities, audit, secrets), and
 the report is printed. A missing or bad param stops the run before any
-step; a run that doesn't succeed exits non-zero.
+step; a run that doesn't succeed exits non-zero. Ctrl-C stops the run
+before its next step.
+
+`freeze` drafts a new playbook `<name>` from tool calls a session made
+(the daemon keeps the last 50 per session, in memory, until it restarts;
+calls are numbered from 1, oldest first). Secret handles stay handles,
+every check is `TODO`, and an existing playbook is never overwritten.
 
 ### `aivyx-pa board`
 

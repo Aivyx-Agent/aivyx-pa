@@ -3,17 +3,20 @@
 //! playbook query yields `None`. `PlaybookRun` is the operator asking for a
 //! run, so it is its own approval: the agent plans it and runs every step
 //! through the normal per-call path (`Agent::run_playbook`), and the run is
-//! audited as `PlaybookRun { by: "operator" }`.
+//! audited as `PlaybookRun { by: "operator" }`. `PlaybookFreeze` drafts a
+//! playbook from a session's recorded tool calls (`CallLog`); the daemon
+//! writes nothing, the CLI saves the draft.
 
 use std::sync::Arc;
 
 use aivyx_audit::PersistentAuditLog;
-use aivyx_core::{Agent, PLAYBOOK_RUN_TOOL};
+use aivyx_core::call_log::CallLog;
+use aivyx_core::{Agent, CancellationToken, PlaybookRunBy};
 use aivyx_ipc::protocol::{
     PlaybookEntryWire, PlaybookParamWire, QueryPayload, QueryResponsePayload,
 };
 
-use super::{BY_OPERATOR, PlaybookLibrary, run_audited};
+use super::{PlaybookLibrary, freeze_draft, run_audited};
 use crate::daemon_ipc::FrontendType;
 use crate::daemon_server::ChannelFactory;
 
@@ -25,8 +28,8 @@ fn error(code: &str, message: impl Into<String>) -> QueryResponsePayload {
 }
 
 /// The library as listed, each entry with every problem that stops it from
-/// running: the crate's validation with `known_tool` (the daemon's tool
-/// registry) and a step that would start another playbook.
+/// running ([`PlaybookLibrary::check`] with `known_tool`, the daemon's tool
+/// registry).
 pub fn list_entries(
     library: &PlaybookLibrary,
     known_tool: &dyn Fn(&str) -> bool,
@@ -45,19 +48,7 @@ pub fn list_entries(
                     problems: e.problems,
                 };
             };
-            let mut problems: Vec<String> = library
-                .problems(&pb, known_tool, &|_| true)
-                .iter()
-                .map(|p| p.to_string())
-                .collect();
-            for (i, step) in pb.steps.iter().enumerate() {
-                if step.tool == PLAYBOOK_RUN_TOOL {
-                    problems.push(format!(
-                        "step {}: a playbook can't start another playbook",
-                        i + 1
-                    ));
-                }
-            }
+            let problems = library.check(&pb, known_tool);
             PlaybookEntryWire {
                 name: e.name,
                 description: pb.description,
@@ -76,21 +67,43 @@ pub fn list_entries(
         .collect()
 }
 
+/// The daemon-side context a playbook query needs.
+pub struct PlaybookQueryCtx<'a> {
+    pub library: Option<&'a PlaybookLibrary>,
+    pub known_tool: &'a (dyn Fn(&str) -> bool + Sync),
+    pub agent: &'a Arc<dyn Agent>,
+    pub channel_factory: &'a ChannelFactory,
+    pub audit: Option<&'a PersistentAuditLog>,
+    /// The tool calls each session made, for `PlaybookFreeze`. `None` ⇒
+    /// nothing is recorded, so there is nothing to freeze.
+    pub call_log: Option<&'a CallLog>,
+    /// Cancelled when the daemon shuts down or the asking client goes away
+    /// (the connection's token): an IPC run stops between steps.
+    pub cancel: CancellationToken,
+}
+
 /// `None` for a payload that isn't a playbook query.
 pub async fn handle_playbook_query(
     payload: &QueryPayload,
-    library: Option<&PlaybookLibrary>,
-    known_tool: &(dyn Fn(&str) -> bool + Sync),
-    agent: &Arc<dyn Agent>,
-    channel_factory: &ChannelFactory,
-    audit: Option<&PersistentAuditLog>,
+    ctx: PlaybookQueryCtx<'_>,
 ) -> Option<QueryResponsePayload> {
     if !matches!(
         payload,
-        QueryPayload::PlaybookList | QueryPayload::PlaybookRun { .. }
+        QueryPayload::PlaybookList
+            | QueryPayload::PlaybookRun { .. }
+            | QueryPayload::PlaybookFreeze { .. }
     ) {
         return None;
     }
+    let PlaybookQueryCtx {
+        library,
+        known_tool,
+        agent,
+        channel_factory,
+        audit,
+        call_log,
+        cancel,
+    } = ctx;
     let Some(library) = library else {
         return Some(error(
             "playbooks_unavailable",
@@ -107,8 +120,9 @@ pub async fn handle_playbook_query(
                 agent.as_ref(),
                 name,
                 params.clone(),
+                PlaybookRunBy::Operator,
                 channel.as_ref(),
-                BY_OPERATOR,
+                cancel,
                 audit,
             )
             .await
@@ -118,6 +132,22 @@ pub async fn handle_playbook_query(
                     outcome: report.outcome,
                 },
                 Err(e) => error("playbook_refused", e),
+            }
+        }
+        QueryPayload::PlaybookFreeze {
+            session,
+            range,
+            name,
+        } => {
+            let Some(log) = call_log else {
+                return Some(error(
+                    "playbook_freeze_unavailable",
+                    "this daemon doesn't record tool calls",
+                ));
+            };
+            match freeze_draft(log, session, *range, name) {
+                Ok(toml) => QueryResponsePayload::PlaybookDraft { toml },
+                Err(e) => error("playbook_freeze_refused", e),
             }
         }
         _ => return None,
@@ -142,6 +172,8 @@ pub(crate) mod tests {
         id: AgentId,
         caps: CapabilitySet,
         pub calls: Mutex<Vec<(String, BTreeMap<String, String>)>>,
+        /// Who asked, and the token each run was given.
+        pub runs: Mutex<Vec<(PlaybookRunBy, CancellationToken)>>,
         answer: Result<PlaybookReport, String>,
     }
 
@@ -151,6 +183,7 @@ pub(crate) mod tests {
                 id: AgentId::new(),
                 caps: CapabilitySet::empty(),
                 calls: Mutex::new(Vec::new()),
+                runs: Mutex::new(Vec::new()),
                 answer,
             })
         }
@@ -171,11 +204,37 @@ pub(crate) mod tests {
             &self,
             name: &str,
             params: BTreeMap<String, String>,
+            by: PlaybookRunBy,
             _channel: &dyn ChannelContext,
+            cancel: CancellationToken,
         ) -> Result<PlaybookReport, String> {
             self.calls.lock().unwrap().push((name.to_string(), params));
+            self.runs.lock().unwrap().push((by, cancel));
             self.answer.clone()
         }
+    }
+
+    /// A query with no call log and a fresh token.
+    async fn ask(
+        payload: &QueryPayload,
+        library: Option<&PlaybookLibrary>,
+        known_tool: &(dyn Fn(&str) -> bool + Sync),
+        agent: &Arc<dyn Agent>,
+        audit: Option<&PersistentAuditLog>,
+    ) -> Option<QueryResponsePayload> {
+        handle_playbook_query(
+            payload,
+            PlaybookQueryCtx {
+                library,
+                known_tool,
+                agent,
+                channel_factory: &factory(),
+                audit,
+                call_log: None,
+                cancel: CancellationToken::new(),
+            },
+        )
+        .await
     }
 
     pub(crate) fn report(outcome: &str) -> PlaybookReport {
@@ -266,15 +325,7 @@ check = "none"
         let (_t, lib) = library(&[("probe", PROBE), ("nested", NESTED)]);
         let agent: Arc<dyn Agent> = RunRecorder::new(Ok(report("succeeded")));
         let known = |t: &str| t == "shell.exec" || t == "playbook.run";
-        let r = handle_playbook_query(
-            &QueryPayload::PlaybookList,
-            Some(&lib),
-            &known,
-            &agent,
-            &factory(),
-            None,
-        )
-        .await;
+        let r = ask(&QueryPayload::PlaybookList, Some(&lib), &known, &agent, None).await;
         let Some(QueryResponsePayload::Playbooks { playbooks }) = r else {
             panic!("{r:?}")
         };
@@ -316,16 +367,9 @@ check = "none"
         })
         .unwrap();
         let payload: QueryPayload = serde_json::from_str(&wire).unwrap();
-        let r = handle_playbook_query(
-            &payload,
-            Some(&lib),
-            &|_| true,
-            &agent,
-            &factory(),
-            Some(&log),
-        )
-        .await
-        .unwrap();
+        let r = ask(&payload, Some(&lib), &|_| true, &agent, Some(&log))
+            .await
+            .unwrap();
         let back: QueryResponsePayload =
             serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
         assert_eq!(
@@ -357,18 +401,11 @@ check = "none"
             "playbook probe can't run: missing param \"host\"".into(),
         ));
         let (log, _d) = audit_log().await;
-        let r = handle_playbook_query(
-            &QueryPayload::PlaybookRun {
-                name: "probe".into(),
-                params: BTreeMap::new(),
-            },
-            Some(&lib),
-            &|_| true,
-            &agent,
-            &factory(),
-            Some(&log),
-        )
-        .await;
+        let payload = QueryPayload::PlaybookRun {
+            name: "probe".into(),
+            params: BTreeMap::new(),
+        };
+        let r = ask(&payload, Some(&lib), &|_| true, &agent, Some(&log)).await;
         match r {
             Some(QueryResponsePayload::QueryError { code, message }) => {
                 assert_eq!(code, "playbook_refused");
@@ -386,29 +423,171 @@ check = "none"
     async fn other_queries_pass_and_no_library_is_unavailable() {
         let agent: Arc<dyn Agent> = RunRecorder::new(Ok(report("succeeded")));
         assert!(
-            handle_playbook_query(
-                &QueryPayload::NotesList,
-                None,
-                &|_| true,
-                &agent,
-                &factory(),
-                None
-            )
-            .await
-            .is_none()
+            ask(&QueryPayload::NotesList, None, &|_| true, &agent, None)
+                .await
+                .is_none()
         );
-        let r = handle_playbook_query(
-            &QueryPayload::PlaybookList,
-            None,
-            &|_| true,
-            &agent,
-            &factory(),
-            None,
-        )
-        .await;
+        let r = ask(&QueryPayload::PlaybookList, None, &|_| true, &agent, None).await;
         assert!(
             matches!(&r, Some(QueryResponsePayload::QueryError { code, .. }) if code == "playbooks_unavailable"),
             "{r:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_ipc_run_gets_the_connections_token_and_runs_as_the_operator() {
+        let (_t, lib) = library(&[("probe", PROBE)]);
+        let recorder = RunRecorder::new(Ok(report("succeeded")));
+        let agent: Arc<dyn Agent> = recorder.clone();
+        let conn = CancellationToken::new();
+        let payload = QueryPayload::PlaybookRun {
+            name: "probe".into(),
+            params: BTreeMap::new(),
+        };
+        handle_playbook_query(
+            &payload,
+            PlaybookQueryCtx {
+                library: Some(&lib),
+                known_tool: &|_| true,
+                agent: &agent,
+                channel_factory: &factory(),
+                audit: None,
+                call_log: None,
+                cancel: conn.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let runs = recorder.runs.lock().unwrap();
+        assert_eq!(runs[0].0, PlaybookRunBy::Operator);
+        assert!(!runs[0].1.is_cancelled());
+        // The connection ending (or the daemon stopping) cancels the run's
+        // token, so its next step refuses.
+        conn.cancel();
+        assert!(runs[0].1.is_cancelled());
+    }
+
+    fn logged(log: &CallLog, session: &str) {
+        log.record(session, "fs.read", &serde_json::json!({"path": "a.txt"}));
+        log.record(
+            session,
+            "shell.exec",
+            &serde_json::json!({"command": "curl -u admin:{{secret:nas-pw}} http://nas"}),
+        );
+        log.record(
+            session,
+            "fs.write",
+            &serde_json::json!({"path": "b.txt", "content": "hi"}),
+        );
+    }
+
+    async fn freeze(
+        lib: &PlaybookLibrary,
+        log: &CallLog,
+        session: &str,
+        range: aivyx_ipc::protocol::PlaybookFreezeRange,
+        name: &str,
+    ) -> QueryResponsePayload {
+        let agent: Arc<dyn Agent> = RunRecorder::new(Ok(report("succeeded")));
+        // Over the wire and back, as the CLI sends it.
+        let wire = serde_json::to_string(&QueryPayload::PlaybookFreeze {
+            session: session.into(),
+            range,
+            name: name.into(),
+        })
+        .unwrap();
+        let payload: QueryPayload = serde_json::from_str(&wire).unwrap();
+        let r = handle_playbook_query(
+            &payload,
+            PlaybookQueryCtx {
+                library: Some(lib),
+                known_tool: &|_| true,
+                agent: &agent,
+                channel_factory: &factory(),
+                audit: None,
+                call_log: Some(log),
+                cancel: CancellationToken::new(),
+            },
+        )
+        .await
+        .unwrap();
+        serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn freeze_round_trips_a_draft_with_handles_and_todo_checks() {
+        use aivyx_ipc::protocol::PlaybookFreezeRange;
+        let (_t, lib) = library(&[]);
+        let log = CallLog::default();
+        logged(&log, "s-1");
+        let r = freeze(&lib, &log, "s-1", PlaybookFreezeRange::Last { n: 2 }, "probe-nas").await;
+        let QueryResponsePayload::PlaybookDraft { toml } = r else {
+            panic!("{r:?}")
+        };
+        let pb = aivyx_playbooks::Playbook::from_toml(&toml, "probe-nas").unwrap();
+        let tools: Vec<_> = pb.steps.iter().map(|s| s.tool.as_str()).collect();
+        assert_eq!(tools, ["shell.exec", "fs.write"], "the last two calls");
+        assert_eq!(
+            pb.steps[0].input["command"],
+            "curl -u admin:{{secret:nas-pw}} http://nas",
+            "the handle stays a handle"
+        );
+        assert!(!pb.unattended, "a draft is never unattended");
+        let problems = lib.check(&pb, &|_| true);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems.iter().all(|p| p.contains("TODO")), "{problems:?}");
+        // `--from/--to` picks calls numbered from 1, oldest first.
+        let r = freeze(
+            &lib,
+            &log,
+            "s-1",
+            PlaybookFreezeRange::Span { from: 1, to: 2 },
+            "probe-nas",
+        )
+        .await;
+        let QueryResponsePayload::PlaybookDraft { toml } = r else {
+            panic!("{r:?}")
+        };
+        let pb = aivyx_playbooks::Playbook::from_toml(&toml, "probe-nas").unwrap();
+        let tools: Vec<_> = pb.steps.iter().map(|s| s.tool.as_str()).collect();
+        assert_eq!(tools, ["fs.read", "shell.exec"]);
+    }
+
+    #[tokio::test]
+    async fn freeze_refuses_out_of_range_unknown_sessions_and_bad_names() {
+        use aivyx_ipc::protocol::PlaybookFreezeRange;
+        let (_t, lib) = library(&[]);
+        let log = CallLog::default();
+        logged(&log, "s-1");
+        for (session, range, name) in [
+            ("s-1", PlaybookFreezeRange::Last { n: 4 }, "p"),
+            ("s-1", PlaybookFreezeRange::Last { n: 0 }, "p"),
+            ("s-1", PlaybookFreezeRange::Span { from: 0, to: 2 }, "p"),
+            ("s-1", PlaybookFreezeRange::Span { from: 3, to: 2 }, "p"),
+            ("s-1", PlaybookFreezeRange::Span { from: 2, to: 4 }, "p"),
+            ("absent", PlaybookFreezeRange::Last { n: 1 }, "p"),
+            ("s-1", PlaybookFreezeRange::Last { n: 1 }, "../evil"),
+        ] {
+            let r = freeze(&lib, &log, session, range, name).await;
+            assert!(
+                matches!(&r, QueryResponsePayload::QueryError { code, .. }
+                    if code == "playbook_freeze_refused"),
+                "{session} {range:?} {name}: {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn select_calls_numbers_from_one_oldest_first() {
+        use aivyx_ipc::protocol::PlaybookFreezeRange;
+        assert_eq!(super::super::select_calls(5, PlaybookFreezeRange::Last { n: 2 }), Ok(3..5));
+        assert_eq!(super::super::select_calls(5, PlaybookFreezeRange::Last { n: 5 }), Ok(0..5));
+        assert_eq!(
+            super::super::select_calls(5, PlaybookFreezeRange::Span { from: 2, to: 2 }),
+            Ok(1..2)
+        );
+        let err = super::super::select_calls(3, PlaybookFreezeRange::Last { n: 4 }).unwrap_err();
+        assert!(err.contains("only 3 recorded calls"), "{err}");
+        assert!(super::super::select_calls(0, PlaybookFreezeRange::Last { n: 1 }).is_err());
     }
 }

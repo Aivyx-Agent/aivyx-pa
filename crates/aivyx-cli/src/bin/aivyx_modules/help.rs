@@ -231,6 +231,8 @@ const PLAYBOOK_USAGE: &[&str] = &[
     "aivyx-pa playbook show <name>",
     "aivyx-pa playbook check <name>",
     "aivyx-pa playbook run <name> [<param>=<value>...]",
+    "aivyx-pa playbook freeze --session <id> --out <name>",
+    "    (--last <n> | --from <i> --to <j>)",
 ];
 
 pub const COMMANDS: &[CommandHelp] = &[
@@ -446,7 +448,7 @@ pub const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "playbook",
         group: Group::Agent,
-        summary: "Playbooks: list, show, check and run tool-call sequences",
+        summary: "Playbooks: list, show, check, run and freeze them",
         usage: PLAYBOOK_USAGE,
     },
     CommandHelp {

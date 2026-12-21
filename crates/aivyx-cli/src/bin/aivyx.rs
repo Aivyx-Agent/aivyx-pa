@@ -9563,6 +9563,9 @@ async fn run_async(
         aivyx_channel::field_notes::PaNotesStore::new(storage.domain(KeyDomain::FieldNotes)),
     );
     let citation_log: Arc<aivyx_fieldnotes::CitationLog> = Arc::default();
+    // Playbooks (A28) — the tool calls each session made, as the model wrote
+    // them (in memory, the last 50 per session), for `playbook freeze`.
+    let playbook_call_log: Arc<aivyx_core::call_log::CallLog> = Arc::default();
     // The prompt index, rendered from approved facts; refreshed now and when a
     // proposal refreshes a fact (and, from the operator surfaces, after ops).
     let notes_catalog = aivyx_channel::field_notes::NotesCatalog::default();
@@ -11872,6 +11875,9 @@ async fn run_async(
                 .with_secrets(Some(Arc::clone(&user_secrets)))
                 .with_citations(Some(Arc::clone(&citation_log)))
                 .with_playbooks(Some(Arc::clone(&playbook_host)))
+                // Playbooks (A28) — the operator's conversation's calls,
+                // for `aivyx-pa playbook freeze`.
+                .with_call_log(Some(Arc::clone(&playbook_call_log)))
                 .with_tool_allowlist(daemon_tool_allowlist.clone())
                 .with_memory_topic_prefix(memory_topic_prefix)
                 .with_budget_gate(daemon_budget_gate)
@@ -12358,6 +12364,8 @@ async fn run_async(
             notes_catalog: notes_catalog.clone(),
             // Playbooks (A28) — the `Playbook*` queries and playbook schedules.
             playbooks: Some(Arc::clone(&playbook_library)),
+            // ... and `PlaybookFreeze`, over the calls the daemon agent records.
+            playbook_calls: Some(Arc::clone(&playbook_call_log)),
             // Chapter H — the daemon's default gate posture. Interactive for
             // now; the `--headless` flag + operator-absent drivers (H.4/H.5)
             // set RejectAndAbort per run.
@@ -18344,12 +18352,21 @@ mod tests {
                 ".aivyx-pa/packs/new-pack/1.0.0/bin/tool",
                 ".aivyx-pa/tool-processes/brand-new/config.toml",
                 ".aivyx-pa/instances/work/tool-processes/gmail/config.toml",
+                // Playbooks (A28): an agent that could write here could flip
+                // a playbook to `unattended = true` for a schedule to run.
+                ".aivyx-pa/playbooks/backup.toml",
+                ".aivyx-pa/instances/work/playbooks/backup.toml",
             ] {
                 assert!(
                     guard.classify_write(&home.join(p)).is_some(),
                     "{label}: a write to {p} must be refused"
                 );
             }
+            let playbooks = work.playbooks_dir().unwrap();
+            assert!(
+                guard.classify_file_write(&playbooks.join("new.toml")).is_some(),
+                "{label}: the instance's playbook directory must be refused to the file tools"
+            );
             assert!(
                 guard.classify(&home.join(".aivyx-pa/tool-processes/proton/credential")).is_some(),
                 "{label}: reads of tool-process credentials must be refused"

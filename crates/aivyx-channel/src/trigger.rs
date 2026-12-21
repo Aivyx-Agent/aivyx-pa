@@ -185,6 +185,9 @@ pub struct TriggerDispatch {
     /// Playbooks (A28) — the library a playbook schedule's `unattended` is
     /// read from. `None` ⇒ every playbook schedule is refused.
     playbooks: Option<Arc<crate::playbooks::PlaybookLibrary>>,
+    /// Cancelled when the daemon shuts down: a playbook schedule's run
+    /// stops between steps. A fresh token (never cancelled) by default.
+    shutdown: aivyx_core::CancellationToken,
 }
 
 /// Phase 73 — per-target retry + rate-limit policy snapshot.
@@ -304,7 +307,15 @@ impl TriggerDispatch {
             arming: None,
             step_parker: None,
             playbooks: None,
+            shutdown: aivyx_core::CancellationToken::new(),
         }
+    }
+
+    /// The daemon's shutdown token: a playbook schedule's run is given a
+    /// child of it, so shutting down stops the run between steps.
+    pub fn with_shutdown(mut self, shutdown: aivyx_core::CancellationToken) -> Self {
+        self.shutdown = shutdown;
+        self
     }
 
     /// Playbooks (A28) — the library [`Self::fire_playbook`] checks.
@@ -316,11 +327,17 @@ impl TriggerDispatch {
     /// Playbooks (A28) — a `[[schedule]] playbook = ...` fire. Nobody is
     /// there to approve, so the playbook must say `unattended = true`;
     /// otherwise nothing runs and `PlaybookRun { outcome: "refused: not
-    /// unattended", by: "schedule" }` is audited. An unattended one runs
-    /// through `Agent::run_playbook` (every step through the normal
-    /// per-call path, no model), under the turn lock, and is audited as
-    /// `by: "schedule"`. The report goes to the notify targets as a turn's
-    /// reply would (`notify_when`: a failed or cancelled run is a failure).
+    /// unattended", by: "schedule" }` is audited. The check here is an
+    /// early answer only: the agent refuses again on the very copy it plans
+    /// from (`PlaybookRunBy::Schedule`), so an edit while this fire waits
+    /// for the turn lock can't run an attended playbook. An unattended one
+    /// runs through `Agent::run_playbook` (every step through the normal
+    /// per-call path, no model), under the turn lock, with a child of the
+    /// daemon's shutdown token, and is audited as `by: "schedule"`. The
+    /// report goes to the notify targets as a turn's reply would
+    /// (`notify_when`: a failed or cancelled run is a failure). A refusal's
+    /// reason is a fixed notice ([`crate::playbooks::not_started_notice`]):
+    /// the agent's own can quote a line of the file.
     pub async fn fire_playbook(
         &self,
         trigger_id: &str,
@@ -329,10 +346,13 @@ impl TriggerDispatch {
         notify_targets: &[String],
         notify_when: aivyx_config::NotifyWhen,
     ) -> Result<aivyx_core::PlaybookReport, String> {
-        use crate::playbooks::{BY_SCHEDULE, NOT_STARTED, NOT_UNATTENDED, audit_run};
+        use crate::playbooks::{
+            BY_SCHEDULE, NOT_STARTED, NOT_UNATTENDED, audit_run, not_started_notice,
+            not_unattended_notice,
+        };
         eprintln!("aivyx-pa trigger: firing cron {trigger_id:?} (playbook={name:?})");
         let session_id = SessionId::new();
-        let refuse = |outcome: &str, why: String| {
+        let refuse = |outcome: &str| {
             audit_run(
                 self.audit_log.as_deref(),
                 name,
@@ -340,20 +360,18 @@ impl TriggerDispatch {
                 outcome,
                 BY_SCHEDULE,
             );
-            why
+            if outcome == NOT_UNATTENDED {
+                not_unattended_notice(name)
+            } else {
+                not_started_notice(name)
+            }
         };
         let Some(library) = &self.playbooks else {
-            let why = refuse(NOT_STARTED, "playbooks aren't available on this daemon".into());
-            return Err(why);
+            return Err(refuse(NOT_STARTED));
         };
         let result = match library.load(name) {
-            Err(e) => Err(refuse(NOT_STARTED, e)),
-            Ok(pb) if !pb.unattended => Err(refuse(
-                NOT_UNATTENDED,
-                format!(
-                    "playbook {name} doesn't say `unattended = true`, so a schedule can't run it"
-                ),
-            )),
+            Err(_) => Err(refuse(NOT_STARTED)),
+            Ok(pb) if !pb.unattended => Err(refuse(NOT_UNATTENDED)),
             Ok(_) => {
                 let channel = (self.channel_factory)(FrontendType::Local);
                 let _guard = self.turn_lock.lock().await;
@@ -361,16 +379,26 @@ impl TriggerDispatch {
                     self.agent.as_ref(),
                     name,
                     params.clone(),
+                    aivyx_core::PlaybookRunBy::Schedule,
                     channel.as_ref(),
-                    BY_SCHEDULE,
+                    self.shutdown.child_token(),
                     self.audit_log.as_deref(),
                 )
                 .await
+                // The agent's reason stays here: only a fixed notice
+                // leaves (notify targets, the scheduler's log).
+                .map_err(|e| {
+                    if e.ends_with(aivyx_core::PLAYBOOK_NOT_UNATTENDED) {
+                        not_unattended_notice(name)
+                    } else {
+                        not_started_notice(name)
+                    }
+                })
             }
         };
         let (body, failed) = match &result {
             Ok(r) => (r.text.clone(), r.outcome != "succeeded"),
-            Err(e) => (format!("Playbook {name} didn't run: {e}"), true),
+            Err(notice) => (notice.clone(), true),
         };
         eprintln!(
             "aivyx-pa trigger: cron {trigger_id:?} playbook {name:?}: {}",
@@ -1264,6 +1292,83 @@ mod tests {
                     .is_err()
             );
             assert!(agent.calls.lock().unwrap().is_empty());
+        }
+
+        fn unattended_probe() -> String {
+            PROBE.replace(
+                "description = \"Probe the NAS\"",
+                "description = \"Probe the NAS\"\nunattended = true",
+            )
+        }
+
+        /// The file said `unattended = true` when the trigger looked and was
+        /// flipped before the agent planned: the agent's refusal (on the copy
+        /// it plans from) is audited as `refused: not unattended`.
+        #[tokio::test]
+        async fn a_playbook_flipped_to_attended_after_the_check_is_refused_by_the_agent() {
+            let (_t, lib) = library(&[("probe", &unattended_probe())]);
+            let (log, _d) = audit_log().await;
+            let agent = RunRecorder::new(Err(format!(
+                "playbook probe {}",
+                aivyx_core::PLAYBOOK_NOT_UNATTENDED
+            )));
+            let d = dispatch(agent.clone(), lib, log);
+            let err = d
+                .fire_playbook("cfg-probe", "probe", &host(), &[], NotifyWhen::Always)
+                .await
+                .unwrap_err();
+            assert!(err.contains("unattended = true"), "{err}");
+            let asked = agent.runs.lock().unwrap();
+            assert_eq!(asked[0].0, aivyx_core::PlaybookRunBy::Schedule);
+            let audited = runs(d.audit_log.as_deref().unwrap());
+            assert_eq!(audited.len(), 1, "{audited:?}");
+            assert_eq!(audited[0].2, "refused: not unattended");
+            assert_eq!(audited[0].3, "schedule");
+        }
+
+        /// The agent's reason can quote a line of the file; a notify target
+        /// and the scheduler's log get a fixed notice instead.
+        #[tokio::test]
+        async fn a_run_that_cannot_start_never_sends_the_agents_reason() {
+            let (_t, lib) = library(&[("probe", &unattended_probe())]);
+            let (log, _d) = audit_log().await;
+            let agent = RunRecorder::new(Err(
+                "playbook probe can't run: line 3: password = \"hunter2\"".into(),
+            ));
+            let d = dispatch(agent.clone(), lib, log);
+            let err = d
+                .fire_playbook("cfg-probe", "probe", &host(), &[], NotifyWhen::Always)
+                .await
+                .unwrap_err();
+            assert!(!err.contains("hunter2"), "{err}");
+            assert_eq!(err, crate::playbooks::not_started_notice("probe"));
+            let audited = runs(d.audit_log.as_deref().unwrap());
+            assert_eq!(audited[0].2, "refused: couldn't start");
+            // A playbook that won't load says the same fixed thing.
+            let (_t2, lib) = library(&[("probe", "password = \"hunter2\" [")]);
+            let (log, _d2) = audit_log().await;
+            let d = dispatch(agent, lib, log);
+            let err = d
+                .fire_playbook("cfg-probe", "probe", &host(), &[], NotifyWhen::Always)
+                .await
+                .unwrap_err();
+            assert!(!err.contains("hunter2"), "{err}");
+        }
+
+        #[tokio::test]
+        async fn a_schedule_run_stops_when_the_daemon_shuts_down() {
+            let (_t, lib) = library(&[("probe", &unattended_probe())]);
+            let (log, _d) = audit_log().await;
+            let agent = RunRecorder::new(Ok(report("succeeded")));
+            let shutdown = aivyx_core::CancellationToken::new();
+            let d = dispatch(agent.clone(), lib, log).with_shutdown(shutdown.clone());
+            d.fire_playbook("cfg-probe", "probe", &host(), &[], NotifyWhen::Always)
+                .await
+                .unwrap();
+            let asked = agent.runs.lock().unwrap();
+            assert!(!asked[0].1.is_cancelled());
+            shutdown.cancel();
+            assert!(asked[0].1.is_cancelled(), "the run's token follows shutdown");
         }
     }
 

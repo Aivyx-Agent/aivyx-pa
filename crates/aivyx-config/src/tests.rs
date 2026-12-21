@@ -5836,6 +5836,28 @@ playbook = "../etc/passwd"
 }
 
 #[test]
+fn schedule_rejects_fields_a_playbook_schedule_would_ignore_naming_the_schedule() {
+    let env = EnvScope::new();
+    for (line, field) in [
+        ("report_kind = \"digest\"", "report_kind"),
+        ("wrap_mission = true", "wrap_mission"),
+        ("role = \"ops\"", "role"),
+    ] {
+        let toml = format!(
+            "[[schedule]]\nname = \"ignored-field\"\ncron = \"0 0 2 * * * *\"\n\
+             playbook = \"probe-nas\"\n{line}\n"
+        );
+        let err = load_with_toml_result(&toml, "playbook-ignored-field").unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::Invalid { field: "schedule.playbook", reason }
+                if reason.contains("ignored-field") && reason.contains(field)),
+            "{line}: {err:?}"
+        );
+    }
+    drop(env);
+}
+
+#[test]
 fn schedule_rejects_neither_prompt_nor_team_mission() {
     let env = EnvScope::new();
     let err = load_with_toml_result(

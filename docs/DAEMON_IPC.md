@@ -625,14 +625,16 @@ secret value): a run the agent makes after its one approval records
 outcome }`. A run the operator or a schedule starts records the operator
 event `PlaybookRun { name, run_id, outcome, by }` (`by` is `operator` or
 `schedule`; a schedule that names a playbook without `unattended = true`
-records `outcome` `refused: not unattended`; a run that can't start, from
-either, records `refused: couldn't start`, with the reason left out of the
-chain).
+records `outcome` `refused: not unattended`, whether the scheduler or the
+agent (checking the copy it plans from) caught it; a run that can't start,
+from either, records `refused: couldn't start`, with the reason left out of
+the chain, and a schedule's notify targets and log get only a fixed notice
+pointing at `aivyx-pa playbook check <name>`).
 
 ### Playbooks
 
 The operator's playbooks (A28): `<name>.toml` files in the instance's
-playbooks directory. Two queries, answered by the connection loop before
+playbooks directory. Three queries, answered by the connection loop before
 `handle_query`, and **operator-only**: no tool reaches them (the model has
 `playbook.list` and `playbook.run`, whose run waits for the operator's
 approval of its plan).
@@ -653,10 +655,30 @@ approval of its plan).
   step N`. A run that can't start (unknown playbook, problems, a missing,
   unknown or bad param, a field note that is missing) is a `QueryError`
   with `code` `playbook_refused` and the reason as `message`; no step ran.
+  The run stops between steps (`cancelled at step N`) when the client's
+  connection closes (Ctrl-C in `aivyx-pa playbook run`) or the daemon shuts
+  down: its cancellation token is a child of the connection's, which the
+  connection's reader cancels when it sees EOF.
+- **`PlaybookFreeze { session, range, name }`** -> `PlaybookDraft { toml }`.
+  Drafts playbook `name` from `session`'s recorded tool calls. The daemon
+  agent records, per session and in memory only (lost on restart), the last
+  50 calls that completed, each as `{ tool, input }` with the input as the
+  model wrote it: before the loop's own keys and before secret resolution,
+  so `{{secret:NAME}}` stays a handle. A peer's calls, a playbook's steps
+  and `playbook.run` itself are never recorded (freezing a run never gives a
+  nested playbook). `range` is `{ "by": "last", "n": N }` or `{ "by": "span",
+  "from": I, "to": J }`: calls are numbered from 1, oldest first, both ends
+  included. The draft (`aivyx_playbooks::freeze`) has every check `TODO`
+  and is never `unattended`. The daemon writes nothing; the CLI saves the
+  draft and never over an existing file. A bad name, an unknown session or
+  a range outside the recorded calls is a `QueryError` with `code`
+  `playbook_freeze_refused`; `playbook_freeze_unavailable` means the daemon
+  records no calls.
 
 Errors are `QueryError` with `code` `playbooks_unavailable` (no library on
-this daemon) or `playbook_refused`. `PlaybookRun` counts as **operator
-activity**; `PlaybookList` doesn't. Each run records the step loop's
+this daemon), `playbook_refused`, `playbook_freeze_refused` or
+`playbook_freeze_unavailable`. `PlaybookRun` and `PlaybookFreeze` count as
+**operator activity**; `PlaybookList` doesn't. Each run records the step loop's
 `PlaybookRunStarted`, `PlaybookStep` and `PlaybookRunFinished`, then the
 operator event `PlaybookRun { name, run_id, outcome, by: "operator" }`.
 
@@ -674,7 +696,7 @@ and its agent changes `BoardCreateAgent`, `BoardEditAgent`, `BoardPauseAgent`,
 `BoardResumeAgent`, `BoardRemoveAgent` and `BoardWakeAgent`, and its
 workspace changes `BoardAddWorkspace` and `BoardRemoveWorkspace`, and the
 secret changes `SecretSet`, `SecretBind` and `SecretRemove`, the field-note
-changes `NotesOp`, and `PlaybookRun`.
+changes `NotesOp`, and `PlaybookRun` and `PlaybookFreeze`.
 Everything else, `GetBriefing`, `GetReminders`, the board's reads and its
 task creates, assigns and comments included, never touches the clock.
 

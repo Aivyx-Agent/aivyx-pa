@@ -80,11 +80,7 @@ impl PlaybookLibrary {
                 let stem = path.file_stem()?.to_str()?.to_string();
                 Some(match self.read(&stem) {
                     Ok(pb) => Entry {
-                        problems: pb
-                            .validate(&|_| true, &|_| true)
-                            .iter()
-                            .map(|p| p.to_string())
-                            .collect(),
+                        problems: self.check(&pb, &|_| true),
                         description: pb.description,
                         unattended: pb.unattended,
                         name: stem,
@@ -137,6 +133,16 @@ impl PlaybookLibrary {
         Ok(path)
     }
 
+    /// Every problem that stops `pb` from running, as text
+    /// ([`aivyx_core::playbook_problems`]: the crate's validation with
+    /// `known_tool`, every field-note target visible, and a step that would
+    /// start another playbook). The daemon's listing, the offline `check`
+    /// and the agent's planner (through [`PaPlaybookHost`]) all use it, so
+    /// they give the same answer.
+    pub fn check(&self, pb: &Playbook, known_tool: &dyn Fn(&str) -> bool) -> Vec<String> {
+        aivyx_core::playbook_problems(pb, known_tool)
+    }
+
     /// The crate's validation, with this product's tool registry and the
     /// field-note targets visible here (`notes_visible` takes a target name).
     pub fn problems(
@@ -161,6 +167,14 @@ pub const NOT_UNATTENDED: &str = "refused: not unattended";
 /// asked, not to the audit chain.
 pub const NOT_STARTED: &str = "refused: couldn't start";
 
+/// `PlaybookRun`'s `by` for who asked.
+pub fn by_label(by: aivyx_core::PlaybookRunBy) -> &'static str {
+    match by {
+        aivyx_core::PlaybookRunBy::Operator => BY_OPERATOR,
+        aivyx_core::PlaybookRunBy::Schedule => BY_SCHEDULE,
+    }
+}
+
 /// Append the operator event `PlaybookRun` (names only, never a value).
 pub fn audit_run(
     audit: Option<&aivyx_audit::PersistentAuditLog>,
@@ -183,27 +197,118 @@ pub fn audit_run(
 }
 
 /// Run playbook `name` through `agent` (`Agent::run_playbook`: no prompt,
-/// every step through the normal per-call path) and audit it as
-/// `PlaybookRun { by }`, a run that can't start included.
+/// every step through the normal per-call path, a schedule run refused by
+/// the agent unless the file it plans from says `unattended = true`) and
+/// audit it as `PlaybookRun { by }`, a run that can't start included.
+/// `cancel` stops the run between steps.
 pub async fn run_audited(
     agent: &dyn aivyx_core::Agent,
     name: &str,
     params: std::collections::BTreeMap<String, String>,
+    by: aivyx_core::PlaybookRunBy,
     channel: &dyn aivyx_core::ChannelContext,
-    by: &str,
+    cancel: aivyx_core::CancellationToken,
     audit: Option<&aivyx_audit::PersistentAuditLog>,
 ) -> Result<aivyx_core::PlaybookReport, String> {
-    let result = agent.run_playbook(name, params, channel).await;
+    let label = by_label(by);
+    let result = agent.run_playbook(name, params, by, channel, cancel).await;
     match &result {
-        Ok(report) => audit_run(audit, name, &report.run_id, &report.outcome, by),
+        Ok(report) => audit_run(audit, name, &report.run_id, &report.outcome, label),
         // The reason stays out of the chain: a parse error can quote a line
         // of the file, and the file could hold a literal value.
-        Err(_) => {
+        Err(e) => {
             let run_id = uuid::Uuid::new_v4().to_string();
-            audit_run(audit, name, &run_id, NOT_STARTED, by);
+            let outcome = if by == aivyx_core::PlaybookRunBy::Schedule
+                && e.ends_with(aivyx_core::PLAYBOOK_NOT_UNATTENDED)
+            {
+                NOT_UNATTENDED
+            } else {
+                NOT_STARTED
+            };
+            audit_run(audit, name, &run_id, outcome, label);
         }
     }
     result
+}
+
+/// The fixed reason a run that couldn't start gives anyone but the
+/// operator at the CLI (a notify target, the daemon's log): the agent's
+/// own reason can quote a line of the file, which could hold a literal
+/// value. Matches the audit's `refused: couldn't start`.
+pub fn not_started_notice(name: &str) -> String {
+    format!("Playbook {name} couldn't start: see `aivyx-pa playbook check {name}`.")
+}
+
+/// The fixed reason for a schedule naming a playbook without
+/// `unattended = true` (the audit's `refused: not unattended`).
+pub fn not_unattended_notice(name: &str) -> String {
+    format!(
+        "Playbook {name} didn't run: it doesn't say `unattended = true`, so a schedule \
+         can't run it."
+    )
+}
+
+/// The 0-based, end-exclusive slice `range` picks from `len` recorded
+/// calls (numbered from 1, oldest first), or why it can't.
+pub fn select_calls(
+    len: usize,
+    range: aivyx_ipc::protocol::PlaybookFreezeRange,
+) -> Result<std::ops::Range<usize>, String> {
+    use aivyx_ipc::protocol::PlaybookFreezeRange;
+    if len == 0 {
+        return Err("no tool calls are recorded for that session (calls are kept in \
+                    memory for live sessions, the last 50 each)"
+            .into());
+    }
+    match range {
+        PlaybookFreezeRange::Last { n: 0 } => Err("--last must be at least 1".into()),
+        PlaybookFreezeRange::Last { n } if n > len => Err(format!(
+            "--last {n}: the session has only {len} recorded call{}",
+            if len == 1 { "" } else { "s" }
+        )),
+        PlaybookFreezeRange::Last { n } => Ok(len - n..len),
+        PlaybookFreezeRange::Span { from, to } if from == 0 || from > to => {
+            Err(format!("--from {from} --to {to}: calls are numbered from 1 and from <= to"))
+        }
+        PlaybookFreezeRange::Span { to, .. } if to > len => Err(format!(
+            "--to {to}: the session has only {len} recorded call{}",
+            if len == 1 { "" } else { "s" }
+        )),
+        PlaybookFreezeRange::Span { from, to } => Ok(from - 1..to),
+    }
+}
+
+/// A draft playbook `name` from `range` of `session`'s recorded calls
+/// (`aivyx_playbooks::freeze`: inputs as the model wrote them, secret
+/// handles kept, every check `TODO`, never `unattended`).
+pub fn freeze_draft(
+    log: &aivyx_core::call_log::CallLog,
+    session: &str,
+    range: aivyx_ipc::protocol::PlaybookFreezeRange,
+    name: &str,
+) -> Result<String, String> {
+    if !is_slug(name) {
+        return Err(format!("{name:?} is not a valid playbook name"));
+    }
+    let calls = log.calls(session);
+    let picked = select_calls(calls.len(), range)?;
+    let description = format!(
+        "Frozen from calls {}-{} of a session",
+        picked.start + 1,
+        picked.end
+    );
+    let recorded: Vec<aivyx_playbooks::RecordedCall> = calls[picked]
+        .iter()
+        .map(|c| aivyx_playbooks::RecordedCall {
+            tool: c.tool.clone(),
+            input: c.input.clone(),
+        })
+        .collect();
+    let toml = aivyx_playbooks::freeze(name, &description, &recorded);
+    if toml.len() > aivyx_playbooks::MAX_FILE_BYTES {
+        return Err("the draft would be larger than 64 KB: freeze fewer calls".into());
+    }
+    Ok(toml)
 }
 
 /// The agent's view of pa's playbooks (`aivyx_core::PlaybookHost`): the
@@ -229,11 +334,15 @@ impl PaPlaybookHost {
 }
 
 impl aivyx_core::PlaybookHost for PaPlaybookHost {
-    fn load(&self, name: &str) -> Result<(Playbook, Vec<Problem>), String> {
+    fn load(
+        &self,
+        name: &str,
+        known_tool: &dyn Fn(&str) -> bool,
+    ) -> Result<(Playbook, Vec<String>), String> {
         let pb = self.library.load(name)?;
-        // Every target is visible in pa (`Visibility::All`); the agent checks
-        // tool names against its own registry.
-        let problems = self.library.problems(&pb, &|_| true, &|_| true);
+        // Every target is visible in pa (`Visibility::All`); tool names are
+        // the agent's registry.
+        let problems = self.library.check(&pb, known_tool);
         Ok((pb, problems))
     }
 

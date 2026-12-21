@@ -517,6 +517,11 @@ pub struct DaemonConfig {
     /// queries and `[[schedule]] playbook = ...` runs. `None` ⇒ the queries
     /// answer `playbooks_unavailable` and a playbook schedule is refused.
     pub playbooks: Option<Arc<crate::playbooks::PlaybookLibrary>>,
+    /// Playbooks (A28) — the tool calls each session made (the daemon
+    /// agent records them, `ConcreteAgent::with_call_log`), for
+    /// `PlaybookFreeze`. `None` ⇒ freezing answers
+    /// `playbook_freeze_unavailable`.
+    pub playbook_calls: Option<Arc<aivyx_core::call_log::CallLog>>,
     /// Chapter H — the daemon's default gate policy. `Interactive` (the
     /// default) parks an escalated turn behind an operator gate and waits;
     /// `RejectAndAbort` (headless) records the refusal and finalizes without a
@@ -878,6 +883,7 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
         field_notes_store,
         notes_catalog,
         playbooks,
+        playbook_calls,
         gate_policy,
         confine_options,
         workspace_journaling_interval,
@@ -1031,6 +1037,8 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
     if let Some(ref lib) = playbooks {
         trigger_dispatch = trigger_dispatch.with_playbooks(Arc::clone(lib));
     }
+    // A playbook schedule's run stops between steps when the daemon stops.
+    trigger_dispatch = trigger_dispatch.with_shutdown(shutdown.clone());
     // Phase 73 — per-target retry + rate-limit policy map. Empty
     // map → every dispatch uses the zero-retry / no-rate-limit
     // defaults (today's behavior). Always called even with an
@@ -1970,6 +1978,7 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
             field_notes_store: field_notes_store.clone(),
             notes_catalog: notes_catalog.clone(),
             playbooks: playbooks.clone(),
+            playbook_calls: playbook_calls.clone(),
             gate_policy,
             channel_trigger_authz,
             config_toml_path: config_toml_path.clone(),
@@ -2293,6 +2302,8 @@ struct ConnectionContext {
     notes_catalog: crate::field_notes::NotesCatalog,
     /// See `DaemonConfig::playbooks`.
     playbooks: Option<Arc<crate::playbooks::PlaybookLibrary>>,
+    /// See `DaemonConfig::playbook_calls`.
+    playbook_calls: Option<Arc<aivyx_core::call_log::CallLog>>,
     gate_policy: GatePolicy,
     /// Piece C — per-channel-type authorization for `/team run`.
     channel_trigger_authz: ChannelTriggerAuthz,
@@ -2383,6 +2394,7 @@ async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
         field_notes_store,
         notes_catalog,
         playbooks,
+        playbook_calls,
         gate_policy,
         channel_trigger_authz,
         config_toml_path,
@@ -2435,7 +2447,14 @@ async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
     let (frame_tx, mut frames) =
         tokio::sync::mpsc::unbounded_channel::<Result<FrontendMessage, FrameError>>();
     let reader_activity = Arc::clone(&activity);
+    // Playbooks (A28) — cancelled when the client goes away (the reader
+    // sees EOF or an error) or the daemon stops: an operator's playbook run
+    // over this connection (awaited inline below) stops between steps, so
+    // Ctrl-C in `aivyx-pa playbook run` stops it.
+    let connection_gone = shutdown.child_token();
+    let reader_gone = connection_gone.clone();
     let reader_task = tokio::spawn(async move {
+        let _cancel_on_exit = reader_gone.drop_guard();
         let mut buf = Vec::with_capacity(4096);
         let mut tmp = [0u8; 4096];
         loop {
@@ -3413,11 +3432,19 @@ async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
                             } else if let Some(r) =
                                 crate::playbooks::ipc::handle_playbook_query(
                                     &payload,
-                                    playbooks.as_deref(),
-                                    &|t: &str| tool_descriptors.iter().any(|d| d.name == t),
-                                    &agent,
-                                    &channel_factory,
-                                    audit_log.as_deref(),
+                                    crate::playbooks::ipc::PlaybookQueryCtx {
+                                        library: playbooks.as_deref(),
+                                        known_tool: &|t: &str| {
+                                            tool_descriptors.iter().any(|d| d.name == t)
+                                        },
+                                        agent: &agent,
+                                        channel_factory: &channel_factory,
+                                        audit: audit_log.as_deref(),
+                                        call_log: playbook_calls.as_deref(),
+                                        // Cancelled when the client goes
+                                        // away or the daemon stops.
+                                        cancel: connection_gone.child_token(),
+                                    },
                                 )
                                 .await
                             {
@@ -4502,6 +4529,7 @@ async fn run_single_connection_daemon(
         field_notes_store: None,
         notes_catalog: Default::default(),
         playbooks: None,
+        playbook_calls: None,
         gate_policy: GatePolicy::default(),
         channel_trigger_authz: ChannelTriggerAuthz::default(),
         config_toml_path: None,
@@ -4625,6 +4653,7 @@ pub(crate) fn minimal_daemon_config(
         field_notes_store: None,
         notes_catalog: Default::default(),
         playbooks: None,
+        playbook_calls: None,
         gate_policy: GatePolicy::default(),
         confine_options: None,
         pricing: Default::default(),
@@ -5300,7 +5329,9 @@ async fn handle_query(
             code: "notes_unavailable".into(),
             message: "field notes are answered by the connection loop".into(),
         },
-        QueryPayload::PlaybookList | QueryPayload::PlaybookRun { .. } => {
+        QueryPayload::PlaybookList
+        | QueryPayload::PlaybookRun { .. }
+        | QueryPayload::PlaybookFreeze { .. } => {
             QueryResponsePayload::QueryError {
                 code: "playbooks_unavailable".into(),
                 message: "playbooks are answered by the connection loop".into(),

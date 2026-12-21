@@ -18,14 +18,15 @@ use sha2::{Digest, Sha256};
 
 use super::{ConcreteAgent, TurnCallEnv};
 use crate::{
-    AivyxError, AuditTag, MessageOrigin, PLAYBOOK_PEER_REFUSAL, PLAYBOOK_RUN_TOOL, PlaybookHost,
-    ToolId, ToolOutcome, Verification,
+    AivyxError, AuditTag, MessageOrigin, PLAYBOOK_NESTED, PLAYBOOK_NOT_UNATTENDED,
+    PLAYBOOK_PEER_REFUSAL, PLAYBOOK_RUN_TOOL, PlaybookHost, PlaybookRunBy, ToolId, ToolOutcome,
+    Verification,
 };
 
 /// How many shown plans are remembered (oldest dropped first).
 const SHOWN_PLANS_KEPT: usize = 64;
 
-const NESTED: &str = "a playbook can't start another playbook";
+const NESTED: &str = PLAYBOOK_NESTED;
 const CHANGED: &str = "the playbook plans differently from the one you approved \
      (its file, params or field notes changed); nothing ran. Ask for the run again to see \
      the new plan.";
@@ -190,24 +191,26 @@ impl ConcreteAgent {
             .and_then(Value::as_str)
             .ok_or("name is required")?;
         let params = params_of(input)?;
-        self.plan_playbook(host, name, &params).await
+        // The model's own call: the operator approves the plan text.
+        self.plan_playbook(host, name, &params, PlaybookRunBy::Operator)
+            .await
     }
 
     /// Load and plan playbook `name` with `params`, or say why it can't run.
+    /// A [`PlaybookRunBy::Schedule`] run is refused unless this very copy of
+    /// the file (the one planned and run) says `unattended = true`, so an
+    /// edit after the scheduler looked can't run an attended playbook.
     async fn plan_playbook(
         &self,
         host: &dyn PlaybookHost,
         name: &str,
         params: &BTreeMap<String, String>,
+        by: PlaybookRunBy,
     ) -> Result<Plan, String> {
-        let (pb, crate_problems) = host.load(name)?;
-        let mut problems: Vec<String> = crate_problems.iter().map(|p| p.to_string()).collect();
-        for (i, step) in pb.steps.iter().enumerate() {
-            if step.tool == PLAYBOOK_RUN_TOOL {
-                problems.push(format!("step {}: {NESTED}", i + 1));
-            } else if self.tools.find_by_name(&step.tool).is_none() {
-                problems.push(format!("step {}: unknown tool {:?}", i + 1, step.tool));
-            }
+        let known = |t: &str| self.tools.find_by_name(t).is_some();
+        let (pb, problems) = host.load(name, &known)?;
+        if by == PlaybookRunBy::Schedule && !pb.unattended {
+            return Err(format!("playbook {name} {PLAYBOOK_NOT_UNATTENDED}"));
         }
         if !problems.is_empty() {
             return Err(format!(
@@ -287,7 +290,17 @@ impl ConcreteAgent {
             run_id: run_id.clone(),
             steps: plan.steps.len(),
         });
-        let steps = Steps { agent: self, env };
+        // Steps are the playbook's, not the model's: none is recorded as a
+        // freezable call (freezing a run gives back its own steps only
+        // through the playbook file, never a nested one).
+        let step_env = TurnCallEnv {
+            playbook_step: true,
+            ..*env
+        };
+        let steps = Steps {
+            agent: self,
+            env: &step_env,
+        };
         let cancelled = || env.cancellation.is_cancelled();
         let report = aivyx_playbooks::run(plan, &steps, scrubber, &cancelled).await;
         for s in &report.steps {
@@ -339,25 +352,27 @@ impl ConcreteAgent {
         &self,
         name: &str,
         params: BTreeMap<String, String>,
+        by: PlaybookRunBy,
         channel: &dyn crate::ChannelContext,
+        cancellation: crate::CancellationToken,
     ) -> Result<crate::PlaybookReport, String> {
         let host = self
             .playbooks
             .as_deref()
             .ok_or("playbooks aren't available on this agent")?;
-        let plan = self.plan_playbook(host, name, &params).await?;
+        let plan = self.plan_playbook(host, name, &params, by).await?;
         let scrubber = host
             .scrubber()
             .await
             .map_err(|e| format!("the playbook can't run: {e}"))?;
         let effective = self.effective_for(channel);
-        let cancellation = channel.cancellation_token();
         let env = TurnCallEnv {
             turn_id: crate::TurnId::new(),
             channel,
             cancellation: &cancellation,
             effective: &effective,
             message_origin: MessageOrigin::Operator,
+            playbook_step: false,
         };
         Ok(self.run_plan(&env, &plan, &scrubber).await)
     }

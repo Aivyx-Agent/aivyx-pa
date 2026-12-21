@@ -158,6 +158,8 @@ playbook
   aivyx-pa playbook show <name>
   aivyx-pa playbook check <name>
   aivyx-pa playbook run <name> [<param>=<value>...]
+  aivyx-pa playbook freeze --session <id> --out <name>
+      (--last <n> | --from <i> --to <j>)
 profile
   aivyx-pa profile show
   aivyx-pa profile edit

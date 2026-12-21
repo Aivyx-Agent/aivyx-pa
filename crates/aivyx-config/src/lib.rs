@@ -5013,7 +5013,8 @@ struct RawSchedule {
     team_mission: Option<RawScheduledTeamMission>,
     /// Run a playbook from your playbook directory (its file name without
     /// `.toml`) instead of a prompt; it runs only if the playbook has
-    /// `unattended = true`. Not with `prompt` or `[schedule.team_mission]`.
+    /// `unattended = true`. Not with `prompt`, `[schedule.team_mission]`,
+    /// `report_kind`, `wrap_mission` or `role`.
     #[serde(default)]
     playbook: Option<String>,
     /// The playbook's params, as strings: `params = { host = "nas01" }`.
@@ -8829,6 +8830,26 @@ impl AivyxConfig {
                         ),
                     });
                 }
+                // A playbook runs its own fixed steps: these would be
+                // silently ignored, so they're an error, like `prompt`.
+                let ignored = [
+                    (r.report_kind.is_some(), "report_kind"),
+                    (r.wrap_mission, "wrap_mission"),
+                    (!r.role.trim().is_empty(), "role"),
+                ]
+                .into_iter()
+                .find_map(|(set, field)| set.then_some(field));
+                if let Some(field) = ignored {
+                    return Err(ConfigError::Invalid {
+                        field: "schedule.playbook",
+                        reason: format!(
+                            "schedule {:?} sets `playbook` and also `{field}` -- a playbook \
+                             schedule runs the playbook's own steps, so `{field}` would be \
+                             ignored; remove it",
+                            r.name
+                        ),
+                    });
+                }
                 if !is_playbook_name(pb) {
                     return Err(ConfigError::Invalid {
                         field: "schedule.playbook",
@@ -8845,11 +8866,11 @@ impl AivyxConfig {
                     role: trigger_role(r.role, &active_role.value),
                     prompt: String::new(),
                     enabled: true,
-                    wrap_mission: r.wrap_mission,
+                    wrap_mission: false,
                     notify_target: r.notify_target,
                     notify_targets,
                     notify_when,
-                    report_kind: r.report_kind,
+                    report_kind: None,
                     team_mission: None,
                     playbook: r.playbook,
                     params: r.params,

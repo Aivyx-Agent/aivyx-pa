@@ -2964,6 +2964,28 @@ pub async fn playbook_run(
     }
 }
 
+/// Playbooks (A28) — a draft playbook `name` from `range` of `session`'s
+/// recorded tool calls; the daemon writes nothing.
+pub async fn playbook_freeze(
+    socket_path: &Path,
+    session: String,
+    range: aivyx_ipc::protocol::PlaybookFreezeRange,
+    name: String,
+) -> Result<String, DaemonError> {
+    let query = QueryPayload::PlaybookFreeze {
+        session,
+        range,
+        name,
+    };
+    match send_query(socket_path, "playbook-freeze", query).await? {
+        QueryResponsePayload::PlaybookDraft { toml } => Ok(toml),
+        QueryResponsePayload::QueryError { code, message } => Err(board_err(code, message)),
+        other => Err(DaemonError::Protocol(format!(
+            "expected PlaybookDraft, got {other:?}"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3,23 +3,29 @@
 //! `check` and `run` ask the daemon (it knows the tool registry and runs
 //! every step through the normal per-call path); `show` reads the file. A
 //! run you ask for here is its own approval: nothing is asked, and it is
-//! audited as `PlaybookRun { by: "operator" }`. The parser and renderers
-//! are pure so tests drive them without a daemon.
+//! audited as `PlaybookRun { by: "operator" }`. `freeze` asks the daemon
+//! for a draft from a session's recorded tool calls (kept in memory, the
+//! last 50 per session) and saves it here, never over an existing file.
+//! The parser and renderers are pure so tests drive them without a daemon.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use aivyx_capability::display::neutralise;
-use aivyx_channel::daemon_client::{daemon_is_running, playbook_list, playbook_run};
+use aivyx_channel::daemon_client::{
+    daemon_is_running, playbook_freeze, playbook_list, playbook_run,
+};
 use aivyx_channel::daemon_ipc::default_socket_path;
 use aivyx_channel::playbooks::PlaybookLibrary;
-use aivyx_ipc::protocol::PlaybookEntryWire;
+use aivyx_ipc::protocol::{PlaybookEntryWire, PlaybookFreezeRange};
 
 pub const USAGE: &str = "usage:
   aivyx-pa playbook list
   aivyx-pa playbook show <name>
   aivyx-pa playbook check <name>
-  aivyx-pa playbook run <name> [<param>=<value>...]";
+  aivyx-pa playbook run <name> [<param>=<value>...]
+  aivyx-pa playbook freeze --session <id> --out <name>
+      (--last <n> | --from <i> --to <j>)";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlaybookCommand {
@@ -34,6 +40,68 @@ pub enum PlaybookCommand {
         name: String,
         params: BTreeMap<String, String>,
     },
+    /// Draft playbook `out` from `range` of `session`'s recorded calls.
+    Freeze {
+        session: String,
+        range: PlaybookFreezeRange,
+        out: String,
+    },
+}
+
+/// `freeze`'s flags: `--session`, `--out`, and `--last` or `--from`+`--to`.
+fn parse_freeze(rest: &[String]) -> Result<PlaybookCommand, String> {
+    let mut flags: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut it = rest.iter();
+    while let Some(flag) = it.next() {
+        let name = flag.split('=').next().unwrap_or(flag);
+        if name != flag.as_str() {
+            // `--x=value`: named without its value, which is never echoed.
+            return Err(format!(
+                "write `{} <value>`, not `{}=...`\n{USAGE}",
+                neutralise(name),
+                neutralise(name)
+            ));
+        }
+        if !matches!(name, "--session" | "--last" | "--from" | "--to" | "--out") {
+            // Only the flag name: `--x=value` must not echo the value.
+            return Err(format!(
+                "unrecognized option `{}`\n{USAGE}",
+                neutralise(name)
+            ));
+        }
+        let Some(value) = it.next() else {
+            return Err(format!("{name} needs a value\n{USAGE}"));
+        };
+        if flags.insert(name, value.as_str()).is_some() {
+            return Err(format!("{name} is given twice\n{USAGE}"));
+        }
+    }
+    let number = |flag: &str| -> Result<Option<usize>, String> {
+        flags
+            .get(flag)
+            .map(|v| {
+                v.parse::<usize>()
+                    .map_err(|_| format!("{flag} takes a number, not `{}`", neutralise(v)))
+            })
+            .transpose()
+    };
+    let (Some(session), Some(out)) = (flags.get("--session"), flags.get("--out")) else {
+        return Err(format!("freeze needs --session and --out\n{USAGE}"));
+    };
+    let range = match (number("--last")?, number("--from")?, number("--to")?) {
+        (Some(n), None, None) => PlaybookFreezeRange::Last { n },
+        (None, Some(from), Some(to)) => PlaybookFreezeRange::Span { from, to },
+        _ => {
+            return Err(format!(
+                "freeze takes either --last <n> or both --from <i> and --to <j>\n{USAGE}"
+            ));
+        }
+    };
+    Ok(PlaybookCommand::Freeze {
+        session: session.to_string(),
+        range,
+        out: out.to_string(),
+    })
 }
 
 /// Parse the words after `playbook`.
@@ -41,6 +109,9 @@ pub(crate) fn parse(args: &[String]) -> Result<PlaybookCommand, String> {
     let Some((sub, rest)) = args.split_first() else {
         return Err(USAGE.to_string());
     };
+    if sub == "freeze" {
+        return parse_freeze(rest);
+    }
     if let Some(flag) = rest.iter().find(|a| a.starts_with("--")) {
         // Only the flag name: `--x=value` must not echo the value.
         let name = flag.split('=').next().unwrap_or(flag);
@@ -77,6 +148,31 @@ pub(crate) fn parse(args: &[String]) -> Result<PlaybookCommand, String> {
             neutralise(other)
         )),
     }
+}
+
+/// A file or report as lines, each neutralised (a control or disguising
+/// character shown as its escape), so what prints is what the text says.
+fn render_text(text: &str) -> String {
+    let mut out: String = text
+        .lines()
+        .map(neutralise)
+        .collect::<Vec<_>>()
+        .join("\n");
+    out.push('\n');
+    out
+}
+
+/// Save a frozen draft as playbook `name`, never over an existing file;
+/// the message says where it went and what to do next.
+fn save_frozen(library: &PlaybookLibrary, name: &str, toml: &str) -> Result<String, String> {
+    let path = library.save_draft(name, toml)?;
+    Ok(format!(
+        "Draft saved to {}.\nEvery step's check is \"TODO\": replace each with a real check \
+         (or \"none\"), turn fixed values into [[param]]s, then run \
+         `aivyx-pa playbook check {}`.\n",
+        neutralise(&path.display().to_string()),
+        neutralise(name)
+    ))
 }
 
 fn render_list(entries: &[PlaybookEntryWire]) -> String {
@@ -147,8 +243,8 @@ pub async fn run_playbook(cmd: PlaybookCommand) -> Result<(), String> {
             print!("{}", render_list(&playbook_list(&socket).await.map_err(e)?));
         }
         PlaybookCommand::Show { name } => {
-            // The operator's own file, as written.
-            print!("{}", PlaybookLibrary::current().text(&name)?);
+            // The operator's own file, line by line, neutralised.
+            print!("{}", render_text(&PlaybookLibrary::current().text(&name)?));
         }
         PlaybookCommand::Check { name } => {
             let (problems, tools_checked) = if daemon_is_running(&socket).await {
@@ -159,14 +255,11 @@ pub async fn run_playbook(cmd: PlaybookCommand) -> Result<(), String> {
                     .ok_or_else(|| format!("no playbook named {}", neutralise(&name)))?;
                 (entry.problems, true)
             } else {
+                // The same check as the daemon's listing and the planner,
+                // with every tool name counted as known.
                 let library = PlaybookLibrary::current();
                 let pb = library.load(&name)?;
-                let problems = library
-                    .problems(&pb, &|_| true, &|_| true)
-                    .iter()
-                    .map(|p| p.to_string())
-                    .collect();
-                (problems, false)
+                (library.check(&pb, &|_| true), false)
             };
             print!("{}", render_check(&name, &problems, tools_checked));
             if !problems.is_empty() {
@@ -178,7 +271,7 @@ pub async fn run_playbook(cmd: PlaybookCommand) -> Result<(), String> {
             let (text, outcome) = playbook_run(&socket, name.clone(), params)
                 .await
                 .map_err(e)?;
-            println!("{}", neutralise(&text));
+            print!("{}", render_text(&text));
             if outcome != "succeeded" {
                 // Non-zero, so a script sees the run didn't succeed.
                 return Err(format!(
@@ -187,6 +280,17 @@ pub async fn run_playbook(cmd: PlaybookCommand) -> Result<(), String> {
                     neutralise(&outcome)
                 ));
             }
+        }
+        PlaybookCommand::Freeze {
+            session,
+            range,
+            out,
+        } => {
+            require_daemon_running(&socket).await?;
+            let toml = playbook_freeze(&socket, session, range, out.clone())
+                .await
+                .map_err(e)?;
+            print!("{}", save_frozen(&PlaybookLibrary::current(), &out, &toml)?);
         }
     }
     Ok(())
@@ -319,5 +423,70 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("tool names not checked"), "{out}");
+    }
+
+    #[test]
+    fn freeze_parses_last_or_from_to() {
+        use aivyx_ipc::protocol::PlaybookFreezeRange;
+        assert_eq!(
+            parse(&s(&["freeze", "--session", "s-1", "--last", "3", "--out", "probe-nas"])).unwrap(),
+            PlaybookCommand::Freeze {
+                session: "s-1".into(),
+                range: PlaybookFreezeRange::Last { n: 3 },
+                out: "probe-nas".into(),
+            }
+        );
+        assert_eq!(
+            parse(&s(&[
+                "freeze", "--out", "p", "--from", "2", "--to", "4", "--session", "s-1"
+            ]))
+            .unwrap(),
+            PlaybookCommand::Freeze {
+                session: "s-1".into(),
+                range: PlaybookFreezeRange::Span { from: 2, to: 4 },
+                out: "p".into(),
+            }
+        );
+        for bad in [
+            &["freeze"][..],
+            &["freeze", "--session", "s", "--out", "p"],
+            &["freeze", "--session", "s", "--last", "2"],
+            &["freeze", "--last", "2", "--out", "p"],
+            &["freeze", "--session", "s", "--last", "2", "--from", "1", "--to", "2", "--out", "p"],
+            &["freeze", "--session", "s", "--from", "1", "--out", "p"],
+            &["freeze", "--session", "s", "--last", "x", "--out", "p"],
+            &["freeze", "--session", "s", "--last", "2", "--out", "p", "--last", "3"],
+            &["freeze", "--session", "s", "--last", "2", "--out", "p", "extra"],
+            &["freeze", "--session", "s", "--last", "2", "--out"],
+        ] {
+            assert!(parse(&s(bad)).is_err(), "{bad:?}");
+        }
+        let err = parse(&s(&["freeze", "--session", "s", "--bogus=hunter2"])).unwrap_err();
+        assert!(err.contains("--bogus") && !err.contains("hunter2"), "{err}");
+    }
+
+    #[test]
+    fn a_frozen_draft_never_overwrites_a_playbook() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = PlaybookLibrary::open(
+            &aivyx_instance::InstancePaths::with_home_or_default(tmp.path()),
+        );
+        let draft = "name = \"probe\"\n";
+        let saved = save_frozen(&library, "probe", draft).unwrap();
+        assert!(saved.contains("probe.toml"), "{saved}");
+        assert!(saved.contains("TODO"), "the next step is named: {saved}");
+        let err = save_frozen(&library, "probe", "name = \"probe\"\n# other\n").unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(library.text("probe").unwrap(), draft, "unchanged");
+    }
+
+    #[test]
+    fn show_and_run_text_keep_lines_but_neutralise_each() {
+        let text = "name = \"x\"\ndescription = \"a\u{202e}b\x1b[2J\"\n";
+        let out = render_text(text);
+        assert_eq!(out.lines().count(), 2, "{out}");
+        assert!(!out.contains('\u{202e}') && !out.contains('\x1b'), "{out:?}");
+        assert!(out.contains("\\u{202e}"), "{out}");
+        assert!(out.ends_with('\n'));
     }
 }

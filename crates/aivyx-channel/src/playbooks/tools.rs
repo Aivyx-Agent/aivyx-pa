@@ -399,11 +399,14 @@ check = { exit = 0 }
             .unwrap();
         let host = PaPlaybookHost::new(lib, notes, Arc::new(secrets));
 
-        let (pb, problems) = host.load("restart").unwrap();
+        let (pb, problems) = host.load("restart", &|_| true).unwrap();
         assert!(problems.is_empty(), "{problems:?}");
-        let (_, problems) = host.load("draft").unwrap();
+        let (_, problems) = host.load("draft", &|_| true).unwrap();
         assert!(!problems.is_empty());
-        assert!(host.load("absent").is_err());
+        assert!(host.load("absent", &|_| true).is_err());
+        // Tool names are the caller's registry.
+        let (_, problems) = host.load("restart", &|_| false).unwrap();
+        assert!(problems.iter().any(|p| p.contains("unknown tool")), "{problems:?}");
 
         let facts = host.notes().await.unwrap();
         let fact = &facts[&("web".to_string(), "address".to_string())];

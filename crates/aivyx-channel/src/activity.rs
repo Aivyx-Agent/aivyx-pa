@@ -143,6 +143,7 @@ pub fn is_operator_action(msg: &FrontendMessage) -> bool {
                 | QueryPayload::SecretRemove { .. }
                 | QueryPayload::NotesOp { .. }
                 | QueryPayload::PlaybookRun { .. }
+                | QueryPayload::PlaybookFreeze { .. }
         ),
         _ => false,
     }
@@ -183,6 +184,11 @@ mod tests {
             params: Default::default(),
         })));
         assert!(!is_operator_action(&q(QueryPayload::PlaybookList)));
+        assert!(is_operator_action(&q(QueryPayload::PlaybookFreeze {
+            session: "s".into(),
+            range: aivyx_ipc::protocol::PlaybookFreezeRange::Last { n: 1 },
+            name: "probe".into(),
+        })));
     }
 
     #[test]

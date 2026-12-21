@@ -338,6 +338,10 @@ pub struct ConcreteAgent {
     /// `None` (the default): `playbook.run` never runs. See
     /// [`Self::with_playbooks`].
     playbooks: Option<Arc<dyn crate::PlaybookHost>>,
+    /// Playbooks (A28) — every completed call of the operator's
+    /// conversation, as the model wrote it, for `playbook freeze`. See
+    /// [`Self::with_call_log`].
+    call_log: Option<Arc<crate::call_log::CallLog>>,
     /// Playbooks (A28) — the plan text each escalated `playbook.run` call
     /// showed the operator, so the run checks it still plans the same.
     playbook_approvals: playbook::ShownPlans,
@@ -378,8 +382,20 @@ impl ConcreteAgent {
             secrets: None,
             citations: None,
             playbooks: None,
+            call_log: None,
             playbook_approvals: Default::default(),
         }
+    }
+
+    /// Playbooks (A28) — record every completed call of the operator's own
+    /// conversation into `log`, per session, with its input as the model
+    /// wrote it (secret handles kept), so `aivyx-pa playbook freeze` can
+    /// draft a playbook from them. A peer's calls, a playbook's steps and
+    /// `playbook.run` itself are never recorded. `None` (the default):
+    /// nothing is recorded.
+    pub fn with_call_log(mut self, log: Option<Arc<crate::call_log::CallLog>>) -> Self {
+        self.call_log = log;
+        self
     }
 
     /// Operator chapter (A26) — the operator's named secrets for `{{secret:NAME}}`
@@ -738,6 +754,7 @@ impl Agent for ConcreteAgent {
             cancellation: &cancellation,
             effective: &effective,
             message_origin: crate::MessageOrigin::Operator,
+            playbook_step: false,
         };
         let req = crate::planner::ToolCallRequest {
             tool_id,
@@ -773,9 +790,12 @@ impl Agent for ConcreteAgent {
         &self,
         name: &str,
         params: std::collections::BTreeMap<String, String>,
+        by: crate::PlaybookRunBy,
         channel: &dyn ChannelContext,
+        cancel: CancellationToken,
     ) -> Result<crate::PlaybookReport, String> {
-        self.operator_playbook_run(name, params, channel).await
+        self.operator_playbook_run(name, params, by, channel, cancel)
+            .await
     }
 }
 
@@ -1021,6 +1041,7 @@ impl ConcreteAgent {
                 cancellation: &cancellation,
                 effective: &effective,
                 message_origin: message.origin,
+                playbook_step: false,
             };
             // Audit AL2 — run at most MAX_BATCH_CALLS; the rest
             // come back to the model as failed, below.
@@ -1762,6 +1783,8 @@ struct TurnCallEnv<'a> {
     cancellation: &'a CancellationToken,
     effective: &'a CapabilitySet,
     message_origin: MessageOrigin,
+    /// A playbook's step (`run_plan`): not recorded in the call log.
+    playbook_step: bool,
 }
 
 impl ConcreteAgent {
@@ -1944,6 +1967,7 @@ impl ConcreteAgent {
             cancellation,
             effective,
             message_origin,
+            playbook_step,
         } = *env;
         let crate::planner::ToolCallRequest {
             tool_id,
@@ -2085,6 +2109,13 @@ impl ConcreteAgent {
         // in any advertised `input_schema` and is added after the
         // planner emits the call. Non-object inputs (unlikely — all
         // current tools take object inputs) are left untouched.
+        // Playbooks (A28) — the input as the model wrote it, before the loop
+        // adds its own keys and before secret handles are resolved.
+        let model_input = (self.call_log.is_some()
+            && !playbook_step
+            && message_origin != MessageOrigin::Peer
+            && tool.name() != crate::PLAYBOOK_RUN_TOOL)
+            .then(|| input.clone());
         let mut input = input;
         if let Some(partition) = channel.session_partition()
             && let Some(obj) = input.as_object_mut()
@@ -2502,6 +2533,13 @@ impl ConcreteAgent {
                 &text,
                 aivyx_fieldnotes::now_secs(),
             );
+        }
+
+        // Playbooks (A28) — a completed call, for `playbook freeze`.
+        if let (Some(log), Some(model_input)) = (&self.call_log, &model_input)
+            && matches!(outcome, ToolOutcome::Completed { .. })
+        {
+            log.record(&ctx.session_id.to_string(), &tool_name_str, model_input);
         }
 
         // Remember a refusal so that, on a channel that can't ask, the
@@ -10952,12 +10990,13 @@ check = "none"
         fn load(
             &self,
             name: &str,
-        ) -> Result<(aivyx_playbooks::Playbook, Vec<aivyx_playbooks::Problem>), String> {
+            known_tool: &dyn Fn(&str) -> bool,
+        ) -> Result<(aivyx_playbooks::Playbook, Vec<String>), String> {
             let text = self.files.lock().unwrap().get(name).cloned();
             let text = text.ok_or_else(|| format!("no playbook named {name}"))?;
             let pb =
                 aivyx_playbooks::Playbook::from_toml(&text, name).map_err(|e| e.to_string())?;
-            let problems = pb.validate(&|_| true, &|_| true);
+            let problems = crate::playbook_problems(&pb, known_tool);
             Ok((pb, problems))
         }
         fn notes(&self) -> futures_util::future::BoxFuture<'_, Result<crate::NoteFacts, String>> {
@@ -11700,7 +11739,13 @@ check = "none"
         let r = pb_rig(&[("three", PB_THREE)], json!({}), &[]).await;
         let report = r
             .agent
-            .run_playbook("three", pb_params(&[]), &r.channel)
+            .run_playbook(
+                "three",
+                pb_params(&[]),
+                crate::PlaybookRunBy::Operator,
+                &r.channel,
+                r.channel.cancellation_token(),
+            )
             .await
             .unwrap();
         assert_eq!(report.outcome, "succeeded");
@@ -11742,7 +11787,13 @@ check = "none"
         let r = pb_rig(&[("greet", PB_PARAM)], json!({}), &[]).await;
         let err = r
             .agent
-            .run_playbook("greet", pb_params(&[]), &r.channel)
+            .run_playbook(
+                "greet",
+                pb_params(&[]),
+                crate::PlaybookRunBy::Operator,
+                &r.channel,
+                r.channel.cancellation_token(),
+            )
             .await
             .unwrap_err();
         assert!(err.contains("missing param \"who\""), "{err}");
@@ -11751,7 +11802,13 @@ check = "none"
         assert!(!audit.contains("PlaybookRunStarted"), "{audit}");
         let ok = r
             .agent
-            .run_playbook("greet", pb_params(&[("who", "ann")]), &r.channel)
+            .run_playbook(
+                "greet",
+                pb_params(&[("who", "ann")]),
+                crate::PlaybookRunBy::Operator,
+                &r.channel,
+                r.channel.cancellation_token(),
+            )
             .await
             .unwrap();
         assert_eq!(ok.outcome, "succeeded");
@@ -11766,7 +11823,13 @@ check = "none"
         let r = pb_rig(&[("three", &pb)], json!({}), &[]).await;
         let report = r
             .agent
-            .run_playbook("three", pb_params(&[]), &r.channel)
+            .run_playbook(
+                "three",
+                pb_params(&[]),
+                crate::PlaybookRunBy::Operator,
+                &r.channel,
+                r.channel.cancellation_token(),
+            )
             .await
             .unwrap();
         assert_eq!(report.outcome, "failed at step 2");
@@ -11779,13 +11842,25 @@ check = "none"
         let r = pb_rig(&[("three", PB_THREE)], json!({}), &[]).await;
         let err = r
             .agent
-            .run_playbook("absent", pb_params(&[]), &r.channel)
+            .run_playbook(
+                "absent",
+                pb_params(&[]),
+                crate::PlaybookRunBy::Operator,
+                &r.channel,
+                r.channel.cancellation_token(),
+            )
             .await
             .unwrap_err();
         assert!(err.contains("no playbook named absent"), "{err}");
         let bare = make_agent(fs_read_caps(), vec![], RecordingAudit::new(), vec![]);
         let err = bare
-            .run_playbook("three", pb_params(&[]), &r.channel)
+            .run_playbook(
+                "three",
+                pb_params(&[]),
+                crate::PlaybookRunBy::Operator,
+                &r.channel,
+                r.channel.cancellation_token(),
+            )
             .await
             .unwrap_err();
         assert!(err.contains("playbooks aren't available"), "{err}");
@@ -11797,10 +11872,212 @@ check = "none"
         let r = pb_rig(&[("three", &pb)], json!({}), &[]).await;
         let report = r
             .agent
-            .run_playbook("three", pb_params(&[]), &r.channel)
+            .run_playbook(
+                "three",
+                pb_params(&[]),
+                crate::PlaybookRunBy::Operator,
+                &r.channel,
+                r.channel.cancellation_token(),
+            )
             .await
             .unwrap();
         assert_eq!(report.outcome, "cancelled at step 2");
         assert!(r.says().is_empty(), "steps 2 and 3 never ran");
+    }
+
+    // ---- Playbooks (B4 fix wave 1): who asked, cancellation ----
+
+    const PB_ATTENDED: &str = r#"
+name = "attended"
+[[step]]
+tool = "step.echo"
+input = { say = "one" }
+check = "none"
+"#;
+
+    #[tokio::test]
+    async fn a_schedule_run_of_an_attended_playbook_never_runs_a_step() {
+        let r = pb_rig(&[("attended", PB_ATTENDED)], json!({}), &[]).await;
+        let err = r
+            .agent
+            .run_playbook(
+                "attended",
+                pb_params(&[]),
+                crate::PlaybookRunBy::Schedule,
+                &r.channel,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.ends_with(crate::PLAYBOOK_NOT_UNATTENDED), "{err}");
+        assert!(r.says().is_empty(), "no step ran");
+        let audit = format!("{:?}", r.audit.snapshot());
+        assert!(!audit.contains("PlaybookRunStarted"), "{audit}");
+        // The operator may run it, and once the file says so, a schedule.
+        let ok = r
+            .agent
+            .run_playbook(
+                "attended",
+                pb_params(&[]),
+                crate::PlaybookRunBy::Operator,
+                &r.channel,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.outcome, "succeeded");
+        r.host.files.lock().unwrap().insert(
+            "attended".into(),
+            PB_ATTENDED.replace("name = \"attended\"", "name = \"attended\"\nunattended = true"),
+        );
+        let ok = r
+            .agent
+            .run_playbook(
+                "attended",
+                pb_params(&[]),
+                crate::PlaybookRunBy::Schedule,
+                &r.channel,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.outcome, "succeeded");
+        assert_eq!(r.says(), ["one", "one"]);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_run_token_runs_no_step_whatever_the_channel_says() {
+        let r = pb_rig(&[("three", PB_THREE)], json!({}), &[]).await;
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let report = r
+            .agent
+            .run_playbook(
+                "three",
+                pb_params(&[]),
+                crate::PlaybookRunBy::Operator,
+                &r.channel,
+                cancel,
+            )
+            .await
+            .unwrap();
+        assert!(report.outcome.starts_with("cancelled at step"), "{}", report.outcome);
+        assert!(r.says().is_empty(), "no step ran");
+    }
+
+    // ---- Playbooks (B4 fix wave 1): the call log behind `freeze` ----
+
+    /// One turn calling `step.echo` with `input`, then a `print.fail` call
+    /// that fails; the log, the session id and the echo tool.
+    async fn call_log_turn(
+        input: Value,
+        peer: bool,
+    ) -> (Arc<crate::call_log::CallLog>, String, Arc<StepEcho>) {
+        let store = aivyx_secrets::MemoryStore::default();
+        store
+            .set(
+                "kvm-admin",
+                aivyx_secrets::SecretValue::new(SECRET_VALUE.into()).unwrap(),
+                aivyx_secrets::Binding {
+                    tools: vec!["step.echo".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let echo = StepEcho::new("step.echo", None);
+        let fails = Arc::new(PrintTool {
+            id: ToolId::new(),
+            fail: true,
+            name: "print.fail",
+        });
+        let plan = vec![
+            NextStep::ToolCall {
+                tool_id: echo.id,
+                input,
+                auto_corrected_from: None,
+                extracted_from_text: None,
+            },
+            NextStep::ToolCall {
+                tool_id: fails.id,
+                input: json!({}),
+                auto_corrected_from: None,
+                extracted_from_text: None,
+            },
+            NextStep::FinalMessage("done".to_string()),
+        ];
+        let log = Arc::new(crate::call_log::CallLog::default());
+        let registry: Vec<Arc<dyn Tool>> = vec![echo.clone(), fails];
+        let agent = ConcreteAgent::new(
+            AgentId::new(),
+            CapabilitySet::from_scopes([
+                Scope::parse("fs.write").unwrap(),
+                Scope::parse("memory.read").unwrap(),
+            ]),
+            Arc::new(ToolRegistry::new(registry)),
+            RecordingAudit::new(),
+            move || Box::new(crate::planner::VecPlanner::new(plan.clone())),
+        )
+        .with_secrets(Some(Arc::new(store)))
+        .with_call_log(Some(log.clone()));
+        let channel = ApprovingChannel::new(&[]);
+        let session = channel.session_id().to_string();
+        let msg = Message::text(channel.session_id(), "go");
+        let msg = if peer { msg.from_peer() } else { msg };
+        agent.turn(msg, &channel).await;
+        (log, session, echo)
+    }
+
+    #[tokio::test]
+    async fn a_completed_call_is_logged_as_the_model_wrote_it_with_its_handle() {
+        let input = json!({"say": "pw {{secret:kvm-admin}}"});
+        let (log, session, echo) = call_log_turn(input.clone(), false).await;
+        // The tool ran with the value; the log keeps the handle, and no key
+        // the loop added (`confirmed`, `session`).
+        let ran = echo.got.lock().unwrap().clone();
+        assert_eq!(ran.len(), 1);
+        assert!(ran[0]["say"].as_str().unwrap().contains(SECRET_VALUE));
+        let calls = log.calls(&session);
+        assert_eq!(
+            calls,
+            vec![crate::call_log::LoggedCall {
+                tool: "step.echo".into(),
+                input
+            }],
+            "only the completed call, as written"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_peers_calls_are_never_logged() {
+        let (log, session, echo) = call_log_turn(json!({"say": "hi"}), true).await;
+        assert_eq!(echo.got.lock().unwrap().len(), 1, "the call ran");
+        assert!(log.calls(&session).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_playbook_run_and_its_steps_are_never_logged() {
+        let mut r = pb_rig(
+            &[("three", PB_THREE)],
+            json!({"name": "three"}),
+            &[crate::Approval::Approved],
+        )
+        .await;
+        let log = Arc::new(crate::call_log::CallLog::default());
+        r.agent = r.agent.with_call_log(Some(log.clone()));
+        r.go().await;
+        assert_eq!(r.says(), ["one", "two", "three"], "the run happened");
+        assert!(log.calls(&r.channel.session_id().to_string()).is_empty());
+        r.agent
+            .run_playbook(
+                "three",
+                pb_params(&[]),
+                crate::PlaybookRunBy::Operator,
+                &r.channel,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(log.calls(&r.channel.session_id().to_string()).is_empty());
     }
 }

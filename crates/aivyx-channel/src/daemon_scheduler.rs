@@ -471,7 +471,9 @@ async fn fire_schedule(
     }
 
     // Playbooks (A28) — run the playbook (no model), only if it says
-    // `unattended = true`; a refusal is audited by `fire_playbook`.
+    // `unattended = true`; a refusal is audited by `fire_playbook`, and its
+    // error is a fixed notice (never the agent's reason, which can quote a
+    // line of the file).
     if let Some(pb) = &sched.playbook {
         if let Err(e) = dispatch
             .fire_playbook(
@@ -964,6 +966,54 @@ mod tests {
         json.as_object_mut().unwrap().remove("playbook");
         let old: ScheduleRecord = serde_json::from_value(json).unwrap();
         assert!(old.playbook.is_none());
+    }
+
+    /// A playbook record fires `fire_playbook` (the agent's `run_playbook`
+    /// as a schedule), never a prompt turn (the fake agent panics on one).
+    #[tokio::test]
+    async fn fire_schedule_routes_a_playbook_record_to_fire_playbook() {
+        use crate::playbooks::ipc::tests::{PROBE, RunRecorder, factory, library, report};
+        let cfg = aivyx_config::ScheduleConfig {
+            name: "probe".to_string(),
+            cron: "0 0 2 * * * *".to_string(),
+            role: "default".to_string(),
+            prompt: String::new(),
+            enabled: true,
+            wrap_mission: false,
+            notify_target: None,
+            notify_targets: vec![],
+            notify_when: aivyx_config::NotifyWhen::Always,
+            report_kind: None,
+            team_mission: None,
+            playbook: Some("probe".into()),
+            params: [("host".to_string(), "nas01".to_string())].into_iter().collect(),
+        };
+        let records = config_to_records(&[cfg]).expect("valid");
+        let unattended = PROBE.replace(
+            "description = \"Probe the NAS\"",
+            "description = \"Probe the NAS\"\nunattended = true",
+        );
+        let (_t, lib) = library(&[("probe", &unattended)]);
+        let agent = RunRecorder::new(Ok(report("succeeded")));
+        let dispatch = TriggerDispatch::new(agent.clone(), factory())
+            .with_playbooks(std::sync::Arc::new(lib));
+        let dir = tempfile::tempdir().unwrap();
+        let storage: std::sync::Arc<dyn aivyx_storage::Storage> = aivyx_storage::RedbStorage::open(
+            aivyx_storage::StorageConfig::new(dir.path().join("store.redb")),
+            aivyx_crypto::MasterKey::from_raw([7u8; 32]),
+        )
+        .await
+        .expect("open storage");
+        let store = storage.domain(aivyx_storage::KeyDomain::Schedules);
+        fire_schedule(&dispatch, &store, &records[0], None, None).await;
+        assert_eq!(
+            agent.calls.lock().unwrap().clone(),
+            vec![("probe".to_string(), records[0].playbook.as_ref().unwrap().params.clone())]
+        );
+        assert_eq!(
+            agent.runs.lock().unwrap()[0].0,
+            aivyx_core::PlaybookRunBy::Schedule
+        );
     }
 
     #[test]
