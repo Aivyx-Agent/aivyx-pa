@@ -11,6 +11,14 @@ All notable changes to Aivyx are recorded here. This project adheres to
   playbook changes below, `aivyx-kvcache` accepts rusqlite up to 0.43 and
   `aivyx-stack` gives up on a model download that receives nothing for
   90 seconds.
+- The Matrix channel (preview) is on matrix-sdk and matrix-sdk-crypto
+  0.21.0 (from 0.20.1), which brings rusqlite 0.43, libsqlite3-sys 0.40 and
+  vodozemac 0.12; still one SQLite in the build. Behaviour is unchanged:
+  room keys still go only to cross-signed devices, set explicitly as
+  before. The 0.21 changelogs list no security fix and no change to an
+  encryption, verification, key-sharing or event-cache default pa relies
+  on. The vendored serde-saphyr patch stays: matrix-sdk 0.21 still needs
+  regex 1.13.2 or newer.
 - Playbooks: each step's `playbook_step` audit event is written as the step
   finishes, not after the run, so a crash or a step that never ends during a
   run still leaves the events of the steps that finished.
