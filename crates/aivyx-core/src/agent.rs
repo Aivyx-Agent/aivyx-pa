@@ -12762,7 +12762,7 @@ check = "none"
     }
 
     #[tokio::test]
-    async fn taint_carries_into_the_second_run_after_a_declined_continue_step() {
+    async fn taint_carries_past_a_declined_continue_step() {
         // Step 1 trips Picket; step 2 (a command, so it asks) is declined
         // with `on_fail = "continue"`; step 3 is a command too, so it asks
         // again, and with no one left to ask it fails and stops the run.
@@ -12799,7 +12799,7 @@ check = "none"
     }
 
     #[tokio::test]
-    async fn two_declined_continue_steps_both_run_the_rest() {
+    async fn two_declined_continue_steps_each_let_the_run_go_on() {
         // The run starts tainted (a Picket hit earlier in the turn), so the
         // command steps 1 and 3 ask; the plan is approved, then both are
         // declined. Steps 2 and 4 are echoes.
@@ -13048,8 +13048,9 @@ retry_delay_secs = 100
             // Not step 1's input: an unplaced Picket hit, noted at run level
             // (no guess at step 1's line).
             ("step.read", json!({"say": "zzz"})),
-            // An unplaced write the plan can't show: refused, and the
-            // runner's retry checks (2 retries left, then 1) say stop.
+            // An unplaced write the plan can't show: refused, so each
+            // attempt is final (the runner asks `should_retry` only while a
+            // retry is left; the first refusal ends the step).
             write(),
             write(),
             write(),
@@ -13059,11 +13060,7 @@ retry_delay_secs = 100
         assert!(outs[0].ok, "{:?}", outs[0]);
         assert!(notes.contains("injection scan"), "{notes}");
         assert!(outs[1..].iter().all(|o| !o.ok), "{outs:?}");
-        assert_eq!(
-            stops,
-            [false, true, true, false],
-            "the third attempt has no retry left"
-        );
+        assert_eq!(stops, [false, true, true, true]);
         assert_eq!(r.asked().len(), 1, "decided once");
     }
 

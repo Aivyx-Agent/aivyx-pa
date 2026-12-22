@@ -5,6 +5,10 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- aivyx-blocks v1.2.5. A playbook step refused for want of its own approval is final through the new `StepExecutor::should_retry`: it fails at once, with no retry wait, and its `on_fail` decides within the same run. This replaces 2.5.1's workaround (re-labelling the runner's cancel and running the rest of the plan again); the report and audit events are unchanged.
+
 ## [2.5.1] - 2026-12-22
 
 ### Changed

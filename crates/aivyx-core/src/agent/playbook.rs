@@ -24,10 +24,10 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 
-use aivyx_playbooks::template::{Kind, map_strings, substitute, walk_strings};
+use aivyx_playbooks::template::walk_strings;
 
 use aivyx_playbooks::{
-    Check, CheckWord, OnFail, Plan, RunOutcome, StepExecutor, StepOutcome, StepReport,
+    Check, CheckWord, Plan, RunOutcome, StepExecutor, StepOutcome, StepReport,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -372,7 +372,7 @@ struct Steps<'a, 'e> {
     state: Mutex<RunState>,
 }
 
-/// Which call a step's own approval (and attempt count) is kept for.
+/// Which call a step's own approval is kept for.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Decided {
     /// The planned step at this index (all its attempts).
@@ -407,14 +407,9 @@ struct RunState {
     /// A step's own approval, decided once for all its attempts: `Ok`
     /// approved, `Err` why it can't run.
     decided: BTreeMap<Decided, Result<(), String>>,
-    /// Attempts so far, by planned step (or, unplaced, by tool and input).
-    attempts: BTreeMap<Decided, u32>,
-    /// The step just refused for want of approval would be retried: the
-    /// runner's next `cancelled()` check (its retry check) says stop.
-    stop_retry: bool,
-    /// The runner read `stop_retry` as "stop": it ends the run as
-    /// `CancelledAt` that step, which was declined, not cancelled.
-    declined_stop: bool,
+    /// The attempt just run was refused for want of approval: no retry
+    /// would change the answer, so `should_retry` says no (once).
+    declined: bool,
 }
 
 /// Where a call sits in the plan, as far as the executor can tell.
@@ -602,46 +597,12 @@ impl Steps<'_, '_> {
         }
     }
 
-    /// Whether the runner will check `cancelled()` after this refused
-    /// attempt (it does only while a retry is left: `attempts <= retries`).
-    /// A placed step: its own `retries`. A call no planned step could have
-    /// become is still one of the planned steps from the cursor with its
-    /// tool (the runner goes in order and passes the step's own tool): a
-    /// retry is surely left only if every such step has one.
-    fn retry_left(&self, tool: &str, at: Option<(usize, usize)>, attempt: u32) -> bool {
-        let retries = match at {
-            Some((i, _)) => Some(self.plan.steps[i].step.retries),
-            None => {
-                let cursor = self.state.lock().map(|s| s.cursor).unwrap_or(0);
-                self.plan.steps[cursor.min(self.plan.steps.len())..]
-                    .iter()
-                    .filter(|p| p.step.tool == tool)
-                    .map(|p| p.step.retries)
-                    .min()
-            }
-        };
-        retries.is_some_and(|r| attempt <= r)
-    }
-
-    /// The runner's `cancelled()` check right after a refused step: `true`
-    /// once, so a step refused for want of approval isn't retried.
-    fn take_stop_retry(&self) -> bool {
+    /// Whether the attempt just run was refused for want of approval;
+    /// once (it is cleared as it is read).
+    fn take_declined(&self) -> bool {
         self.state
             .lock()
-            .map(|mut s| {
-                let stop = std::mem::take(&mut s.stop_retry);
-                s.declined_stop |= stop;
-                stop
-            })
-            .unwrap_or(false)
-    }
-
-    /// Whether the runner's last "cancel" was [`Self::take_stop_retry`]'s
-    /// stop (a declined step), not the turn's cancellation; once.
-    fn take_declined_stop(&self) -> bool {
-        self.state
-            .lock()
-            .map(|mut s| std::mem::take(&mut s.declined_stop))
+            .map(|mut s| std::mem::take(&mut s.declined))
             .unwrap_or(false)
     }
 
@@ -706,28 +667,14 @@ impl StepExecutor for Steps<'_, '_> {
         let untrusted = the_tool.output_is_untrusted();
         let place = self.locate(tool, &input);
         let at = place.at;
-        // This attempt's number (a retry repeats the same call).
-        let key = Decided::of(tool, &input, at);
-        let attempt = self
-            .state
-            .lock()
-            .map(|mut s| {
-                let a = s.attempts.entry(key).or_default();
-                *a += 1;
-                *a
-            })
-            .unwrap_or(u32::MAX);
         // Not covered by the plan's approval: the step's own ask first.
         if let Some(why) = self.why_ask(the_tool.as_ref(), &input, &place)
             && let Err(e) = self.approve(the_tool.as_ref(), &input, at, &why).await
         {
-            // No retry would change the answer: the runner's retry check
-            // (its next `cancelled()`, made only when a retry is left)
-            // stops the step now.
-            if self.retry_left(tool, at, attempt)
-                && let Ok(mut s) = self.state.lock()
-            {
-                s.stop_retry = true;
+            // No retry would change the answer: `should_retry` makes the
+            // step final, so it fails now and its `on_fail` decides.
+            if let Ok(mut s) = self.state.lock() {
+                s.declined = true;
             }
             return refuse(&e);
         }
@@ -756,10 +703,10 @@ impl StepExecutor for Steps<'_, '_> {
     /// every step that did. `on_event` is synchronous, so the event is
     /// written here, in step order, before the next step starts.
     fn step_finished(&self, report: &StepReport) {
-        // A stop meant for this step's retry check is never read as a
-        // cancel of the next step.
+        // A refusal on the last attempt (no retry asked about) is never
+        // read as the next step's.
         if let Ok(mut s) = self.state.lock() {
-            s.stop_retry = false;
+            s.declined = false;
         }
         let opted_out = self
             .plan
@@ -781,50 +728,18 @@ impl StepExecutor for Steps<'_, '_> {
             attempts: report.attempts,
         });
     }
-}
 
-/// The plan's steps from index `from` on, each input with the values the
-/// steps in `done` captured put in, as the runner would have put them in;
-/// a `{{var:…}}` none of them captured stays, for the runner to report.
-/// A captured value never holds `{{` (the runner refuses it), so nothing
-/// put in here is read as a placeholder again.
-fn rest_of(plan: &Plan, from: usize, done: &[StepReport]) -> Plan {
-    let mut vars = BTreeMap::new();
-    for s in done {
-        for (k, v) in &s.captures {
-            vars.insert(k.clone(), v.clone());
-        }
-    }
-    let steps = plan.steps[from.min(plan.steps.len())..]
-        .iter()
-        .map(|p| {
-            let mut p = p.clone();
-            let mut lookup = |_: Kind, name: &str| {
-                Some(
-                    vars.get(name)
-                        .cloned()
-                        .unwrap_or_else(|| format!("{{{{var:{name}}}}}")),
-                )
-            };
-            if let Ok(input) = map_strings(&p.step.input, &mut |s| {
-                substitute(s, &[Kind::Var], &mut lookup)
-            }) {
-                p.step.input = input;
-            }
-            p
-        })
-        .collect();
-    Plan {
-        name: plan.name.clone(),
-        steps,
-        warnings: plan.warnings.clone(),
+    /// A step refused for want of approval is final: it fails now, with no
+    /// retry wait, and its `on_fail` decides in the same run.
+    fn should_retry(&self, _report: &StepReport) -> bool {
+        !self.take_declined()
     }
 }
 
 /// Run `calls` through a fresh run's step loop as the crate's runner would
 /// (one `execute` each), and give back their outcomes, the run's
-/// run-level taint notes and, per call, whether the runner's next
-/// `cancelled()` check would have said stop.
+/// run-level taint notes and, per call, whether `should_retry` would have
+/// made the step final (the runner asks only while a retry is left).
 #[cfg(test)]
 pub(super) async fn run_calls_for_test(
     agent: &ConcreteAgent,
@@ -845,7 +760,7 @@ pub(super) async fn run_calls_for_test(
     let mut stops = Vec::new();
     for (tool, input) in calls {
         outs.push(steps.execute(tool, input.clone()).await);
-        stops.push(steps.take_stop_retry());
+        stops.push(steps.take_declined());
     }
     let mut report = aivyx_playbooks::Report {
         name: plan.name.clone(),
@@ -997,45 +912,11 @@ impl ConcreteAgent {
             run_id: &run_id,
             state: Mutex::new(state),
         };
-        // A step refused for want of approval isn't retried: the step loop
-        // answers the runner's retry check with "stop" once. Each step is
-        // audited as it finishes (`Steps::step_finished`).
-        let cancelled = || env.cancellation.is_cancelled() || steps.take_stop_retry();
+        // A step refused for want of approval isn't retried: `should_retry`
+        // makes it final, and its `on_fail` decides in this same run. Each
+        // step is audited as it finishes (`Steps::step_finished`).
+        let cancelled = || env.cancellation.is_cancelled();
         let mut report = aivyx_playbooks::run(plan, &steps, scrubber, &cancelled).await;
-        // That "stop" ends the runner's run as cancelled at the declined
-        // step: it failed (no retry would change the answer), and its
-        // `on_fail` decides, as for any failed step. With `continue`, the
-        // rest of the plan runs on with the values captured so far.
-        while let RunOutcome::CancelledAt(n) = report.outcome
-            && steps.take_declined_stop()
-        {
-            if let Some(last) = report.steps.last_mut() {
-                last.detail = last
-                    .detail
-                    .strip_prefix("cancelled while retrying (")
-                    .and_then(|d| d.strip_suffix(')'))
-                    .unwrap_or("the tool call failed")
-                    .to_string();
-            }
-            let Some(i) = plan.steps.iter().position(|p| p.n == n) else {
-                report.outcome = RunOutcome::FailedAt(n);
-                break;
-            };
-            if plan.steps[i].step.on_fail == OnFail::Stop {
-                report.outcome = RunOutcome::FailedAt(n);
-                break;
-            }
-            let rest = rest_of(plan, i + 1, &report.steps);
-            let more = aivyx_playbooks::run(&rest, &steps, scrubber, &cancelled).await;
-            // Each line shows its step's input as planned, as the runner's do.
-            report.steps.extend(more.steps.into_iter().map(|mut s| {
-                if let Some(p) = plan.steps.iter().find(|p| p.n == s.n) {
-                    s.input = p.step.input.clone();
-                }
-                s
-            }));
-            report.outcome = more.outcome;
-        }
         // Picket's finding on a step's output is kept: its report line says
         // so (the matched phrase stays out of the report the model reads).
         let notes = steps.taint_notes(&mut report);
