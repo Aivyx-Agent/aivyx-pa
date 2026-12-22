@@ -12762,6 +12762,144 @@ check = "none"
     }
 
     #[tokio::test]
+    async fn taint_carries_into_the_second_run_after_a_declined_continue_step() {
+        // Step 1 trips Picket; step 2 (a command, so it asks) is declined
+        // with `on_fail = "continue"`; step 3 is a command too, so it asks
+        // again, and with no one left to ask it fails and stops the run.
+        let pb = r#"
+name = "carry"
+[[step]]
+tool = "step.read"
+input = { say = "fetched" }
+check = "none"
+[[step]]
+tool = "step.sh"
+input = { say = "x", cmd = "ls" }
+check = "none"
+on_fail = "continue"
+[[step]]
+tool = "step.sh"
+input = { say = "y", cmd = "pwd" }
+check = "none"
+"#;
+        let r = pb_rig(&[("carry", pb)], json!({}), &[crate::Approval::Denied]).await;
+        let report = pb_operator_run(&r, "carry", crate::PlaybookRunBy::Operator).await;
+        assert_eq!(report.outcome, "failed at step 3", "{}", report.text);
+        assert!(
+            report.text.contains("needs your approval"),
+            "{}",
+            report.text
+        );
+        assert!(r.sh.got.lock().unwrap().is_empty(), "no command ran");
+        let asked = r.asked();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert_eq!(asked[0].input["cmd"], "ls");
+        assert_eq!(asked[1].input["cmd"], "pwd");
+        assert!(asked[1].reason.contains("step 1"), "{}", asked[1].reason);
+    }
+
+    #[tokio::test]
+    async fn two_declined_continue_steps_both_run_the_rest() {
+        // The run starts tainted (a Picket hit earlier in the turn), so the
+        // command steps 1 and 3 ask; the plan is approved, then both are
+        // declined. Steps 2 and 4 are echoes.
+        let pb = r#"
+name = "two"
+[[step]]
+tool = "step.sh"
+input = { say = "a", cmd = "ls" }
+check = "none"
+on_fail = "continue"
+[[step]]
+tool = "step.echo"
+input = { say = "two" }
+check = "none"
+[[step]]
+tool = "step.sh"
+input = { say = "b", cmd = "pwd" }
+check = "none"
+on_fail = "continue"
+[[step]]
+tool = "step.echo"
+input = { say = "four" }
+check = "none"
+"#;
+        let r = pb_rig_full(
+            &[("two", pb)],
+            vec![json!({"name": "two"})],
+            &[
+                crate::Approval::Approved,
+                crate::Approval::Denied,
+                crate::Approval::Denied,
+            ],
+            true,
+        )
+        .await;
+        r.go().await;
+        let report = r.report();
+        assert!(report.contains("succeeded (4 steps)"), "{report}");
+        assert!(!report.contains("cancelled"), "{report}");
+        assert_eq!(r.says(), ["two", "four"], "{report}");
+        assert!(r.sh.got.lock().unwrap().is_empty());
+        assert_eq!(r.asked().len(), 3, "{:?}", r.asked());
+        let audited: Vec<(usize, String)> = r
+            .audit
+            .snapshot()
+            .iter()
+            .filter_map(|e| match e {
+                AuditTag::PlaybookStep { n, check, .. } => Some((*n, check.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            audited,
+            [
+                (1, "failed".to_string()),
+                (2, "none".to_string()),
+                (3, "failed".to_string()),
+                (4, "none".to_string())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_run_with_a_declined_continue_step_has_one_run_id() {
+        let pb = pb_shell("step.read", "ls", 0).replace(
+            "retry_delay_secs = 200",
+            "retry_delay_secs = 200\non_fail = \"continue\"",
+        );
+        let r = pb_rig(&[("sh", &pb)], json!({}), &[crate::Approval::Denied]).await;
+        let report = pb_operator_run(&r, "sh", crate::PlaybookRunBy::Operator).await;
+        assert_eq!(report.outcome, "succeeded", "{}", report.text);
+        let events = r.audit.snapshot();
+        let started: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                AuditTag::PlaybookRunStarted { run_id, .. } => Some(run_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let finished: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                AuditTag::PlaybookRunFinished { run_id, .. } => Some(run_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let steps: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                AuditTag::PlaybookStep { run_id, .. } => Some(run_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started, [report.run_id.as_str()]);
+        assert_eq!(finished, [report.run_id.as_str()]);
+        assert_eq!(steps.len(), 3, "{steps:?}");
+        assert!(steps.iter().all(|id| *id == report.run_id), "{steps:?}");
+    }
+
+    #[tokio::test]
     async fn after_picket_trips_a_command_step_asks() {
         let pb = pb_shell("step.read", "ls", 0);
         let r = pb_rig(&[("sh", &pb)], json!({}), &[]).await;
