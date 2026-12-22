@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-21
 **Phase:** Playbooks (preview; aivyx-pa 2.5.0; spec `2026-12-03-playbooks-design.md` in
-`aivyx-ecosystem`; crate `aivyx-playbooks` from aivyx-blocks v1.2.3).
+`aivyx-ecosystem`; crate `aivyx-playbooks` from aivyx-blocks v1.2.3, v1.2.4 since 2.5.1).
 **Amends:** **D1** (the turn loop contract): an approved `playbook.run`
 runs a fixed list of tool calls, each through `run_tool_call` with
 operator approval, under **one** approval for the whole run; the run
@@ -195,10 +195,14 @@ A19 precedent of `federation.task`): `playbook.run` returns `true` from
 own limits (at most 50 steps; `retries` ≤ 10 and `retries ×
 retry_delay_secs` ≤ 600 s per step), each tool's own timeout, and
 cancellation (`/cancel`, the connection closing, daemon shutdown), which
-stops it before its next step. A cancel during a step's retry wait takes
-effect after that wait (up to the step's `retry_delay_secs`); no tool
-starts after the cancel, and the run is reported as `cancelled at step
-N`. (A change to the crate's runner will make the wait interruptible.) A run's steps are not planner steps: they
+stops it before its next step. A cancel during a step's retry wait ends
+it within 250 ms (aivyx-blocks v1.2.4, since 2.5.1); no tool starts
+after the cancel, and a cancel while a step still has retries left is
+reported as `cancelled at step N` ("cancelled during step N"). A step
+declined for want of approval stops its retries through the runner's
+cancel check; pa reads that stop as the step failing (never as a
+cancel), and with `on_fail = "continue"` runs the rest of the plan with
+the values captured so far. A run's steps are not planner steps: they
 don't count toward `MAX_STEPS_PER_TURN`, and the repeated-call and
 small-cycle breakers don't see them.
 
@@ -273,10 +277,12 @@ overwrites an existing file and creates the draft with mode 0600.
 | `PlaybookRun` | an operator or schedule run (name, run id, outcome, `by` `operator` or `schedule`) |
 
 No event holds an input, output or value. Every step also records the
-normal tool-call events, as any call does. `PlaybookStep` and
-`PlaybookRunFinished` are written after the run ends, so a crash during a
-run leaves `PlaybookRunStarted` and the steps' own tool-call events, but
-no step summary.
+normal tool-call events, as any call does. Since 2.5.1 each
+`PlaybookStep` is written as its step finishes (the runner's
+`step_finished`, after the step's last attempt and before the next step),
+so a crash during a run leaves `PlaybookRunStarted` and the events of
+every step that finished; `PlaybookRunFinished` is written after the
+run ends.
 
 ## Who can start a run without asking
 

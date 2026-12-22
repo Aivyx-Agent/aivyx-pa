@@ -269,8 +269,8 @@ dependencies = [
 
 [[package]]
 name = "aivyx-checkpoint"
-version = "1.2.3"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.3#8105c0323d5d0468cc70e44f1c4aea0ff0447183"
+version = "1.2.4"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.4#a4f62df167d418bc839be9280023e3cd00170bcb"
 dependencies = [
  "tokio",
  "tokio-util",
@@ -370,8 +370,8 @@ dependencies = [
 
 [[package]]
 name = "aivyx-confine"
-version = "1.2.3"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.3#8105c0323d5d0468cc70e44f1c4aea0ff0447183"
+version = "1.2.4"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.4#a4f62df167d418bc839be9280023e3cd00170bcb"
 dependencies = [
  "globset",
  "landlock",
@@ -579,8 +579,8 @@ dependencies = [
 
 [[package]]
 name = "aivyx-fieldnotes"
-version = "1.2.3"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.3#8105c0323d5d0468cc70e44f1c4aea0ff0447183"
+version = "1.2.4"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.4#a4f62df167d418bc839be9280023e3cd00170bcb"
 dependencies = [
  "aivyx-injection-guard",
  "aivyx-secrets",
@@ -625,8 +625,8 @@ dependencies = [
 
 [[package]]
 name = "aivyx-injection-guard"
-version = "1.2.3"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.3#8105c0323d5d0468cc70e44f1c4aea0ff0447183"
+version = "1.2.4"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.4#a4f62df167d418bc839be9280023e3cd00170bcb"
 
 [[package]]
 name = "aivyx-instance"
@@ -675,8 +675,8 @@ dependencies = [
 
 [[package]]
 name = "aivyx-kvcache"
-version = "1.2.3"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.3#8105c0323d5d0468cc70e44f1c4aea0ff0447183"
+version = "1.2.4"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.4#a4f62df167d418bc839be9280023e3cd00170bcb"
 dependencies = [
  "async-trait",
  "clap",
@@ -768,8 +768,8 @@ dependencies = [
 
 [[package]]
 name = "aivyx-models"
-version = "1.2.3"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.3#8105c0323d5d0468cc70e44f1c4aea0ff0447183"
+version = "1.2.4"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.4#a4f62df167d418bc839be9280023e3cd00170bcb"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -831,8 +831,8 @@ dependencies = [
 
 [[package]]
 name = "aivyx-pack"
-version = "1.2.3"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.3#8105c0323d5d0468cc70e44f1c4aea0ff0447183"
+version = "1.2.4"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.4#a4f62df167d418bc839be9280023e3cd00170bcb"
 dependencies = [
  "aivyx-secrets",
  "base64 0.22.1",
@@ -849,8 +849,8 @@ dependencies = [
 
 [[package]]
 name = "aivyx-playbooks"
-version = "1.2.3"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.3#8105c0323d5d0468cc70e44f1c4aea0ff0447183"
+version = "1.2.4"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.4#a4f62df167d418bc839be9280023e3cd00170bcb"
 dependencies = [
  "aivyx-secrets",
  "async-trait",
@@ -896,8 +896,8 @@ dependencies = [
 
 [[package]]
 name = "aivyx-route"
-version = "1.2.3"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.3#8105c0323d5d0468cc70e44f1c4aea0ff0447183"
+version = "1.2.4"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.4#a4f62df167d418bc839be9280023e3cd00170bcb"
 dependencies = [
  "aivyx-models",
  "futures-util",
@@ -910,8 +910,8 @@ dependencies = [
 
 [[package]]
 name = "aivyx-secrets"
-version = "1.2.3"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.3#8105c0323d5d0468cc70e44f1c4aea0ff0447183"
+version = "1.2.4"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.4#a4f62df167d418bc839be9280023e3cd00170bcb"
 dependencies = [
  "aho-corasick",
  "async-trait",
@@ -949,8 +949,8 @@ dependencies = [
 
 [[package]]
 name = "aivyx-skills"
-version = "1.2.3"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.3#8105c0323d5d0468cc70e44f1c4aea0ff0447183"
+version = "1.2.4"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.4#a4f62df167d418bc839be9280023e3cd00170bcb"
 dependencies = [
  "libc",
  "rust-embed",
@@ -979,8 +979,8 @@ dependencies = [
 
 [[package]]
 name = "aivyx-stencil"
-version = "1.2.3"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.3#8105c0323d5d0468cc70e44f1c4aea0ff0447183"
+version = "1.2.4"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.4#a4f62df167d418bc839be9280023e3cd00170bcb"
 dependencies = [
  "serde",
  "serde_json",
@@ -1137,8 +1137,8 @@ dependencies = [
 
 [[package]]
 name = "aivyx-vision-core"
-version = "1.2.3"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.3#8105c0323d5d0468cc70e44f1c4aea0ff0447183"
+version = "1.2.4"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.4#a4f62df167d418bc839be9280023e3cd00170bcb"
 dependencies = [
  "async-trait",
  "thiserror 2.0.21",
@@ -1146,8 +1146,8 @@ dependencies = [
 
 [[package]]
 name = "aivyx-vision-mold"
-version = "1.2.3"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.3#8105c0323d5d0468cc70e44f1c4aea0ff0447183"
+version = "1.2.4"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.4#a4f62df167d418bc839be9280023e3cd00170bcb"
 dependencies = [
  "aivyx-route",
  "aivyx-vision-core",
@@ -1167,8 +1167,8 @@ dependencies = [
 
 [[package]]
 name = "aivyx-vision-svg"
-version = "1.2.3"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.3#8105c0323d5d0468cc70e44f1c4aea0ff0447183"
+version = "1.2.4"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.4#a4f62df167d418bc839be9280023e3cd00170bcb"
 dependencies = [
  "async-trait",
  "svg-hush",
@@ -1221,8 +1221,8 @@ dependencies = [
 
 [[package]]
 name = "aivyx-yubi"
-version = "1.2.3"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.3#8105c0323d5d0468cc70e44f1c4aea0ff0447183"
+version = "1.2.4"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.2.4#a4f62df167d418bc839be9280023e3cd00170bcb"
 dependencies = [
  "card-backend",
  "card-backend-pcsc",
@@ -4166,7 +4166,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4561,7 +4561,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -8546,7 +8546,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9908,7 +9908,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b570b25f7617e43d59005d0990ccb79e950a423952cea19671b7a876da390adf"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.13.0",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -10054,7 +10054,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.60.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -11036,7 +11036,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -11116,7 +11116,7 @@ dependencies = [
  "security-framework 3.7.0",
  "security-framework-sys",
  "webpki-root-certs 1.0.11",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -12735,10 +12735,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -12769,7 +12769,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -14649,7 +14649,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]

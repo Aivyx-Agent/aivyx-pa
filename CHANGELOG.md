@@ -5,6 +5,29 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- The shared crates are on aivyx-blocks v1.2.4 (from v1.2.3). Besides the
+  playbook changes below, `aivyx-kvcache` accepts rusqlite up to 0.43 and
+  `aivyx-stack` gives up on a model download that receives nothing for
+  90 seconds.
+- Playbooks: each step's `playbook_step` audit event is written as the step
+  finishes, not after the run, so a crash or a step that never ends during a
+  run still leaves the events of the steps that finished.
+  `playbook_run_finished` is still written when the run ends.
+
+### Fixed
+
+- Playbooks: a cancel during a step's retry wait now stops the run within
+  250 ms; it used to take effect only after the whole wait (up to the
+  step's `retry_delay_secs`). A cancel while a step still has retries left
+  is reported as "cancelled during step N" (audit outcome
+  `cancelled at step N`), from the crate itself rather than pa's own
+  relabel. A step declined for want of approval still fails at once, with
+  no retry waits and never reported as cancelled; with
+  `on_fail = "continue"` the rest of the run still gets the values
+  captured before it.
+
 ## [2.5.0] - 2026-12-22
 
 ### Added

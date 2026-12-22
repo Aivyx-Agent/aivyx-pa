@@ -237,7 +237,9 @@ or another host.
 A run pauses the chat turn's 120-second limit. It is bounded instead by
 the playbook's own limits (50 steps, 600 seconds of retry waits per step),
 each tool's own timeout, and `/cancel`, which stops it before its next
-step. Its steps don't count toward the turn's 32 steps.
+step, or within a quarter of a second during a retry wait (the report then
+says the run was cancelled during that step). Its steps don't count toward
+the turn's 32 steps.
 
 The report the agent gets (failed steps' output, the last 2 KB, and
 captured values) is scrubbed of secrets and treated as untrusted content,
@@ -271,10 +273,9 @@ as an ordinary tool call.
 - Freezing needs the session id; the daemon's record is lost when it
   restarts.
 - Checks see the output after secrets are scrubbed.
-- A cancel during a step's retry wait takes effect after that wait (up to
-  the step's `retry_delay_secs`); no tool starts after the cancel.
-- The step and finish events are written when the run ends, so a crash
-  during a run leaves only the start event and the steps' tool-call events.
+- A crash during a run leaves the start event and the events of the steps
+  that finished (each step's event is written as it finishes), but no
+  finish event.
 - A run you start from the terminal or the Studio needs no approval:
   anything that can reach the daemon socket counts as you
   (`docs/THREAT_MODEL.md` §5.11).

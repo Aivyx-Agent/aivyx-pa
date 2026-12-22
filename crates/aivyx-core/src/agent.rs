@@ -11163,6 +11163,9 @@ check = "none"
         scope: &'static str,
         /// Its output is untrusted (fenced, scanned by Picket).
         untrusted: bool,
+        /// When set, each run records the audit trail as it stands then.
+        peek: Mutex<Option<Arc<RecordingAudit>>>,
+        peeked: Mutex<Vec<Vec<AuditTag>>>,
     }
     impl StepEcho {
         /// A step tool needing `scope`, its output untrusted or not.
@@ -11196,6 +11199,8 @@ check = "none"
                 got: Mutex::new(Vec::new()),
                 scope: "fs.write",
                 untrusted: false,
+                peek: Mutex::new(None),
+                peeked: Mutex::new(Vec::new()),
             })
         }
     }
@@ -11221,6 +11226,9 @@ check = "none"
         }
         async fn execute(&self, input: Value, _: &ToolContext<'_>) -> ToolOutcome {
             self.got.lock().unwrap().push(input.clone());
+            if let Some(audit) = self.peek.lock().unwrap().clone() {
+                self.peeked.lock().unwrap().push(audit.snapshot());
+            }
             if let Some(token) = &self.cancels {
                 token.cancel();
             }
@@ -11252,6 +11260,8 @@ check = "none"
         write: Arc<StepEcho>,
         /// `step.sh`: a command (`shell.exec`) taking a `cmd`.
         sh: Arc<StepEcho>,
+        /// `step.peek`: echoes, and records the audit trail when it runs.
+        peek: Arc<StepEcho>,
         host: Arc<PbHost>,
         audit: Arc<RecordingAudit>,
         channel: EventChannel,
@@ -11315,6 +11325,8 @@ check = "none"
             secrets: vec![("kvm-admin".into(), SECRET_VALUE.into())],
         });
         let audit = RecordingAudit::new();
+        let peek = StepEcho::new("step.peek", None);
+        *peek.peek.lock().unwrap() = Some(audit.clone());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let run_id = run.id;
         let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -11337,6 +11349,7 @@ check = "none"
             net.clone(),
             write.clone(),
             sh.clone(),
+            peek.clone(),
         ];
         let agent = ConcreteAgent::new(
             AgentId::new(),
@@ -11390,6 +11403,7 @@ check = "none"
             net,
             write,
             sh,
+            peek,
             host,
             audit,
             channel,
@@ -11893,14 +11907,130 @@ check = "none"
         };
         tokio::join!(r.go(), cancel);
         assert_eq!(r.says(), ["one"], "no attempt after the cancel");
-        // The step "failed" only because its retry was refused by the
-        // cancel: the run is reported and audited as cancelled.
+        // A cancel while the step still has retries left: the runner ends
+        // the run as cancelled at that step, and it is reported and
+        // audited so.
         assert!(r.audit.snapshot().iter().any(|e| matches!(e,
             AuditTag::PlaybookRunFinished { outcome, .. } if outcome == "cancelled at step 1")),
             "{:?}", r.audit.snapshot());
         let report = r.report();
-        assert!(report.contains("Playbook retry was cancelled at step 1"), "{report}");
+        assert!(
+            report.contains("Playbook retry was cancelled during step 1"),
+            "{report}"
+        );
         assert!(!report.contains("step 1 failed"), "{report}");
+    }
+
+    #[tokio::test]
+    async fn each_step_is_audited_as_it_finishes() {
+        // Step 2 looks at the audit trail while it runs, then cancels the
+        // turn: step 1's event is already there, the run's end isn't.
+        let pb = PB_THREE.replacen(
+            "tool = \"step.echo\"\ninput = { say = \"two\" }",
+            "tool = \"step.peek\"\ninput = { say = \"two\" }",
+            1,
+        );
+        assert!(pb.contains("step.peek"), "{pb}");
+        let r = pb_rig(&[("three", &pb)], json!({}), &[]).await;
+        let token = r.channel.cancellation_token();
+        let report = r
+            .agent
+            .run_playbook(
+                "three",
+                pb_params(&[]),
+                crate::PlaybookRunBy::Operator,
+                &r.channel,
+                token.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.outcome, "succeeded", "{}", report.text);
+        let peeked = r.peek.peeked.lock().unwrap().clone();
+        assert_eq!(peeked.len(), 1);
+        let steps_then: Vec<usize> = peeked[0]
+            .iter()
+            .filter_map(|e| match e {
+                AuditTag::PlaybookStep { n, run_id, .. } if *run_id == report.run_id => Some(*n),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(steps_then, [1], "{:?}", peeked[0]);
+        assert!(
+            !peeked[0]
+                .iter()
+                .any(|e| matches!(e, AuditTag::PlaybookRunFinished { .. })),
+            "{:?}",
+            peeked[0]
+        );
+        // And the whole trail stays in order: start, each step, finish.
+        let order: Vec<String> = r
+            .audit
+            .snapshot()
+            .iter()
+            .filter_map(|e| match e {
+                AuditTag::PlaybookRunStarted { .. } => Some("start".to_string()),
+                AuditTag::PlaybookStep { n, .. } => Some(format!("step {n}")),
+                AuditTag::PlaybookRunFinished { .. } => Some("finish".to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, ["start", "step 1", "step 2", "step 3", "finish"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_step_cancelled_mid_run_keeps_the_earlier_steps_audited() {
+        // Step 2 cancels the turn while it runs and still has a retry
+        // left: the run ends cancelled at step 2, with steps 1 and 2
+        // audited (step 2 when it ended) and step 3 never run.
+        let pb = r#"
+name = "mid"
+[[step]]
+tool = "step.echo"
+input = { say = "one" }
+check = { exit = 0 }
+[[step]]
+tool = "step.stop"
+input = { say = "two", exit = 1 }
+check = { exit = 0 }
+retries = 1
+retry_delay_secs = 30
+[[step]]
+tool = "step.echo"
+input = { say = "three" }
+check = "none"
+"#;
+        let r = pb_rig(&[("mid", pb)], json!({}), &[]).await;
+        let report = r
+            .agent
+            .run_playbook(
+                "mid",
+                pb_params(&[]),
+                crate::PlaybookRunBy::Operator,
+                &r.channel,
+                r.channel.cancellation_token(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.outcome, "cancelled at step 2", "{}", report.text);
+        assert!(
+            report.text.contains("was cancelled during step 2"),
+            "{}",
+            report.text
+        );
+        assert_eq!(r.says(), ["one"]);
+        let steps: Vec<(usize, String)> = r
+            .audit
+            .snapshot()
+            .iter()
+            .filter_map(|e| match e {
+                AuditTag::PlaybookStep { n, check, .. } => Some((*n, check.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            steps,
+            [(1, "passed".to_string()), (2, "failed".to_string())]
+        );
     }
 
     // ---- Playbooks (B4): an operator run (CLI, IPC, schedule) ----
@@ -12521,6 +12651,8 @@ check = "none"
         .expect("no retry wait after a decline");
         assert_eq!(report.outcome, "failed at step 2", "{}", report.text);
         assert!(report.text.contains("1 attempt,"), "{}", report.text);
+        assert!(report.text.contains("step 2 failed"), "{}", report.text);
+        assert!(!report.text.contains("cancelled"), "{}", report.text);
         assert_eq!(r.asked().len(), 1, "{:?}", r.asked());
         assert!(r.sh.got.lock().unwrap().is_empty());
         // With `on_fail = "continue"` the run goes on to step 3 (the stop
@@ -12533,8 +12665,33 @@ check = "none"
         )
         .await
         .expect("no retry wait after a decline");
-        assert!(!report.outcome.contains("cancelled"), "{}", report.text);
+        assert_eq!(report.outcome, "succeeded", "{}", report.text);
+        assert!(!report.text.contains("cancelled"), "{}", report.text);
+        assert!(
+            report.text.contains("succeeded (3 steps)"),
+            "{}",
+            report.text
+        );
         assert_eq!(r.says(), ["after"], "{}", report.text);
+        let audited: Vec<(usize, String, u32)> = r
+            .audit
+            .snapshot()
+            .iter()
+            .filter_map(|e| match e {
+                AuditTag::PlaybookStep {
+                    n, check, attempts, ..
+                } => Some((*n, check.clone(), *attempts)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            audited,
+            [
+                (1, "none".to_string(), 1),
+                (2, "failed".to_string(), 1),
+                (3, "none".to_string(), 1)
+            ]
+        );
         // The same for no one to ask, and on a schedule.
         for by in [
             crate::PlaybookRunBy::Operator,
@@ -12554,6 +12711,54 @@ check = "none"
                 report.text
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_declined_step_that_continues_keeps_the_values_captured_before_it() {
+        // Step 1's output trips Picket and gives `v`; step 2 (a command,
+        // so it asks) is declined with retries left and `on_fail =
+        // "continue"`; step 3 still gets step 1's value.
+        let pb = r#"
+name = "cont"
+[[step]]
+tool = "step.read"
+input = { say = "fetched" }
+check = "none"
+capture = { v = 'regex:(fetched)' }
+[[step]]
+tool = "step.sh"
+input = { say = "x", cmd = "ls" }
+check = "none"
+retries = 3
+retry_delay_secs = 200
+on_fail = "continue"
+[[step]]
+tool = "step.echo"
+input = { say = "got {{var:v}}" }
+check = "none"
+"#;
+        let r = pb_rig(&[("cont", pb)], json!({}), &[crate::Approval::Denied]).await;
+        let report = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            pb_operator_run(&r, "cont", crate::PlaybookRunBy::Operator),
+        )
+        .await
+        .expect("no retry wait after a decline");
+        assert_eq!(report.outcome, "succeeded", "{}", report.text);
+        assert_eq!(r.says(), ["got fetched"], "{}", report.text);
+        assert!(r.sh.got.lock().unwrap().is_empty());
+        // Step 3's line shows its input as planned, not as run.
+        assert!(report.text.contains("got {{var:v}}"), "{}", report.text);
+        assert!(!report.text.contains("got fetched"), "{}", report.text);
+        // Step 2's line says it failed, not that it was cancelled.
+        assert!(
+            report
+                .text
+                .contains("FAILED (the tool call failed, 1 attempt,"),
+            "{}",
+            report.text
+        );
+        assert!(!report.text.contains("cancelled"), "{}", report.text);
     }
 
     #[tokio::test]

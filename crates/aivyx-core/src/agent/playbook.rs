@@ -24,9 +24,11 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 
-use aivyx_playbooks::template::walk_strings;
+use aivyx_playbooks::template::{Kind, map_strings, substitute, walk_strings};
 
-use aivyx_playbooks::{Check, CheckWord, Plan, RunOutcome, StepExecutor, StepOutcome};
+use aivyx_playbooks::{
+    Check, CheckWord, OnFail, Plan, RunOutcome, StepExecutor, StepOutcome, StepReport,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -365,6 +367,8 @@ struct Steps<'a, 'e> {
     /// Whether a step that needs its own approval may ask the channel
     /// (`false` for a schedule run: nobody is there to answer).
     may_ask: bool,
+    /// The run's id, for each step's audit event.
+    run_id: &'a str,
     state: Mutex<RunState>,
 }
 
@@ -408,6 +412,9 @@ struct RunState {
     /// The step just refused for want of approval would be retried: the
     /// runner's next `cancelled()` check (its retry check) says stop.
     stop_retry: bool,
+    /// The runner read `stop_retry` as "stop": it ends the run as
+    /// `CancelledAt` that step, which was declined, not cancelled.
+    declined_stop: bool,
 }
 
 /// Where a call sits in the plan, as far as the executor can tell.
@@ -621,7 +628,20 @@ impl Steps<'_, '_> {
     fn take_stop_retry(&self) -> bool {
         self.state
             .lock()
-            .map(|mut s| std::mem::take(&mut s.stop_retry))
+            .map(|mut s| {
+                let stop = std::mem::take(&mut s.stop_retry);
+                s.declined_stop |= stop;
+                stop
+            })
+            .unwrap_or(false)
+    }
+
+    /// Whether the runner's last "cancel" was [`Self::take_stop_retry`]'s
+    /// stop (a declined step), not the turn's cancellation; once.
+    fn take_declined_stop(&self) -> bool {
+        self.state
+            .lock()
+            .map(|mut s| std::mem::take(&mut s.declined_stop))
             .unwrap_or(false)
     }
 
@@ -669,7 +689,8 @@ impl StepExecutor for Steps<'_, '_> {
         };
         // The run pauses the turn deadline, so /cancel is its only outside
         // bound: no step's tool starts once the turn is cancelled (the
-        // crate's runner doesn't check again after a retry wait).
+        // runner checks before each step and attempt; this covers a cancel
+        // landing between its check and this call).
         if self.env.cancellation.is_cancelled() {
             return refuse(CANCELLED);
         }
@@ -729,6 +750,75 @@ impl StepExecutor for Steps<'_, '_> {
         }
         step_outcome(outcome, untrusted)
     }
+
+    /// Audit the step as soon as its last attempt is over, so a run that
+    /// never finishes (a crash, a step that hangs) still has a record of
+    /// every step that did. `on_event` is synchronous, so the event is
+    /// written here, in step order, before the next step starts.
+    fn step_finished(&self, report: &StepReport) {
+        // A stop meant for this step's retry check is never read as a
+        // cancel of the next step.
+        if let Ok(mut s) = self.state.lock() {
+            s.stop_retry = false;
+        }
+        let opted_out = self
+            .plan
+            .steps
+            .iter()
+            .find(|p| p.n == report.n)
+            .is_some_and(|p| matches!(p.step.check, Check::Word(CheckWord::None)));
+        let check = match (report.passed, opted_out) {
+            (true, true) => "none",
+            (true, false) => "passed",
+            (false, _) => "failed",
+        };
+        self.agent.audit.on_event(AuditTag::PlaybookStep {
+            turn_id: self.env.turn_id,
+            run_id: self.run_id.to_string(),
+            n: report.n,
+            tool: report.tool.clone(),
+            check: check.to_string(),
+            attempts: report.attempts,
+        });
+    }
+}
+
+/// The plan's steps from index `from` on, each input with the values the
+/// steps in `done` captured put in, as the runner would have put them in;
+/// a `{{var:…}}` none of them captured stays, for the runner to report.
+/// A captured value never holds `{{` (the runner refuses it), so nothing
+/// put in here is read as a placeholder again.
+fn rest_of(plan: &Plan, from: usize, done: &[StepReport]) -> Plan {
+    let mut vars = BTreeMap::new();
+    for s in done {
+        for (k, v) in &s.captures {
+            vars.insert(k.clone(), v.clone());
+        }
+    }
+    let steps = plan.steps[from.min(plan.steps.len())..]
+        .iter()
+        .map(|p| {
+            let mut p = p.clone();
+            let mut lookup = |_: Kind, name: &str| {
+                Some(
+                    vars.get(name)
+                        .cloned()
+                        .unwrap_or_else(|| format!("{{{{var:{name}}}}}")),
+                )
+            };
+            if let Ok(input) = map_strings(&p.step.input, &mut |s| {
+                substitute(s, &[Kind::Var], &mut lookup)
+            }) {
+                p.step.input = input;
+            }
+            p
+        })
+        .collect();
+    Plan {
+        name: plan.name.clone(),
+        steps,
+        warnings: plan.warnings.clone(),
+    }
 }
 
 /// Run `calls` through a fresh run's step loop as the crate's runner would
@@ -748,6 +838,7 @@ pub(super) async fn run_calls_for_test(
         env,
         plan,
         may_ask,
+        run_id: "",
         state: Mutex::default(),
     };
     let mut outs = Vec::new();
@@ -903,53 +994,55 @@ impl ConcreteAgent {
             env: &step_env,
             plan,
             may_ask,
+            run_id: &run_id,
             state: Mutex::new(state),
         };
         // A step refused for want of approval isn't retried: the step loop
-        // answers the runner's retry check with "stop" once.
+        // answers the runner's retry check with "stop" once. Each step is
+        // audited as it finishes (`Steps::step_finished`).
         let cancelled = || env.cancellation.is_cancelled() || steps.take_stop_retry();
         let mut report = aivyx_playbooks::run(plan, &steps, scrubber, &cancelled).await;
+        // That "stop" ends the runner's run as cancelled at the declined
+        // step: it failed (no retry would change the answer), and its
+        // `on_fail` decides, as for any failed step. With `continue`, the
+        // rest of the plan runs on with the values captured so far.
+        while let RunOutcome::CancelledAt(n) = report.outcome
+            && steps.take_declined_stop()
+        {
+            if let Some(last) = report.steps.last_mut() {
+                last.detail = last
+                    .detail
+                    .strip_prefix("cancelled while retrying (")
+                    .and_then(|d| d.strip_suffix(')'))
+                    .unwrap_or("the tool call failed")
+                    .to_string();
+            }
+            let Some(i) = plan.steps.iter().position(|p| p.n == n) else {
+                report.outcome = RunOutcome::FailedAt(n);
+                break;
+            };
+            if plan.steps[i].step.on_fail == OnFail::Stop {
+                report.outcome = RunOutcome::FailedAt(n);
+                break;
+            }
+            let rest = rest_of(plan, i + 1, &report.steps);
+            let more = aivyx_playbooks::run(&rest, &steps, scrubber, &cancelled).await;
+            // Each line shows its step's input as planned, as the runner's do.
+            report.steps.extend(more.steps.into_iter().map(|mut s| {
+                if let Some(p) = plan.steps.iter().find(|p| p.n == s.n) {
+                    s.input = p.step.input.clone();
+                }
+                s
+            }));
+            report.outcome = more.outcome;
+        }
         // Picket's finding on a step's output is kept: its report line says
         // so (the matched phrase stays out of the report the model reads).
         let notes = steps.taint_notes(&mut report);
-        for s in &report.steps {
-            let opted_out = plan
-                .steps
-                .iter()
-                .find(|p| p.n == s.n)
-                .is_some_and(|p| matches!(p.step.check, Check::Word(CheckWord::None)));
-            let check = match (s.passed, opted_out) {
-                (true, true) => "none",
-                (true, false) => "passed",
-                (false, _) => "failed",
-            };
-            self.audit.on_event(AuditTag::PlaybookStep {
-                turn_id: env.turn_id,
-                run_id: run_id.clone(),
-                n: s.n,
-                tool: s.tool.clone(),
-                check: check.to_string(),
-                attempts: s.attempts,
-            });
-        }
-        // A step whose last attempt was refused because the run was
-        // cancelled (during its retry wait, say) "failed" only through the
-        // cancel: the run is reported and audited as cancelled at that step.
-        let cancelled_in_step = match report.outcome {
-            RunOutcome::FailedAt(n)
-                if env.cancellation.is_cancelled()
-                    && report.steps.last().is_some_and(|s| {
-                        s.n == n && !s.passed && s.output_tail.contains(CANCELLED)
-                    }) =>
-            {
-                Some(n)
-            }
-            _ => None,
-        };
-        let outcome = match (report.outcome.clone(), cancelled_in_step) {
-            (_, Some(n)) | (RunOutcome::CancelledAt(n), None) => format!("cancelled at step {n}"),
-            (RunOutcome::Succeeded, None) => "succeeded".to_string(),
-            (RunOutcome::FailedAt(n), None) => format!("failed at step {n}"),
+        let outcome = match report.outcome {
+            RunOutcome::Succeeded => "succeeded".to_string(),
+            RunOutcome::FailedAt(n) => format!("failed at step {n}"),
+            RunOutcome::CancelledAt(n) => format!("cancelled at step {n}"),
         };
         self.audit.on_event(AuditTag::PlaybookRunFinished {
             turn_id: env.turn_id,
@@ -958,14 +1051,6 @@ impl ConcreteAgent {
         });
         let mut text = report.text();
         text.push_str(&notes);
-        if let Some(n) = cancelled_in_step {
-            // The crate's head line says the step failed.
-            let rest = text.split_once('\n').map_or("", |(_, r)| r).to_string();
-            text = format!(
-                "Playbook {} was cancelled at step {n}: no tool started after the cancel.\n{rest}",
-                plan.name
-            );
-        }
         crate::PlaybookReport {
             run_id,
             // Output tails are scrubbed by the step loop; inputs as written
