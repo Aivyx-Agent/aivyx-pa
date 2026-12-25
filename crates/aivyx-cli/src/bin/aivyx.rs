@@ -854,13 +854,13 @@ fn run() -> Result<(), String> {
     // used because the event loop drives a blocking key-poll on the
     // blocking pool concurrently with the daemon turn future. Opt-in;
     // the REPL stays the default and the non-TTY / scripting path.
-    if mode == CliMode::Tui {
+    if let CliMode::Tui { theme } = mode {
         let socket_path = default_socket_path()?;
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
-        return rt.block_on(aivyx_tui::run(socket_path, role_override.clone()));
+        return rt.block_on(aivyx_tui::run(socket_path, role_override.clone(), theme));
     }
 
     // ---- Phase 58: profile inspection / edit (PRODUCT.md P13) ----------
@@ -2805,14 +2805,13 @@ enum CliMode {
     Loop(LoopSubcommand),
     /// Chapter Freight — `aivyx-pa pack <subcommand>`: signed pack bundles.
     Pack(PackSubcommand),
-    /// `aivyx-pa tui [--role <name>]`: Phase 185 — the ratatui terminal
+    /// `aivyx-pa tui [--role <name>] [--theme <name>]`: the ratatui terminal
     /// UI. A frontend client over the local daemon IPC (auto-spawns
     /// the daemon if needed), exactly like the default REPL — only
     /// rendered into a real terminal application. Opt-in; the REPL
     /// stays the default and the non-TTY / scripting path. The role
-    /// rides on the top-level `CliArgs::role` (parsed below); this
-    /// variant carries no fields.
-    Tui,
+    /// rides on the top-level `CliArgs::role` (parsed below).
+    Tui { theme: aivyx_tui::Theme },
     /// `aivyx-pa team <subcommand>`: Chapter J — the Nonagon. `roster`
     /// renders the default team (offline); `run "<mission>"` assembles
     /// the team in-process and hands the mission to the lead, whose
@@ -3676,6 +3675,7 @@ fn parse_cli_args_from(args: &[String]) -> Result<CliArgs, String> {
     // typos surface instead of being silently ignored.
     if !args.is_empty() && args[0] == "tui" {
         let mut role: Option<String> = None;
+        let mut theme = aivyx_tui::Theme::default();
         let mut ti = 1;
         while ti < args.len() {
             match args[ti].as_str() {
@@ -3689,16 +3689,22 @@ fn parse_cli_args_from(args: &[String]) -> Result<CliArgs, String> {
                     role = Some(value.clone());
                     ti += 2;
                 }
+                "--theme" => {
+                    theme = args.get(ti + 1).and_then(|v| aivyx_tui::Theme::parse(v)).ok_or_else(
+                        || "`--theme` requires `dark`, `light` or `terminal`".to_string(),
+                    )?;
+                    ti += 2;
+                }
                 other => {
                     return Err(format!(
                         "unrecognized argument after `tui`: `{other}`. \
-                         `aivyx-pa tui` supports: --role <name>"
+                         `aivyx-pa tui` supports: --role <name>, --theme <dark|light|terminal>"
                     ));
                 }
             }
         }
         return Ok(CliArgs {
-            mode: CliMode::Tui,
+            mode: CliMode::Tui { theme },
             channel: ChannelKind::Local,
             role,
             no_daemon: false,
@@ -14264,7 +14270,7 @@ mod tests {
     #[test]
     fn tui_subcommand_parses_to_tui_mode() {
         let parsed = parse_cli_args_from(&argv(&["tui"])).expect("`tui` must parse");
-        assert_eq!(parsed.mode, CliMode::Tui);
+        assert_eq!(parsed.mode, CliMode::Tui { theme: aivyx_tui::Theme::Dark });
         assert_eq!(parsed.channel, ChannelKind::Local);
         assert!(parsed.role.is_none());
         assert!(!parsed.no_daemon);
@@ -14274,8 +14280,18 @@ mod tests {
     fn tui_accepts_role_flag() {
         let parsed = parse_cli_args_from(&argv(&["tui", "--role", "coder"]))
             .expect("`tui --role coder` must parse");
-        assert_eq!(parsed.mode, CliMode::Tui);
+        assert_eq!(parsed.mode, CliMode::Tui { theme: aivyx_tui::Theme::Dark });
         assert_eq!(parsed.role.as_deref(), Some("coder"));
+    }
+
+    #[test]
+    fn tui_accepts_a_theme_and_names_the_choices() {
+        let parsed = parse_cli_args_from(&argv(&["tui", "--theme", "light"])).unwrap();
+        assert_eq!(parsed.mode, CliMode::Tui { theme: aivyx_tui::Theme::Light });
+        for bad in [&["tui", "--theme"][..], &["tui", "--theme", "pink"]] {
+            let err = parse_cli_args_from(&argv(bad)).expect_err("needs a known theme");
+            assert!(err.contains("`terminal`"), "{err}");
+        }
     }
 
     #[test]

@@ -240,8 +240,8 @@ pub const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "tui",
         group: Group::FrontEnds,
-        summary: "Terminal UI (ratatui) session",
-        usage: &["aivyx-pa tui [--role <name>]"],
+        summary: "Terminal UI: your chat, what needs you and what is next",
+        usage: &["aivyx-pa tui [--role <name>] [--theme <dark|light|terminal>]"],
     },
     CommandHelp {
         name: "--headless",

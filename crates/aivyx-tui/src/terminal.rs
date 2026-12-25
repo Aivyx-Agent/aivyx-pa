@@ -1,68 +1,102 @@
-//! Terminal lifecycle — Phase 185 Task 3.
-//!
-//! [`Tui`] owns the raw-mode + alternate-screen state and restores it
-//! on `Drop` *and* on panic (via a panic hook installed at `init`), so
-//! a crash never leaves the operator's terminal in raw mode. This is
-//! the load-bearing deliverable of Task 3 — it cannot be unit-tested
-//! headlessly (there is no terminal in CI), so it stays small and
-//! obviously correct, and the live behaviour is operator-verified.
+//! Terminal lifecycle: raw mode, the alternate screen, and putting both back.
 
 use std::io::{self, Stdout};
 
+use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::execute;
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
 
-use crate::model::AppState;
-use crate::render::render;
-
-/// An initialized terminal: raw mode on, alternate screen entered,
-/// with a panic hook that restores both before the default hook runs.
-pub struct Tui {
+/// RAII guard around raw-mode + the alternate screen. A client that
+/// panics must never strand the user's shell in raw/alt
+/// mode, so restoration happens both here (`Drop`, for the ordinary exit
+/// path) and in the panic hook installed by `init` (for the panicking path,
+/// which never reaches `Drop` in time to matter to the user before the
+/// panic message prints).
+pub struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<Stdout>>,
 }
 
-impl Tui {
-    /// Enter raw mode + the alternate screen and install the
-    /// panic-safe restore hook. Returns an error if the stream is not
-    /// a real terminal (the caller falls back to the REPL).
+impl TerminalGuard {
     pub fn init() -> io::Result<Self> {
         enable_raw_mode()?;
+        // If anything below fails, raw mode is already on and possibly the
+        // alternate screen too, but no `TerminalGuard` exists yet for `Drop`
+        // to clean it up — restore both ourselves before propagating the
+        // error. `restore_terminal` is safe to call even if
+        // `EnterAlternateScreen` never actually ran: emitting
+        // `LeaveAlternateScreen` when not in the alternate screen is a
+        // harmless no-op on real terminals.
+        match Self::init_after_raw_mode() {
+            Ok(guard) => Ok(guard),
+            Err(err) => {
+                let _ = restore_terminal();
+                Err(err)
+            }
+        }
+    }
+
+    fn init_after_raw_mode() -> io::Result<Self> {
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen)?;
-
-        // Restore the terminal before the default panic handler prints
-        // its message, so a panic doesn't strand the user in raw mode.
-        let original = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            let _ = restore();
-            original(info);
-        }));
-
+        // Start from a blank screen even where the alternate screen isn't
+        // cleared on entry, so first-run setup text can't show through.
+        // Cleared here rather than with `Terminal::clear`, which (since
+        // ratatui 0.30) asks the terminal for its cursor position and fails
+        // startup outright on one that doesn't answer.
+        execute!(
+            stdout,
+            EnterAlternateScreen,
+            // A paste arrives as one `Event::Paste`, not as keystrokes: its
+            // newlines would otherwise send each line as a message, and its
+            // letters would answer an open approval prompt.
+            EnableBracketedPaste,
+            // "Alternate scroll": the mouse wheel sends ↑/↓ on this screen,
+            // which scroll the transcript — without capturing the mouse,
+            // so selecting and copying text still works. Ignored by
+            // terminals that don't know it.
+            crossterm::style::Print("\x1b[?1007h"),
+            crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
+            crossterm::cursor::MoveTo(0, 0)
+        )?;
         let terminal = Terminal::new(CrosstermBackend::new(stdout))?;
+        install_panic_hook();
         Ok(Self { terminal })
     }
 
-    /// Render one frame for the current state.
-    pub fn draw(&mut self, state: &AppState) -> io::Result<()> {
-        self.terminal.draw(|frame| render(frame, state))?;
-        Ok(())
+    pub fn terminal(&mut self) -> &mut Terminal<CrosstermBackend<Stdout>> {
+        &mut self.terminal
     }
 }
 
-impl Drop for Tui {
+impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        let _ = restore();
+        let _ = restore_terminal();
     }
 }
 
-/// Leave the alternate screen and disable raw mode. Idempotent and
-/// best-effort — safe to call from both `Drop` and the panic hook.
-fn restore() -> io::Result<()> {
-    execute!(io::stdout(), LeaveAlternateScreen)?;
-    disable_raw_mode()?;
+fn restore_terminal() -> io::Result<()> {
+    // Both steps are attempted independently — a failure in one must not
+    // skip the other, since they restore unrelated pieces of terminal
+    // state (raw mode vs. the alternate screen buffer).
+    let raw_mode_result = disable_raw_mode();
+    let alt_screen_result = execute!(
+        io::stdout(),
+        crossterm::style::Print("\x1b[?1007l"),
+        DisableBracketedPaste,
+        LeaveAlternateScreen
+    );
+    raw_mode_result?;
+    alt_screen_result?;
     Ok(())
+}
+
+fn install_panic_hook() {
+    let original_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic_info| {
+        let _ = restore_terminal();
+        original_hook(panic_info);
+    }));
 }

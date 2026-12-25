@@ -1,6 +1,6 @@
 [package]
 name = "aivyx-tui"
-description = "Terminal UI frontend for Aivyx — ratatui over the daemon IPC (Phase 185 — Chapter I #1)"
+description = "Terminal UI frontend for Aivyx: strips around a now line, over the daemon IPC"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,20 +17,29 @@ path = "src/lib.rs"
 # The TUI is just another frontend client over the local daemon
 # IPC — exactly like the REPL and the Web UI. It depends on
 # `aivyx-channel` for `DaemonSession` + the `StreamEventPayload`
-# IPC types it renders, and reuses `render_for_cli` text content
-# for the chat-line mapping. No new substrate concern.
+# IPC types it renders. No new substrate concern.
 aivyx-channel = { path = "../aivyx-channel" }
+aivyx-ipc = { path = "../aivyx-ipc" }
+# Which paths run code later, for the warning on an approval.
+aivyx-core = { path = "../aivyx-core" }
+# How the daemon words the arguments of a call it asks about.
+aivyx-capability = { path = "../aivyx-capability" }
+# The strips, their colours and the widgets that draw them.
+aivyx-line = { path = "../../../aivyx-blocks/crates/line", features = ["tui"] }
 
 # Phase 185 — the deliberate dependency break, quarantined here.
 # `ratatui` is the terminal-UI library; `crossterm` is its event
 # + raw-mode backend. See the workspace manifest for the full
 # justification + quarantine invariant.
 ratatui = { workspace = true }
-crossterm = { workspace = true }
+crossterm = { workspace = true, features = ["event-stream"] }
+tui-textarea = { workspace = true }
 
-# Async runtime — the terminal driver awaits the daemon session
-# (`DaemonSession::submit_input`) between rendered frames.
+# Async runtime: keys, daemon messages and background reads in one loop.
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+chrono = { workspace = true }
+serde_json = { workspace = true }
+futures-util = { workspace = true }
+aivyx-team-types = { path = "../aivyx-team-types" }
 
 [dev-dependencies]
-serde_json = { workspace = true }

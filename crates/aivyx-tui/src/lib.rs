@@ -1,47 +1,34 @@
-//! `aivyx-tui` — the terminal UI frontend for Aivyx (Phase 185,
-//! Chapter I #1).
+//! `aivyx-tui`, the terminal UI: strips around a line that means now.
 //!
-//! The daemon is the agent; this crate is just another **frontend
-//! client** over the local Unix-socket IPC — exactly like the REPL
-//! and the Web UI. It connects via `DaemonSession`, submits input,
-//! and renders the same `StreamEventPayload` stream the REPL prints,
-//! only into `ratatui` widgets instead of a byte sink. No daemon,
-//! capability, or audit concern lives here: this is a pure render +
-//! interaction layer.
+//! The daemon is the agent; this crate is a **frontend client** over the
+//! local Unix socket, like the plain chat and the Studio. It shows three
+//! things on one line: the conversation as it happens, what waits for the
+//! operator, and what the daemon's briefing says is coming up and has been
+//! done. No capability, trust or audit concern lives here.
 //!
 //! ## Quarantine invariant
 //!
-//! This is the **only** crate that depends on `ratatui` / `crossterm`
-//! (plus the binary that launches it). The substrate crates stay
-//! dependency-clean; see the workspace manifest's Phase 185 note.
+//! This is the **only** crate that depends on `ratatui` / `crossterm`, here
+//! and through `aivyx-line`. The substrate crates stay free of them.
 //!
 //! ## Layout
 //!
-//! - [`model`] — the pure, terminal-free core: [`AppState`], the
-//!   [`update`](model::update) reducer, and the
-//!   [`lines_from_event`](model::lines_from_event) mapping. Unit-tested
-//!   in CI.
-//! - [`event`] — the pure keystroke → [`Action`](event::Action)
-//!   translation that feeds the reducer. Unit-tested in CI.
-//! - [`render`] — the ratatui layout (chat pane + status bar + input).
-//!   Smoke-tested headlessly via `TestBackend`; visually
-//!   operator-verified.
-//! - [`terminal`] — the [`Tui`](terminal::Tui) RAII guard with
-//!   panic-safe raw-mode / alternate-screen restore. Operator-verified.
-//! - [`app`] — [`run`](app::run): the async event loop that connects
-//!   the daemon (auto-spawning if needed), reads keys, and performs
-//!   submit / cancel / gate-resolve round-trips. The `aivyx-pa tui`
-//!   command dispatches into it. Operator-verified.
+//! - [`strips`]: what a tool call is called, and what its page shows.
+//! - [`board`]: turns events and the briefing into strips.
+//! - [`approval`]: which strip the keys answer, and when they count.
+//! - [`news`]: what is asked of the daemon beside the conversation.
+//! - [`app`]: the run loop and drawing.
+//!
+//! Text on a strip that waits for an answer goes through
+//! [`strips::written_out`]; the widgets write out whatever else could hide.
 
-pub mod app;
-pub mod event;
-pub mod model;
-pub mod palette;
-pub mod render;
-pub mod terminal;
+mod app;
+mod approval;
+mod board;
+mod input;
+mod news;
+mod strips;
+mod terminal;
 
+pub use aivyx_line::palette::Theme;
 pub use app::run;
-pub use event::{key_to_action, Action};
-pub use model::{update, AppState, ChatLine, LineKind, Msg, PendingGate, Status, View};
-pub use render::render;
-pub use terminal::Tui;

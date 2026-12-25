@@ -255,6 +255,9 @@ jsonschema = { version = "0.46", default-features = false }
 # should confirm `aivyx-tui` is the only ratatui consumer.
 ratatui = "0.30"
 crossterm = "0.29"
+# The text box of `aivyx-tui`: the maintained fork of tui-textarea, whose own
+# last release needs an older ratatui.
+tui-textarea = { package = "tui-textarea-2", version = "0.13.2" }
 
 # Shared Landlock+seccomp process confinement for shell.exec/git.rs,
 # adopted from the sibling aivyx-coder repo rather than reimplemented here.

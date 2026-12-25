@@ -212,7 +212,7 @@ tool-relevance (developer)
 tools
   aivyx-pa tools [--window <secs>]
 tui
-  aivyx-pa tui [--role <name>]
+  aivyx-pa tui [--role <name>] [--theme <dark|light|terminal>]
 unlock (preview)
   aivyx-pa unlock [--card <serial>] [--passphrase] (preview)
 workspace
