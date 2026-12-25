@@ -127,7 +127,13 @@ separately (see justfile) and embedded into the daemon binary at build time.
 The `tui` subcommand is backed by its own `aivyx-tui` crate (ratatui), split
 out of `aivyx-channel` in Phase 185 specifically to break a dependency cycle
 (`aivyx-cli → {aivyx-channel, aivyx-tui}`, `aivyx-tui → aivyx-channel`) — it
-deliberately quarantines the workspace's only ratatui dependency.
+deliberately quarantines the workspace's only ratatui dependency. Its screen
+is strips around a now line, drawn by `aivyx-line` (from `aivyx-blocks`):
+`board.rs` turns messages and the briefing into strips, `strips.rs` gives every
+tool its verb, title and page (a test fails for a tool in `docs/TOOLS.md`
+without one), `approval.rs` is which strip the keys answer, and `app.rs` says
+what to do without doing it, so the tests drive it with messages and keys. Text
+on a strip that waits for an answer goes through `strips::written_out`.
 `aivyx-desktop` (native webview shell, see build note above) is a third
 frontend crate outside `default-members`.
 

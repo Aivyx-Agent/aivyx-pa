@@ -40,10 +40,10 @@ machine. The same framing is used between the daemon and
 - **Approvals** — opt-in per connection. A front end that sends
   `SetApprovals { enabled: true }` gets an `ApprovalRequest` stream event
   when a call needs the operator, and answers with
-  `ResolveApproval { request_id, approved }`; the paused call then runs (or
+  `ResolveApproval { request_id, approved, note }` (`note`: optionally, why not); the paused call then runs (or
   is declined) and the turn carries on. No answer within 600 seconds, a
-  cancelled turn or a closed connection denies it. The terminal chat and
-  the Studio opt in; a connection that doesn't sees such calls end the
+  cancelled turn or a closed connection denies it. The terminal chat, the
+  terminal UI and the Studio opt in; a connection that doesn't sees such calls end the
   turn as escalated instead.
 - **Lifecycle** — `DaemonReady { version }` on connect, and out-of-band
   daemon events.

@@ -5,6 +5,25 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- `aivyx-pa tui` is new. Your conversation, what waits for you and what is
+  next are strips around a line that means now. Replies stream in as they are
+  written; what was done since your last visit, coming routines, reminders and
+  team missions are on the same line; and a strip that waits shows every
+  argument of the step and why the assistant wants to take it. `/mission`,
+  `/record`, `/tools`, `/done` and `/snooze` replace the numbered views. It
+  has a dark and a light theme, or your terminal's own background (`--theme`).
+- The terminal UI asks during a reply, like the plain chat and the Studio, so
+  the reply goes on after your answer instead of ending there.
+- A no can say why: `d` in the terminal UI sends a step back with a note, and
+  the assistant is told it (`ResolveApproval` has an optional `note`).
+
+### Fixed
+
+- Terminal UI: after a mission gate was approved, the mission's next reply was
+  shown as the answer to your next message.
+
 ## [2.5.2] - 2026-12-23
 
 ### Changed

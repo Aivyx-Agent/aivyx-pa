@@ -978,8 +978,8 @@ verification pass, separate from the phase sequence).
 ## The terminal UI (Phase 185)
 
 `aivyx-pa tui` launches a **terminal application** instead of the
-plain line REPL: a scrollable chat pane, a status bar
-(role · daemon · working), and an input line — rendered with
+plain line REPL: your conversation, what waits for you and what is
+next, as strips around a line that means now — rendered with
 `ratatui`. Like every Aivyx PA interface it is a **frontend client**
 over the local daemon IPC: it connects to the running daemon
 (auto-spawning one if none is listening), exactly as the REPL
@@ -989,18 +989,12 @@ capabilities, and audit, and it survives the TUI exiting.
 ```sh
 aivyx-pa tui                 # default role
 aivyx-pa tui --role coder    # pick a role, like the REPL
+aivyx-pa tui --theme light   # dark (default), light or terminal
 ```
 
-Keybindings:
-
-| Key | Action |
-|---|---|
-| `Enter` | Send the current line |
-| `←` `→` `Home` `End` | Move the input cursor |
-| `PgUp` / `PgDn` | Scroll the chat pane (arrows scroll one line) |
-| `Esc` / `Ctrl-C` | Cancel the in-flight turn |
-| `Ctrl-Q` | Quit (the daemon keeps running) |
-| `y` / `n` | Approve / reject an approval gate when one is shown |
+The keys are in the
+[user guide](guide/14-terminal-and-cli.md#three-ways-to-chat-from-a-terminal),
+and `/help` lists them.
 
 **Opt-in by design.** The TUI requires a real terminal, so the
 **REPL stays the default** and the only non-TTY / scripting /
@@ -1013,10 +1007,9 @@ workspace dependencies in a long time: `ratatui` + `crossterm`,
 the terminal-UI stack. They are **quarantined to the `aivyx-tui`
 crate** — the substrate crates (`aivyx-core`, `aivyx-capability`,
 `aivyx-storage`, `aivyx-crypto`, …) stay dependency-clean, and
-only the `aivyx-cli` binary crate links the TUI in. Turn 1's
-foundation collects each turn and renders it with a *working…*
-status; live token-by-token streaming is the next interface
-phase.
+only the `aivyx-cli` binary crate links the TUI in. The strips,
+their colours and their widgets come from `aivyx-line` in
+`aivyx-blocks`, behind its `tui` feature.
 
 ## Teaching the agent a skill (Phase 184)
 

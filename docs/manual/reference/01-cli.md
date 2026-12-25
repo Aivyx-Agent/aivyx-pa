@@ -34,10 +34,12 @@ A `--` ends option parsing: everything after it is passed through unchanged.
 A full-screen terminal interface for chatting with your agent.
 
 ```
-aivyx-pa tui [--role <name>]
+aivyx-pa tui [--role <name>] [--theme <dark|light|terminal>]
 ```
 
-`--role` picks a role for the session. The TUI talks to the daemon like every
+`--role` picks a role for the session. `--theme` picks the colours: `dark`
+(the default), `light`, or `terminal`, which keeps the terminal's own
+background. `NO_COLOR` turns colour off. The TUI talks to the daemon like every
 other front end. See [Terminal and CLI](../../guide/14-terminal-and-cli.md).
 
 ### `aivyx-pa --headless`

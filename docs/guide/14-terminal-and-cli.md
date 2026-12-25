@@ -21,22 +21,46 @@ assistant wants to do something irreversible it shows what and why, and
 asks `Approve? [y/N]` — type `y` to let it, anything else to refuse. This
 is also the one to use when piping text in from another program.
 
-**The terminal UI** — a full-screen app with a chat pane and status bar:
+**The terminal UI** — a full-screen app that shows your conversation, what
+waits for you and what is next, all on one line:
 
 ```sh
 aivyx-pa tui
 ```
 
+Everything is a *strip*, and the red line means *now*. Below it are the
+replies and the steps they took, the newest first, with what was done since
+you were last here further down. Above it is what comes next: reminders,
+routines and queued messages. Yellow strips rest on the line because they
+wait for you: a step it wants to take, a mission at a gate, a parked step or
+a change it proposes to itself. The open strip shows its page, with every
+argument of the step you are asked about and, beside it, why it wants to.
+
 | Key | What it does |
 |---|---|
-| Enter | Send |
-| Esc or Ctrl-C | Stop the reply in progress |
-| PgUp / PgDn, ↑ / ↓ | Scroll |
-| Tab, or 1–5 | Switch view: 1 Chat, 2 Missions, 3 Dashboard, 4 Audit, 5 Tools |
-| `y` / `n` | Approve or refuse when an approval appears |
-| `n` (Missions view) | Start a new mission |
-| `a` / `r` (Missions view) | Approve or reject a mission waiting on you |
+| Enter | Send (Alt+Enter starts a new line); a message sent during a reply waits its turn |
+| ↑ / ↓, PgUp / PgDn | Scroll the open strip, then open the next one |
+| Ctrl+↑ / ↓ | Open the strip above or below at once |
+| Tab | Pick up the next strip that waits for you, or complete a `/command` |
+| `y` / `n` | On a strip you picked up: sign it, or send it back |
+| `d` | Send it back and say why; the assistant is told |
+| `a` | Show the end of a long one |
+| Esc | Back to the reply; take back a queued message; stop the reply |
+| Ctrl-C | Stop the reply, or quit when there is none |
 | Ctrl-Q | Quit (the assistant keeps running) |
+
+When the reply itself waits for your answer, its strip takes the keyboard
+right away: `y` signs it, and `n`, Enter and Esc all send it back. It
+answers itself "no" after ten minutes. Anything else that waits needs Tab
+first, so nothing you type for the conversation can sign it.
+
+It also has commands of its own: `/mission <goal>` gives a job to the team,
+`/done` and `/snooze` tick off the open reminder or put it off for an hour,
+`/record` shows what was done from the audit trail, `/tools` lists the
+tools, and `/help` lists all of it.
+
+`--theme light` suits a light terminal, and `--theme terminal` keeps your
+terminal's own background. `NO_COLOR` is respected.
 
 **One task from a script** — no conversation, just the answer:
 

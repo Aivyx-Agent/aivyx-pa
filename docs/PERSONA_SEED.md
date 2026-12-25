@@ -8,8 +8,8 @@ load (verified in the post-V audit). But the agent's **Persona** and **Skills**
 are, by design, *self-learned* — they start empty and grow from reflection +
 operator-gated proposals (PRODUCT.md P14 / P8). There is **no path to plant an
 initial Persona/Skills set at onboarding**, and the richer "Genesis Wizard"
-(`aivyx-tui/examples/genesis.rs`) that hints at "a Persona seed (which then grows
-from use)" is a visual mockup, not wired to production.
+(`aivyx-tui/examples/genesis.rs`, removed since) that hinted at "a Persona seed (which then grows
+from use)" was a visual mockup, not wired to production.
 
 Chapter W closes that gap: let the end user **seed** an initial Persona + starter
 Skills at first launch, persisted and adopted by the agent **from turn one** —
