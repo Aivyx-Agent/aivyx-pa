@@ -204,7 +204,7 @@ async fn approval_request_resumes_the_same_turn() {
                     ..
                 } => {
                     assert_eq!(summary, "fs.delete todo.md");
-                    c.send(FrontendMessage::ResolveApproval { request_id, approved: true }).await;
+                    c.send(FrontendMessage::ResolveApproval { request_id, approved: true, note: None }).await;
                 }
                 DaemonEnvelope::TurnComplete { outcome, .. } => return outcome,
                 _ => {}
@@ -352,4 +352,42 @@ async fn terminal_client_answers_an_approval_through_its_approver() {
         assert_eq!(*seen.lock().unwrap(), vec!["fs.delete todo.md".to_string()]);
         shutdown.cancel();
     }
+}
+
+/// The terminal UI's session: events arrive while the turn runs, and a no
+/// carries the operator's reason to the agent.
+#[tokio::test]
+async fn a_live_session_streams_the_turn_and_sends_a_note_with_a_no() {
+    use aivyx_channel::daemon_client::DaemonSession;
+    let (agent, answer) = asking_agent();
+    let (_scratch, socket, shutdown) = start_daemon(agent).await;
+    let (live, mut messages) =
+        DaemonSession::connect(&socket, None, None).await.expect("connect").live();
+    live.show_approvals().await.unwrap();
+    live.submit("delete todo.md".into()).await.unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match messages.recv().await.expect("still connected") {
+                DaemonEnvelope::StreamEvent {
+                    event: StreamEventPayload::ApprovalRequest { request_id, .. },
+                    ..
+                } => live
+                    .resolve_approval(request_id, false, Some("keep it".into()))
+                    .await
+                    .unwrap(),
+                DaemonEnvelope::TurnComplete { outcome, .. } => return outcome,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the turn completes");
+    assert!(outcome.contains("keep it"), "{outcome}");
+    assert_eq!(*answer.lock().unwrap(), Some(Approval::DeniedWithNote("keep it".into())));
+    shutdown.cancel();
+    // The daemon going away closes the receiver.
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        while messages.recv().await.is_some() {}
+    });
+    closed.await.expect("the receiver closes with the connection");
 }

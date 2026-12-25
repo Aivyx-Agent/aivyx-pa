@@ -225,7 +225,7 @@ mod tests {
                 attachments: Vec::new(),
                 headless: false,
             },
-            FrontendMessage::ResolveApproval { request_id: "a".into(), approved: true },
+            FrontendMessage::ResolveApproval { request_id: "a".into(), approved: true, note: None },
             FrontendMessage::ResolveGate { mission_id: "m".into(), gate_id: "g".into(), approved: false },
             FrontendMessage::Query { id: "x".into(), payload: QueryPayload::CompleteReminder { id: "r".into() } },
             FrontendMessage::Query { id: "x".into(), payload: QueryPayload::SnoozeReminder { id: "r".into(), secs: 60 } },

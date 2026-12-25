@@ -4727,6 +4727,7 @@ fn ApprovalCard(p: PendingApproval) -> Element {
                         ws.send(FrontendMessage::ResolveApproval {
                             request_id: p_yes.request_id.clone(),
                             approved: true,
+                            note: None,
                         });
                         transcript.write().push(ChatLine::system(format!("✓ approved: {}", p_yes.summary)));
                         pending.set(None);
@@ -4739,6 +4740,7 @@ fn ApprovalCard(p: PendingApproval) -> Element {
                         ws.send(FrontendMessage::ResolveApproval {
                             request_id: p_no.request_id.clone(),
                             approved: false,
+                            note: None,
                         });
                         transcript.write().push(ChatLine::system(format!("✗ declined: {}", p_no.summary)));
                         pending.set(None);

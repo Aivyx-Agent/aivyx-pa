@@ -551,7 +551,7 @@ async fn run_task(
         Approval::Approved => {}
         Approval::TimedOut => return task_refused(TIMED_OUT_RESULT),
         Approval::Unavailable => return task_refused(NOT_QUEUED),
-        Approval::Denied | Approval::Parked { .. } => return task_refused(REFUSED),
+        Approval::Denied | Approval::DeniedWithNote(_) | Approval::Parked { .. } => return task_refused(REFUSED),
     }
     match run_turn(&serve.agent, &ctx, goal).await {
         Some(outcome) => {

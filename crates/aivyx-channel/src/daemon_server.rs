@@ -9580,9 +9580,9 @@ async fn drive_turn<F: std::future::Future<Output = TurnOutcome>>(
                         ch.cancel_inflight();
                     }
                 }
-                Some(Ok(FrontendMessage::ResolveApproval { request_id, approved })) => {
+                Some(Ok(FrontendMessage::ResolveApproval { request_id, approved, note })) => {
                     if let Some(d) = desk {
-                        d.resolve(&request_id, approved);
+                        d.resolve(&request_id, approved, note);
                     }
                 }
                 Some(Ok(other)) => deferred.push_back(other),

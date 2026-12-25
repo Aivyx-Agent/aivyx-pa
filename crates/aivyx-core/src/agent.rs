@@ -1907,9 +1907,9 @@ impl ConcreteAgent {
             self.audit.on_event(r);
         }
         let answer = env.channel.request_approval(&request).await;
-        let outcome_label = match answer {
+        let outcome_label = match &answer {
             crate::Approval::Approved => "approved",
-            crate::Approval::Denied => "denied",
+            crate::Approval::Denied | crate::Approval::DeniedWithNote(_) => "denied",
             crate::Approval::TimedOut => "timed_out",
             crate::Approval::Parked { .. } => "parked",
             crate::Approval::Unavailable => "unavailable",
@@ -1992,6 +1992,9 @@ impl ConcreteAgent {
                 let detail = match &answer {
                     crate::Approval::TimedOut => approval_timed_out_detail(),
                     crate::Approval::Parked { id } => crate::parked_message(id),
+                    crate::Approval::DeniedWithNote(note) => {
+                        format!("The operator declined this action and said: {note}")
+                    }
                     _ => "The operator declined this action.".to_string(),
                 };
                 Some((
@@ -7731,6 +7734,35 @@ mod tests {
             vec![json!({"path": "todo.md", "confirmed": false})],
             "never ran confirmed"
         );
+    }
+
+    #[tokio::test]
+    async fn the_operators_note_reaches_the_model_and_the_audit_says_denied() {
+        let tool = ConfirmFirstTool::new();
+        let audit = RecordingAudit::new();
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let agent = make_capturing_agent(
+            fs_read_caps(),
+            vec![tool.clone()],
+            audit.clone(),
+            delete_plan(tool.id, json!({"path": "todo.md"})),
+            Arc::clone(&told),
+        );
+        let answer = crate::Approval::denied(Some(" move it instead ".into()));
+        let channel = ApprovingChannel::new(&[answer]);
+        let out = agent.turn(Message::text(channel.session_id(), "delete"), &channel).await;
+        assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+        let told = format!("{:?}", told.lock().unwrap());
+        assert!(told.contains("declined this action and said: move it instead"), "{told}");
+        assert!(audit.snapshot().iter().any(|e| matches!(e,
+            AuditTag::ApprovalResolved { outcome, .. } if outcome == "denied")));
+    }
+
+    #[test]
+    fn a_long_note_is_cut_and_a_blank_one_is_none() {
+        let long = crate::Approval::denied(Some("é".repeat(crate::DENY_NOTE_MAX + 5)));
+        assert_eq!(long, crate::Approval::DeniedWithNote("é".repeat(crate::DENY_NOTE_MAX)));
+        assert_eq!(crate::Approval::denied(Some(" \n".into())), crate::Approval::Denied);
     }
 
     #[tokio::test]

@@ -561,6 +561,10 @@ impl Steps<'_, '_> {
                 Some(crate::Approval::Denied) => Err(format!(
                     "{step} ({name}) needs your approval because {why}; you declined it"
                 )),
+                Some(crate::Approval::DeniedWithNote(note)) => Err(format!(
+                    "{step} ({name}) needs your approval because {why}; you declined it and \
+                     said: {note}"
+                )),
                 // Asked not to park, a channel answers in-line or not at
                 // all; a parked answer is treated as no answer.
                 Some(crate::Approval::Parked { .. } | crate::Approval::Unavailable) | None => {

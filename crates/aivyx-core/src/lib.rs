@@ -371,6 +371,8 @@ pub struct ApprovalRequest {
 pub enum Approval {
     Approved,
     Denied,
+    /// Denied, and the operator said why. The model is told their words.
+    DeniedWithNote(String),
     /// No answer within [`APPROVAL_TIMEOUT`].
     TimedOut,
     /// This channel can't ask (a chat app, a script, an unattended run).
@@ -378,6 +380,18 @@ pub enum Approval {
     /// Not taken now: stored under `id` for the operator's later review
     /// (an unattended run in a `supervised` area).
     Parked { id: String },
+}
+
+/// The longest note an operator's no carries to the model, in characters.
+pub const DENY_NOTE_MAX: usize = 2000;
+
+impl Approval {
+    /// A no, with the operator's reason when they gave one. A blank note is
+    /// no note; a longer one than [`DENY_NOTE_MAX`] is cut there.
+    pub fn denied(note: Option<String>) -> Self {
+        let note: String = note.unwrap_or_default().trim().chars().take(DENY_NOTE_MAX).collect();
+        if note.is_empty() { Approval::Denied } else { Approval::DeniedWithNote(note) }
+    }
 }
 
 /// What the model is told about a call parked for the operator's review.

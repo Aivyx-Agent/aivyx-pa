@@ -2711,7 +2711,14 @@ pub enum FrontendMessage {
     /// the turn. Off unless sent.
     SetApprovals { enabled: bool },
     /// The operator's answer to a `StreamEventPayload::ApprovalRequest`.
-    ResolveApproval { request_id: String, approved: bool },
+    /// `note` says why not, in the operator's words; the model is told it.
+    /// It is ignored on a yes.
+    ResolveApproval {
+        request_id: String,
+        approved: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
     Disconnect,
     Shutdown,
     /// Protocol version negotiation (Phase 41 Task 5).
@@ -4247,7 +4254,12 @@ mod tests {
     fn approval_messages_round_trip() {
         for msg in [
             FrontendMessage::SetApprovals { enabled: true },
-            FrontendMessage::ResolveApproval { request_id: "a-1".into(), approved: false },
+            FrontendMessage::ResolveApproval { request_id: "a-1".into(), approved: false, note: None },
+            FrontendMessage::ResolveApproval {
+                request_id: "a-1".into(),
+                approved: false,
+                note: Some("not that file".into()),
+            },
         ] {
             let json = serde_json::to_string(&msg).unwrap();
             assert_eq!(serde_json::from_str::<FrontendMessage>(&json).unwrap(), msg);

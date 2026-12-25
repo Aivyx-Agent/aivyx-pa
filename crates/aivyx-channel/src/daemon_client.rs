@@ -271,6 +271,7 @@ impl DaemonSession {
                         let answer = FrontendMessage::ResolveApproval {
                             request_id: request_id.clone(),
                             approved,
+                            note: None,
                         };
                         let frame = encode_frame(&answer)?;
                         self.writer.lock().await.write_all(&frame).await?;
@@ -364,6 +365,40 @@ impl DaemonSession {
         }
     }
 
+    /// Turn this into a session that is read all the time, for a screen that
+    /// shows a turn as it happens. Every message the daemon sends arrives on
+    /// the receiver, which closes when the connection does.
+    pub fn live(self) -> (LiveSession, tokio::sync::mpsc::UnboundedReceiver<DaemonEnvelope>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (mut reader, mut buf) = (self.reader, self.buf);
+        tokio::spawn(async move {
+            loop {
+                match decode_frame::<DaemonEnvelope>(&buf) {
+                    Ok((message, consumed)) => {
+                        buf.drain(..consumed);
+                        if tx.send(message).is_err() {
+                            return;
+                        }
+                    }
+                    Err(FrameError::IncompleteBuf) => {
+                        // A dropped receiver ends the task too, not only a
+                        // closed connection.
+                        tokio::select! {
+                            read = read_more(&mut reader, &mut buf) => {
+                                if read.is_err() {
+                                    return;
+                                }
+                            }
+                            _ = tx.closed() => return,
+                        }
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+        (LiveSession { writer: self.writer, session_id: self.session_id }, rx)
+    }
+
     /// Return a cloneable cancel handle for use from a signal handler.
     pub fn cancel_handle(&self) -> DaemonCancelHandle {
         DaemonCancelHandle {
@@ -378,6 +413,67 @@ impl DaemonSession {
         let mut w = self.writer.lock().await;
         w.write_all(&frame).await?;
         Ok(())
+    }
+}
+
+/// The sending half of a session made with [`DaemonSession::live`]. The
+/// daemon answers in the order it was asked: a submitted text with
+/// `TurnComplete`, a gate with `GateResolved` (and, when it was approved, a
+/// turn that goes on with the mission), or either with `Error`.
+#[derive(Clone)]
+pub struct LiveSession {
+    writer: Arc<tokio::sync::Mutex<tokio::net::unix::OwnedWriteHalf>>,
+    session_id: String,
+}
+
+impl LiveSession {
+    async fn send(&self, message: &FrontendMessage) -> Result<(), DaemonError> {
+        let frame = encode_frame(message)?;
+        self.writer.lock().await.write_all(&frame).await?;
+        Ok(())
+    }
+
+    /// Ask to be sent `ApprovalRequest`s instead of having the turn end.
+    pub async fn show_approvals(&self) -> Result<(), DaemonError> {
+        self.send(&FrontendMessage::SetApprovals { enabled: true }).await
+    }
+
+    pub async fn submit(&self, text: String) -> Result<(), DaemonError> {
+        self.send(&FrontendMessage::SubmitInput {
+            session_id: self.session_id.clone(),
+            text,
+            mission_id: None,
+            attachments: vec![],
+            headless: false,
+        })
+        .await
+    }
+
+    pub async fn cancel(&self) -> Result<(), DaemonError> {
+        self.send(&FrontendMessage::CancelTurn { session_id: self.session_id.clone() }).await
+    }
+
+    /// `note` says why not; the model is told it.
+    pub async fn resolve_approval(
+        &self,
+        request_id: String,
+        approved: bool,
+        note: Option<String>,
+    ) -> Result<(), DaemonError> {
+        self.send(&FrontendMessage::ResolveApproval { request_id, approved, note }).await
+    }
+
+    pub async fn resolve_gate(
+        &self,
+        mission_id: String,
+        gate_id: String,
+        approved: bool,
+    ) -> Result<(), DaemonError> {
+        self.send(&FrontendMessage::ResolveGate { mission_id, gate_id, approved }).await
+    }
+
+    pub async fn disconnect(&self) -> Result<(), DaemonError> {
+        self.send(&FrontendMessage::Disconnect).await
     }
 }
 
@@ -1174,6 +1270,41 @@ pub async fn get_tool_stats(
         other => Err(DaemonError::Protocol(format!(
             "expected ToolStats, got {other:?}"
         ))),
+    }
+}
+
+/// The Command Center briefing: what needs the operator, what happened
+/// since they were last here, and what is coming up.
+pub async fn get_briefing(
+    socket_path: &Path,
+) -> Result<aivyx_ipc::briefing::Briefing, DaemonError> {
+    let payload = send_query(socket_path, "briefing", QueryPayload::GetBriefing).await?;
+    match payload {
+        QueryResponsePayload::Briefing { briefing } => Ok(briefing),
+        QueryResponsePayload::QueryError { code, message } => {
+            Err(DaemonError::Protocol(format!("{code}: {message}")))
+        }
+        other => Err(DaemonError::Protocol(format!("expected Briefing, got {other:?}"))),
+    }
+}
+
+/// Mark a reminder done (`snooze_secs = None`) or put it off. `false` when
+/// it had already gone off.
+pub async fn update_reminder(
+    socket_path: &Path,
+    id: String,
+    snooze_secs: Option<u64>,
+) -> Result<bool, DaemonError> {
+    let query = match snooze_secs {
+        None => QueryPayload::CompleteReminder { id },
+        Some(secs) => QueryPayload::SnoozeReminder { id, secs },
+    };
+    match send_query(socket_path, "reminder", query).await? {
+        QueryResponsePayload::ReminderUpdated { ok, .. } => Ok(ok),
+        QueryResponsePayload::QueryError { code, message } => {
+            Err(DaemonError::Protocol(format!("{code}: {message}")))
+        }
+        other => Err(DaemonError::Protocol(format!("expected ReminderUpdated, got {other:?}"))),
     }
 }
 

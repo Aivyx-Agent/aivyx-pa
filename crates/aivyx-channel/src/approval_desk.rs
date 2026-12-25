@@ -15,7 +15,7 @@ use crate::daemon_ipc::{DaemonMessage, StreamEventPayload, encode_frame};
 /// Open approval prompts for one connection, keyed by `request_id`.
 #[derive(Default)]
 pub struct ApprovalDesk {
-    waiting: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    waiting: Mutex<HashMap<String, oneshot::Sender<Approval>>>,
 }
 
 impl ApprovalDesk {
@@ -68,10 +68,7 @@ impl ApprovalDesk {
             Approval::Denied
         } else {
             tokio::select! {
-                r = rx => match r {
-                    Ok(true) => Approval::Approved,
-                    _ => Approval::Denied,
-                },
+                r = rx => r.unwrap_or(Approval::Denied),
                 _ = tokio::time::sleep(timeout) => Approval::TimedOut,
                 _ = cancel.cancelled() => Approval::Denied,
             }
@@ -83,11 +80,11 @@ impl ApprovalDesk {
     }
 
     /// Route a `ResolveApproval`. Unknown ids (already answered or timed
-    /// out) are ignored.
-    pub fn resolve(&self, request_id: &str, approved: bool) {
+    /// out) are ignored. `note` is the operator's reason for a no.
+    pub fn resolve(&self, request_id: &str, approved: bool, note: Option<String>) {
         let tx = self.waiting.lock().ok().and_then(|mut w| w.remove(request_id));
         if let Some(tx) = tx {
-            let _ = tx.send(approved);
+            let _ = tx.send(if approved { Approval::Approved } else { Approval::denied(note) });
         }
     }
 
@@ -95,7 +92,7 @@ impl ApprovalDesk {
     pub fn deny_all(&self) {
         if let Ok(mut w) = self.waiting.lock() {
             for (_, tx) in w.drain() {
-                let _ = tx.send(false);
+                let _ = tx.send(Approval::Denied);
             }
         }
     }
@@ -144,8 +141,21 @@ mod tests {
         let (d, w, c) = (Arc::clone(&desk), Arc::clone(&writer), cancel.clone());
         let asking = tokio::spawn(async move { d.ask(&w, "s", &request(), &c).await });
         let id = sent_request_id(&writer).await;
-        desk.resolve(&id, true);
+        desk.resolve(&id, true, Some("ignored on a yes".into()));
         assert_eq!(asking.await.unwrap(), Approval::Approved);
+
+        for (note, expected) in [
+            (Some("  ask Sam first\n".to_string()), Approval::DeniedWithNote("ask Sam first".into())),
+            (Some("  ".to_string()), Approval::Denied),
+            (None, Approval::Denied),
+        ] {
+            let writer = Arc::new(tokio::sync::Mutex::new(Vec::<u8>::new()));
+            let (d, w, c) = (Arc::clone(&desk), Arc::clone(&writer), cancel.clone());
+            let asking = tokio::spawn(async move { d.ask(&w, "s", &request(), &c).await });
+            let id = sent_request_id(&writer).await;
+            desk.resolve(&id, false, note);
+            assert_eq!(asking.await.unwrap(), expected);
+        }
 
         let quick = desk
             .ask_with_timeout(
