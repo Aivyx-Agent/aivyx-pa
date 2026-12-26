@@ -156,6 +156,100 @@ pub fn board_role_scopes(
         .collect()
 }
 
+/// Build the `<root>/**` recursive-glob path qualifier for a canonical
+/// sandbox root, collapsing any trailing slash so a root of `/` yields
+/// `/**` (the match-everything glob) rather than the non-matching `//**`.
+///
+/// Chapter N: `access_level = full` resolves the sandbox root to `/`,
+/// which is the only level that exercises this edge. The naive
+/// `format!("{root}/**")` then produced `//**` — a `PathGlob` qualifier
+/// whose leading `//` matches no real single-rooted path, so *every*
+/// `fs.*` / `shell.exec` scope was silently denied and a "full"-access
+/// agent could not touch a single file. Found live on the dogfood rig
+/// (qwen3:8b called `fs.read` correctly; the held grant was the bug).
+///
+/// All five root-anchored grant sites (`fs.read` / `fs.write` /
+/// `fs.metadata` / `shell.exec:cwd` / `fs.delete`) route through this so
+/// the held grant string lines up with the `<base>:<lexically-resolved
+/// path>` shape each tool's `required_scope` emits — which is itself
+/// built from `Path` components and so never doubles the root slash.
+pub fn rooted_glob(root: &std::path::Path) -> String {
+    let s = root.display().to_string();
+    format!("{}/**", s.trim_end_matches('/'))
+}
+
+/// The part of the backcompat floor that doesn't depend on which tools are
+/// registered. `compute_backcompat_floor` in the binary adds the rest;
+/// `--print-role` shows this part.
+pub fn builtin_floor(
+    fs_read_scope: Scope,
+    fs_write_scope: Scope,
+    fs_metadata_scope: Scope,
+    canonical_root: &std::path::Path,
+    shell_exec_scope: Option<Scope>,
+    fs_delete_scope: Option<Scope>,
+    workspace_scopes: Vec<Scope>,
+) -> Vec<Scope> {
+    let mut backcompat_floor: Vec<Scope> = vec![
+        Scope::parse("memory.read").unwrap(),
+        Scope::parse("memory.write").unwrap(),
+        Scope::parse("memory.forget").unwrap(),
+        Scope::parse("memory.gc").unwrap(),
+        // Chapter Lattice — the default agent may query its own typed
+        // knowledge graph (a read of derived memory, like memory.read).
+        Scope::parse("graph.read").unwrap(),
+        // Phase 110 skills substrate — enumerate + render the agent's own
+        // operator-approved skill set (read-only, same self-knowledge class
+        // as graph.read). skills.propose stays out — the write half remains
+        // auto-proposer / role-declared.
+        Scope::parse("skills.list").unwrap(),
+        Scope::parse("skills.invoke").unwrap(),
+        // Phase 67 schedule tools — READ half: enumerate the agent's own
+        // routines (self-knowledge, the skills.list class).
+        Scope::parse("schedule.list").unwrap(),
+        // Chapter Chime — the WRITE half. The tools themselves enforce the
+        // Reins growth gradient, own-schedules-only authority, a 15-minute
+        // fire floor, and a 10-schedule cap, so granting the scopes is
+        // governance-safe at every level.
+        Scope::parse("schedule.create").unwrap(),
+        Scope::parse("schedule.update").unwrap(),
+        Scope::parse("schedule.delete").unwrap(),
+        // Reflection / persona proposals — both governance-safe to grant:
+        // a proposal only ever lands as Pending behind the operator's
+        // approval gate, so this is the propose half, not self-modification.
+        Scope::parse("reflection.propose").unwrap(),
+        Scope::parse("persona.propose").unwrap(),
+        fs_read_scope,
+        fs_write_scope,
+        fs_metadata_scope,
+        Scope::parse("net.fetch").unwrap(),
+        Scope::parse("net.post").unwrap(),
+    ];
+    // Chapter N — the `<root>/**` scopes above grant the root's
+    // DESCENDANTS only; the glob does not match the bare root path. Also
+    // grant the root directory itself so the agent can inspect/operate on
+    // its own root.
+    let root_str = canonical_root.display().to_string();
+    backcompat_floor.push(Scope::parse(&format!("fs.read:{root_str}")).unwrap());
+    backcompat_floor.push(Scope::parse(&format!("fs.write:{root_str}")).unwrap());
+    backcompat_floor.push(Scope::parse(&format!("fs.metadata:{root_str}")).unwrap());
+    if let Some(s) = shell_exec_scope {
+        backcompat_floor.push(s);
+        // Bare-root shell cwd (the run-from-the-root case).
+        backcompat_floor.push(Scope::parse(&format!("shell.exec:cwd:{root_str}")).unwrap());
+    }
+    if let Some(s) = fs_delete_scope {
+        backcompat_floor.push(s);
+        backcompat_floor.push(Scope::parse(&format!("fs.delete:{root_str}")).unwrap());
+    }
+    // Chapter O — grant the agent its workspace (`workspace:<wsroot>/**` +
+    // bare root). Always-on for the default role, independent of fs_root.
+    for s in workspace_scopes {
+        backcompat_floor.push(s);
+    }
+    backcompat_floor
+}
+
 #[cfg(test)]
 mod tests {
     //! Pure-fn unit tests against hand-rolled `Role` values. These

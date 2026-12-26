@@ -262,6 +262,8 @@ pub struct ProactiveDeps {
     >,
     /// Global memory TTL (drives the `TtlExpiry` signal).
     pub memory_ttl_secs: Option<u64>,
+    /// `[[memory.retention]]` rules, which go before the global TTL.
+    pub memory_retention: Vec<aivyx_config::MemoryRetentionRule>,
     /// Retention window for the proactive-log GC clamp.
     pub gc_retain_secs: u64,
     /// Phase 80 (Q4a) — optional last-cycle stat sink for the
@@ -1513,7 +1515,9 @@ async fn run_proactive_pass(
         &entries,
         &tally,
         &deps.config.signals,
-        deps.memory_ttl_secs,
+        |topic| {
+            crate::proactive_detect::kept_for(topic, &deps.memory_retention, deps.memory_ttl_secs)
+        },
         now_secs,
     );
 
@@ -4505,6 +4509,7 @@ mod tests {
             notify: Arc::clone(&notify),
             recall_log: None,
             memory_ttl_secs: None,
+            memory_retention: Vec::new(),
             gc_retain_secs: 1_000_000,
             stat: None,
         };
@@ -4551,6 +4556,7 @@ mod tests {
             notify,
             recall_log: None,
             memory_ttl_secs: None,
+            memory_retention: Vec::new(),
             gc_retain_secs: 1_000_000,
             stat: None,
         };

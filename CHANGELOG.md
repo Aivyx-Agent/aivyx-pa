@@ -169,6 +169,23 @@ All notable changes to Aivyx are recorded here. This project adheres to
 - A board task you send back is shown its last result, so "make it shorter" works.
 - `remind.set` refuses a time that has passed or is in milliseconds.
 - A locked PA keeps running when a connection or an unlock attempt fails.
+- The check for memories that contradict each other said there were none when
+  the model couldn't be reached or its answer was cut off. It now says it
+  couldn't check, in the Studio and in `aivyx-pa memory conflicts` and
+  `aivyx-pa persona conflicts`. It also compares topics that hold one memory.
+- `aivyx-pa --print-role` shows what a role without scopes of its own can really
+  do. It left out about half of it, and showed the shell without its folder.
+- The notice that a memory is about to expire follows `[[memory.retention]]`: it
+  warned about memories that are kept for good, and not about ones with a
+  shorter time.
+- Drafting a team no longer fails because the model wrote a name with a space or
+  used one twice, or because the draft was long.
+- `mission.create` tells the model that it only writes a mission down. It
+  promised that the mission would be carried out.
+- When the model that judges recalled memories or your corrections numbers its
+  answers or starts with a sentence, they are read, and for the right items.
+- `obsidian.update_note` waits until added text is in the note. On a full disk it
+  said the text was added, and the text was lost.
 
 ### Security
 

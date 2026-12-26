@@ -148,32 +148,44 @@ impl LlmRecallJudge {
         text: &str,
         expected: usize,
     ) -> Vec<Option<RecallJudgment>> {
-        let mut out: Vec<Option<RecallJudgment>> =
-            Vec::with_capacity(expected);
-        for line in text.lines() {
-            let token = line.trim().to_ascii_lowercase();
-            // Trim trailing punctuation a model might add.
-            let token = token.trim_matches(|c: char| {
-                !c.is_alphanumeric()
-            });
-            let parsed = match token {
-                "used" => Some(RecallJudgment::Used),
-                "irrelevant" => Some(RecallJudgment::Irrelevant),
-                "hurt" => Some(RecallJudgment::Hurt),
-                "" => continue, // blank lines: skip
-                _ => None,
-            };
-            out.push(parsed);
-            if out.len() == expected {
-                break;
-            }
-        }
-        // Pad to expected length so the caller can zip 1:1.
-        while out.len() < expected {
-            out.push(None);
-        }
-        out
+        read_labels(text, expected, |word| match word {
+            "used" => Some(RecallJudgment::Used),
+            "irrelevant" => Some(RecallJudgment::Irrelevant),
+            "hurt" => Some(RecallJudgment::Hurt),
+            _ => None,
+        })
     }
+}
+
+/// Reads a judge's answer: one label a line, `None` for a line without one.
+/// Always `expected` long. A line may carry the number it was told to leave
+/// out (`2. used`, `Case 2: rework`), and a sentence around the labels doesn't
+/// shift them onto the wrong items.
+pub(crate) fn read_labels<T: Copy>(
+    text: &str,
+    expected: usize,
+    label: impl Fn(&str) -> Option<T>,
+) -> Vec<Option<T>> {
+    let read_line = |line: &str| {
+        let line = line.to_ascii_lowercase();
+        let mut words = line.split(|c: char| !c.is_alphanumeric()).filter(|w| {
+            !w.is_empty() && !w.chars().all(|c| c.is_ascii_digit()) && !matches!(*w, "recall" | "case")
+        });
+        match (words.next(), words.next()) {
+            (Some(word), None) => label(word),
+            _ => None,
+        }
+    };
+    let mut out: Vec<Option<T>> = text
+        .lines()
+        .filter(|l| l.chars().any(char::is_alphanumeric))
+        .map(read_line)
+        .collect();
+    if out.len() > expected && out.iter().flatten().count() == expected {
+        out.retain(Option::is_some);
+    }
+    out.resize(expected, None);
+    out
 }
 
 #[async_trait]
@@ -347,6 +359,20 @@ mod tests {
                 Some(RecallJudgment::Hurt),
             ]
         );
+    }
+
+    #[test]
+    fn numbered_labels_and_an_opening_line_are_read() {
+        use RecallJudgment::{Hurt, Used};
+        for text in [
+            "1. used\n2. hurt",
+            "Recall 1: used\nRecall 2: **hurt**",
+            "Here are the labels:\n\nused\nhurt",
+        ] {
+            let out = LlmRecallJudge::parse_response(text, 2);
+            assert_eq!(out, [Some(Used), Some(Hurt)], "{text}");
+        }
+        assert_eq!(LlmRecallJudge::parse_response("not used", 1), [None]);
     }
 
     /// Empty input → empty output (no LLM call needed; the

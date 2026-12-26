@@ -2429,6 +2429,12 @@ pub async fn spawn_daemon_and_wait(
     timeout: Duration,
 ) -> Result<PathBuf, DaemonError> {
     let exe = std::env::current_exe()?;
+    // In a test, this program is the test runner. It takes `daemon run` as
+    // name filters and runs those tests again, each of which gets here again:
+    // without end, until the machine is out of memory.
+    if exe.parent().is_some_and(|dir| dir.ends_with("deps")) {
+        return Err(DaemonError::Internal("a test program can't be started as the daemon".into()));
+    }
 
     let (stdout, stderr) = daemon_log_stdio(socket_path);
     let mut command = tokio::process::Command::new(&exe);
@@ -3035,6 +3041,14 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(3), "took {:?}", start.elapsed());
             assert!(err.contains("exited"), "{err}");
         });
+    }
+
+    #[tokio::test]
+    async fn a_test_program_is_never_started_as_the_daemon() {
+        let socket = std::env::temp_dir().join(format!("nospawn-{}.sock", uuid::Uuid::new_v4()));
+        let err = spawn_daemon_and_wait(&socket, Duration::from_secs(1)).await.unwrap_err();
+        assert!(err.to_string().contains("test program"), "{err}");
+        assert!(!daemon_log_path(&socket).exists(), "nothing was started");
     }
 
     #[test]

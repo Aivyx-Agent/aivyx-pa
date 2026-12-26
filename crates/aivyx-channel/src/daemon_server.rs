@@ -1407,6 +1407,7 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
                         notify: nd,
                         recall_log: recall_log.clone(),
                         memory_ttl_secs,
+                        memory_retention: memory_retention.clone(),
                         gc_retain_secs: crate::proactive_log::PROACTIVE_LOG_RETAIN_SECS,
                         stat: proactive_stat.clone(),
                     })
@@ -2425,6 +2426,14 @@ fn spawn_playbook_run(
     });
 }
 
+/// The answer when the model didn't look, so "none found" would be untrue.
+fn conflict_check_failed(why: &str) -> QueryResponsePayload {
+    QueryResponsePayload::QueryError {
+        code: "conflict_check_failed".into(),
+        message: format!("couldn't check for contradictions: {why}"),
+    }
+}
+
 /// Memories that contradict each other, without the pairs the operator said
 /// are both right. Needs a memory and a model; without either there are none.
 async fn memory_conflicts(
@@ -2437,7 +2446,10 @@ async fn memory_conflicts(
     };
     let detector =
         crate::contradiction::ContradictionDetector::new(Arc::clone(&llm.provider), llm.model.clone());
-    let conflicts = detector.detect(memory.as_ref()).await;
+    let conflicts = match detector.detect(memory.as_ref()).await {
+        Ok(conflicts) => conflicts,
+        Err(e) => return conflict_check_failed(&e),
+    };
     let conflicts = match dismissals {
         Some(d) => d.retain_undismissed(conflicts).await,
         None => conflicts,
@@ -2459,7 +2471,10 @@ async fn soul_conflicts(
         Arc::clone(&llm.provider),
         llm.model.clone(),
     );
-    let conflicts = detector.detect(&snapshot).await;
+    let conflicts = match detector.detect(&snapshot).await {
+        Ok(conflicts) => conflicts,
+        Err(e) => return conflict_check_failed(&e),
+    };
     let conflicts = match dismissals {
         Some(d) => d.retain_undismissed_soul(conflicts).await,
         None => conflicts,

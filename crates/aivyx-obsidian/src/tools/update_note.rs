@@ -95,24 +95,10 @@ impl Tool for ObsidianUpdateNote {
                 bytes.len() as u64
             }
             UpdateMode::Append => {
-                use tokio::io::AsyncWriteExt;
-                let mut f = match tokio::fs::OpenOptions::new()
-                    .append(true)
-                    .open(&resolved)
-                    .await
-                {
-                    Ok(f) => f,
-                    Err(e) => {
-                        return ToolOutcome::Failed(AivyxError::Tool {
-                            tool: self.id,
-                            detail: format!("obsidian.update_note: open-append failed: {e}"),
-                        });
-                    }
-                };
-                if let Err(e) = f.write_all(bytes).await {
+                if let Err(e) = append(&resolved, bytes).await {
                     return ToolOutcome::Failed(AivyxError::Tool {
                         tool: self.id,
-                        detail: format!("obsidian.update_note: append write failed: {e}"),
+                        detail: format!("obsidian.update_note: append failed: {e}"),
                     });
                 }
                 match tokio::fs::metadata(&resolved).await {
@@ -154,6 +140,15 @@ struct ParsedInput {
     path: String,
     mode: UpdateMode,
     content: String,
+}
+
+async fn append(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut file = tokio::fs::OpenOptions::new().append(true).open(path).await?;
+    file.write_all(bytes).await?;
+    // `write_all` only hands the text over. This waits until it is in the file,
+    // and is where a full disk shows.
+    file.flush().await
 }
 
 fn parse_input(input: &Value) -> Result<ParsedInput, String> {
@@ -327,6 +322,13 @@ mod tests {
             "line1\nline2\n"
         );
         let _ = fs::remove_dir_all(&path);
+    }
+
+    /// `/dev/full` opens fine and fails every write, like a full disk.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_append_that_cannot_be_written_is_an_error() {
+        assert!(append(std::path::Path::new("/dev/full"), b"line2\n").await.is_err());
     }
 
     #[tokio::test]

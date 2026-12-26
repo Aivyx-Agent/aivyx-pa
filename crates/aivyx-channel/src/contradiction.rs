@@ -52,7 +52,8 @@ impl Default for ContradictionConfig {
             max_entries_per_topic: 12,
             max_entry_chars: 240,
             max_conflicts: 50,
-            max_tokens: 800,
+            // Room for a model whose server can't turn its thinking off.
+            max_tokens: 4096,
         }
     }
 }
@@ -74,6 +75,39 @@ pub struct ContradictionDetector {
     provider: Arc<dyn LlmProvider>,
     model: String,
     config: ContradictionConfig,
+}
+
+/// Asks `provider` and reads the JSON array it answers with. An answer that
+/// can't be read is an error: it says nothing about what the model found.
+pub(crate) async fn ask_for_array<T: serde::de::DeserializeOwned>(
+    provider: &Arc<dyn LlmProvider>,
+    request: LlmRequest<'_>,
+) -> Result<Vec<T>, String> {
+    let token = CancellationToken::new();
+    let mut stream = provider.chat_stream(request, &token).await.map_err(|e| e.to_string())?;
+    while stream.next_event().await.map_err(|e| e.to_string())?.is_some() {}
+    match stream.finish().await.map_err(|e| e.to_string())? {
+        LlmStepEnd::FinalMessage { text, .. } => read_array(&text),
+        LlmStepEnd::ToolCalls { .. } => Err("the model called a tool instead of answering".into()),
+    }
+}
+
+/// The items of the JSON array in `raw`, with or without text around it. An
+/// item of the wrong shape is left out. Text without an array is a plain "none
+/// found"; no text, or an array that was cut off, is an error.
+fn read_array<T: serde::de::DeserializeOwned>(raw: &str) -> Result<Vec<T>, String> {
+    if raw.trim().is_empty() {
+        return Err("the model gave no answer".into());
+    }
+    let Some(start) = raw.find('[') else {
+        return Ok(Vec::new());
+    };
+    let items: Vec<serde_json::Value> = raw
+        .rfind(']')
+        .filter(|end| *end > start)
+        .and_then(|end| serde_json::from_str(&raw[start..=end]).ok())
+        .ok_or("the model's answer couldn't be read")?;
+    Ok(items.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
 }
 
 impl ContradictionDetector {
@@ -134,19 +168,7 @@ impl ContradictionDetector {
         s
     }
 
-    /// Tolerant parse: locate the outermost `[ … ]` and decode. Empty on
-    /// any failure — best-effort.
-    fn parse(raw: &str) -> Vec<RawConflict> {
-        let (Some(start), Some(end)) = (raw.find('['), raw.rfind(']')) else {
-            return Vec::new();
-        };
-        if end <= start {
-            return Vec::new();
-        }
-        serde_json::from_str::<Vec<RawConflict>>(&raw[start..=end]).unwrap_or_default()
-    }
-
-    /// Gather the candidate topics (non-internal, ≥2 entries), newest
+    /// Gather the candidate topics (non-internal, with entries), newest
     /// first by entry count, bounded by the config. Pure over a snapshot.
     async fn candidates(&self, memory: &dyn Memory) -> Vec<(String, Vec<MemoryEntry>)> {
         let Ok(topics) = memory.list_topics().await else {
@@ -163,13 +185,17 @@ impl ContradictionDetector {
             else {
                 continue;
             };
-            if entries.len() >= 2 {
+            if !entries.is_empty() {
                 out.push((topic, entries));
             }
         }
         // Most entries first (likeliest to hold a conflict), then cap.
         out.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
         out.truncate(self.config.max_topics);
+        // One memory can't disagree; two alone under two topics can.
+        if out.iter().map(|(_, entries)| entries.len()).sum::<usize>() < 2 {
+            out.clear();
+        }
         out
     }
 
@@ -239,11 +265,12 @@ impl ContradictionDetector {
         out
     }
 
-    /// Run one on-demand detection pass. Best-effort throughout.
-    pub async fn detect(&self, memory: &dyn Memory) -> Vec<MemoryConflict> {
+    /// Run one on-demand detection pass. An error means the model couldn't be
+    /// asked or understood, so nothing is known.
+    pub async fn detect(&self, memory: &dyn Memory) -> Result<Vec<MemoryConflict>, String> {
         let candidates = self.candidates(memory).await;
         if candidates.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let user = Self::user_prompt(&candidates, self.config.max_entry_chars);
         let messages = vec![LlmMessage::User {
@@ -263,16 +290,8 @@ impl ContradictionDetector {
         // answer, which then read as "no contradictions".
         no_thinking: true,
         };
-        let token = CancellationToken::new();
-        let Ok(mut stream) = self.provider.chat_stream(request, &token).await else {
-            return Vec::new();
-        };
-        while stream.next_event().await.map(|e| e.is_some()).unwrap_or(false) {}
-        let text = match stream.finish().await {
-            Ok(LlmStepEnd::FinalMessage { text, .. }) => text,
-            _ => return Vec::new(),
-        };
-        Self::validate(&candidates, Self::parse(&text), self.config.max_conflicts)
+        let raws = ask_for_array(&self.provider, request).await?;
+        Ok(Self::validate(&candidates, raws, self.config.max_conflicts))
     }
 }
 
@@ -318,7 +337,7 @@ mod tests {
     fn parse_tolerates_prose_and_fences() {
         let raw = "Here you go:\n```json\n[{\"topic_a\":\"t\",\"seq_a\":1,\
                    \"topic_b\":\"t\",\"seq_b\":2,\"reason\":\"two airports\"}]\n``` done";
-        let got = ContradictionDetector::parse(raw);
+        let got: Vec<RawConflict> = read_array(raw).unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].topic_a, "t");
         assert_eq!(got[0].topic_b, "t");
@@ -326,9 +345,16 @@ mod tests {
     }
 
     #[test]
-    fn parse_empty_on_garbage() {
-        assert!(ContradictionDetector::parse("no json here").is_empty());
-        assert!(ContradictionDetector::parse("][").is_empty());
+    fn an_unreadable_answer_is_not_no_conflicts() {
+        let read = |raw| read_array::<RawConflict>(raw).map(|found| found.len());
+        assert_eq!(read("There are none."), Ok(0));
+        assert_eq!(read("[]"), Ok(0));
+        for raw in ["", "  \n", "][", r#"[{"topic_a":"t","seq_a":1,"#] {
+            assert!(read(raw).is_err(), "{raw:?}");
+        }
+        // One bad item doesn't lose the good one.
+        let one = r#"[{"seq_a":"x"},{"topic_a":"t","seq_a":1,"topic_b":"u","seq_b":2}]"#;
+        assert_eq!(read(one), Ok(1));
     }
 
     #[test]
@@ -423,7 +449,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn candidates_skip_internal_and_single_entry_topics() {
+    async fn candidates_skip_internal_topics_and_put_the_fullest_first() {
         let mem = InMemoryMemory::new();
         mem.put("operator-note", "home airport YPPH").await.unwrap();
         mem.put("operator-note", "home airport YSSY").await.unwrap();
@@ -438,7 +464,7 @@ mod tests {
         );
         let cands = det.candidates(&mem).await;
         let topics: Vec<&str> = cands.iter().map(|(t, _)| t.as_str()).collect();
-        assert_eq!(topics, vec!["operator-note"], "only multi-entry non-internal topic");
+        assert_eq!(topics, ["operator-note", "lonely"]);
     }
 
     // Minimal provider stub — candidates()/parse()/validate() are the
@@ -477,6 +503,16 @@ mod tests {
         memory.put("family", "The birthday is 4 February.").await.unwrap();
         memory.put("family", "The birthday is 14 March.").await.unwrap();
         let detector = ContradictionDetector::new(Arc::new(ChecksTheRequest), "m");
-        assert!(detector.detect(&memory).await.is_empty());
+        assert!(detector.detect(&memory).await.unwrap_err().contains("asked"));
+    }
+
+    #[tokio::test]
+    async fn single_memories_under_two_topics_are_compared() {
+        let memory = InMemoryMemory::new();
+        let detector = ContradictionDetector::new(Arc::new(ChecksTheRequest), "m");
+        memory.put("travel", "Flies from Perth.").await.unwrap();
+        assert!(detector.detect(&memory).await.unwrap().is_empty(), "nothing to compare");
+        memory.put("home-airport", "Sydney.").await.unwrap();
+        assert_eq!(detector.candidates(&memory).await.len(), 2);
     }
 }

@@ -182,7 +182,7 @@ fn print_role_renders_junior_researcher_with_visible_drops() {
     // dropped (researcher does not declare it), with a reason
     // line that names the floor.
     assert!(
-        rendered.contains("shell.exec [floor]"),
+        rendered.lines().any(|l| l.starts_with("  shell.exec:cwd:") && l.contains("[floor]")),
         "shell.exec must be reported as dropped from the floor: {rendered}"
     );
     // fs.write from the floor should also drop: researcher
@@ -381,6 +381,23 @@ fn print_role_empty_child_does_not_inherit_role_switch_through_floor() {
         section.contains("<none - this role cannot start a sub-session>"),
         "junior_researcher (empty child) must not transitively gain role.switch: {section}"
     );
+}
+
+/// The floor shown is the one a role without scopes really gets, not a list
+/// kept by hand: that one was missing half of it.
+#[test]
+fn print_role_shows_the_real_floor() {
+    let mut cfg = load_example_config();
+    let role = cfg.roles.get_mut("junior_researcher").unwrap();
+    role.parent_role.value = None;
+    let show = |kind| render_role_envelope("junior_researcher", &cfg, kind).unwrap();
+    let local = show(ChannelKind::Local);
+    for scope in ["schedule.create", "persona.propose", "net.post", "fs.delete:", "workspace:"] {
+        assert!(local.contains(&format!("\n  {scope}")), "{scope}: {local}");
+    }
+    assert!(!local.contains("\n  shell.exec\n"), "the shell is held for one folder only: {local}");
+    let chat = show(ChannelKind::Telegram);
+    assert!(!chat.contains("\n  shell.exec") && !chat.contains("\n  fs.delete"), "{chat}");
 }
 
 // --------------------------------------------------------------

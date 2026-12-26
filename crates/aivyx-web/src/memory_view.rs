@@ -84,6 +84,12 @@ impl MemoryState {
         self.conflicts = conflicts.into_iter().filter(|c| !self.decided.contains(&c.id)).collect();
     }
 
+    /// The model couldn't look. What it found before still stands.
+    pub fn check_failed(&mut self, why: String) {
+        self.checking = false;
+        self.notice = Some((false, why));
+    }
+
     /// The daemon is new or back: what it was asked before, it won't answer.
     pub fn connected(&mut self) {
         self.checking = false;
@@ -616,6 +622,10 @@ mod tests {
         assert_eq!(m.conflicts, [conflict("b")]);
         m.checked(vec![conflict("a"), conflict("c")]);
         assert_eq!(m.conflicts, [conflict("c")], "a check that started earlier doesn't bring it back");
+        m.checking = true;
+        m.check_failed("no model".into());
+        assert_eq!((m.checking, m.conflicts.len()), (false, 1), "the check can be asked for again");
+        assert_eq!(m.notice, Some((false, "no model".into())));
     }
 
     #[test]

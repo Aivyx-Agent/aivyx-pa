@@ -163,6 +163,23 @@ fn make_channel() -> (TelegramChannel<ScriptedTransport>, Arc<ScriptedTransport>
     (channel, transport)
 }
 
+/// Opens the store again after a session. Dropping the last handle doesn't let
+/// go of the file until the audit log's write in progress is done, so a store
+/// that is still open is tried again.
+async fn reopen_store(path: &std::path::Path, key: [u8; 32]) -> Arc<dyn aivyx_storage::Storage> {
+    let give_up = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let config = aivyx_storage::StorageConfig::new(path.to_path_buf());
+        match aivyx_storage::RedbStorage::open(config, aivyx_crypto::MasterKey::from_raw(key)).await {
+            Ok(storage) => return storage,
+            Err(e) if format!("{e:?}").contains("already open") && std::time::Instant::now() < give_up => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => panic!("the store must open again: {e:?}"),
+        }
+    }
+}
+
 fn completed_outcome() -> TurnOutcome {
     TurnOutcome::Completed {
         final_message: String::new(),
@@ -2008,9 +2025,6 @@ async fn run_telegram_session_two_chats_persistent_e2e() {
         drop(tools);
         drop(memory);
         drop(storage);
-        for _ in 0..16 {
-            tokio::task::yield_now().await;
-        }
     }
 
     // ======================================================================
@@ -2024,12 +2038,7 @@ async fn run_telegram_session_two_chats_persistent_e2e() {
     // scan → HMAC replay pipeline.
     // ======================================================================
 
-    let storage: Arc<dyn Storage> = RedbStorage::open(
-        StorageConfig::new(store_path.clone()),
-        MasterKey::from_raw([11u8; 32]),
-    )
-    .await
-    .expect("reopen must succeed after the session block drops everything");
+    let storage: Arc<dyn Storage> = reopen_store(&store_path, [11u8; 32]).await;
 
     let verify_report =
         PersistentAuditLog::verify_from_disk(Arc::clone(&storage), TEST_AUDIT_KEY)
@@ -3039,18 +3048,10 @@ async fn run_telegram_multi_session_three_chats_interleaved() {
         drop(tools);
         drop(memory);
         drop(storage);
-        for _ in 0..16 {
-            tokio::task::yield_now().await;
-        }
     }
 
     // ---- Reopen phase — cold verify combined chain -----------------
-    let storage: Arc<dyn Storage> = RedbStorage::open(
-        StorageConfig::new(store_path.clone()),
-        MasterKey::from_raw([22u8; 32]),
-    )
-    .await
-    .expect("reopen must succeed after the session block drops everything");
+    let storage: Arc<dyn Storage> = reopen_store(&store_path, [22u8; 32]).await;
 
     let verify_report =
         PersistentAuditLog::verify_from_disk(Arc::clone(&storage), TEST_AUDIT_KEY)

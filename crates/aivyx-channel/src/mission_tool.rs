@@ -87,11 +87,11 @@ impl Tool for MissionCreateTool {
     }
 
     fn description(&self) -> &str {
-        "Create a new long-running mission. Input is a JSON object with a \
-         `description` field describing the mission's intent. The mission \
-         is persisted to storage and survives daemon restarts. Returns \
-         the mission_id for future reference. The mission starts in \
-         Created state and must be advanced to Running by the daemon."
+        "Write down a mission to keep track of. This only makes a record: \
+         nothing works on it by itself. To have work done, use team.run, or \
+         schedule.create for later. Input is a JSON object with a \
+         `description` field saying what the mission is for. The record \
+         survives restarts. Returns the mission_id."
     }
 
     fn input_schema(&self) -> &Value {

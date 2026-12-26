@@ -125,7 +125,10 @@ pub fn parse_identity_draft(text: &str) -> DraftedProfile {
         let Some((label, val)) = line.split_once(':') else {
             continue;
         };
-        match label.trim().to_ascii_uppercase().as_str() {
+        // Some models write the labels in bold or as a list.
+        let label = label.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        let val = val.trim().trim_matches('*');
+        match label.to_ascii_uppercase().as_str() {
             "ASSISTANT_NAME" => d.assistant_name = scalar(val),
             "OPERATOR_PROFILE" => d.operator_profile = scalar(val),
             "COMMUNICATION_STYLE" => d.communication_style = scalar(val),
@@ -319,5 +322,12 @@ mod tests {
     fn compose_prompt_marks_blank_answers() {
         let p = compose_identity_prompt(&IdentityAnswers::default());
         assert!(p.contains("(not specified)"));
+    }
+
+    #[test]
+    fn bold_and_listed_labels_are_read() {
+        let d = parse_identity_draft("**ASSISTANT_NAME:** Sage\n- **COMMUNICATION_STYLE**: warm, brief\n");
+        assert_eq!(d.assistant_name.as_deref(), Some("Sage"));
+        assert_eq!(d.communication_style.as_deref(), Some("warm, brief"));
     }
 }

@@ -2188,6 +2188,12 @@ async fn read_task(
                 } => {
                     memory.write().checked(conflicts);
                 }
+                DaemonEnvelope::QueryResponse {
+                    id,
+                    payload: QueryResponsePayload::QueryError { message, .. },
+                } if id == "mc-mem-conflicts" => {
+                    memory.write().check_failed(message);
+                }
                 DaemonEnvelope::MemoryConflictResolved { ok, removed, error, .. } => {
                     let done = if removed { "Done. The other one is forgotten." } else { "The other one was gone already." };
                     let asks = {

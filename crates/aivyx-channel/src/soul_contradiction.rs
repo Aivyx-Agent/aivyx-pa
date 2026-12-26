@@ -26,7 +26,6 @@ use aivyx_ipc::persona::EffectivePersona;
 // aivyx-ipc directly) can name them — mirrors `contradiction::MemoryConflict`.
 pub use aivyx_ipc::soul_conflict::{SoulConflict, SoulFacet};
 use aivyx_llm::{ContentBlock, LlmMessage, LlmProvider, LlmRequest};
-use aivyx_core::CancellationToken;
 
 /// The five removable soft-list categories the Soul accretes (the always-on
 /// operator `behavioral_constraints` core is NOT here — it's the immutable
@@ -70,7 +69,8 @@ impl Default for SoulContradictionConfig {
         Self {
             max_facet_chars: 200,
             max_conflicts: 30,
-            max_tokens: 700,
+            // Room for a model whose server can't turn its thinking off.
+            max_tokens: 4096,
         }
     }
 }
@@ -206,18 +206,6 @@ impl SoulContradictionDetector {
         s
     }
 
-    /// Tolerant parse: locate the outermost `[ … ]` and decode. Empty on any
-    /// failure — best-effort.
-    fn parse(raw: &str) -> Vec<RawConflict> {
-        let (Some(start), Some(end)) = (raw.find('['), raw.rfind(']')) else {
-            return Vec::new();
-        };
-        if end <= start {
-            return Vec::new();
-        }
-        serde_json::from_str::<Vec<RawConflict>>(&raw[start..=end]).unwrap_or_default()
-    }
-
     /// Validate raw conflicts against the indexed item list: each index must be
     /// in range, the two sides distinct, ordered canonically, and deduped by id.
     /// A `profile_constraint` (rule) side is always placed as `b` (immutable)
@@ -266,12 +254,13 @@ impl SoulContradictionDetector {
         out
     }
 
-    /// Run one detection pass over the snapshot. Best-effort: empty on any
-    /// LLM/parse failure, or when there are fewer than two items to compare.
-    pub async fn detect(&self, persona: &EffectivePersona) -> Vec<SoulConflict> {
+    /// Run one detection pass over the snapshot. Empty when there are
+    /// fewer than two items to compare. An error means the model couldn't be
+    /// asked or understood, so nothing is known.
+    pub async fn detect(&self, persona: &EffectivePersona) -> Result<Vec<SoulConflict>, String> {
         let items = items_of(persona);
         if items.len() < 2 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let user = Self::user_prompt(&items, self.config.max_facet_chars);
         let messages = vec![LlmMessage::User {
@@ -291,18 +280,8 @@ impl SoulContradictionDetector {
         // answer, which then read as "no contradictions".
         no_thinking: true,
         };
-        let cancel = CancellationToken::new();
-        let Ok(mut stream) = self.provider.chat_stream(request, &cancel).await else {
-            return Vec::new();
-        };
-        // The stream MUST be drained before `finish()` (the ollama provider
-        // errors otherwise) — mirrors Chapter Concord's consumption.
-        while stream.next_event().await.map(|e| e.is_some()).unwrap_or(false) {}
-        let raw = match stream.finish().await {
-            Ok(aivyx_llm::LlmStepEnd::FinalMessage { text, .. }) => text,
-            _ => return Vec::new(),
-        };
-        Self::validate(&items, Self::parse(&raw), self.config.max_conflicts)
+        let raws = crate::contradiction::ask_for_array(&self.provider, request).await?;
+        Ok(Self::validate(&items, raws, self.config.max_conflicts))
     }
 
     /// Chapter Accord prevent-at-write — would appending `value` under
@@ -333,7 +312,7 @@ impl SoulContradictionDetector {
             return None;
         }
         list.push(value.to_string());
-        self.detect(&snap).await.into_iter().find(|c| {
+        self.detect(&snap).await.ok()?.into_iter().find(|c| {
             (c.a.category == label && c.a.value == value)
                 || (c.b.category == label && c.b.value == value)
         })
@@ -343,6 +322,7 @@ impl SoulContradictionDetector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aivyx_core::CancellationToken;
 
     fn persona() -> EffectivePersona {
         EffectivePersona {

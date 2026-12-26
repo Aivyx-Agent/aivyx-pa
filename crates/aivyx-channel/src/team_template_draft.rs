@@ -27,7 +27,9 @@ use aivyx_core::CancellationToken;
 use aivyx_llm::{LlmMessage, LlmProvider, LlmRequest, LlmStepEnd};
 use aivyx_team::config::{DialogueConfig, TeamConfig, TeamMember, MAX_SPECIALISTS};
 
-const DRAFT_MAX_TOKENS: u32 = 1_600;
+/// Nine prompts, and room for a model whose server can't turn its thinking off:
+/// a draft that is cut off is no draft at all.
+const DRAFT_MAX_TOKENS: u32 = 8_192;
 
 const DRAFT_SYSTEM_PROMPT: &str =
     "You design a specialist team (a \"Nonagon\": one coordinator plus 8 \
@@ -191,16 +193,27 @@ fn to_team_member(s: &DraftedSpecialist) -> TeamMember {
 fn to_team_config(d: DraftedTeam) -> TeamConfig {
     let mut specialists: Vec<TeamMember> = d.specialists.iter().map(to_team_member).collect();
     specialists.truncate(MAX_SPECIALISTS);
-    let mut i = specialists.len();
     while specialists.len() < MAX_SPECIALISTS {
         specialists.push(to_team_member(&DraftedSpecialist {
-            name: format!("specialist-{i}"),
+            name: "specialist".to_string(),
             role: "Specialist".to_string(),
             soul: "You assist the team with general research and record-keeping tasks."
                 .to_string(),
             tool_profile: "archivist".to_string(),
         }));
-        i += 1;
+    }
+    // The model writes names as it likes ("Menu Planner", the same one twice);
+    // the team needs plain, different ones.
+    let mut taken = std::collections::HashSet::from(["coordinator".to_string()]);
+    for member in &mut specialists {
+        let base: String = sanitize_name(&member.name, "specialist").chars().take(120).collect();
+        let mut name = base.clone();
+        let mut n = 2;
+        while !taken.insert(name.clone()) {
+            name = format!("{base}-{n}");
+            n += 1;
+        }
+        member.name = name;
     }
 
     let mut members = vec![TeamMember {
@@ -221,7 +234,7 @@ fn to_team_config(d: DraftedTeam) -> TeamConfig {
     members.append(&mut specialists);
 
     TeamConfig {
-        name: sanitize_name(&d.team_name),
+        name: sanitize_name(&d.team_name, "custom-nonagon"),
         description: d.description,
         lead: "coordinator".to_string(),
         members,
@@ -232,14 +245,14 @@ fn to_team_config(d: DraftedTeam) -> TeamConfig {
 /// `TeamConfig::validate` requires `a-z A-Z 0-9 _ -` names; degrade a messy
 /// LLM-drafted name to something that always parses rather than rejecting
 /// an otherwise-good draft over a stray character.
-fn sanitize_name(raw: &str) -> String {
+fn sanitize_name(raw: &str, fallback: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '-' })
         .collect();
     let trimmed = cleaned.trim_matches('-');
     if trimmed.is_empty() {
-        "custom-nonagon".to_string()
+        fallback.to_string()
     } else {
         trimmed.chars().take(128).collect()
     }
@@ -349,10 +362,22 @@ mod tests {
     }
 
     #[test]
+    fn specialists_named_as_people_would_still_make_a_team() {
+        let mut drafted = parse_drafted(&sample_json(4)).expect("parses");
+        for (s, name) in drafted.specialists.iter_mut().zip(["Menu Planner", "Menu Planner", "coordinator", "🍳"]) {
+            s.name = name.into();
+        }
+        let config = to_team_config(drafted);
+        config.validate().expect("a usable team");
+        let names: Vec<_> = config.members[1..6].iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["Menu-Planner", "Menu-Planner-2", "coordinator-2", "specialist", "specialist-2"]);
+    }
+
+    #[test]
     fn messy_team_name_sanitizes_to_a_valid_identifier() {
-        assert_eq!(sanitize_name("Kitchen Ops! 🍳"), "Kitchen-Ops");
-        assert_eq!(sanitize_name("***"), "custom-nonagon");
-        assert_eq!(sanitize_name(""), "custom-nonagon");
+        assert_eq!(sanitize_name("Kitchen Ops! 🍳", "custom-nonagon"), "Kitchen-Ops");
+        assert_eq!(sanitize_name("***", "custom-nonagon"), "custom-nonagon");
+        assert_eq!(sanitize_name("", "custom-nonagon"), "custom-nonagon");
     }
 
     #[test]

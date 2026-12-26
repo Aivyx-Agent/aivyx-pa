@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 // moved to the wasm-clean aivyx-ipc crate (Chapter M.2d-2); re-exported here.
 pub use aivyx_ipc::insights::{ProactiveKind, ProactiveStat, ProactiveSurfaced};
 
-use aivyx_config::ProactiveSignals;
-use aivyx_memory::MemoryEntry;
+use aivyx_config::{MemoryRetentionRule, ProactiveSignals, RetentionPolicy};
+use aivyx_memory::{is_internal_topic, MemoryEntry};
 
 use crate::recall_feedback::HelpfulnessTally;
 
@@ -99,41 +99,52 @@ fn parse_due(body: &str) -> Option<(u64, &str)> {
     Some((due, rest[end..].trim_start()))
 }
 
+/// How long the memory GC keeps an entry of `topic`: the first matching
+/// `[[memory.retention]]` rule, else the global TTL. `None` is for good.
+pub fn kept_for(topic: &str, rules: &[MemoryRetentionRule], ttl_secs: Option<u64>) -> Option<u64> {
+    match rules.iter().find(|r| r.matcher.is_match(topic)).map(|r| r.retention) {
+        Some(RetentionPolicy::Forever) => None,
+        Some(RetentionPolicy::ForDays(days)) => Some(days.saturating_mul(86_400)),
+        None => ttl_secs,
+    }
+}
+
 /// Run every enabled signal class over the inputs. Output is
 /// id-sorted for deterministic dedup + rendering.
 pub fn detect(
     entries: &[MemoryEntry],
     tally: &HelpfulnessTally,
     signals: &ProactiveSignals,
-    memory_ttl_secs: Option<u64>,
+    kept_for: impl Fn(&str) -> Option<u64>,
     now_secs: u64,
 ) -> Vec<ProactiveItem> {
     let mut out: Vec<ProactiveItem> = Vec::new();
 
     // --- TtlExpiry: an entry within the warn window of TTL ---
     if signals.ttl_expiry {
-        if let Some(ttl) = memory_ttl_secs {
-            for e in entries {
-                let expiry = e.created_at_secs.saturating_add(ttl);
-                if expiry > now_secs
-                    && expiry - now_secs <= TTL_WARN_WINDOW_SECS
-                {
-                    let age = now_secs
-                        .saturating_sub(e.created_at_secs);
-                    out.push(ProactiveItem {
-                        id: format!("ttl:{}:{}", e.topic, e.seq),
-                        kind: ProactiveKind::TtlExpiry,
-                        topic: e.topic.clone(),
-                        summary: snippet(&e.body),
-                        reason: format!(
-                            "memory in '{}' written {} ago expires \
-                             in {} — surface before it is lost",
-                            e.topic,
-                            humanize_secs(age),
-                            humanize_secs(expiry - now_secs),
-                        ),
-                    });
-                }
+        for e in entries {
+            let Some(ttl) = kept_for(&e.topic).filter(|_| !is_internal_topic(&e.topic)) else {
+                continue;
+            };
+            let expiry = e.created_at_secs.saturating_add(ttl);
+            if expiry > now_secs
+                && expiry - now_secs <= TTL_WARN_WINDOW_SECS
+            {
+                let age = now_secs
+                    .saturating_sub(e.created_at_secs);
+                out.push(ProactiveItem {
+                    id: format!("ttl:{}:{}", e.topic, e.seq),
+                    kind: ProactiveKind::TtlExpiry,
+                    topic: e.topic.clone(),
+                    summary: snippet(&e.body),
+                    reason: format!(
+                        "memory in '{}' written {} ago expires \
+                         in {} — surface before it is lost",
+                        e.topic,
+                        humanize_secs(age),
+                        humanize_secs(expiry - now_secs),
+                    ),
+                });
             }
         }
     }
@@ -238,7 +249,7 @@ mod tests {
             &[near, far, expired],
             &HelpfulnessTally::default(),
             &all_on(),
-            Some(ttl),
+            |_| Some(ttl),
             now,
         );
         assert_eq!(items.len(), 1);
@@ -256,7 +267,7 @@ mod tests {
             std::slice::from_ref(&e),
             &HelpfulnessTally::default(),
             &all_on(),
-            None,
+            |_| None,
             now
         )
         .is_empty());
@@ -269,10 +280,36 @@ mod tests {
             &[e],
             &HelpfulnessTally::default(),
             &off,
-            Some(100_000),
+            |_| Some(100_000),
             now
         )
         .is_empty());
+    }
+
+    #[test]
+    fn retention_rules_go_before_the_global_ttl() {
+        let rule = |topic_glob: &str, retention| MemoryRetentionRule {
+            topic_glob: topic_glob.into(),
+            matcher: globset::Glob::new(topic_glob).unwrap().compile_matcher(),
+            retention,
+        };
+        let rules = [rule("family", RetentionPolicy::Forever), rule("daily-*", RetentionPolicy::ForDays(1))];
+        let now = 1_000_000;
+        // By the global TTL alone, "family" would be about to expire.
+        let entries = [
+            entry("family", 1, "x", 950_000),
+            entry("daily-log", 1, "x", 950_000),
+            entry("notes", 1, "x", 950_000),
+        ];
+        let warned = |ttl| {
+            let kept = |topic: &str| kept_for(topic, &rules, ttl);
+            detect(&entries, &HelpfulnessTally::default(), &all_on(), kept, now)
+                .into_iter()
+                .map(|i| i.topic)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(warned(Some(100_000)), ["daily-log", "notes"]);
+        assert_eq!(warned(None), ["daily-log"]);
     }
 
     #[test]
@@ -284,7 +321,7 @@ mod tests {
             ("deploy", 2, 3.0),
             ("misc", 1, 2.0),
         ]);
-        let items = detect(&[], &t, &all_on(), None, 1_000);
+        let items = detect(&[], &t, &all_on(), |_| None, 1_000);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].kind, ProactiveKind::RecallCluster);
         assert_eq!(items[0].id, "cluster:deploy");
@@ -304,7 +341,7 @@ mod tests {
             &[due_past, due_future, not_reminder],
             &HelpfulnessTally::default(),
             &all_on(),
-            None,
+            |_| None,
             now,
         );
         assert_eq!(items.len(), 1);
@@ -320,7 +357,7 @@ mod tests {
             &[],
             &HelpfulnessTally::default(),
             &all_on(),
-            Some(100),
+            |_| Some(100),
             1_000
         )
         .is_empty());
@@ -335,14 +372,14 @@ mod tests {
             &[a.clone(), b.clone()],
             &HelpfulnessTally::default(),
             &all_on(),
-            None,
+            |_| None,
             now,
         );
         let i2 = detect(
             &[b, a],
             &HelpfulnessTally::default(),
             &all_on(),
-            None,
+            |_| None,
             now,
         );
         assert_eq!(i1, i2, "deterministic regardless of input order");

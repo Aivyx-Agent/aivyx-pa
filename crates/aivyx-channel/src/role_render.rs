@@ -53,12 +53,11 @@
 //! caller outside this file should be reaching for them.
 
 use std::fmt::Write as _;
-use std::path::Path;
 
 use aivyx_capability::{CapabilitySet, Scope};
 use aivyx_config::{AivyxConfig, Role};
 
-use crate::assemble_role_envelope;
+use crate::{assemble_role_envelope, builtin_floor, rooted_glob};
 
 /// Which channel adapter a session runs on.
 ///
@@ -103,17 +102,8 @@ pub enum ChannelKind {
     Voice,
 }
 
-/// Construct the display-time backcompat floor for the given
-/// channel.
-///
-/// This duplicates the floor-construction logic from the binary's
-/// `run()` startup path. The duplication was accepted in Phase 13
-/// Task 4 and persists here: factoring the production floor
-/// builder and this display builder into a single helper would
-/// require pulling channel kind, sandbox path, and shell.exec
-/// gate together at a layer above both call sites, which is a
-/// larger structural shift than either a Phase 13 or Phase 15
-/// working session warrants.
+/// The part of the backcompat floor that the config alone decides, for the
+/// given channel. The rest comes from the tools PA registers when it runs.
 ///
 /// Returns `(floor, canonicalized)`. `canonicalized == false`
 /// means the configured sandbox directory did not exist (or the
@@ -122,28 +112,33 @@ pub enum ChannelKind {
 /// renderer uses the flag to print a footnote explaining the
 /// difference between display and production floors.
 fn build_display_floor(
-    fs_root: &Path,
+    cfg: &AivyxConfig,
     channel_kind: ChannelKind,
 ) -> Result<(Vec<Scope>, bool), String> {
-    let (root_string, canonicalized) = match std::fs::canonicalize(fs_root) {
-        Ok(c) => (c.display().to_string(), true),
-        Err(_) => (fs_root.display().to_string(), false),
+    let (root, canonicalized) = match std::fs::canonicalize(&cfg.fs_root.value) {
+        Ok(c) => (c, true),
+        Err(_) => (cfg.fs_root.value.clone(), false),
     };
-    let fs_read_scope = Scope::parse(&format!("fs.read:{root_string}/**"))
-        .ok_or_else(|| format!("could not parse fs.read scope for sandbox {root_string}"))?;
-    let fs_write_scope = Scope::parse(&format!("fs.write:{root_string}/**"))
-        .ok_or_else(|| format!("could not parse fs.write scope for sandbox {root_string}"))?;
-    let mut floor: Vec<Scope> = vec![
-        Scope::parse("memory.read").unwrap(),
-        Scope::parse("memory.write").unwrap(),
-        Scope::parse("memory.forget").unwrap(),
-        fs_read_scope,
-        fs_write_scope,
-        Scope::parse("net.fetch").unwrap(),
-    ];
-    if matches!(channel_kind, ChannelKind::Local) {
-        floor.push(Scope::parse("shell.exec").unwrap());
-    }
+    let scope = |s: String| Scope::parse(&s).ok_or_else(|| format!("could not parse scope {s}"));
+    let under_root = |base: &str| scope(format!("{base}:{}", rooted_glob(&root)));
+    // The same channels the binary registers `shell.exec` and `fs.delete` for.
+    let trusted = matches!(channel_kind, ChannelKind::Local | ChannelKind::Voice);
+    let workspace = if cfg.workspace_enabled.value {
+        let ws = &cfg.workspace_path.value;
+        let ws = std::fs::canonicalize(ws).unwrap_or_else(|_| ws.clone());
+        vec![scope(format!("workspace:{}/**", ws.display()))?, scope(format!("workspace:{}", ws.display()))?]
+    } else {
+        Vec::new()
+    };
+    let floor = builtin_floor(
+        under_root("fs.read")?,
+        under_root("fs.write")?,
+        under_root("fs.metadata")?,
+        &root,
+        trusted.then(|| under_root("shell.exec:cwd")).transpose()?,
+        trusted.then(|| under_root("fs.delete")).transpose()?,
+        workspace,
+    );
     Ok((floor, canonicalized))
 }
 
@@ -203,7 +198,7 @@ pub fn render_role_envelope(
         )
     })?;
 
-    let (floor, canonicalized) = build_display_floor(&cfg.fs_root.value, channel_kind)?;
+    let (floor, canonicalized) = build_display_floor(cfg, channel_kind)?;
 
     let mut out = String::new();
     writeln!(out, "role: {role_name}").unwrap();
@@ -277,6 +272,11 @@ pub fn render_role_envelope(
     for scope in &floor {
         writeln!(out, "  {}", scope.as_str()).unwrap();
     }
+    writeln!(
+        out,
+        "  (a running Aivyx PA adds the scopes of its other tools: MCP servers, tool processes, the loop, peers)"
+    )
+    .unwrap();
     if !canonicalized {
         writeln!(
             out,

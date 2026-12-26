@@ -252,6 +252,8 @@ libc = { workspace = true }
 [dev-dependencies]
 aivyx-card-helper = { workspace = true, features = ["test-util"] }
 tempfile = "3"
+# Builds `[[memory.retention]]` rules by hand in the proactive tests.
+globset = { workspace = true }
 # LocalChannel unit tests exercise the async ChannelContext surface
 # against an in-memory Vec<u8> sink; tokio drives #[tokio::test] and
 # serde_json builds the tool-call inputs the tests feed in.

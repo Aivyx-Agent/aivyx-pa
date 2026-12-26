@@ -127,28 +127,12 @@ impl LlmCorrectionJudge {
         text: &str,
         expected: usize,
     ) -> Vec<Option<CorrectionJudgment>> {
-        let mut out: Vec<Option<CorrectionJudgment>> =
-            Vec::with_capacity(expected);
-        for line in text.lines() {
-            let token = line.trim().to_ascii_lowercase();
-            let token =
-                token.trim_matches(|c: char| !c.is_alphanumeric());
-            let parsed = match token {
-                "rework" => Some(CorrectionJudgment::Rework),
-                "praise" => Some(CorrectionJudgment::Praise),
-                "unrelated" => Some(CorrectionJudgment::Unrelated),
-                "" => continue,
-                _ => None,
-            };
-            out.push(parsed);
-            if out.len() == expected {
-                break;
-            }
-        }
-        while out.len() < expected {
-            out.push(None);
-        }
-        out
+        crate::recall_judgment::read_labels(text, expected, |word| match word {
+            "rework" => Some(CorrectionJudgment::Rework),
+            "praise" => Some(CorrectionJudgment::Praise),
+            "unrelated" => Some(CorrectionJudgment::Unrelated),
+            _ => None,
+        })
     }
 }
 
