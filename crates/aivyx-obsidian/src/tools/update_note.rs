@@ -41,8 +41,8 @@ impl Tool for ObsidianUpdateNote {
         "Modify an existing Obsidian note. Input is a JSON \
          object with required `path` (vault-relative), \
          required `mode` (`\"replace\"` to overwrite the \
-         full file, or `\"append\"` to add content to the \
-         end), and required `content`. Returns `{path, \
+         full file, or `\"append\"` to add content on a new \
+         line at the end), and required `content`. Returns `{path, \
          mode, bytes_written, total_size}`. Refuses to \
          operate on non-existent notes — use \
          `obsidian.create_note` to create. Requires \
@@ -68,7 +68,7 @@ impl Tool for ObsidianUpdateNote {
             }
         };
         // Read-mode resolution — file must exist.
-        let resolved = match self.client.resolve_under_vault(&parsed.path, true) {
+        let resolved = match self.client.resolve_note(&parsed.path, true) {
             Ok(p) => p,
             Err(e) => {
                 return ToolOutcome::Failed(AivyxError::Tool {
@@ -77,16 +77,10 @@ impl Tool for ObsidianUpdateNote {
                 });
             }
         };
-        if !resolved.is_file() {
-            return ToolOutcome::Failed(AivyxError::Tool {
-                tool: self.id,
-                detail: format!("obsidian.update_note: path must be a file: {resolved:?}"),
-            });
-        }
         let bytes = parsed.content.as_bytes();
         let total_size: u64 = match parsed.mode {
             UpdateMode::Replace => {
-                if let Err(e) = tokio::fs::write(&resolved, bytes).await {
+                if let Err(e) = crate::vault_client::replace_file(&resolved, bytes) {
                     return ToolOutcome::Failed(AivyxError::Tool {
                         tool: self.id,
                         detail: format!("obsidian.update_note: write failed: {e}"),
@@ -143,9 +137,22 @@ struct ParsedInput {
 }
 
 async fn append(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use tokio::io::AsyncWriteExt;
-    let mut file = tokio::fs::OpenOptions::new().append(true).open(path).await?;
-    file.write_all(bytes).await?;
+    use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+    let mut file = tokio::fs::OpenOptions::new().read(true).append(true).open(path).await?;
+    let size = file.metadata().await?.len();
+    let start = size.saturating_sub(4096);
+    let mut old = Vec::new();
+    file.seek(std::io::SeekFrom::Start(start)).await?;
+    (&mut file).take(size - start).read_to_end(&mut old).await?;
+    // Most notes don't end in a line break. Without one, the new text would
+    // run on from the last line.
+    let mut new = Vec::with_capacity(bytes.len() + 2);
+    if !old.is_empty() && !old.ends_with(b"\n") {
+        let windows = old.windows(2).any(|w| w == b"\r\n");
+        new.extend_from_slice(if windows { b"\r\n" } else { b"\n" });
+    }
+    new.extend_from_slice(bytes);
+    file.write_all(&new).await?;
     // `write_all` only hands the text over. This waits until it is in the file,
     // and is where a full disk shows.
     file.flush().await

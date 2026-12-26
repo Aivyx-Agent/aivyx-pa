@@ -25,3 +25,24 @@ pub use get_workflow::N8nGetWorkflow;
 pub use list_executions::N8nListExecutions;
 pub use list_workflows::N8nListWorkflows;
 pub use update_workflow::N8nUpdateWorkflow;
+
+/// The id in `input[key]`. n8n's ids are letters and digits, or numbers in
+/// older versions. The id becomes part of the address of the request, so
+/// nothing else is let through: `../tags/5` would reach another route.
+pub(crate) fn id_field(input: &serde_json::Value, key: &str) -> Result<String, String> {
+    if !input.is_object() {
+        return Err("input must be a JSON object".to_string());
+    }
+    let id = match input.get(key) {
+        Some(serde_json::Value::String(s)) => s.trim().to_string(),
+        Some(serde_json::Value::Number(n)) if n.is_u64() => n.to_string(),
+        _ => return Err(format!("input must include an `{key}` string field")),
+    };
+    if id.is_empty() {
+        return Err(format!("`{key}` must not be empty"));
+    }
+    if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err(format!("`{key}` is not an id of n8n: {id:?}"));
+    }
+    Ok(id)
+}

@@ -3,28 +3,20 @@
 //!
 //! Phase 130 Task 4. Second Notion tool.
 //!
-//! ## Two API calls
+//! ## API calls
 //!
-//! 1. GET `/pages/{page_id}` — page properties + parent
-//!    metadata.
-//! 2. GET `/blocks/{page_id}/children?page_size=100` —
-//!    top-level block tree (paragraphs, headings, list
-//!    items, etc).
+//! 1. GET `/pages/{page_id}` — page properties + parent metadata.
+//! 2. GET `/blocks/{page_id}/children`, 100 at a time — its blocks, then in
+//!    the same way those inside them (toggles, columns, tables…), up to
+//!    [`MAX_TOP_BLOCKS`] and [`MAX_REQUESTS`].
 //!
-//! Nested blocks (children of toggles, callouts, columns,
-//! etc) are NOT recursively fetched — operators wanting
-//! deep traversal call get_page recursively on each
-//! `has_children: true` block. Documented in the tool
-//! description.
+//! The id may also be a block's: the way to read what the limits left out.
 //!
 //! ## Block flattening
 //!
-//! Notion's block tree is heterogeneous (~30 block types
-//! with type-specific shapes). For LLM-friendliness each
-//! block flattens to:
-//! `{id, type, plain_text, has_children}` where plain_text
-//! is the collapsed rich-text content for text-bearing
-//! blocks and null otherwise.
+//! Notion's block tree is heterogeneous (~30 block types with type-specific
+//! shapes). Each block flattens to `{id, type, plain_text, has_children}`,
+//! plus `checked`, `cells`, `url` and `children` where they apply.
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -33,6 +25,13 @@ use aivyx_capability::Scope;
 use aivyx_core::{AivyxError, Tool, ToolContext, ToolId, ToolOutcome, Verification};
 
 use crate::notion_client::SharedNotionClient;
+use crate::NotionClientError;
+
+/// The most blocks of one level that one call reads.
+const MAX_TOP_BLOCKS: usize = 500;
+/// The most requests for blocks in one call. Notion allows about three a
+/// second.
+const MAX_REQUESTS: usize = 60;
 
 pub struct NotionGetPage {
     id: ToolId,
@@ -67,21 +66,24 @@ impl Tool for NotionGetPage {
     }
 
     fn description(&self) -> &str {
-        "Fetch a Notion page's properties + top-level block \
-         tree. Input is a JSON object with a required \
-         `page_id` (string; typically from `notion.search`). \
-         Returns a JSON object with the page's `id`, `url`, \
-         `title`, `properties` (flattened to a map of \
+        "Fetch a Notion page: its properties and content. Input \
+         is a JSON object with a required `page_id` (an id, \
+         typically from `notion.search`, or a link) and an \
+         optional `start_cursor`. Returns the page's `id`, \
+         `url`, `title`, `properties` (flattened to a map of \
          property name → flat value), `created_at`, \
          `last_edited_at`, `parent_type`, `archived`, and \
-         `blocks` array of `{id, type, plain_text, \
-         has_children}`. Nested blocks (children of \
-         toggles, callouts, etc) are NOT recursively \
-         fetched — operators wanting deep traversal call \
-         get_page on each `has_children: true` block. If \
-         the response is 404 with `object_not_found`, the \
-         integration likely doesn't have access — share \
-         the page via Notion's UI."
+         `blocks`: an array of `{id, type, plain_text, \
+         has_children}` with `checked` (to-dos), `cells` \
+         (table rows), `url` (links, files) and `children` \
+         (the blocks inside) where they apply. A `next_cursor` \
+         means the page goes on: call again with it as \
+         `start_cursor`. A block with `children_not_read` has \
+         more inside: call this with the block's id as \
+         `page_id`. A `child_page` block is a page of its \
+         own; read it by its id. If the response is 404 with \
+         `object_not_found`, the integration likely doesn't \
+         have access — share the page via Notion's UI."
     }
 
     fn input_schema(&self) -> &Value {
@@ -105,38 +107,83 @@ impl Tool for NotionGetPage {
             }
         };
 
-        let page_path = format!("/pages/{}", parsed.page_id);
-        let page_body: Value = match self.client.get_json(&page_path, &[]).await {
-            Ok(v) => v,
+        let failed = |what: &str, e: NotionClientError| {
+            ToolOutcome::Failed(AivyxError::Tool {
+                tool: self.id,
+                detail: format!("notion.get_page: {what} fetch failed: {e}"),
+            })
+        };
+        let page: Result<Value, _> =
+            self.client.get_json(&format!("/pages/{}", parsed.page_id), &[]).await;
+        let mut output = match page {
+            Ok(page) => transform_page(&page, &Value::Null),
             Err(e) => {
-                return ToolOutcome::Failed(AivyxError::Tool {
-                    tool: self.id,
-                    detail: format!("notion.get_page: page fetch failed: {e}"),
-                });
+                // It may be the id of a block, from an earlier call.
+                let block = format!("/blocks/{}", parsed.page_id);
+                match self.client.get_json::<Value>(&block, &[]).await {
+                    Ok(block) => flatten_block(&block),
+                    Err(_) => return failed("page", e),
+                }
             }
         };
-
-        let blocks_path = format!("/blocks/{}/children", parsed.page_id);
-        let blocks_resp: Value = match self
-            .client
-            .get_json(&blocks_path, &[("page_size", "100".to_string())])
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                return ToolOutcome::Failed(AivyxError::Tool {
-                    tool: self.id,
-                    detail: format!("notion.get_page: blocks fetch failed: {e}"),
-                });
+        let mut requests = MAX_REQUESTS;
+        match self.read_blocks(&parsed.page_id, parsed.start_cursor, &mut requests).await {
+            Ok((blocks, next_cursor)) => {
+                output["blocks"] = Value::Array(blocks);
+                output["next_cursor"] = next_cursor.map_or(Value::Null, Value::String);
             }
-        };
-
-        let output = transform_page(&page_body, &blocks_resp);
-
+            Err(e) => return failed("blocks", e),
+        }
         ToolOutcome::Completed {
             output,
             verified: Verification::NotApplicable,
         }
+    }
+}
+
+impl NotionGetPage {
+    /// The blocks in a page or block, with those inside them, and the cursor
+    /// to go on from if there are more. `requests` is what is left to spend.
+    async fn read_blocks(
+        &self,
+        parent: &str,
+        mut cursor: Option<String>,
+        requests: &mut usize,
+    ) -> Result<(Vec<Value>, Option<String>), NotionClientError> {
+        let path = format!("/blocks/{parent}/children");
+        let mut blocks = Vec::new();
+        loop {
+            let mut query = vec![("page_size", "100".to_string())];
+            query.extend(cursor.take().map(|c| ("start_cursor", c)));
+            *requests = requests.saturating_sub(1);
+            let resp: Value = self.client.get_json(&path, &query).await?;
+            blocks.extend(resp["results"].as_array().into_iter().flatten().map(flatten_block));
+            cursor = resp["next_cursor"].as_str().map(str::to_string);
+            if cursor.is_none() || blocks.len() >= MAX_TOP_BLOCKS || *requests == 0 {
+                break;
+            }
+        }
+        for block in &mut blocks {
+            // A page or database inside is read by its own id.
+            let own = matches!(block["type"].as_str(), Some("child_page" | "child_database"));
+            if own || block["has_children"] != true {
+                continue;
+            }
+            let inside = match block["id"].as_str() {
+                Some(id) if *requests > 0 => Box::pin(self.read_blocks(id, None, requests)).await.ok(),
+                _ => None,
+            };
+            match inside {
+                Some((children, more)) => {
+                    block["children"] = Value::Array(children);
+                    if more.is_some() {
+                        block["children_not_read"] = json!(true);
+                    }
+                }
+                None => block["children_not_read"] = json!(true),
+            }
+        }
+        Ok((blocks, cursor))
     }
 }
 
@@ -150,10 +197,7 @@ pub(crate) fn transform_page(page: &Value, blocks_resp: &Value) -> Value {
         .and_then(|p| p.get("type"))
         .cloned()
         .unwrap_or(Value::Null);
-    let archived = page
-        .get("archived")
-        .cloned()
-        .unwrap_or(Value::Bool(false));
+    let archived = page["archived"] == true || page["in_trash"] == true;
 
     let title = super::search::extract_title_for_page(page);
     let properties = flatten_properties(page.get("properties"));
@@ -228,28 +272,69 @@ pub(crate) fn flatten_property_value(prop: &Value) -> Value {
         "url" => prop.get("url").cloned().unwrap_or(Value::Null),
         "email" => prop.get("email").cloned().unwrap_or(Value::Null),
         "phone_number" => prop.get("phone_number").cloned().unwrap_or(Value::Null),
-        "date" => prop
-            .get("date")
-            .and_then(|d| d.get("start"))
-            .cloned()
-            .unwrap_or(Value::Null),
-        "people" => prop
-            .get("people")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                Value::Array(
-                    arr.iter()
-                        .filter_map(|p| {
-                            p.get("name")
-                                .or_else(|| p.get("id"))
-                                .cloned()
-                        })
-                        .collect(),
-                )
-            })
-            .unwrap_or_else(|| Value::Array(Vec::new())),
-        _ => Value::Null,
+        "date" => flatten_date(&prop["date"]),
+        "people" => prop["people"].as_array().into_iter().flatten().map(user_name).collect(),
+        "created_by" | "last_edited_by" => user_name(&prop[kind]),
+        "formula" | "rollup" => {
+            let result = &prop[kind];
+            match result["type"].as_str() {
+                Some("date") => flatten_date(&result["date"]),
+                Some("array") => {
+                    result["array"].as_array().into_iter().flatten().map(flatten_property_value).collect()
+                }
+                Some(of @ ("string" | "number" | "boolean")) => result[of].clone(),
+                // Too large for Notion to work out: not the same as empty.
+                Some(other) => json!({"type": other}),
+                None => Value::Null,
+            }
+        }
+        "relation" => {
+            let ids: Value = prop["relation"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|page| page["id"].clone())
+                .collect();
+            if prop["has_more"] == true { json!({"ids": ids, "has_more": true}) } else { ids }
+        }
+        "files" => prop["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|file| json!({"name": file["name"], "url": file_url(file)}))
+            .collect(),
+        "unique_id" => {
+            let id = &prop["unique_id"];
+            match (id["prefix"].as_str(), &id["number"]) {
+                (_, Value::Null) => Value::Null,
+                (Some(prefix), number) => json!(format!("{prefix}-{number}")),
+                (None, number) => json!(number.to_string()),
+            }
+        }
+        "verification" => prop["verification"]["state"].clone(),
+        "button" => Value::Null,
+        // `created_time`, `last_edited_time`, and kinds that are new: as they
+        // are. Null would say that there is no value.
+        _ => prop[kind].clone(),
     }
+}
+
+/// The start of a date, or both ends of a range.
+fn flatten_date(date: &Value) -> Value {
+    if date["end"].is_null() {
+        date["start"].clone()
+    } else {
+        json!({"start": date["start"], "end": date["end"]})
+    }
+}
+
+fn user_name(user: &Value) -> Value {
+    if user["name"].is_null() { user["id"].clone() } else { user["name"].clone() }
+}
+
+fn file_url(file: &Value) -> Value {
+    let kinds = [&file["external"]["url"], &file["file"]["url"], &file["url"]];
+    kinds.into_iter().find(|url| url.is_string()).cloned().unwrap_or(Value::Null)
 }
 
 /// Flatten one block to the LLM-friendly shape:
@@ -269,61 +354,56 @@ pub(crate) fn flatten_block(block: &Value) -> Value {
         .get("has_children")
         .cloned()
         .unwrap_or(Value::Bool(false));
-    let plain_text = extract_block_plain_text(block, &kind);
-    json!({
+    let inner = &block[kind.as_str()];
+    let mut out = json!({
         "id": id,
         "type": kind,
-        "plain_text": plain_text,
+        "plain_text": block_text(inner),
         "has_children": has_children,
-    })
+    });
+    if inner["checked"].is_boolean() {
+        out["checked"] = inner["checked"].clone();
+    }
+    if let Some(cells) = inner["cells"].as_array() {
+        let text = |cell| match super::search::collapse_rich_text(Some(cell)) {
+            Value::Null => json!(""),
+            text => text,
+        };
+        out["cells"] = cells.iter().map(text).collect();
+    }
+    let url = file_url(inner);
+    if !url.is_null() {
+        out["url"] = url;
+    }
+    out
 }
 
-fn extract_block_plain_text(block: &Value, kind: &str) -> Value {
-    // Text-bearing block types put their rich-text array
-    // at `{block}.<type>.rich_text`.
-    let text_bearing = matches!(
-        kind,
-        "paragraph"
-            | "heading_1"
-            | "heading_2"
-            | "heading_3"
-            | "bulleted_list_item"
-            | "numbered_list_item"
-            | "to_do"
-            | "toggle"
-            | "quote"
-            | "callout"
-            | "code"
-    );
-    if !text_bearing {
-        return Value::Null;
+/// What a block says: its text, or the title of a page inside, the caption
+/// of a picture, an equation. Null for a divider and the like.
+fn block_text(inner: &Value) -> Value {
+    for text in ["rich_text", "caption"] {
+        let text = super::search::collapse_rich_text(inner.get(text));
+        if !text.is_null() {
+            return text;
+        }
     }
-    let Some(inner) = block.get(kind) else {
-        return Value::Null;
-    };
-    super::search::collapse_rich_text(inner.get("rich_text"))
+    let plain = [&inner["title"], &inner["expression"]];
+    plain.into_iter().find(|text| text.is_string()).cloned().unwrap_or(Value::Null)
 }
 
 #[derive(Debug)]
 struct ParsedInput {
     page_id: String,
+    start_cursor: Option<String>,
 }
 
 fn parse_input(input: &Value) -> Result<ParsedInput, String> {
-    let obj = input
-        .as_object()
-        .ok_or_else(|| "input must be a JSON object".to_string())?;
-    let page_id = obj
-        .get("page_id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .ok_or_else(|| "input must include a `page_id` string field".to_string())?;
-    if page_id.is_empty() {
-        return Err("`page_id` must not be empty".to_string());
-    }
-    Ok(ParsedInput {
-        page_id: page_id.to_string(),
-    })
+    let start_cursor = match input.get("start_cursor") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+        Some(_) => return Err("`start_cursor` must be a string".to_string()),
+    };
+    Ok(ParsedInput { page_id: super::id_field(input, "page_id")?, start_cursor })
 }
 
 fn input_schema() -> Value {
@@ -332,7 +412,11 @@ fn input_schema() -> Value {
         "properties": {
             "page_id": {
                 "type": "string",
-                "description": "Notion page ID. Required."
+                "description": "Page ID or link (or the id of a block inside a page). Required."
+            },
+            "start_cursor": {
+                "type": ["string", "null"],
+                "description": "The `next_cursor` of an earlier call, to go on from there."
             }
         },
         "required": ["page_id"],
@@ -351,8 +435,8 @@ mod tests {
 
     #[test]
     fn parse_input_accepts_minimal() {
-        let p = parse_input(&json!({"page_id": "abc"})).expect("parse");
-        assert_eq!(p.page_id, "abc");
+        let p = parse_input(&json!({"page_id": "01234567-89ab-cdef-0123-456789abcde0"})).expect("parse");
+        assert_eq!(p.page_id, "01234567-89ab-cdef-0123-456789abcde0");
     }
 
     #[test]

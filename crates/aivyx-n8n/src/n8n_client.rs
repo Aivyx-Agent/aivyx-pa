@@ -27,6 +27,8 @@ pub enum N8nClientError {
     Transport(String),
     #[error("n8n API returned HTTP {status}: {message}")]
     Api { status: u16, message: String },
+    #[error("n8n redirected the request to {0}; set `n8n_base_url` to the address it uses")]
+    Redirected(String),
     #[error("response parse error: {0}")]
     Parse(String),
     #[error("input validation: {0}")]
@@ -78,17 +80,54 @@ pub struct N8nClient {
 
 impl N8nClient {
     pub fn new(http: Client, config: N8nConfig) -> Self {
-        // Trim trailing slash from base URL to avoid
-        // `https://x.com//api/v1/` double-slash bugs.
-        let mut config = config;
-        while config.n8n_base_url.ends_with('/') {
-            config.n8n_base_url.pop();
-        }
+        // As people paste them: with spaces or a line break around them, a
+        // slash at the end, or the API's own path.
+        let base = config.n8n_base_url.trim().trim_end_matches('/');
+        let base = base.strip_suffix(N8N_API_PREFIX).unwrap_or(base).trim_end_matches('/');
+        let config = N8nConfig::new(base, config.n8n_api_key.trim());
         Self { http, config }
     }
 
     fn url_for(&self, path: &str) -> String {
         format!("{}{}{}", self.config.n8n_base_url, N8N_API_PREFIX, path)
+    }
+
+    async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response, N8nClientError> {
+        let request = request.header(N8N_API_KEY_HEADER, &self.config.n8n_api_key);
+        checked(request.send().await)
+    }
+
+    /// Call a workflow's production webhook: `{base}/webhook/{path}`. The
+    /// input is the query of a GET or HEAD and the JSON body of the others.
+    /// The API key is not for webhooks and is not sent. Gives the answer as
+    /// JSON, or as text when it isn't JSON.
+    pub async fn webhook(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        input: &serde_json::Map<String, Value>,
+    ) -> Result<Value, N8nClientError> {
+        let bad = || N8nClientError::InvalidInput(format!("no webhook address for {path:?}"));
+        let mut url = reqwest::Url::parse(&self.config.n8n_base_url).map_err(|_| bad())?;
+        url.path_segments_mut()
+            .map_err(|()| bad())?
+            .pop_if_empty()
+            .push("webhook")
+            .extend(path.split('/').filter(|part| !part.is_empty()));
+        let request = self.http.request(method.clone(), url);
+        let request = if matches!(method, reqwest::Method::GET | reqwest::Method::HEAD) {
+            let plain = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_string);
+            request.query(&input.iter().map(|(k, v)| (k, plain(v))).collect::<Vec<_>>())
+        } else {
+            request.json(input)
+        };
+        let resp = checked(request.send().await)?;
+        let status = resp.status();
+        let body = resp.text().await.map_err(|e| transport_error(&e))?;
+        if !status.is_success() {
+            return Err(api_error(status, &body));
+        }
+        Ok(serde_json::from_str(&body).unwrap_or(Value::String(body)))
     }
 
     /// GET `{base}/api/v1{path}` with auth header.
@@ -97,14 +136,7 @@ impl N8nClient {
         path: &str,
         query: &[(&str, String)],
     ) -> Result<T, N8nClientError> {
-        let resp = self
-            .http
-            .get(self.url_for(path))
-            .header(N8N_API_KEY_HEADER, &self.config.n8n_api_key)
-            .query(query)
-            .send()
-            .await
-            .map_err(|e| N8nClientError::Transport(e.to_string()))?;
+        let resp = self.send(self.http.get(self.url_for(path)).query(query)).await?;
         decode_response(resp).await
     }
 
@@ -114,14 +146,7 @@ impl N8nClient {
         path: &str,
         body: &Value,
     ) -> Result<T, N8nClientError> {
-        let resp = self
-            .http
-            .post(self.url_for(path))
-            .header(N8N_API_KEY_HEADER, &self.config.n8n_api_key)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| N8nClientError::Transport(e.to_string()))?;
+        let resp = self.send(self.http.post(self.url_for(path)).json(body)).await?;
         decode_response(resp).await
     }
 
@@ -131,14 +156,7 @@ impl N8nClient {
         path: &str,
         body: &Value,
     ) -> Result<T, N8nClientError> {
-        let resp = self
-            .http
-            .patch(self.url_for(path))
-            .header(N8N_API_KEY_HEADER, &self.config.n8n_api_key)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| N8nClientError::Transport(e.to_string()))?;
+        let resp = self.send(self.http.patch(self.url_for(path)).json(body)).await?;
         decode_response(resp).await
     }
 
@@ -150,14 +168,7 @@ impl N8nClient {
         path: &str,
         body: &Value,
     ) -> Result<T, N8nClientError> {
-        let resp = self
-            .http
-            .put(self.url_for(path))
-            .header(N8N_API_KEY_HEADER, &self.config.n8n_api_key)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| N8nClientError::Transport(e.to_string()))?;
+        let resp = self.send(self.http.put(self.url_for(path)).json(body)).await?;
         decode_response(resp).await
     }
 
@@ -165,27 +176,53 @@ impl N8nClient {
     /// can distinguish 204/200 from 404 (idempotent
     /// delete pattern).
     pub async fn delete(&self, path: &str) -> Result<StatusCode, N8nClientError> {
-        let resp = self
-            .http
-            .delete(self.url_for(path))
-            .header(N8N_API_KEY_HEADER, &self.config.n8n_api_key)
-            .send()
-            .await
-            .map_err(|e| N8nClientError::Transport(e.to_string()))?;
+        let resp = self.send(self.http.delete(self.url_for(path))).await?;
         let status = resp.status();
         if status.is_success() || status == StatusCode::NOT_FOUND {
             Ok(status)
         } else {
-            let body = resp
-                .text()
-                .await
-                .unwrap_or_else(|_| "<no body>".to_string());
-            Err(N8nClientError::Api {
-                status: status.as_u16(),
-                message: body,
-            })
+            let body = resp.text().await.unwrap_or_default();
+            Err(api_error(status, &body))
         }
     }
+}
+
+/// The answer to a request, unless there was none or it points elsewhere.
+fn checked(
+    sent: Result<reqwest::Response, reqwest::Error>,
+) -> Result<reqwest::Response, N8nClientError> {
+    let resp = sent.map_err(|e| transport_error(&e))?;
+    match resp.headers().get(reqwest::header::LOCATION) {
+        Some(to) if resp.status().is_redirection() => {
+            Err(N8nClientError::Redirected(String::from_utf8_lossy(to.as_bytes()).into_owned()))
+        }
+        _ => Ok(resp),
+    }
+}
+
+/// reqwest's own text names only the address; the reason is in its sources.
+fn transport_error(e: &reqwest::Error) -> N8nClientError {
+    if e.is_timeout() && !e.is_connect() {
+        return N8nClientError::Transport(
+            "n8n didn't answer within two minutes; it may still carry the request out".into(),
+        );
+    }
+    let mut text = e.to_string();
+    let mut source = std::error::Error::source(e);
+    while let Some(e) = source {
+        text = format!("{text}: {e}");
+        source = e.source();
+    }
+    N8nClientError::Transport(text)
+}
+
+/// An error answer, cut short: it may be a whole web page of a proxy.
+fn api_error(status: StatusCode, body: &str) -> N8nClientError {
+    let mut message: String = body.chars().take(2000).collect();
+    if message.len() < body.len() {
+        message.push('…');
+    }
+    N8nClientError::Api { status: status.as_u16(), message }
 }
 
 async fn decode_response<T: DeserializeOwned>(
@@ -195,15 +232,12 @@ async fn decode_response<T: DeserializeOwned>(
     let body = resp
         .text()
         .await
-        .map_err(|e| N8nClientError::Transport(e.to_string()))?;
+        .map_err(|e| transport_error(&e))?;
     if status == StatusCode::NOT_FOUND {
         return Err(N8nClientError::NotFound);
     }
     if !status.is_success() {
-        return Err(N8nClientError::Api {
-            status: status.as_u16(),
-            message: body,
-        });
+        return Err(api_error(status, &body));
     }
     serde_json::from_str(&body)
         .map_err(|e| N8nClientError::Parse(format!("n8n API body: {e}")))

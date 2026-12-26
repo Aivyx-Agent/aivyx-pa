@@ -96,6 +96,16 @@ pub fn default_config_path() -> Option<std::path::PathBuf> {
     default_config_path_for(&instance)
 }
 
+/// The HTTP client for Notion's API. It gives up when nothing is heard for
+/// two minutes: a connection that died must not hold a tool call forever.
+pub fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .read_timeout(std::time::Duration::from_secs(120))
+        .build()
+        .expect("the TLS backend is built in")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -71,7 +71,8 @@ impl Tool for N8nListExecutions {
         "List workflow executions on the operator's n8n \
          instance. Input is a JSON object with optional \
          `workflow_id` (filter to a single workflow), \
-         `status` (one of `success`, `error`, `waiting`), \
+         `status` (`success`, `error`, `waiting`, \
+         `running`, `new`, `canceled`, `crashed` or `unknown`), \
          `max_results` (default 25, capped at 250), and \
          `cursor` for pagination. Returns \
          `{results, next_cursor}` where each result is \
@@ -159,7 +160,9 @@ pub(crate) struct ParsedInput {
     pub(crate) cursor: Option<String>,
 }
 
-const ALLOWED_STATUS: &[&str] = &["success", "error", "waiting"];
+/// Older versions of n8n (1.100 is one) know only the first three, and say so.
+const ALLOWED_STATUS: &[&str] =
+    &["success", "error", "waiting", "running", "new", "canceled", "crashed", "unknown"];
 
 fn parse_input(input: &Value) -> Result<ParsedInput, String> {
     let obj = input
@@ -167,15 +170,8 @@ fn parse_input(input: &Value) -> Result<ParsedInput, String> {
         .ok_or_else(|| "input must be a JSON object".to_string())?;
     let workflow_id = match obj.get("workflow_id") {
         None | Some(Value::Null) => None,
-        Some(Value::String(s)) => {
-            let t = s.trim();
-            if t.is_empty() {
-                None
-            } else {
-                Some(t.to_string())
-            }
-        }
-        Some(_) => return Err("`workflow_id` must be a string".to_string()),
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(_) => Some(super::id_field(input, "workflow_id")?),
     };
     let status = match obj.get("status") {
         None | Some(Value::Null) => None,
@@ -243,12 +239,12 @@ fn input_schema() -> Value {
         "type": "object",
         "properties": {
             "workflow_id": {
-                "type": ["string", "null"],
+                "type": ["string", "integer", "null"],
                 "description": "Filter executions to a single workflow id."
             },
             "status": {
                 "type": ["string", "null"],
-                "enum": ["success", "error", "waiting", null],
+                "enum": ["success", "error", "waiting", "running", "new", "canceled", "crashed", "unknown", null],
                 "description": "Filter by execution outcome."
             },
             "max_results": {
@@ -301,7 +297,7 @@ mod tests {
 
     #[test]
     fn parse_input_rejects_invalid_status() {
-        let e = parse_input(&json!({"status": "running"})).expect_err("must error");
+        let e = parse_input(&json!({"status": "finished"})).expect_err("must error");
         assert!(e.contains("status"), "{e}");
     }
 

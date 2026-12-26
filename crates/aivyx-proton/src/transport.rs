@@ -16,6 +16,12 @@ use crate::outgoing::OutgoingMail;
 pub enum TransportError {
     #[error("Proton Mail Bridge: {0}")]
     Platform(String),
+    /// The message was handed over, but Bridge never said what became of it.
+    #[error(
+        "Proton Mail Bridge: {0}. The message may have been sent: look for it in Sent \
+         before sending it again"
+    )]
+    MaybeSent(String),
     /// Bridge rejected the stored login. Retrying can't help.
     #[error("Proton Mail Bridge rejected the login ({0}) — run `aivyx-pa connect proton` again")]
     Unauthorized(String),

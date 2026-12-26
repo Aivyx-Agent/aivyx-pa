@@ -3785,7 +3785,6 @@ operator-discoverable rather than silent.
 name = "aivyx-calendar"
 command = "/path/to/aivyx-calendar"
 # The process inherits HOME for OAuth token file resolution.
-inherit_env = ["HOME"]
 ```
 
 The tool process advertises five tools to the daemon at
@@ -3966,7 +3965,6 @@ granted" message when narrower scopes are in effect.
 [[tool_process]]
 name = "aivyx-drive"
 command = "/path/to/aivyx-drive"
-inherit_env = ["HOME"]
 ```
 
 The tool process advertises seven tools to the daemon
@@ -4117,7 +4115,6 @@ this step directly.
 [[tool_process]]
 name = "aivyx-notion"
 command = "/path/to/aivyx-notion"
-inherit_env = ["HOME"]
 ```
 
 #### Per-tool capability table
@@ -4125,8 +4122,8 @@ inherit_env = ["HOME"]
 | Tool | Capability | Description |
 |---|---|---|
 | `notion.search` | `notion.read` | Global search across shared content. Substring match on titles. Cursor-based pagination. |
-| `notion.get_page` | `notion.read` | Full page payload: properties + block tree (top-level; nested blocks not recursively fetched — call get_page recursively on `has_children: true` blocks). |
-| `notion.list_database` | `notion.read` | Query a database with Notion's filter/sort DSL. Filter shapes passed verbatim per Notion's API. |
+| `notion.get_page` | `notion.read` | A page's properties and its blocks, with those inside them. Very long pages come in parts (`next_cursor`). |
+| `notion.list_database` | `notion.read` | Query a database with Notion's filter/sort DSL. Filter shapes passed verbatim per Notion's API. The first page also has `schema`: each column's type and options. |
 | `notion.create_page` | `notion.write` | Create a new page under a `page_id` or `database_id` parent. Properties + optional children blocks. Trusted-tier-only. |
 | `notion.append_blocks` | `notion.write` | Append blocks to an existing page. Trusted-tier-only. |
 | `notion.update_page_properties` | `notion.write` | Patch property values on a page (only present keys are updated). Trusted-tier-only. |
@@ -4147,7 +4144,7 @@ capability_scopes = ["notion.read"]  # read-only
 #### Operator-side troubleshooting
 
 - **`notion.search` returns empty results / `get_page`
-  returns "not_shared":** the integration isn't shared
+  says "not accessible":** the integration isn't shared
   with the relevant content. Re-check sharing in
   Notion's UI.
 - **`notion.create_page` fails with "validation_error":**
@@ -4169,10 +4166,6 @@ capability_scopes = ["notion.read"]  # read-only
 
 #### What Phase 130 deliberately leaves to follow-on phases
 
-- **No nested block recursion** in `get_page`. Operators
-  walk `has_children: true` blocks via further get_page
-  calls. A `notion.get_blocks_tree` substrate could ship
-  in Phase 131+ if pressure surfaces.
 - **No file/attachment uploads.** Notion supports
   inline files; not in Phase 130's tool surface.
 - **No comments / mentions / page-history.** Out of
@@ -4223,12 +4216,14 @@ via a load-bearing guard before any I/O:
   pointing OUTSIDE the vault is rejected — without
   this, an agent could read arbitrary filesystem
   locations via a vault-relative path.
-- **Operators should ALSO register the binary in
-  `[[tool_process]]` with an `allowed_paths` constraint
-  scoped to the vault directory** as a belt-and-
-  suspenders posture. The substrate guard is the
-  primary defense; the daemon-side sandbox is the
-  fallback.
+- **Only notes.** The tools open `.md` files and nothing in a
+  hidden folder, so Obsidian's own settings and plugins
+  (`.obsidian`) can't be read or changed.
+- **The sandbox is the second line.** With bubblewrap,
+  the tool sees its own folder and the vault, nothing
+  else of your home. Restart Aivyx PA after changing
+  `vault_path`: it reads the setting when it starts the
+  tool, which can't change the setting itself.
 
 #### `[[tool_process]]` registration
 
@@ -4236,17 +4231,14 @@ via a load-bearing guard before any I/O:
 [[tool_process]]
 name = "aivyx-obsidian"
 command = "/path/to/aivyx-obsidian"
-inherit_env = ["HOME"]
-# Belt-and-suspenders sandbox:
-allowed_paths = ["/absolute/path/to/MyVault"]
 ```
 
 #### Per-tool capability table
 
 | Tool | Capability | Description |
 |---|---|---|
-| `obsidian.search` | `obsidian.read` | Recursive vault walk + grep-style line-by-line search. Optional tag + frontmatter filter. Skips dotfile dirs (`.obsidian`). |
-| `obsidian.get_note` | `obsidian.read` | Full note payload: content, frontmatter_raw (YAML between top `---` markers), body, wikilinks (raw link targets), tags. |
+| `obsidian.search` | `obsidian.read` | Recursive vault walk + grep-style line-by-line search, note names included. Optional tag + frontmatter filter. Skips dotfile dirs (`.obsidian`). |
+| `obsidian.get_note` | `obsidian.read` | Full note payload: content, frontmatter_raw (YAML between top `---` markers), wikilinks (raw link targets), tags. |
 | `obsidian.list_folder` | `obsidian.read` | List markdown notes in a vault subdirectory. Optional recursive. |
 | `obsidian.create_note` | `obsidian.write` | Create a new note. Refuses overwrite (use update_note). Optional create_parents. Trusted-tier-only. |
 | `obsidian.update_note` | `obsidian.write` | Modify existing note: mode = `"replace"` or `"append"`. Trusted-tier-only. |
@@ -4269,11 +4261,11 @@ allowed_paths = ["/absolute/path/to/MyVault"]
   wanting to find the target call `obsidian.search` or
   `obsidian.list_folder` to disambiguate. Wikilink
   fuzzy resolution is a Phase 131+ candidate.
-- **Tags:** `#tag` tokens are extracted from the body
-  (whitespace-bounded; alphanumeric + `-` + `_` + `/`
-  inner chars; nested-tag form `#projects/aivyx`
-  supported). Headings (`# Title`) don't trigger
-  because of the space after `#`.
+- **Tags:** `#tag` in the text and `tags:` in the
+  frontmatter, as in Obsidian: letters of any language,
+  digits, `-`, `_` and `/`, but not digits alone, and
+  not inside code blocks. A search for `projects` also
+  finds `#projects/aivyx`; case doesn't matter.
 
 #### Per-role capability grants
 
@@ -4344,7 +4336,7 @@ header (not Bearer).
 
    ```toml
    n8n_base_url = "https://n8n.example.com"
-   n8n_api_key = "ntn_XXXX..."
+   n8n_api_key = "eyJ..."
    ```
 
    No trailing slash on the base URL — the crate
@@ -4373,7 +4365,7 @@ header (not Bearer).
 5. **Register the binary in Aivyx PA's `config.toml`:**
 
    ```toml
-   [[tools]]
+   [[tool_process]]
    name = "aivyx-n8n"
    command = "/path/to/aivyx-n8n"
    ```
@@ -4388,9 +4380,9 @@ header (not Bearer).
 |---|---|---|
 | `n8n.list_workflows` | `n8n.read` | Filters: `active`, `name`, `tags`. Pagination cursor. Returns projected summaries — call `get_workflow` for the full payload. |
 | `n8n.get_workflow` | `n8n.read` | Full definition: nodes, connections, settings, staticData, pinData. Use before update/execute. |
-| `n8n.list_executions` | `n8n.read` | Filters: `workflow_id`, `status` (success/error/waiting). Per-node data payload deliberately stripped — call `get_execution` to fetch it. |
+| `n8n.list_executions` | `n8n.read` | Filters: `workflow_id`, `status` (success, error, waiting, running, …). Per-node data payload deliberately stripped — call `get_execution` to fetch it. |
 | `n8n.get_execution` | `n8n.read` | Single execution by id. Optional `include_data` to surface per-node input/output payloads (large). |
-| `n8n.execute_workflow` | `n8n.write` | Trigger a one-off run. Optional `input_data` forwarded to the trigger node. Returns the execution id; poll via `get_execution`. Trusted-tier-only. |
+| `n8n.execute_workflow` | `n8n.write` | Start a workflow through its Webhook node: n8n offers no other way. The workflow must be active and the webhook without authentication. Optional `input_data`. Returns the webhook's answer; see the run with `list_executions`. Trusted-tier-only. |
 | `n8n.activate_workflow` | `n8n.write` | Wire up triggers. Idempotent (`was_already_active`). Trusted-tier-only. |
 | `n8n.deactivate_workflow` | `n8n.write` | Pause triggers without deleting. Idempotent (`was_already_inactive`). Trusted-tier-only. |
 | `n8n.create_workflow` | `n8n.write` | Create from full definition. **Inactive by default** — operator second checkpoint before triggers fire. Highest blast radius in the surface. Trusted-tier-only. |
@@ -4408,17 +4400,13 @@ capability_scopes = ["n8n.read"]  # read-only — listings + payload inspection
 [[role]]
 name = "n8n-operator"
 trust_tier = "Trusted"
-capability_scopes = [
-    "n8n.read",
-    "n8n.write:wf-known-good-id",   # narrow write delegation
-]
+capability_scopes = ["n8n.read", "n8n.write"]
 ```
 
-Per-workflow attenuation rides the SimpleGlob
-dispatch shape (same as `role.switch` /
-`notify.send` target names): `n8n.write:wf-1` grants
-writes only to workflow id `wf-1`, while bare
-`n8n.write` grants every workflow.
+`n8n.write` covers every workflow the API key can reach.
+A grant for one workflow (`n8n.write:<id>`) matches no
+call. To limit the agent to some workflows, give it a key
+of an n8n user who can see only those.
 
 #### Operator-side troubleshooting
 
@@ -4433,14 +4421,11 @@ writes only to workflow id `wf-1`, while bare
   machine. Verify the n8n instance is up, the URL is
   spelled correctly, and (for HTTPS-behind-LAN
   setups) the cert is trusted by the OS keychain.
-- **`n8n.execute_workflow` 404s on a workflow the LLM
-  just saw via list_workflows.** The workflow may
-  have been deleted between calls, or the n8n public
-  API on the operator's version doesn't support
-  manual execution. Confirm via `n8n.get_workflow`;
-  if that succeeds, the issue is the execute
-  endpoint — consider invoking the workflow via its
-  webhook URL instead.
+- **`n8n.execute_workflow` says there is no Webhook
+  node.** Add one to the workflow in n8n, as its start,
+  and publish it. Anyone who knows a webhook's address
+  can call it, so give it a path nobody can guess if your
+  n8n is reachable from outside.
 - **`n8n.delete_workflow` is permanent.** No trash.
   Recover from your n8n database backup or save the
   definition via `n8n.get_workflow` before deleting.
@@ -4453,9 +4438,6 @@ writes only to workflow id `wf-1`, while bare
   exposes them with a separate trust model.
 - **No tag CRUD.** Read-only tag visibility via
   `list_workflows` projection.
-- **No webhook URL discovery.** Operators read
-  webhook URLs from n8n's UI or from the
-  `get_workflow` node payload.
 - **No execution log streaming.** `get_execution`
   returns a snapshot; long-running workflows must be
   polled.

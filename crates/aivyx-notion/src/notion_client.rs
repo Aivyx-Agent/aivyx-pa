@@ -77,11 +77,20 @@ impl NotionConfig {
 pub struct NotionClient {
     http: Client,
     config: NotionConfig,
+    base_url: String,
 }
 
 impl NotionClient {
     pub fn new(http: Client, config: NotionConfig) -> Self {
-        Self { http, config }
+        // As people paste it: a line break in a header is an error.
+        let config = NotionConfig::new(config.notion_token.trim());
+        Self { http, config, base_url: NOTION_API_BASE.to_string() }
+    }
+
+    /// Talk to another address than Notion's. For tests.
+    pub fn with_api_base_url(mut self, url: &str) -> Self {
+        self.base_url = url.to_string();
+        self
     }
 
     /// GET `{NOTION_API_BASE}{path}` with bearer auth +
@@ -91,17 +100,8 @@ impl NotionClient {
         path: &str,
         query: &[(&str, String)],
     ) -> Result<T, NotionClientError> {
-        let url = format!("{}{}", NOTION_API_BASE, path);
-        let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(&self.config.notion_token)
-            .header("Notion-Version", NOTION_VERSION)
-            .query(query)
-            .send()
-            .await
-            .map_err(|e| NotionClientError::Transport(e.to_string()))?;
-        decode_response(resp).await
+        let url = format!("{}{}", self.base_url, path);
+        self.send(self.http.get(&url).query(query)).await
     }
 
     /// POST `{NOTION_API_BASE}{path}` with JSON body.
@@ -110,17 +110,8 @@ impl NotionClient {
         path: &str,
         body: &Value,
     ) -> Result<T, NotionClientError> {
-        let url = format!("{}{}", NOTION_API_BASE, path);
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(&self.config.notion_token)
-            .header("Notion-Version", NOTION_VERSION)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| NotionClientError::Transport(e.to_string()))?;
-        decode_response(resp).await
+        let url = format!("{}{}", self.base_url, path);
+        self.send(self.http.post(&url).json(body)).await
     }
 
     /// PATCH `{NOTION_API_BASE}{path}` with JSON body.
@@ -132,46 +123,75 @@ impl NotionClient {
         path: &str,
         body: &Value,
     ) -> Result<T, NotionClientError> {
-        let url = format!("{}{}", NOTION_API_BASE, path);
-        let resp = self
-            .http
-            .patch(&url)
+        let url = format!("{}{}", self.base_url, path);
+        self.send(self.http.patch(&url).json(body)).await
+    }
+
+    /// Send a request, and once more when Notion is busy (429 and 529: it
+    /// has done nothing yet, so this is safe for writes too) — after the
+    /// time it asks for.
+    async fn send<T: DeserializeOwned>(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<T, NotionClientError> {
+        let request = request
             .bearer_auth(&self.config.notion_token)
-            .header("Notion-Version", NOTION_VERSION)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| NotionClientError::Transport(e.to_string()))?;
-        decode_response(resp).await
+            .header("Notion-Version", NOTION_VERSION);
+        let mut tries = 0;
+        loop {
+            let this = request.try_clone().expect("the bodies are in memory");
+            let resp = this.send().await.map_err(|e| transport_error(&e))?;
+            let status = resp.status().as_u16();
+            let wait = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
+                .unwrap_or(2 << tries);
+            let body = resp.text().await.map_err(|e| transport_error(&e))?;
+            tries += 1;
+            let busy = matches!(status, 429 | 529) && !body.contains("public_api_request_blocked");
+            if !busy || tries == MAX_TRIES || wait > MAX_WAIT_SECS {
+                return decode(status, &body);
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+        }
     }
 }
 
-async fn decode_response<T: DeserializeOwned>(
-    resp: reqwest::Response,
-) -> Result<T, NotionClientError> {
-    let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| NotionClientError::Transport(e.to_string()))?;
-    if !status.is_success() {
-        // Notion returns 404 + a code "object_not_found"
-        // when the integration hasn't been shared with the
-        // requested resource. Surface this distinctly so
-        // the tool layer can give an actionable error
-        // message pointing at the share-with-integration
-        // step.
-        if status.as_u16() == 404 && body.contains("object_not_found") {
-            return Err(NotionClientError::NotShared(body));
-        }
-        return Err(NotionClientError::Api {
-            status: status.as_u16(),
-            message: body,
-        });
+const MAX_TRIES: u32 = 4;
+/// Notion's limits are per minute; longer waits are for the operator to know.
+const MAX_WAIT_SECS: u64 = 60;
+
+fn decode<T: DeserializeOwned>(status: u16, body: &str) -> Result<T, NotionClientError> {
+    if (200..300).contains(&status) {
+        return serde_json::from_str(body)
+            .map_err(|e| NotionClientError::Parse(format!("Notion API body: {e}")));
     }
-    serde_json::from_str(&body).map_err(|e| {
-        NotionClientError::Parse(format!("Notion API body: {e}"))
-    })
+    // Cut short: it may be a whole web page of a proxy.
+    let mut message: String = body.chars().take(2000).collect();
+    if message.len() < body.len() {
+        message.push('…');
+    }
+    if status == 404 && body.contains("object_not_found") {
+        return Err(NotionClientError::NotShared(message));
+    }
+    Err(NotionClientError::Api { status, message })
+}
+
+/// reqwest's own text names only the address; the reason is in its sources.
+fn transport_error(e: &reqwest::Error) -> NotionClientError {
+    if e.is_timeout() && !e.is_connect() {
+        return NotionClientError::Transport(
+            "Notion didn't answer within two minutes; it may still carry the request out".into(),
+        );
+    }
+    let mut text = e.to_string();
+    let mut source = std::error::Error::source(e);
+    while let Some(e) = source {
+        text = format!("{text}: {e}");
+        source = e.source();
+    }
+    NotionClientError::Transport(text)
 }
 
 pub type SharedNotionClient = Arc<NotionClient>;

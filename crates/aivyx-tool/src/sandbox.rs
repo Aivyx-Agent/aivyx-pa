@@ -154,6 +154,12 @@ pub fn bubblewrap_preset(
         args.push("--bind".into());
         args.push(p.clone());
         args.push(p);
+        // But not its settings: they are the operator's, and can name a
+        // folder that the tool gets the next time.
+        let settings = path_string(&path.join("config.toml"));
+        args.push("--ro-bind-try".into());
+        args.push(settings.clone());
+        args.push(settings);
     }
     // Process isolation + clean teardown; network left on
     // (capability-gated at the IPC layer, and productivity tools
@@ -313,6 +319,16 @@ mod tests {
         assert!(a.contains("--unshare-pid"));
         assert!(a.contains("--die-with-parent"));
         assert!(a.contains("--share-net"));
+    }
+
+    #[test]
+    fn a_tool_cannot_change_its_own_settings() {
+        // They say which folders it gets the next time.
+        let a = bubblewrap_preset(&[], &[PathBuf::from("/d/obsidian")]).args.join(" ");
+        assert!(
+            a.contains("--bind /d/obsidian /d/obsidian --ro-bind-try /d/obsidian/config.toml /d/obsidian/config.toml"),
+            "{a}"
+        );
     }
 
     #[test]

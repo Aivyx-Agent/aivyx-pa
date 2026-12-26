@@ -72,7 +72,9 @@ impl Tool for NotionListDatabase {
          Returns `{results, next_cursor}` where each result \
          is `{id, url, title, properties, last_edited_at}` \
          with `properties` flattened to a `{name: value}` \
-         map matching `notion.get_page`'s property shape."
+         map matching `notion.get_page`'s property shape. The \
+         first page also has `schema`: each column's `type` \
+         and, for select columns, its `options`."
     }
 
     fn input_schema(&self) -> &Value {
@@ -116,16 +118,40 @@ impl Tool for NotionListDatabase {
             .unwrap_or_default();
         let next_cursor = resp.get("next_cursor").cloned().unwrap_or(Value::Null);
 
-        let output = json!({
+        let mut output = json!({
             "results": results,
             "next_cursor": next_cursor,
         });
+        // What the columns are and take: without it, a filter or a new row
+        // is guesswork. Not worth failing for, and once is enough.
+        if parsed.start_cursor.is_none() {
+            let path = format!("/databases/{}", parsed.database_id);
+            if let Ok(database) = self.client.get_json::<Value>(&path, &[]).await {
+                output["schema"] = flatten_schema(&database["properties"]);
+            }
+        }
 
         ToolOutcome::Completed {
             output,
             verified: Verification::NotApplicable,
         }
     }
+}
+
+/// The columns of a database as `{name: {type, options?}}`.
+fn flatten_schema(properties: &Value) -> Value {
+    let Some(properties) = properties.as_object() else {
+        return Value::Null;
+    };
+    let column = |property: &Value| {
+        let kind = property["type"].as_str().unwrap_or("unknown");
+        let mut column = json!({"type": kind});
+        if let Some(options) = property[kind]["options"].as_array() {
+            column["options"] = options.iter().map(|o| o["name"].clone()).collect();
+        }
+        column
+    };
+    Value::Object(properties.iter().map(|(name, p)| (name.clone(), column(p))).collect())
 }
 
 pub(crate) fn flatten_db_result(page: &Value) -> Value {
@@ -174,14 +200,7 @@ fn parse_input(input: &Value) -> Result<ParsedInput, String> {
     let obj = input
         .as_object()
         .ok_or_else(|| "input must be a JSON object".to_string())?;
-    let database_id = obj
-        .get("database_id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .ok_or_else(|| "input must include a `database_id` string field".to_string())?;
-    if database_id.is_empty() {
-        return Err("`database_id` must not be empty".to_string());
-    }
+    let database_id = super::id_field(input, "database_id")?;
     let filter = match obj.get("filter") {
         None | Some(Value::Null) => None,
         Some(v) => {
@@ -223,7 +242,7 @@ fn parse_input(input: &Value) -> Result<ParsedInput, String> {
         Some(_) => return Err("`start_cursor` must be a string".to_string()),
     };
     Ok(ParsedInput {
-        database_id: database_id.to_string(),
+        database_id,
         filter,
         sorts,
         max_results,
@@ -273,8 +292,8 @@ mod tests {
 
     #[test]
     fn parse_input_accepts_minimal() {
-        let p = parse_input(&json!({"database_id": "db1"})).expect("parse");
-        assert_eq!(p.database_id, "db1");
+        let p = parse_input(&json!({"database_id": "01234567-89ab-cdef-0123-456789abcde0"})).expect("parse");
+        assert_eq!(p.database_id, "01234567-89ab-cdef-0123-456789abcde0");
         assert!(p.filter.is_none());
         assert!(p.sorts.is_none());
         assert_eq!(p.max_results, DEFAULT_PAGE_SIZE);
@@ -295,7 +314,7 @@ mod tests {
     #[test]
     fn parse_input_accepts_filter_object() {
         let p = parse_input(&json!({
-            "database_id": "db1",
+            "database_id": "01234567-89ab-cdef-0123-456789abcde0",
             "filter": {"property": "Status", "select": {"equals": "Done"}}
         }))
         .expect("parse");
@@ -304,7 +323,7 @@ mod tests {
 
     #[test]
     fn parse_input_rejects_non_object_filter() {
-        let e = parse_input(&json!({"database_id": "db1", "filter": "not-an-object"}))
+        let e = parse_input(&json!({"database_id": "01234567-89ab-cdef-0123-456789abcde0", "filter": "not-an-object"}))
             .expect_err("must error");
         assert!(e.contains("filter"), "{e}");
     }
@@ -312,7 +331,7 @@ mod tests {
     #[test]
     fn parse_input_accepts_sorts_array() {
         let p = parse_input(&json!({
-            "database_id": "db1",
+            "database_id": "01234567-89ab-cdef-0123-456789abcde0",
             "sorts": [{"property": "Name", "direction": "ascending"}]
         }))
         .expect("parse");
@@ -321,14 +340,14 @@ mod tests {
 
     #[test]
     fn parse_input_rejects_non_array_sorts() {
-        let e = parse_input(&json!({"database_id": "db1", "sorts": "asc"}))
+        let e = parse_input(&json!({"database_id": "01234567-89ab-cdef-0123-456789abcde0", "sorts": "asc"}))
             .expect_err("must error");
         assert!(e.contains("sorts"), "{e}");
     }
 
     #[test]
     fn parse_input_caps_max_results() {
-        let p = parse_input(&json!({"database_id": "db1", "max_results": 9999}))
+        let p = parse_input(&json!({"database_id": "01234567-89ab-cdef-0123-456789abcde0", "max_results": 9999}))
             .expect("parse");
         assert_eq!(p.max_results, MAX_PAGE_SIZE);
     }
@@ -336,7 +355,7 @@ mod tests {
     #[test]
     fn build_query_body_emits_filter_and_sorts_passthrough() {
         let p = parse_input(&json!({
-            "database_id": "db1",
+            "database_id": "01234567-89ab-cdef-0123-456789abcde0",
             "filter": {"property": "x", "select": {"equals": "y"}},
             "sorts": [{"property": "Name", "direction": "asc"}]
         }))
@@ -349,7 +368,7 @@ mod tests {
 
     #[test]
     fn build_query_body_omits_optional_fields_when_absent() {
-        let p = parse_input(&json!({"database_id": "db1"})).unwrap();
+        let p = parse_input(&json!({"database_id": "01234567-89ab-cdef-0123-456789abcde0"})).unwrap();
         let body = build_query_body(&p);
         assert!(body.get("filter").is_none());
         assert!(body.get("sorts").is_none());

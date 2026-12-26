@@ -100,14 +100,14 @@ impl Tool for NotionArchivePage {
                 });
             }
         };
-        let was_already_archived = pre_state
-            .get("archived")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        // Newer pages say `in_trash`; `archived` is its old name.
+        let was_already_archived = pre_state["archived"] == true || pre_state["in_trash"] == true;
 
         let body = json!({"archived": true});
-        let resp: Result<Value, _> = self.client.patch_json(&page_path, &body).await;
-        if let Err(e) = resp {
+        // Notion refuses any change to a page in the trash, this one too.
+        if !was_already_archived
+            && let Err(e) = self.client.patch_json::<Value>(&page_path, &body).await
+        {
             return ToolOutcome::Failed(AivyxError::Tool {
                 tool: self.id,
                 detail: format!("notion.archive_page: PATCH failed: {e}"),
@@ -132,19 +132,12 @@ struct ParsedInput {
 }
 
 fn parse_input(input: &Value) -> Result<ParsedInput, String> {
-    let obj = input
+    let _ = input
         .as_object()
         .ok_or_else(|| "input must be a JSON object".to_string())?;
-    let page_id = obj
-        .get("page_id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .ok_or_else(|| "input must include a `page_id` string field".to_string())?;
-    if page_id.is_empty() {
-        return Err("`page_id` must not be empty".to_string());
-    }
+    let page_id = super::id_field(input, "page_id")?;
     Ok(ParsedInput {
-        page_id: page_id.to_string(),
+        page_id,
     })
 }
 
@@ -168,8 +161,8 @@ mod tests {
 
     #[test]
     fn parse_input_accepts_page_id() {
-        let p = parse_input(&json!({"page_id": "abc"})).expect("parse");
-        assert_eq!(p.page_id, "abc");
+        let p = parse_input(&json!({"page_id": "01234567-89ab-cdef-0123-456789abcde0"})).expect("parse");
+        assert_eq!(p.page_id, "01234567-89ab-cdef-0123-456789abcde0");
     }
 
     #[test]

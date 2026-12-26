@@ -54,6 +54,12 @@ pub enum VaultError {
     AbsolutePathRejected(PathBuf),
     #[error("path escapes the vault root: {0:?}")]
     PathEscapesVault(PathBuf),
+    /// Names starting with a dot are Obsidian's own: `.obsidian` holds the
+    /// settings and the code of plugins, so writing there is running code.
+    #[error("{0:?} is hidden: files and folders starting with a dot are not notes")]
+    Hidden(PathBuf),
+    #[error("not a note: {0:?} (notes end in `.md`)")]
+    NotANote(PathBuf),
     #[error("I/O error on {path:?}: {source}")]
     Io {
         path: PathBuf,
@@ -155,6 +161,9 @@ impl VaultClient {
                 return Err(VaultError::AbsolutePathRejected(raw));
             }
         }
+        if is_hidden(&raw) {
+            return Err(VaultError::Hidden(raw));
+        }
         let joined = self.vault_root.join(&raw);
 
         if must_exist {
@@ -165,42 +174,128 @@ impl VaultClient {
                     source,
                 },
             })?;
-            if !canonical.starts_with(&self.vault_root) {
-                return Err(VaultError::PathEscapesVault(raw));
-            }
+            self.check_inside(&canonical, &raw)?;
             Ok(canonical)
         } else {
-            // For create/write tools, canonicalize the
-            // PARENT directory and verify it's under the
-            // vault root. The leaf may not exist yet.
+            // For create/write tools the leaf may not exist yet, nor the
+            // folders above it. Resolve the deepest part that does: a link
+            // anywhere in the path must not lead out of the vault.
+            let name = joined
+                .file_name()
+                .ok_or_else(|| VaultError::InvalidPath("path has no filename".into()))?;
             let parent = joined
                 .parent()
                 .ok_or_else(|| VaultError::InvalidPath("path has no parent".into()))?;
-            // If the parent doesn't exist, we still need
-            // to ensure no `..` is hiding inside the path
-            // we're about to create. The `..` check above
-            // already caught those; here we just verify
-            // the parent (if it exists) is under the
-            // vault root.
-            if parent.exists() {
-                let canonical_parent =
-                    std::fs::canonicalize(parent).map_err(|source| VaultError::Io {
-                        path: parent.to_path_buf(),
-                        source,
-                    })?;
-                if !canonical_parent.starts_with(&self.vault_root) {
-                    return Err(VaultError::PathEscapesVault(raw));
-                }
-                Ok(canonical_parent.join(joined.file_name().ok_or_else(|| {
-                    VaultError::InvalidPath("path has no filename".into())
-                })?))
-            } else {
-                // Parent doesn't exist yet — `..` check
-                // above already protects against escape.
-                Ok(joined)
+            let mut there = parent;
+            while std::fs::symlink_metadata(there).is_err() {
+                there = there
+                    .parent()
+                    .ok_or_else(|| VaultError::InvalidPath("path has no parent".into()))?;
             }
+            let canonical = std::fs::canonicalize(there).map_err(|source| VaultError::Io {
+                path: raw.clone(),
+                source,
+            })?;
+            self.check_inside(&canonical, &raw)?;
+            let missing = parent.strip_prefix(there).unwrap_or(Path::new(""));
+            Ok(canonical.join(missing).join(name))
         }
     }
+
+    /// Resolve the path of a note: like [`Self::resolve_under_vault`], and
+    /// it must be a markdown file. Pictures, plugin code and settings are
+    /// not for the note tools to read, change or delete.
+    pub fn resolve_note(&self, relative: &str, must_exist: bool) -> Result<PathBuf, VaultError> {
+        if !is_markdown(Path::new(relative)) {
+            return Err(VaultError::NotANote(PathBuf::from(relative)));
+        }
+        let path = self.resolve_under_vault(relative, must_exist)?;
+        if !is_markdown(&path) || (must_exist && !path.is_file()) {
+            return Err(VaultError::NotANote(PathBuf::from(relative)));
+        }
+        Ok(path)
+    }
+
+    fn check_inside(&self, canonical: &Path, raw: &Path) -> Result<(), VaultError> {
+        let Ok(inside) = canonical.strip_prefix(&self.vault_root) else {
+            return Err(VaultError::PathEscapesVault(raw.to_path_buf()));
+        };
+        if is_hidden(inside) {
+            return Err(VaultError::Hidden(raw.to_path_buf()));
+        }
+        Ok(())
+    }
+
+    /// The notes in `folder` (from [`Self::resolve_under_vault`]) as
+    /// vault-relative paths, sorted. Hidden names and links that lead out
+    /// of the vault are left out; linked folders are not entered.
+    pub fn notes_in(&self, folder: &Path, recursive: bool) -> Vec<PathBuf> {
+        let mut notes = Vec::new();
+        let mut folders = vec![folder.to_path_buf()];
+        while let Some(dir) = folders.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(kind) = entry.file_type() else { continue };
+                if is_hidden(Path::new(&entry.file_name())) {
+                    continue;
+                }
+                if kind.is_dir() {
+                    if recursive {
+                        folders.push(path);
+                    }
+                    continue;
+                }
+                let readable = is_markdown(&path)
+                    && (kind.is_file()
+                        || std::fs::canonicalize(&path)
+                            .is_ok_and(|to| to.is_file() && self.check_inside(&to, &path).is_ok()));
+                if readable && let Ok(inside) = path.strip_prefix(&self.vault_root) {
+                    notes.push(inside.to_path_buf());
+                }
+            }
+        }
+        notes.sort();
+        notes
+    }
+}
+
+fn is_hidden(path: &Path) -> bool {
+    path.components().any(|c| match c {
+        std::path::Component::Normal(name) => name.to_string_lossy().starts_with('.'),
+        _ => false,
+    })
+}
+
+fn is_markdown(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case(MARKDOWN_EXT))
+}
+
+/// Replace a file in one step: a crash or a full disk halfway leaves the old
+/// note, never half of the new one. The file keeps its permissions.
+pub fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = path.with_file_name(format!(".aivyx-{}-{n}.tmp", std::process::id()));
+    let permissions = std::fs::metadata(path)?.permissions();
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp)?;
+    let done = file
+        .write_all(bytes)
+        .and_then(|()| file.set_permissions(permissions))
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::rename(&temp, path));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    done
 }
 
 #[cfg(test)]
@@ -399,5 +494,13 @@ mod tests {
         }
         let _ = fs::remove_file(&outside);
         let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn is_markdown_accepts_md_extension() {
+        assert!(is_markdown(Path::new("note.md")));
+        assert!(is_markdown(Path::new("Note.MD")));
+        assert!(!is_markdown(Path::new("note.txt")));
+        assert!(!is_markdown(Path::new("noteno-ext")));
     }
 }

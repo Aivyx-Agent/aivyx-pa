@@ -54,6 +54,27 @@ pub fn default_config_path() -> Option<std::path::PathBuf> {
     default_config_path_for(&instance)
 }
 
+/// The client for the operator's n8n: direct (no proxy) when it is on a
+/// local address, as a self-hosted n8n usually is; otherwise honouring a
+/// configured proxy. reqwest would send even loopback requests -- with the
+/// n8n API key -- to `HTTP_PROXY`/`ALL_PROXY` (aivyx-vision audit
+/// 2026-11-11, X1).
+///
+/// It follows no redirects: reqwest would hand the `X-N8N-API-KEY` header to
+/// any host it is sent to, and would turn a POST into a GET. And it gives up
+/// after two minutes of silence, so that a connection that died doesn't hold
+/// a tool call forever.
+pub fn http_client(base_url: &str) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .read_timeout(std::time::Duration::from_secs(120));
+    if aivyx_route::url_is_local(base_url) {
+        builder = builder.no_proxy();
+    }
+    builder.build().expect("the TLS backend is built in")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

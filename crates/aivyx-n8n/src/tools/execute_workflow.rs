@@ -1,15 +1,12 @@
-//! `n8n.execute_workflow` — trigger a one-off run of a
-//! workflow.
-//!
-//! Phase 131 Task 7. First write tool. Trusted-gated.
+//! `n8n.execute_workflow` — start a workflow through its webhook.
 //!
 //! ## API call
 //!
-//! `POST /api/v1/workflows/{id}/execute` with an optional
-//! body carrying trigger input data. n8n returns the
-//! resulting execution record so the LLM can immediately
-//! inspect status / id / mode without a follow-up
-//! `n8n.get_execution` call.
+//! n8n's public API has no route that starts a workflow with some input
+//! (`/workflows/{id}/run` exists on licensed instances, is hidden, and only
+//! reruns nodes on data of an earlier run). What every n8n offers is the
+//! workflow's own Webhook node. So this reads the workflow, finds that node
+//! and calls its production address, `{base}/webhook/{path}`.
 //!
 //! ## Why Trusted
 //!
@@ -20,17 +17,13 @@
 //! `email.send` / `calendar.write`: SemiTrusted
 //! channels (e.g., a remote Telegram operator) must not
 //! be able to coerce the agent into firing operator
-//! automation. Operators who want narrower delegation
-//! grant `n8n.write:<workflow-id>` to a role via
-//! `capability_scopes`.
+//! automation.
 //!
 //! ## Verification
 //!
-//! `Verified` — n8n returns the execution id, which is
-//! a positive confirmation that the request landed. We
-//! don't wait for completion; long-running workflows
-//! finish asynchronously and the LLM uses
-//! `n8n.get_execution` to poll if it cares.
+//! `Verified` — n8n accepted the call of the webhook, which starts the
+//! workflow. Whether the run ends well is for `n8n.list_executions`, unless
+//! the webhook is set to answer when the workflow is done.
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -66,21 +59,27 @@ impl Tool for N8nExecuteWorkflow {
         "n8n.execute_workflow"
     }
 
+    // The webhook's answer is whatever the workflow fetched.
+    fn output_is_untrusted(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &str {
-        "Trigger a one-off run of an n8n workflow. \
-         Input is a JSON object with a required `id` \
-         (workflow id from `n8n.list_workflows`) and \
-         optional `input_data` (JSON object passed to \
-         the workflow's trigger node). Returns the \
-         execution record — `{id, status, mode, \
-         finished, started_at}` — so the call site can \
-         immediately read the execution id; use \
-         `n8n.get_execution` to poll for completion of \
-         long-running workflows. Requires Trusted-tier \
-         capability grant for `n8n.write` (workflow \
-         runs invoke operator-authored node graphs that \
-         may call external APIs or mutate downstream \
-         services)."
+        "Start an n8n workflow through its Webhook node. Input \
+         is a JSON object with a required `id` (workflow id \
+         from `n8n.list_workflows`) and optional `input_data` \
+         (JSON object: the query of a GET webhook, the body \
+         of the others). The workflow must be active and have \
+         a Webhook node without authentication; n8n offers no \
+         other way to start one, and the error says what is \
+         missing. Returns `{id, webhook, response}`: the \
+         node's name and what the webhook answered — often \
+         only that the workflow was started. To see how the \
+         run went, call `n8n.list_executions` with \
+         `workflow_id`. Requires Trusted-tier capability \
+         grant for `n8n.write` (workflow runs invoke \
+         operator-authored node graphs that may call external \
+         APIs or mutate downstream services)."
     }
 
     fn input_schema(&self) -> &Value {
@@ -94,7 +93,7 @@ impl Tool for N8nExecuteWorkflow {
     }
 
     async fn execute(&self, input: Value, _ctx: &ToolContext<'_>) -> ToolOutcome {
-        let (workflow_id, body) = match parse_input(&input) {
+        let (workflow_id, data) = match parse_input(&input) {
             Ok(p) => p,
             Err(reason) => {
                 return ToolOutcome::Failed(AivyxError::Tool {
@@ -103,72 +102,119 @@ impl Tool for N8nExecuteWorkflow {
                 });
             }
         };
-        let path = format!("/workflows/{workflow_id}/execute");
-        let resp: Value = match self.client.post_json(&path, &body).await {
-            Ok(v) => v,
-            Err(N8nClientError::NotFound) => {
-                return ToolOutcome::Failed(AivyxError::Tool {
-                    tool: self.id,
-                    detail: format!(
-                        "n8n.execute_workflow: no workflow with id `{workflow_id}` on this instance"
-                    ),
-                });
-            }
-            Err(e) => {
-                return ToolOutcome::Failed(AivyxError::Tool {
-                    tool: self.id,
-                    detail: format!("n8n.execute_workflow: API call failed: {e}"),
-                });
-            }
+        let failed = |detail: String| {
+            ToolOutcome::Failed(AivyxError::Tool {
+                tool: self.id,
+                detail: format!("n8n.execute_workflow: {detail}"),
+            })
         };
-        let output = summarize_execution(&resp);
-        ToolOutcome::Completed {
-            output,
-            verified: Verification::Verified,
+        let workflow: Value =
+            match self.client.get_json(&format!("/workflows/{workflow_id}"), &[]).await {
+                Ok(v) => v,
+                Err(N8nClientError::NotFound) => {
+                    return failed(format!("no workflow with id `{workflow_id}` on this instance"));
+                }
+                Err(e) => return failed(format!("reading the workflow failed: {e}")),
+            };
+        let hook = match find_webhook(&workflow_id, &workflow) {
+            Ok(hook) => hook,
+            Err(reason) => return failed(reason),
+        };
+        let mut answer = self.client.webhook(hook.method.clone(), &hook.path, &data).await;
+        // n8n calls a workflow active a moment before it answers the webhook.
+        // This error means that nothing was started, so asking again is safe.
+        for _ in 0..4 {
+            match &answer {
+                Err(N8nClientError::Api { status: 404, message })
+                    if message.contains("is not registered") => {}
+                _ => break,
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            answer = self.client.webhook(hook.method.clone(), &hook.path, &data).await;
+        }
+        match answer {
+            Ok(response) => ToolOutcome::Completed {
+                output: json!({
+                    "id": workflow_id,
+                    "webhook": hook.node,
+                    "response": response,
+                }),
+                verified: Verification::Verified,
+            },
+            Err(e) => failed(format!("calling the webhook failed: {e}")),
         }
     }
 }
 
-pub(crate) fn summarize_execution(resp: &Value) -> Value {
-    let id = resp.get("id").cloned().unwrap_or(Value::Null);
-    let status = resp.get("status").cloned().unwrap_or(Value::Null);
-    let mode = resp.get("mode").cloned().unwrap_or(Value::Null);
-    let finished = resp.get("finished").cloned().unwrap_or(Value::Null);
-    let started_at = resp.get("startedAt").cloned().unwrap_or(Value::Null);
-    json!({
-        "id": id,
-        "status": status,
-        "mode": mode,
-        "finished": finished,
-        "started_at": started_at,
-    })
+#[derive(Debug, PartialEq)]
+struct Webhook {
+    node: String,
+    method: reqwest::Method,
+    path: String,
 }
 
-fn parse_input(input: &Value) -> Result<(String, Value), String> {
-    let obj = input
-        .as_object()
-        .ok_or_else(|| "input must be a JSON object".to_string())?;
-    let id = obj
-        .get("id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .ok_or_else(|| "input must include an `id` string field".to_string())?;
-    if id.is_empty() {
-        return Err("`id` must not be empty".to_string());
+/// The production webhook that starts the workflow, or what is in the way.
+fn find_webhook(workflow_id: &str, workflow: &Value) -> Result<Webhook, String> {
+    let nodes = workflow["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let node = nodes
+        .iter()
+        .find(|n| {
+            n["type"] == "n8n-nodes-base.webhook" && !n["disabled"].as_bool().unwrap_or(false)
+        })
+        .ok_or(
+            "the workflow has no enabled Webhook node, and n8n can't start it from outside \
+             without one. The operator can add a Webhook node, or run it in n8n",
+        )?;
+    let name = node["name"].as_str().unwrap_or("Webhook").to_string();
+    // n8n leaves out parameters that have their default value.
+    let parameters = &node["parameters"];
+    let text = |key: &str| parameters[key].as_str().unwrap_or("").trim();
+    let auth = text("authentication");
+    if !matches!(auth, "" | "none") {
+        return Err(format!(
+            "the webhook `{name}` asks for authentication ({auth}), and this tool has no \
+             credentials for it. The operator can run the workflow in n8n"
+        ));
     }
-    let body = match obj.get("input_data") {
-        None | Some(Value::Null) => json!({}),
-        Some(v) => {
-            if !v.is_object() {
-                return Err(
-                    "`input_data` must be a JSON object (it is forwarded to the trigger node)"
-                        .to_string(),
-                );
-            }
-            v.clone()
+    let mut path = text("path").trim_matches('/').to_string();
+    if path.split('/').any(|part| part.starts_with(':')) {
+        return Err(format!(
+            "the webhook `{name}` has values in its address (`{path}`), which this tool can't fill in"
+        ));
+    }
+    match node["webhookId"].as_str() {
+        Some(id) if path.is_empty() => path = id.to_string(),
+        Some(_) => {}
+        // As n8n does for nodes from before webhook ids.
+        None => path = format!("{workflow_id}/{}/{path}", name.to_lowercase()),
+    }
+    let method = match &parameters["httpMethod"] {
+        Value::Array(all) if all.iter().any(|m| m == "POST") => "POST",
+        Value::Array(all) => all.first().and_then(Value::as_str).unwrap_or("GET"),
+        one => one.as_str().unwrap_or("GET"),
+    };
+    let method = reqwest::Method::from_bytes(method.as_bytes())
+        .map_err(|_| format!("the webhook `{name}` has an unknown method: {method}"))?;
+    if !workflow["active"].as_bool().unwrap_or(false) {
+        return Err(
+            "the workflow is not active, and n8n answers webhooks of active workflows only. \
+             `n8n.activate_workflow` turns it on, with all its triggers"
+                .to_string(),
+        );
+    }
+    Ok(Webhook { node: name, method, path })
+}
+
+fn parse_input(input: &Value) -> Result<(String, serde_json::Map<String, Value>), String> {
+    let id = super::id_field(input, "id")?;
+    let data = match input.get("input_data") {
+        None | Some(Value::Null) => serde_json::Map::new(),
+        Some(Value::Object(data)) => data.clone(),
+        Some(_) => {
+            return Err("`input_data` must be a JSON object (it is given to the webhook)".to_string());
         }
     };
-    Ok((id.to_string(), body))
+    Ok((id, data))
 }
 
 fn input_schema() -> Value {
@@ -181,7 +227,7 @@ fn input_schema() -> Value {
             },
             "input_data": {
                 "type": ["object", "null"],
-                "description": "Optional JSON object forwarded to the workflow's trigger node."
+                "description": "Optional JSON object given to the workflow's webhook."
             }
         },
         "required": ["id"],
@@ -197,14 +243,14 @@ mod tests {
     fn parse_input_accepts_id_only() {
         let (id, body) = parse_input(&json!({"id": "wf-1"})).expect("parse");
         assert_eq!(id, "wf-1");
-        assert_eq!(body, json!({}));
+        assert!(body.is_empty());
     }
 
     #[test]
     fn parse_input_accepts_input_data() {
         let (_, body) =
             parse_input(&json!({"id": "wf-1", "input_data": {"x": 1}})).expect("parse");
-        assert_eq!(body, json!({"x": 1}));
+        assert_eq!(Value::Object(body), json!({"x": 1}));
     }
 
     #[test]
@@ -227,22 +273,24 @@ mod tests {
     }
 
     #[test]
-    fn summarize_execution_projects_canonical_fields() {
-        let resp = json!({
-            "id": "e1",
-            "status": "running",
-            "mode": "manual",
-            "finished": false,
-            "startedAt": "2026-06-01T00:00:00Z",
-            "data": {"large": "payload"}
-        });
-        let out = summarize_execution(&resp);
-        assert_eq!(out["id"], "e1");
-        assert_eq!(out["status"], "running");
-        assert_eq!(out["mode"], "manual");
-        assert_eq!(out["finished"], false);
-        assert_eq!(out["started_at"], "2026-06-01T00:00:00Z");
-        assert!(out.get("data").is_none());
+    fn a_webhook_is_addressed_as_n8n_does() {
+        let find = |node: Value| {
+            find_webhook("wf1", &json!({"active": true, "nodes": [node]})).map(|h| (h.method.to_string(), h.path))
+        };
+        let kind = "n8n-nodes-base.webhook";
+        assert_eq!(
+            find(json!({"type": kind, "name": "W", "webhookId": "abc", "parameters": {}})),
+            Ok(("GET".into(), "abc".into()))
+        );
+        assert_eq!(
+            find(json!({"type": kind, "name": "My Hook", "parameters": {"path": "p"}})),
+            Ok(("GET".into(), "wf1/my hook/p".into()))
+        );
+        let several = json!({"multipleMethods": true, "httpMethod": ["GET", "POST"], "path": "p"});
+        assert_eq!(
+            find(json!({"type": kind, "name": "W", "webhookId": "abc", "parameters": several})),
+            Ok(("POST".into(), "p".into()))
+        );
     }
 
     #[test]

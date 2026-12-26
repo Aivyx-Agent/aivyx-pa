@@ -11,7 +11,6 @@
 //! resolved; operators wanting wikilink-aware search
 //! include `[[Target]]` in their `q`.
 
-use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -20,8 +19,8 @@ use serde_json::{json, Value};
 use aivyx_capability::Scope;
 use aivyx_core::{AivyxError, Tool, ToolContext, ToolId, ToolOutcome, Verification};
 
-use crate::markdown::{extract_tags, split_frontmatter};
-use crate::{VaultClient, MARKDOWN_EXT};
+use crate::markdown::{frontmatter_values, note_tags, split_frontmatter, tag_matches};
+use crate::VaultClient;
 
 const MAX_RESULTS_CAP: u64 = 200;
 const DEFAULT_MAX_RESULTS: u64 = 50;
@@ -63,19 +62,22 @@ impl Tool for ObsidianSearch {
 
     fn description(&self) -> &str {
         "Search the Obsidian vault. Input is a JSON object \
-         with optional `q` (substring matched line-by-line \
-         in note bodies; case-insensitive), optional `tag` \
-         (matches notes containing this `#tag` token in \
-         their body), optional `frontmatter_key` + \
-         `frontmatter_value` pair (substring match in the \
-         raw frontmatter text), optional `folder` \
+         with optional `q` (text looked for in the names and \
+         line by line in the text of notes; case-insensitive), \
+         optional `tag` (in the text or the frontmatter; \
+         `project` also finds `project/alpha`), optional \
+         `frontmatter_key` + `frontmatter_value` pair (the \
+         value is a substring), optional `folder` \
          (vault-relative path; default is the vault root), \
          and `max_results` (default 50, capped at 200). \
          Returns `matches` array of `{path, snippet, \
-         line_number}` entries. Only `.md` files are \
-         scanned; subfolders are walked recursively. \
-         Wikilinks are not fuzzy-resolved — include \
-         `[[Target]]` in `q` for wikilink-shaped search."
+         line_number}` entries, ordered by path; line_number \
+         0 means the note itself matched (its name, tag or \
+         frontmatter). `truncated: true` means there are more \
+         matches than returned. Only `.md` files are scanned, \
+         in all subfolders. Wikilinks are not fuzzy-resolved \
+         — include `[[Target]]` in `q` for wikilink-shaped \
+         search."
     }
 
     fn input_schema(&self) -> &Value {
@@ -117,107 +119,71 @@ impl Tool for ObsidianSearch {
             });
         }
 
-        let vault_root = self.client.vault_root().to_path_buf();
-        let mut matches: Vec<Value> = Vec::new();
-        let mut stack: Vec<std::path::PathBuf> = vec![root];
+        let client = Arc::clone(&self.client);
+        let notes = tokio::task::spawn_blocking(move || client.notes_in(&root, true))
+            .await
+            .unwrap_or_default();
         let max_results = parsed.max_results as usize;
-
-        'walk: while let Some(dir) = stack.pop() {
-            let entries = match tokio::fs::read_dir(&dir).await {
-                Ok(e) => e,
-                Err(_) => continue,
+        let q = parsed.q.as_ref().map(|q| q.to_lowercase());
+        let mut matches: Vec<Value> = Vec::new();
+        let mut unreadable = 0;
+        for note in notes {
+            // One more than asked tells whether there are more.
+            if matches.len() > max_results {
+                break;
+            }
+            let Ok(bytes) = tokio::fs::read(self.client.vault_root().join(&note)).await else {
+                unreadable += 1;
+                continue;
             };
-            let mut entries = entries;
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                let path = entry.path();
-                let Ok(meta) = entry.metadata().await else {
-                    continue;
-                };
-                if meta.is_dir() {
-                    // Skip Obsidian's `.obsidian` config
-                    // dir + any dotfile dir.
-                    let name = entry.file_name();
-                    let name_str = name.to_string_lossy();
-                    if name_str.starts_with('.') {
-                        continue;
-                    }
-                    stack.push(path);
-                    continue;
+            let content = String::from_utf8_lossy(&bytes);
+            let (fm, body) = split_frontmatter(&content);
+            if let Some(wanted) = &parsed.tag
+                && !note_tags(fm.as_deref(), &body).iter().any(|t| tag_matches(t, wanted))
+            {
+                continue;
+            }
+            if let Some((key, value)) = &parsed.frontmatter_match
+                && !frontmatter_matches(fm.as_deref().unwrap_or(""), key, value)
+            {
+                continue;
+            }
+            let path = note.to_string_lossy();
+            let named = |q: &String| {
+                note.file_stem().is_some_and(|s| s.to_string_lossy().to_lowercase().contains(q))
+            };
+            // Without `q`, or when the name has it, the note itself is the
+            // match: no snippet, line 0.
+            if q.as_ref().is_none_or(named) {
+                matches.push(json!({"path": path, "snippet": null, "line_number": 0}));
+            }
+            let Some(q) = &q else { continue };
+            // The body is the end of the file; count the lines before it.
+            let before = content.lines().count() - body.lines().count();
+            for (n, line) in body.lines().enumerate() {
+                if matches.len() > max_results {
+                    break;
                 }
-                if !is_markdown_file(&path) {
-                    continue;
-                }
-                let body = match tokio::fs::read_to_string(&path).await {
-                    Ok(s) => s,
-                    Err(_) => continue,
-                };
-                // Build a vault-relative path for the output.
-                let rel = path
-                    .strip_prefix(&vault_root)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .to_string();
-
-                // Filter pass: tag + frontmatter match if
-                // the operator supplied either.
-                let (fm, body_text) = split_frontmatter(&body);
-                if let Some(ref needed_tag) = parsed.tag {
-                    let tags = extract_tags(&body_text);
-                    if !tags.iter().any(|t| t == needed_tag) {
-                        continue;
-                    }
-                }
-                if let Some((ref key, ref value)) = parsed.frontmatter_match {
-                    let fm_raw = fm.as_deref().unwrap_or("");
-                    if !frontmatter_matches(fm_raw, key, value) {
-                        continue;
-                    }
-                }
-
-                // Body match: if q is supplied, scan
-                // line-by-line. If q is absent, the file
-                // matches on tag/frontmatter alone (no
-                // snippet — line_number 0).
-                if let Some(ref q) = parsed.q {
-                    let q_lower = q.to_lowercase();
-                    for (idx, line) in body_text.lines().enumerate() {
-                        if line.to_lowercase().contains(&q_lower) {
-                            matches.push(json!({
-                                "path": rel,
-                                "snippet": clip_snippet(line),
-                                "line_number": idx + 1,
-                            }));
-                            if matches.len() >= max_results {
-                                break 'walk;
-                            }
-                        }
-                    }
-                } else {
+                if line.to_lowercase().contains(q.as_str()) {
                     matches.push(json!({
-                        "path": rel,
-                        "snippet": Value::Null,
-                        "line_number": 0,
+                        "path": path,
+                        "snippet": clip_snippet(line),
+                        "line_number": before + n + 1,
                     }));
-                    if matches.len() >= max_results {
-                        break 'walk;
-                    }
                 }
             }
         }
-
-        let output = json!({"matches": matches});
+        let truncated = matches.len() > max_results;
+        matches.truncate(max_results);
+        let mut output = json!({"matches": matches, "truncated": truncated});
+        if unreadable > 0 {
+            output["unreadable_notes"] = json!(unreadable);
+        }
         ToolOutcome::Completed {
             output,
             verified: Verification::NotApplicable,
         }
     }
-}
-
-fn is_markdown_file(path: &Path) -> bool {
-    path.extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.eq_ignore_ascii_case(MARKDOWN_EXT))
-        .unwrap_or(false)
 }
 
 fn clip_snippet(line: &str) -> Value {
@@ -231,23 +197,19 @@ fn clip_snippet(line: &str) -> Value {
     }
 }
 
-/// Substring match against frontmatter for
-/// `frontmatter_key: <something matching value>`. We scan
-/// the raw frontmatter for a line whose trimmed start is
-/// `key:` and whose tail contains the value substring.
-/// Lightweight + tolerates the operator's preferred YAML
-/// shape without a full YAML parser.
+/// Whether a frontmatter key has a value containing `value`, on its line or
+/// in the list below it. Letter case doesn't count, as with `q`.
 pub(crate) fn frontmatter_matches(fm_raw: &str, key: &str, value: &str) -> bool {
-    for line in fm_raw.lines() {
-        let trimmed = line.trim_start();
-        let prefix = format!("{key}:");
-        if let Some(rest) = trimmed.strip_prefix(&prefix) {
-            if rest.contains(value) {
-                return true;
-            }
-        }
-    }
-    false
+    let value = value.to_lowercase();
+    frontmatter_values(fm_raw, key).iter().any(|v| v.to_lowercase().contains(&value))
+        || (value.is_empty() && has_key(fm_raw, key))
+}
+
+fn has_key(fm_raw: &str, key: &str) -> bool {
+    fm_raw
+        .lines()
+        .filter_map(|l| l.split_once(':'))
+        .any(|(name, _)| name.trim().to_lowercase() == key.to_lowercase())
 }
 
 #[derive(Debug)]
@@ -467,14 +429,6 @@ mod tests {
         };
         assert!(s.ends_with("..."));
         assert!(s.chars().count() == SNIPPET_MAX_CHARS + 3);
-    }
-
-    #[test]
-    fn is_markdown_file_accepts_md_extension() {
-        assert!(is_markdown_file(Path::new("note.md")));
-        assert!(is_markdown_file(Path::new("Note.MD")));
-        assert!(!is_markdown_file(Path::new("note.txt")));
-        assert!(!is_markdown_file(Path::new("noteno-ext")));
     }
 
     #[tokio::test]

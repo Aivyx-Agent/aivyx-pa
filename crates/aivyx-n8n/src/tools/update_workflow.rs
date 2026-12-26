@@ -135,14 +135,7 @@ fn parse_input(input: &Value) -> Result<(String, Value), String> {
     let obj = input
         .as_object()
         .ok_or_else(|| "input must be a JSON object".to_string())?;
-    let id = obj
-        .get("id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .ok_or_else(|| "input must include an `id` string field".to_string())?;
-    if id.is_empty() {
-        return Err("`id` must not be empty".to_string());
-    }
+    let id = super::id_field(input, "id")?;
     let name = obj
         .get("name")
         .and_then(|v| v.as_str())
@@ -182,7 +175,7 @@ fn parse_input(input: &Value) -> Result<(String, Value), String> {
             body.insert("staticData".to_string(), sd.clone());
         }
     }
-    Ok((id.to_string(), Value::Object(body)))
+    Ok((id, Value::Object(body)))
 }
 
 fn input_schema() -> Value {

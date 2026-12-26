@@ -73,7 +73,7 @@ impl Tool for ObsidianDeleteNote {
         // Try read-mode resolution first. If the file is
         // missing the guard returns NoteNotFound which we
         // map to was_already_missing: true.
-        let resolution = self.client.resolve_under_vault(&parsed.path, true);
+        let resolution = self.client.resolve_note(&parsed.path, true);
         let resolved = match resolution {
             Ok(p) => p,
             Err(VaultError::NoteNotFound(_)) => {
@@ -93,12 +93,6 @@ impl Tool for ObsidianDeleteNote {
                 });
             }
         };
-        if !resolved.is_file() {
-            return ToolOutcome::Failed(AivyxError::Tool {
-                tool: self.id,
-                detail: format!("obsidian.delete_note: path must be a file: {resolved:?}"),
-            });
-        }
         if let Err(e) = tokio::fs::remove_file(&resolved).await {
             return ToolOutcome::Failed(AivyxError::Tool {
                 tool: self.id,

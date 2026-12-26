@@ -76,28 +76,24 @@ impl Tool for NotionAppendBlocks {
             }
         };
 
-        let body = json!({"children": parsed.blocks.clone()});
-        let path = format!("/blocks/{}/children", parsed.page_id);
-
-        let resp: Value = match self.client.patch_json(&path, &body).await {
-            Ok(v) => v,
-            Err(e) => {
+        let blocks = parsed.blocks.as_array().map(Vec::as_slice).unwrap_or_default();
+        let appended_ids = match append_in_parts(&self.client, &parsed.page_id, blocks).await {
+            Ok(ids) => ids,
+            Err((done, e)) => {
+                let so_far = if done == 0 {
+                    String::new()
+                } else {
+                    format!(
+                        "the first {done} of {} blocks were added (don't send them again), then the ",
+                        blocks.len()
+                    )
+                };
                 return ToolOutcome::Failed(AivyxError::Tool {
                     tool: self.id,
-                    detail: format!("notion.append_blocks: API call failed: {e}"),
+                    detail: format!("notion.append_blocks: {so_far}API call failed: {e}"),
                 });
             }
         };
-
-        let appended_ids: Vec<Value> = resp
-            .get("results")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|b| b.get("id").cloned())
-                    .collect()
-            })
-            .unwrap_or_default();
         let count = appended_ids.len();
 
         let output = json!({
@@ -112,6 +108,29 @@ impl Tool for NotionAppendBlocks {
     }
 }
 
+/// The most blocks Notion takes in one request.
+pub(crate) const MAX_BLOCKS: usize = 100;
+
+/// Append blocks in as many requests as they need. Gives their ids, or how
+/// many were added before the error.
+pub(crate) async fn append_in_parts(
+    client: &SharedNotionClient,
+    parent: &str,
+    blocks: &[Value],
+) -> Result<Vec<Value>, (usize, crate::NotionClientError)> {
+    let path = format!("/blocks/{parent}/children");
+    let mut ids = Vec::new();
+    for (n, part) in blocks.chunks(MAX_BLOCKS).enumerate() {
+        let resp: Value = client
+            .patch_json(&path, &json!({"children": part}))
+            .await
+            .map_err(|e| (n * MAX_BLOCKS, e))?;
+        let added = resp["results"].as_array().map(Vec::as_slice).unwrap_or_default();
+        ids.extend(added.iter().filter_map(|b| b.get("id").cloned()));
+    }
+    Ok(ids)
+}
+
 #[derive(Debug)]
 pub(crate) struct ParsedInput {
     pub(crate) page_id: String,
@@ -122,14 +141,7 @@ fn parse_input(input: &Value) -> Result<ParsedInput, String> {
     let obj = input
         .as_object()
         .ok_or_else(|| "input must be a JSON object".to_string())?;
-    let page_id = obj
-        .get("page_id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .ok_or_else(|| "input must include a `page_id` string field".to_string())?;
-    if page_id.is_empty() {
-        return Err("`page_id` must not be empty".to_string());
-    }
+    let page_id = super::id_field(input, "page_id")?;
     let blocks = obj
         .get("blocks")
         .ok_or_else(|| "input must include a `blocks` array".to_string())?
@@ -149,7 +161,7 @@ fn parse_input(input: &Value) -> Result<ParsedInput, String> {
         }
     }
     Ok(ParsedInput {
-        page_id: page_id.to_string(),
+        page_id,
         blocks,
     })
 }
@@ -188,11 +200,11 @@ mod tests {
     #[test]
     fn parse_input_accepts_minimal() {
         let p = parse_input(&json!({
-            "page_id": "p1",
+            "page_id": "01234567-89ab-cdef-0123-456789abcde0",
             "blocks": good_blocks()
         }))
         .expect("parse");
-        assert_eq!(p.page_id, "p1");
+        assert_eq!(p.page_id, "01234567-89ab-cdef-0123-456789abcde0");
         assert!(p.blocks.is_array());
     }
 
@@ -212,13 +224,13 @@ mod tests {
 
     #[test]
     fn parse_input_rejects_missing_blocks() {
-        let e = parse_input(&json!({"page_id": "p1"})).expect_err("must error");
+        let e = parse_input(&json!({"page_id": "01234567-89ab-cdef-0123-456789abcde0"})).expect_err("must error");
         assert!(e.contains("blocks"), "{e}");
     }
 
     #[test]
     fn parse_input_rejects_empty_blocks_array() {
-        let e = parse_input(&json!({"page_id": "p1", "blocks": []}))
+        let e = parse_input(&json!({"page_id": "01234567-89ab-cdef-0123-456789abcde0", "blocks": []}))
             .expect_err("must error");
         assert!(e.contains("must not be empty"), "{e}");
     }
@@ -226,14 +238,14 @@ mod tests {
     #[test]
     fn parse_input_rejects_non_array_blocks() {
         let e =
-            parse_input(&json!({"page_id": "p1", "blocks": "x"})).expect_err("must error");
+            parse_input(&json!({"page_id": "01234567-89ab-cdef-0123-456789abcde0", "blocks": "x"})).expect_err("must error");
         assert!(e.contains("array"), "{e}");
     }
 
     #[test]
     fn parse_input_rejects_non_object_block_entry() {
         let e = parse_input(&json!({
-            "page_id": "p1",
+            "page_id": "01234567-89ab-cdef-0123-456789abcde0",
             "blocks": ["not-an-object"]
         }))
         .expect_err("must error");

@@ -108,8 +108,8 @@ impl Tool for N8nActivateWorkflow {
             }
         };
         let path = format!("/workflows/{workflow_id}/activate");
-        match self.client.post_json::<Value>(&path, &json!({})).await {
-            Ok(_) => {}
+        let now = match self.client.post_json::<Value>(&path, &json!({})).await {
+            Ok(v) => v.get("active").and_then(Value::as_bool),
             Err(N8nClientError::NotFound) => {
                 return ToolOutcome::Failed(AivyxError::Tool {
                     tool: self.id,
@@ -124,31 +124,26 @@ impl Tool for N8nActivateWorkflow {
                     detail: format!("n8n.activate_workflow: API call failed: {e}"),
                 });
             }
-        }
+        };
+        // What n8n says the workflow is now, not what was asked.
+        let active = now.unwrap_or(true);
         ToolOutcome::Completed {
             output: json!({
                 "id": workflow_id,
-                "active": true,
+                "active": active,
                 "was_already_active": was_already_active,
             }),
-            verified: Verification::Verified,
+            verified: if now == Some(true) {
+                Verification::Verified
+            } else {
+                Verification::Unverified
+            },
         }
     }
 }
 
 pub(crate) fn parse_id(input: &Value) -> Result<String, String> {
-    let obj = input
-        .as_object()
-        .ok_or_else(|| "input must be a JSON object".to_string())?;
-    let id = obj
-        .get("id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .ok_or_else(|| "input must include an `id` string field".to_string())?;
-    if id.is_empty() {
-        return Err("`id` must not be empty".to_string());
-    }
-    Ok(id.to_string())
+    super::id_field(input, "id")
 }
 
 fn input_schema() -> Value {

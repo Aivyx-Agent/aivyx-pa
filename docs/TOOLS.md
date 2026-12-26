@@ -322,7 +322,7 @@ Through the operator's own signal-cli daemon; set up with `aivyx-pa connect sign
 | Tool | Scope | Min tier | Notes |
 |---|---|---|---|
 | `notion.search` / `get_page` / `list_database` | `notion.read` | Trusted | read pages/databases |
-| `notion.create_page` / `update_page_properties` | `notion.write` | Trusted | manage pages |
+| `notion.create_page` / `append_blocks` / `update_page_properties` / `archive_page` | `notion.write` | Trusted | manage pages |
 
 ## Obsidian (tool process `aivyx-obsidian`)
 
@@ -335,8 +335,8 @@ Through the operator's own signal-cli daemon; set up with `aivyx-pa connect sign
 
 | Tool | Scope | Min tier | Notes |
 |---|---|---|---|
-| *(read tools)* | `n8n.read` | Trusted | list/inspect workflows |
-| `n8n.update_workflow` *(+ write tools)* | `n8n.write` | Trusted | manage workflows |
+| `n8n.list_workflows` / `get_workflow` / `list_executions` / `get_execution` | `n8n.read` | Trusted | list/inspect workflows and their runs |
+| `n8n.create_workflow` / `update_workflow` / `delete_workflow` / `activate_workflow` / `deactivate_workflow` / `execute_workflow` | `n8n.write` | Trusted | manage and start workflows |
 
 ## Personal-assistant toolkit (tool process `aivyx-toolkit`)
 

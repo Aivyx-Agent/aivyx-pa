@@ -106,7 +106,7 @@ Missions, routines, reminders, skills, reflection and the like — the agent man
 | `loop.next` | Return the next pending story from the autonomous-loop backlog (lowest priority number first, then insertion order). |
 | `loop.note` | Append a one-line learning to the autonomous-loop progress log. |
 | `memory.gc` | Garbage-collect a memory topic by evicting the oldest entries that exceed a maximum count. |
-| `mission.create` | Create a new long-running mission. |
+| `mission.create` | Write down a mission to keep track of. This only makes a record: nothing works on it by itself. |
 | `mission.list` | List all missions. |
 | `mission.status` | Get the full status of a mission by ID. |
 | `notify.send` | Push a notification message to an operator-configured target (Telegram chat, generic webhook, email, or the Studio). |
@@ -198,8 +198,8 @@ Needs Proton Mail Bridge and `aivyx-pa connect proton`, then the `aivyx-proton` 
 | Tool | What it does |
 |---|---|
 | `proton.draft` | Save a plain-text draft in the operator's Proton Mail Drafts folder — it is NOT sent; the operator sends it from Proton Mail. |
-| `proton.read` | Read one Proton Mail message by the `id` from proton.search: from, to, cc, subject, date, message_id, the text (at most 32 KiB; `truncated` says if it was cut) and attachment names (their content is not available). |
-| `proton.search` | Search the operator's Proton Mail (All Mail) by `from`, `to`, `subject`, `text` (anywhere in the message) and a `since` / `before` date range (YYYY-MM-DD); every given field must match. |
+| `proton.read` | Read one Proton Mail message by the `id` from proton.search: from, reply_to (where the sender wants answers, if given), to, cc, subject, date, message_id, the text (at most 32 KiB; `truncated` says if it was cut) and attachment names (their content is not available). |
+| `proton.search` | Search the operator's Proton Mail (All Mail, which includes Spam and Trash) by `from`, `to`, `subject`, `text` (anywhere in the message) and a `since` / `before` date range (YYYY-MM-DD); every given field must match. |
 | `proton.send` | Send a plain-text email from the operator's Proton Mail account. **It goes out immediately — there is no undo.** A new message needs `to`, `subject` and `body`; a reply needs `reply_to_id` (from proton.search) and `body`, and is threaded, addressed to the original sender and titled Re: <subject> unless you give `to` / `subject`. |
 
 ## Google Calendar
@@ -256,7 +256,7 @@ A tool process: add it as a `[[tool_process]]` with your Notion integration toke
 | `notion.append_blocks` | Append blocks to an existing Notion page. |
 | `notion.archive_page` | Archive (Notion's "delete") a page. |
 | `notion.create_page` | Create a new Notion page. |
-| `notion.get_page` | Fetch a Notion page's properties + top-level block tree. |
+| `notion.get_page` | Fetch a Notion page: its properties and content. |
 | `notion.list_database` | Query a Notion database for pages. |
 | `notion.search` | Search Notion content shared with the integration. |
 | `notion.update_page_properties` | Update properties on an existing Notion page. |
@@ -284,7 +284,7 @@ A tool process for your n8n instance: add it as a `[[tool_process]]` (see [INSTA
 | `n8n.create_workflow` | Create a new n8n workflow from a definition payload. |
 | `n8n.deactivate_workflow` | Mark an n8n workflow inactive. |
 | `n8n.delete_workflow` | Permanently delete an n8n workflow. |
-| `n8n.execute_workflow` | Trigger a one-off run of an n8n workflow. |
+| `n8n.execute_workflow` | Start an n8n workflow through its Webhook node. |
 | `n8n.get_execution` | Fetch a single n8n execution by id. |
 | `n8n.get_workflow` | Fetch the full definition of an n8n workflow by id. |
 | `n8n.list_executions` | List workflow executions on the operator's n8n instance. |

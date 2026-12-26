@@ -33,6 +33,10 @@ const BATCH: usize = 20;
 const IDLE_FOR: Duration = Duration::from_secs(60);
 /// Longest any one Bridge operation may take (`wait_for_new` gets `IDLE_FOR` on top).
 const OP_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a session may take to show that it is alive.
+const NOOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long `connect proton` waits for each of Bridge's two ports.
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub trait Io: AsyncRead + AsyncWrite + Unpin + Send + fmt::Debug {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + fmt::Debug> Io for T {}
@@ -130,8 +134,18 @@ pub async fn capture_pins(imap_addr: &str, smtp_addr: &str) -> Result<(Pin, Pin)
         der.map(|d| tls::fingerprint(&d))
             .ok_or_else(|| platform("Bridge sent no certificate"))
     }
-    let imap = capture(imap_addr, imap_starttls(imap_addr).await?).await?;
-    let smtp = capture(smtp_addr, smtp_starttls(smtp_addr).await?).await?;
+    async fn bounded(
+        addr: &str,
+        fut: impl std::future::Future<Output = Result<Pin, TransportError>>,
+    ) -> Result<Pin, TransportError> {
+        tokio::time::timeout(CAPTURE_TIMEOUT, fut)
+            .await
+            .unwrap_or_else(|_| Err(platform(format!("{addr} didn't answer in time"))))
+    }
+    let imap = async { capture(imap_addr, imap_starttls(imap_addr).await?).await };
+    let imap = bounded(imap_addr, imap).await?;
+    let smtp = async { capture(smtp_addr, smtp_starttls(smtp_addr).await?).await };
+    let smtp = bounded(smtp_addr, smtp).await?;
     Ok((imap, smtp))
 }
 
@@ -206,6 +220,15 @@ impl BridgeTransport {
 
     async fn session(&self) -> Result<MutexGuard<'_, Option<ImapSession>>, TransportError> {
         let mut guard = self.imap.lock().await;
+        // Bridge drops a session that was idle for a while, and only using it
+        // shows that.
+        if let Some(session) = guard.as_mut() {
+            // Not `session.noop()`: that is content with a closed connection.
+            let alive = session.run_command_and_check_ok("NOOP");
+            if !matches!(tokio::time::timeout(NOOP_TIMEOUT, alive).await, Ok(Ok(()))) {
+                *guard = None;
+            }
+        }
         if guard.is_none() {
             let client = self.dial.imap().await?;
             let session = client
@@ -234,6 +257,17 @@ impl BridgeTransport {
             *guard = None;
         }
         result
+    }
+}
+
+async fn open_all_mail(s: &mut ImapSession) -> Result<(), TransportError> {
+    match s.examine(ALL_MAIL).await {
+        Ok(_) => Ok(()),
+        Err(async_imap::error::Error::No(m)) => Err(platform(format!(
+            "it has no \"{ALL_MAIL}\" folder ({m}). The operator can turn on \"Show All Mail\" \
+             in Bridge's settings"
+        ))),
+        Err(e) => Err(platform(e)),
     }
 }
 
@@ -310,7 +344,7 @@ impl MailTransport for BridgeTransport {
         self.bounded(OP_TIMEOUT, self.in_sent_inner(internal_id)).await
     }
     async fn send(&self, mail: &OutgoingMail) -> Result<(), TransportError> {
-        self.bounded(OP_TIMEOUT, self.send_inner(mail)).await
+        self.bounded(OP_TIMEOUT + smtp::CONFIRM_TIMEOUT, self.send_inner(mail)).await
     }
     async fn file_handled(&self, uid: u32, reply: &OutgoingMail) -> Result<(), TransportError> {
         self.bounded(OP_TIMEOUT, self.file_handled_inner(uid, reply)).await
@@ -404,8 +438,12 @@ impl BridgeTransport {
             })?;
         conn.send(&mail.from, &mail.recipients(), &data)
             .await
-            .map_err(platform)?;
-        conn.quit().await;
+            .map_err(|e| match e {
+                smtp::SmtpError::Unconfirmed(_) => TransportError::MaybeSent(e.to_string()),
+                other => platform(other),
+            })?;
+        // It is sent: a slow goodbye must not turn that into a timeout.
+        let _ = tokio::time::timeout(Duration::from_secs(5), conn.quit()).await;
         Ok(())
     }
 
@@ -450,7 +488,7 @@ impl BridgeTransport {
         let max = q.max_results;
         self.with_session(|s| {
             Box::pin(async move {
-                s.examine(ALL_MAIL).await.map_err(platform)?;
+                open_all_mail(s).await?;
                 let mut uids: Vec<u32> = s
                     .uid_search(criteria)
                     .await
@@ -470,7 +508,7 @@ impl BridgeTransport {
     async fn fetch_inner(&self, uid: u32) -> Result<Option<MailMessage>, TransportError> {
         self.with_session(|s| {
             Box::pin(async move {
-                s.examine(ALL_MAIL).await.map_err(platform)?;
+                open_all_mail(s).await?;
                 Ok(fetch_uids(s, &[uid]).await?.into_iter().next())
             })
         })
@@ -554,5 +592,85 @@ mod tests {
         }
         assert!(started.elapsed() < Duration::from_secs(1));
         assert!(t.imap.lock().await.is_none());
+    }
+
+    /// Serves one IMAP connection: `answer` gives the untagged lines and the
+    /// status for each command, or `None` to hang up.
+    struct Fake {
+        answer: fn(connection: usize, command: &str) -> Option<(&'static str, &'static str)>,
+        connections: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Fake {
+        fn new(answer: fn(usize, &str) -> Option<(&'static str, &'static str)>) -> Arc<Self> {
+            Arc::new(Fake { answer, connections: Default::default() })
+        }
+    }
+
+    #[async_trait]
+    impl Dial for Fake {
+        async fn imap(&self) -> Result<ImapClient, TransportError> {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            let n = self.connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            let answer = self.answer;
+            tokio::spawn(async move {
+                let mut server = BufReader::new(server);
+                let mut line = String::new();
+                while server.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let (tag, command) = line.trim_end().split_once(' ').unwrap();
+                    let Some((lines, status)) = answer(n, command) else { return };
+                    let reply = format!("{lines}{tag} {status}\r\n");
+                    server.get_mut().write_all(reply.as_bytes()).await.unwrap();
+                    line.clear();
+                }
+            });
+            Ok(async_imap::Client::new(Box::new(client) as Stream))
+        }
+        async fn smtp(&self) -> Result<smtp::Conn<Stream>, TransportError> {
+            Err(platform("no"))
+        }
+    }
+
+    fn over(dial: Arc<Fake>) -> BridgeTransport {
+        BridgeTransport::new(dial, Login { username: "u".into(), password: "p".into() }, "Aivyx")
+    }
+
+    #[tokio::test]
+    async fn a_session_that_bridge_dropped_is_replaced_unnoticed() {
+        // The first connection takes the login and one look, then is gone.
+        let dial = Fake::new(|n, command| match command {
+            c if c.starts_with("LOGIN") => Some(("", "OK in")),
+            c if c.starts_with("SELECT") => Some(("* OK [UIDVALIDITY 1] x\r\n* OK [UIDNEXT 5] x\r\n", "OK done")),
+            _ if n == 0 => None,
+            _ => Some(("", "OK")),
+        });
+        let t = over(dial.clone());
+        t.inbox_status().await.unwrap();
+        // The tools' next call, half an hour later.
+        t.fetch(3).await.unwrap();
+        assert_eq!(dial.connections.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_hidden_all_mail_folder_names_the_setting() {
+        let dial = Fake::new(|_, command| {
+            Some(("", if command.starts_with("EXAMINE") { "NO no such mailbox" } else { "OK" }))
+        });
+        let t = over(dial);
+        let q = SearchQuery { max_results: 5, ..Default::default() };
+        let e = t.search(&q).await.unwrap_err().to_string();
+        assert!(e.contains("All Mail") && e.contains("settings"), "{e}");
+        let e = t.fetch(3).await.unwrap_err().to_string();
+        assert!(e.contains("settings"), "{e}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connecting_to_something_silent_ends() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = silent.local_addr().unwrap().to_string();
+        let capture = tokio::time::timeout(Duration::from_secs(600), capture_pins(&addr, &addr));
+        let e = capture.await.expect("it waits forever").unwrap_err();
+        assert!(e.to_string().contains("didn't answer"), "{e}");
     }
 }

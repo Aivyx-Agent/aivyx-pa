@@ -129,18 +129,7 @@ impl Tool for N8nGetWorkflow {
 }
 
 fn parse_input(input: &Value) -> Result<String, String> {
-    let obj = input
-        .as_object()
-        .ok_or_else(|| "input must be a JSON object".to_string())?;
-    let id = obj
-        .get("id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .ok_or_else(|| "input must include an `id` string field".to_string())?;
-    if id.is_empty() {
-        return Err("`id` must not be empty".to_string());
-    }
-    Ok(id.to_string())
+    super::id_field(input, "id")
 }
 
 fn input_schema() -> Value {
@@ -192,7 +181,7 @@ mod tests {
 
     #[test]
     fn parse_input_rejects_non_string_id() {
-        let e = parse_input(&json!({"id": 42})).expect_err("must error");
+        let e = parse_input(&json!({"id": ["wf-1"]})).expect_err("must error");
         assert!(e.contains("id"), "{e}");
     }
 

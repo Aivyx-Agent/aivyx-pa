@@ -395,7 +395,19 @@ pub fn tool_data_dirs(entry: &str, command: &str) -> Vec<PathBuf> {
         std::iter::once(entry).chain(own).filter_map(|n| paths.tool_process_dir(n)).collect();
     dirs.dedup();
     dirs.retain(|dir| private_dir(dir).is_ok());
+    if own == Some("obsidian") {
+        dirs.extend(paths.tool_process_dir("obsidian").and_then(|dir| obsidian_vault(&dir)));
+    }
     dirs
+}
+
+/// The vault that `aivyx-obsidian`'s settings in `dir` name: its tools work
+/// there, and the sandbox hides everything it isn't told about.
+fn obsidian_vault(dir: &Path) -> Option<PathBuf> {
+    let settings = std::fs::read_to_string(dir.join("config.toml")).ok()?;
+    let settings: toml_edit::DocumentMut = settings.parse().ok()?;
+    let vault = PathBuf::from(settings.get("vault_path")?.as_str()?);
+    (vault.is_absolute() && vault.is_dir()).then_some(vault)
 }
 
 fn private_dir(dir: &Path) -> std::io::Result<()> {
@@ -996,5 +1008,18 @@ mod tests {
             p,
             PathBuf::from("/home/user/.aivyx-pa/instances/research/tool-processes/gmail")
         );
+    }
+
+    #[test]
+    fn the_obsidian_tool_gets_its_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("My Vault");
+        assert_eq!(obsidian_vault(dir.path()), None);
+        std::fs::write(dir.path().join("config.toml"), format!("vault_path = {vault:?}\n")).unwrap();
+        assert_eq!(obsidian_vault(dir.path()), None, "bubblewrap can't show what isn't there");
+        std::fs::create_dir(&vault).unwrap();
+        assert_eq!(obsidian_vault(dir.path()), Some(vault));
+        std::fs::write(dir.path().join("config.toml"), "vault_path = \"notes\"\n").unwrap();
+        assert_eq!(obsidian_vault(dir.path()), None);
     }
 }

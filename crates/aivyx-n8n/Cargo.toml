@@ -38,6 +38,7 @@ toml = "0.8"
 thiserror = { workspace = true }
 
 [dev-dependencies]
+aivyx-tool = { path = "../aivyx-tool", features = ["test-support"] }
 tokio = { workspace = true, features = ["macros", "rt", "time", "fs"] }
 
 # Excluded from `dist` releases — only the top-level `aivyx` binary is

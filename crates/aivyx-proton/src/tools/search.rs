@@ -77,11 +77,13 @@ impl Tool for ProtonSearch {
     }
 
     fn description(&self) -> &str {
-        "Search the operator's Proton Mail (All Mail) by `from`, `to`, \
+        "Search the operator's Proton Mail (All Mail, which includes Spam \
+         and Trash) by `from`, `to`, \
          `subject`, `text` (anywhere in the message) and a `since` / \
          `before` date range (YYYY-MM-DD); every given field must match. \
          Returns up to `max_results` (default 10, at most 25) messages, \
-         newest first, as `{id, from, subject, date, snippet}`. Pass an \
+         newest first, as `{id, from, subject, date, snippet}`; `more` says \
+         if others match too (narrow the dates to see them). Pass an \
          `id` to `proton.read` for the whole message."
     }
 
@@ -94,13 +96,17 @@ impl Tool for ProtonSearch {
     }
 
     async fn execute(&self, input: Value, _ctx: &ToolContext<'_>) -> ToolOutcome {
-        let q = match parse(&input) {
-            Ok(q) => q,
+        let (q, max) = match parse(&input) {
+            // One more than asked for shows whether there are more.
+            Ok(q) => (SearchQuery { max_results: q.max_results + 1, ..q.clone() }, q.max_results),
             Err(e) => return fail(self.id, "proton.search", e),
         };
         match self.mail.search(&q).await {
             Ok(found) => ToolOutcome::Completed {
-                output: json!({"messages": found.iter().map(summary).collect::<Vec<_>>()}),
+                output: json!({
+                    "messages": found.iter().take(max).map(summary).collect::<Vec<_>>(),
+                    "more": found.len() > max,
+                }),
                 verified: Verification::NotApplicable,
             },
             Err(e) => fail(self.id, "proton.search", e),
@@ -133,6 +139,18 @@ mod tests {
         assert_eq!(msgs.len(), MAX_RESULTS);
         assert_eq!(msgs[0]["id"], 30);
         assert_eq!(t.searches().await[0].subject.as_deref(), Some("s"));
+    }
+
+    #[tokio::test]
+    async fn it_says_when_there_are_more() {
+        let t = Arc::new(ScriptedTransport::new(InboxStatus::default(), vec![]).with_all_mail((1..=3).map(mail).collect()));
+        let tool = ProtonSearch::new(t);
+        for (max, more) in [(2, true), (3, false)] {
+            let out = tool.execute(json!({"max_results": max}), &ctx()).await;
+            let ToolOutcome::Completed { output, .. } = out else { panic!("{out:?}") };
+            assert_eq!(output["messages"].as_array().unwrap().len(), max);
+            assert_eq!(output["more"], more);
+        }
     }
 
     #[test]

@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use aivyx_capability::Scope;
 use aivyx_core::{AivyxError, Tool, ToolContext, ToolId, ToolOutcome, Verification};
 
-use crate::{VaultClient, MARKDOWN_EXT};
+use crate::VaultClient;
 
 const MAX_RESULTS_CAP: u64 = 500;
 const DEFAULT_MAX_RESULTS: u64 = 100;
@@ -52,9 +52,10 @@ impl Tool for ObsidianListFolder {
          default is the vault root), optional `recursive` \
          (default false), and `max_results` (default 100, \
          capped at 500). Returns `notes` array of \
-         `{path, name, size, modified_at}` entries; only \
-         `.md` files are included. Dotfile dirs (e.g., \
-         `.obsidian`) are skipped during walk."
+         `{path, name, size, modified_at}` entries, ordered by \
+         path, and `truncated` (true: there are more notes \
+         than returned). Only `.md` files are included; hidden \
+         folders (e.g., `.obsidian`) are skipped."
     }
 
     fn input_schema(&self) -> &Value {
@@ -90,64 +91,30 @@ impl Tool for ObsidianListFolder {
                 detail: format!("obsidian.list_folder: folder must be a directory: {root:?}"),
             });
         }
-        let vault_root = self.client.vault_root().to_path_buf();
-        let mut notes: Vec<Value> = Vec::new();
-        let mut stack: Vec<std::path::PathBuf> = vec![root];
+        let client = Arc::clone(&self.client);
+        let recursive = parsed.recursive;
+        let found = tokio::task::spawn_blocking(move || client.notes_in(&root, recursive))
+            .await
+            .unwrap_or_default();
         let max_results = parsed.max_results as usize;
-
-        'walk: while let Some(dir) = stack.pop() {
-            let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
-                continue;
-            };
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                let path = entry.path();
-                let Ok(meta) = entry.metadata().await else {
-                    continue;
-                };
-                if meta.is_dir() {
-                    let name = entry.file_name();
-                    if name.to_string_lossy().starts_with('.') {
-                        continue;
-                    }
-                    if parsed.recursive {
-                        stack.push(path);
-                    }
-                    continue;
-                }
-                if path
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .map(|s| !s.eq_ignore_ascii_case(MARKDOWN_EXT))
-                    .unwrap_or(true)
-                {
-                    continue;
-                }
-                let rel = path
-                    .strip_prefix(&vault_root)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .to_string();
-                let name = entry.file_name().to_string_lossy().to_string();
-                let size = meta.len();
-                let modified_at = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| Value::Number(d.as_secs().into()))
-                    .unwrap_or(Value::Null);
-                notes.push(json!({
-                    "path": rel,
-                    "name": name,
-                    "size": size,
-                    "modified_at": modified_at,
-                }));
-                if notes.len() >= max_results {
-                    break 'walk;
-                }
-            }
-        }
-
-        let output = json!({"notes": notes});
+        let notes: Vec<Value> = found
+            .iter()
+            .take(max_results)
+            .map(|note| {
+                let meta = std::fs::metadata(self.client.vault_root().join(note)).ok();
+                let modified = meta.as_ref().and_then(|m| m.modified().ok()).map(|t| {
+                    chrono::DateTime::<chrono::Local>::from(t)
+                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
+                });
+                json!({
+                    "path": note.to_string_lossy(),
+                    "name": note.file_name().unwrap_or_default().to_string_lossy(),
+                    "size": meta.map(|m| m.len()),
+                    "modified_at": modified,
+                })
+            })
+            .collect();
+        let output = json!({"notes": notes, "truncated": found.len() > max_results});
         ToolOutcome::Completed {
             output,
             verified: Verification::NotApplicable,

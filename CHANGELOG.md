@@ -276,6 +276,36 @@ All notable changes to Aivyx are recorded here. This project adheres to
   connection. When a sign-in has ended, the error says to run `auth init` again.
 - A Google service that stops answering fails after two minutes; it held the
   tool forever.
+- In Notion:
+  - A page is read to its end, with the blocks inside other blocks. It stopped
+    after 100 blocks, and nested ones couldn't be read at all.
+  - Ticked to-dos, tables, links, files and equations are shown, and so are
+    formulas, rollups, relations and the end of a date range. They came empty.
+  - Pages and additions of more than 100 blocks work. If adding stops halfway,
+    the error says how far it came.
+  - Links to pages work in place of ids, and a database shows its columns with
+    their types and options.
+  - Archiving a page twice is no error, and a busy Notion is asked again.
+- In n8n:
+  - Starting a workflow works. It used an address that n8n doesn't have; now
+    the workflow's Webhook node is called, and the error says what is missing.
+  - Ids given as numbers work, runs can be filtered by every status, and
+    activating reports what n8n says.
+- In Obsidian:
+  - The tools find the vault when bubblewrap is installed. The sandbox hid it.
+  - Text added to a note starts on its own line. It was glued to the last one.
+  - Searches find note names, tags in the frontmatter, nested tags and tags in
+    any language, give the right line numbers, and say when results were cut.
+  - Changing a note keeps its permissions, and a crash can't leave half of it.
+- Calls of 42 tools, most of them of the integrations, now say what they do
+  ("Delete", "Read") where the Studio and the terminal show them.
+- In Proton Mail:
+  - The first call after a pause works. Bridge had closed the connection.
+  - When Bridge doesn't confirm a message, the error says that it may have been
+    sent. It read like a failure, so it could be sent twice.
+  - A reply to a message that asks for answers elsewhere needs the address, and
+    one to your own mail goes to whoever got it, not to you.
+  - A search says when there are more results.
 
 ### Security
 
@@ -311,6 +341,12 @@ All notable changes to Aivyx are recorded here. This project adheres to
 - A document opened in the Studio can't load pictures from other servers, also not
   from a diagram in it. Opening a file your assistant wrote could send what the
   picture's address held to a stranger. The address is shown instead.
+- The Obsidian tools open notes only. They could change Obsidian's settings and
+  plugins, which are programs, and follow a link out of the vault when creating
+  a note or searching.
+- In the default sandbox a tool program can't change its own `config.toml`.
+- Ids given to the Notion and n8n tools can't change the address of a request, and
+  the n8n key isn't sent on when a server redirects.
 
 ## [2.6.0] - 2026-12-26
 

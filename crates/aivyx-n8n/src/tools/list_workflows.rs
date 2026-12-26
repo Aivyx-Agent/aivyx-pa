@@ -71,12 +71,11 @@ impl Tool for N8nListWorkflows {
          (boolean filter: only return active or only \
          inactive workflows), `name` (substring filter \
          applied server-side), `tags` (comma-separated \
-         tag names — n8n's API treats this as an OR \
-         match), `max_results` (default 25, capped at \
+         tag names; a workflow must have all of them), `max_results` (default 25, capped at \
          250), and `cursor` for pagination. Returns \
          `{results, next_cursor}` where each result is \
-         `{id, name, active, created_at, updated_at, \
-         tags}`. To fetch the full workflow definition \
+         `{id, name, active, archived, created_at, \
+         updated_at, tags}`. To fetch the full workflow definition \
          (nodes, connections, settings), call \
          `n8n.get_workflow` against a specific id."
     }
@@ -149,6 +148,7 @@ pub(crate) fn project_workflow(wf: &Value) -> Value {
         "id": id,
         "name": name,
         "active": active,
+        "archived": wf.get("isArchived").and_then(Value::as_bool).unwrap_or(false),
         "created_at": created_at,
         "updated_at": updated_at,
         "tags": tags,
@@ -260,7 +260,7 @@ fn input_schema() -> Value {
             },
             "tags": {
                 "type": ["string", "null"],
-                "description": "Comma-separated tag names (n8n OR-matches)."
+                "description": "Comma-separated tag names; a workflow must have all of them."
             },
             "max_results": {
                 "type": "integer",

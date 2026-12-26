@@ -33,7 +33,7 @@ CONFIG FILE
     Expected at ~/.aivyx-pa/tool-processes/n8n/config.toml with:
 
         n8n_base_url = \"https://n8n.example.com\"
-        n8n_api_key = \"ntn_XXXX\"
+        n8n_api_key = \"eyJ...\"
 
     Get the API key from n8n's Settings → API → Create API key.
     The base URL points at your self-hosted n8n instance — no

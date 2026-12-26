@@ -73,7 +73,7 @@ impl Tool for ObsidianCreateNote {
         };
         // Write-mode resolution: leaf may not exist; parent
         // (if exists) must be under vault root.
-        let resolved = match self.client.resolve_under_vault(&parsed.path, false) {
+        let resolved = match self.client.resolve_note(&parsed.path, false) {
             Ok(p) => p,
             Err(e) => {
                 return ToolOutcome::Failed(AivyxError::Tool {
@@ -106,7 +106,16 @@ impl Tool for ObsidianCreateNote {
             }
         }
         let bytes = parsed.content.as_bytes();
-        if let Err(e) = tokio::fs::write(&resolved, bytes).await {
+        if !resolved.parent().is_some_and(|p| p.is_dir()) {
+            return ToolOutcome::Failed(AivyxError::Tool {
+                tool: self.id,
+                detail: format!(
+                    "obsidian.create_note: the folder of {:?} does not exist; set `create_parents` to true to create it",
+                    parsed.path
+                ),
+            });
+        }
+        if let Err(e) = create(&resolved, bytes) {
             return ToolOutcome::Failed(AivyxError::Tool {
                 tool: self.id,
                 detail: format!("obsidian.create_note: write failed: {e}"),
@@ -121,6 +130,13 @@ impl Tool for ObsidianCreateNote {
             verified: Verification::Verified,
         }
     }
+}
+
+/// Write a file that must not exist yet, not even as a link to nowhere.
+fn create(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(bytes)
 }
 
 #[derive(Debug)]

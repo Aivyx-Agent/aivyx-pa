@@ -12,9 +12,8 @@
 //!    `[[Page Name|display text]]` references out of the
 //!    body. Returns the raw link target strings (no fuzzy
 //!    path resolution; that's a Phase 131+ candidate).
-//! 3. **Tag extractor** — pulls `#tag` tokens (whitespace-
-//!    or-line-start bounded; followed by alphanumerics +
-//!    `-` + `_` + `/`).
+//! 3. **Tag extractor** — `#tag` tokens in the text and the
+//!    `tags:` of the frontmatter, by Obsidian's rules.
 //!
 //! The parsers are hand-written so we don't pull a new
 //! workspace dependency for this. Same posture as Phase
@@ -32,8 +31,8 @@
 /// malformed — e.g., opener but no closer), returns
 /// `(None, full_content)`.
 pub fn split_frontmatter(content: &str) -> (Option<String>, String) {
-    let trimmed_start = content.trim_start_matches(['\r', '\n']);
-    if !trimmed_start.starts_with("---") {
+    let trimmed_start = content.trim_start_matches(['\u{feff}', '\r', '\n']);
+    if trimmed_start.lines().next().map(str::trim_end) != Some("---") {
         return (None, content.to_string());
     }
     // Skip past the opening "---" and its line terminator.
@@ -52,7 +51,7 @@ pub fn split_frontmatter(content: &str) -> (Option<String>, String) {
     // Strip a single leading newline from body for
     // ergonomics (consumers don't want the
     // `---\n<body starts here>` blank line).
-    let body = body.trim_start_matches('\n');
+    let body = body.trim_start_matches(['\r', '\n']);
     (Some(fm.to_string()), body.to_string())
 }
 
@@ -116,52 +115,94 @@ pub fn extract_wikilinks(body: &str) -> Vec<String> {
     out
 }
 
-/// Extract tag tokens from a body. Tags are
-/// `#word`-bounded by start-of-string / whitespace and
-/// extend through alphanumerics + `-` + `_` + `/`.
-/// Returns unique tags preserving insertion order.
-///
-/// Notable exclusions: hex colors (`#abc123` followed by
-/// alphanumerics is still a tag; we don't try to
-/// distinguish), inline headings (`# Heading` has a
-/// space after `#` so it doesn't match), tags inside
-/// fenced code blocks (we don't strip code fences;
-/// operators wanting that can filter their results
-/// LLM-side — overshoot here is the conservative
-/// posture).
-pub fn extract_tags(body: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let bytes = body.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'#' {
-            // The `#` must be at the start of the body or
-            // preceded by whitespace.
-            let at_boundary = i == 0 || bytes[i - 1].is_ascii_whitespace();
-            if at_boundary {
-                // Collect tag chars.
-                let mut j = i + 1;
-                while j < bytes.len() && is_tag_char(bytes[j]) {
-                    j += 1;
-                }
-                if j > i + 1 {
-                    let tag = &body[i + 1..j];
-                    if seen.insert(tag.to_string()) {
-                        out.push(tag.to_string());
-                    }
-                }
-                i = j;
-                continue;
+/// The tags of a note: those in the frontmatter, then the `#tag`s of the
+/// text. Unique, in order, without the `#`.
+pub fn note_tags(frontmatter: Option<&str>, body: &str) -> Vec<String> {
+    let fm = frontmatter.unwrap_or("");
+    let mut out: Vec<String> = Vec::new();
+    let listed = ["tags", "tag"].into_iter().flat_map(|key| frontmatter_values(fm, key));
+    for value in listed {
+        for tag in value.split([',', ' ', '[', ']']) {
+            let tag = tag.trim_matches(['"', '\'', '#']);
+            if !tag.is_empty() && !out.iter().any(|t| t == tag) {
+                out.push(tag.to_string());
             }
         }
-        i += 1;
+    }
+    for tag in extract_tags(body) {
+        if !out.contains(&tag) {
+            out.push(tag);
+        }
     }
     out
 }
 
-fn is_tag_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'/'
+/// Whether a note's tag answers a search for `wanted`: letter case doesn't
+/// count, and `project` also finds `project/alpha`.
+pub fn tag_matches(tag: &str, wanted: &str) -> bool {
+    let (tag, wanted) = (tag.to_lowercase(), wanted.to_lowercase());
+    tag.strip_prefix(&wanted).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The values of a frontmatter key: the rest of its line, and the lines of
+/// the list or block below it. Letter case of the key doesn't count.
+pub fn frontmatter_values(frontmatter: &str, key: &str) -> Vec<String> {
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let mut out = Vec::new();
+    let mut lines = frontmatter.lines().peekable();
+    while let Some(line) = lines.next() {
+        let Some((name, rest)) = line.split_once(':') else { continue };
+        if name.trim().to_lowercase() != key.to_lowercase() {
+            continue;
+        }
+        let depth = indent(line);
+        out.push(rest.trim().to_string());
+        while let Some(next) = lines.next_if(|l| {
+            indent(l) > depth || (indent(l) == depth && (l.trim() == "-" || l.trim().starts_with("- ")))
+        }) {
+            out.push(next.trim().trim_start_matches("- ").to_string());
+        }
+    }
+    out.retain(|v| !v.is_empty());
+    out
+}
+
+/// Extract the `#tag`s of a text, unique and in order. A tag starts at the
+/// beginning of a word, holds letters and digits of any language, emoji,
+/// `-`, `_` and `/`, and is not a number only. Fenced code has no tags
+/// (`#include`), and a heading's `#` is followed by a space.
+pub fn extract_tags(body: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut in_code = false;
+    for line in body.lines() {
+        if ["```", "~~~"].iter().any(|fence| line.trim_start().starts_with(fence)) {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code {
+            continue;
+        }
+        for word in line.split_whitespace() {
+            let Some(rest) = word.strip_prefix('#') else { continue };
+            let end = rest.find(|c| !is_tag_char(c)).unwrap_or(rest.len());
+            let tag = &rest[..end];
+            let number = tag.chars().all(|c| c.is_ascii_digit());
+            if !number && !out.iter().any(|t| t == tag) {
+                out.push(tag.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn is_tag_char(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/');
+    }
+    // Everything but typographic punctuation (dashes, quotes, brackets);
+    // U+200D joins emoji.
+    c == '\u{200d}'
+        || !matches!(c, '\u{a0}'..='\u{bf}' | '\u{2000}'..='\u{206f}' | '\u{3000}'..='\u{303f}')
 }
 
 #[cfg(test)]
@@ -265,7 +306,8 @@ mod tests {
     fn extract_tags_finds_simple_tags() {
         let body = "Project #work and #personal notes #2026";
         let tags = extract_tags(body);
-        assert_eq!(tags, vec!["work", "personal", "2026"]);
+        // A number alone is not a tag in Obsidian.
+        assert_eq!(tags, vec!["work", "personal"]);
     }
 
     #[test]

@@ -118,8 +118,28 @@ pub(crate) fn parse_compose(input: &Value) -> Result<Compose, String> {
     Ok(c)
 }
 
-/// Builds the message; a reply is threaded and defaults to the original's
-/// sender and `Re:` subject.
+/// Who a reply goes to when nobody said. The sender — but an answer to my
+/// own mail goes to whoever got it, and one that the sender wants elsewhere
+/// has to be addressed openly: the operator approves what is in the call.
+fn reply_recipients(me: &str, original: &MailMessage) -> Result<Vec<String>, String> {
+    let Some(sender) = original.from.clone() else {
+        return Err("the message has no sender; give `to`".into());
+    };
+    if sender.eq_ignore_ascii_case(me) {
+        return Ok(if original.to.is_empty() { vec![sender] } else { original.to.clone() });
+    }
+    if original.reply_to.iter().any(|a| *a != sender) {
+        return Err(format!(
+            "this message is from {sender} but asks for answers to {}; give `to` with the \
+             address you mean",
+            original.reply_to.join(", ")
+        ));
+    }
+    Ok(vec![sender])
+}
+
+/// Builds the message; a reply is threaded and defaults to
+/// [`reply_recipients`] and the original's subject with `Re:`.
 pub(crate) async fn build(mail: &dyn MailTransport, from: &str, c: Compose) -> Result<OutgoingMail, String> {
     let Some(id) = c.reply_to_id else {
         return Ok(OutgoingMail::new(from, c.to, c.cc, c.subject.as_deref().unwrap_or(""), c.body));
@@ -130,7 +150,7 @@ pub(crate) async fn build(mail: &dyn MailTransport, from: &str, c: Compose) -> R
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("no message with id {id}"))?;
     let to = if c.to.is_empty() {
-        original.from.clone().into_iter().collect()
+        reply_recipients(from, &original)?
     } else {
         c.to
     };
@@ -146,7 +166,7 @@ pub(crate) fn compose_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "to": {"type": "array", "items": {"type": "string"}, "description": "Recipient addresses. Optional for a reply (defaults to the original sender)."},
+            "to": {"type": "array", "items": {"type": "string"}, "description": "Recipient addresses. Optional for a reply (defaults to the original sender; required if the message asks for answers elsewhere, see `reply_to` in proton.read)."},
             "cc": {"type": "array", "items": {"type": "string"}},
             "subject": {"type": "string", "description": "Required for a new message; a reply defaults to Re: <original subject>."},
             "body": {"type": "string", "description": "Plain text."},

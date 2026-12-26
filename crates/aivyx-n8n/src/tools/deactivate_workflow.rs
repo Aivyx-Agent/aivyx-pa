@@ -100,8 +100,8 @@ impl Tool for N8nDeactivateWorkflow {
             }
         };
         let path = format!("/workflows/{workflow_id}/deactivate");
-        match self.client.post_json::<Value>(&path, &json!({})).await {
-            Ok(_) => {}
+        let now = match self.client.post_json::<Value>(&path, &json!({})).await {
+            Ok(v) => v.get("active").and_then(Value::as_bool),
             Err(N8nClientError::NotFound) => {
                 return ToolOutcome::Failed(AivyxError::Tool {
                     tool: self.id,
@@ -116,14 +116,20 @@ impl Tool for N8nDeactivateWorkflow {
                     detail: format!("n8n.deactivate_workflow: API call failed: {e}"),
                 });
             }
-        }
+        };
+        // What n8n says the workflow is now, not what was asked.
+        let active = now.unwrap_or(false);
         ToolOutcome::Completed {
             output: json!({
                 "id": workflow_id,
-                "active": false,
+                "active": active,
                 "was_already_inactive": was_already_inactive,
             }),
-            verified: Verification::Verified,
+            verified: if now == Some(false) {
+                Verification::Verified
+            } else {
+                Verification::Unverified
+            },
         }
     }
 }

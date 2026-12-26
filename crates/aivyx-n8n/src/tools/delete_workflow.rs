@@ -59,7 +59,8 @@ impl Tool for N8nDeleteWorkflow {
         "Permanently delete an n8n workflow. Input is a \
          JSON object with a required `id` (workflow id \
          from `n8n.list_workflows`). Idempotent: \
-         deleting a missing workflow succeeds with \
+         deleting a missing workflow (or one the API \
+         key can't see) succeeds with \
          `was_already_missing: true`. NOTE: this is a \
          **permanent delete** — n8n has no trash. \
          Execution history for the workflow is also \
@@ -90,7 +91,19 @@ impl Tool for N8nDeleteWorkflow {
             }
         };
         let path = format!("/workflows/{workflow_id}");
-        let status = match self.client.delete(&path).await {
+        let mut answer = self.client.delete(&path).await;
+        // A workflow that was active until just now is refused while n8n
+        // switches it off, with "try again in a few moments".
+        for _ in 0..4 {
+            match &answer {
+                Err(crate::N8nClientError::Api { status: 409, message })
+                    if message.contains("try again") => {}
+                _ => break,
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            answer = self.client.delete(&path).await;
+        }
+        let status = match answer {
             Ok(s) => s,
             Err(e) => {
                 return ToolOutcome::Failed(AivyxError::Tool {
@@ -100,10 +113,21 @@ impl Tool for N8nDeleteWorkflow {
             }
         };
         let was_already_missing = status == StatusCode::NOT_FOUND;
+        if was_already_missing {
+            // n8n gives the same answer for a workflow the key may not see.
+            return ToolOutcome::Completed {
+                output: json!({
+                    "id": workflow_id,
+                    "was_already_missing": true,
+                    "note": "n8n knows no workflow with this id, or the API key has no access to it. Nothing was deleted.",
+                }),
+                verified: Verification::Unverified,
+            };
+        }
         ToolOutcome::Completed {
             output: json!({
                 "id": workflow_id,
-                "was_already_missing": was_already_missing,
+                "was_already_missing": false,
             }),
             verified: Verification::Verified,
         }
@@ -111,18 +135,7 @@ impl Tool for N8nDeleteWorkflow {
 }
 
 fn parse_id(input: &Value) -> Result<String, String> {
-    let obj = input
-        .as_object()
-        .ok_or_else(|| "input must be a JSON object".to_string())?;
-    let id = obj
-        .get("id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .ok_or_else(|| "input must include an `id` string field".to_string())?;
-    if id.is_empty() {
-        return Err("`id` must not be empty".to_string());
-    }
-    Ok(id.to_string())
+    super::id_field(input, "id")
 }
 
 fn input_schema() -> Value {

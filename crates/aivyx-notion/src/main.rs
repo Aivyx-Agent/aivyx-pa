@@ -79,7 +79,7 @@ async fn run_check_cmd() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let client = NotionClient::new(reqwest::Client::new(), config);
+    let client = NotionClient::new(aivyx_notion::http_client(), config);
     let report = run_auth_check(&client).await;
     let ok = report.ok;
     print!("{report}");
@@ -105,7 +105,7 @@ async fn run_ipc_loop() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let client = Arc::new(NotionClient::new(reqwest::Client::new(), config));
+    let client = Arc::new(NotionClient::new(aivyx_notion::http_client(), config));
 
     // Phase 130 Q1a — seven-tool surface (search /
     // get_page / list_database / create_page /

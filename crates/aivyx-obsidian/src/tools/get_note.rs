@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use aivyx_capability::Scope;
 use aivyx_core::{AivyxError, Tool, ToolContext, ToolId, ToolOutcome, Verification};
 
-use crate::markdown::{extract_tags, extract_wikilinks, split_frontmatter};
+use crate::markdown::{extract_wikilinks, note_tags, split_frontmatter};
 use crate::VaultClient;
 
 pub struct ObsidianGetNote {
@@ -47,18 +47,14 @@ impl Tool for ObsidianGetNote {
 
     fn description(&self) -> &str {
         "Fetch one Obsidian note. Input is a JSON object with \
-         a required `path` (vault-relative). Returns \
-         `{path, content, frontmatter_raw, body, wikilinks, \
+         a required `path` (vault-relative, ending in `.md`). \
+         Returns `{path, content, frontmatter_raw, wikilinks, \
          tags}`. `content` is the raw file text; \
          `frontmatter_raw` is the YAML between the top \
-         `---` markers (null when absent); `body` is the \
-         text after frontmatter (or full content when \
-         absent); `wikilinks` is an array of \
-         `[[link target]]` strings (deduped, display text \
-         dropped); `tags` is an array of `#tag` tokens \
-         (deduped, hash stripped). YAML inside \
-         `frontmatter_raw` is returned as a string — \
-         consumers parse it LLM-side if they care."
+         `---` markers (null when absent); `wikilinks` is an \
+         array of `[[link target]]` strings (deduped, display \
+         text dropped); `tags` is an array of the tags in the \
+         frontmatter and the text (deduped, hash stripped)."
     }
 
     fn input_schema(&self) -> &Value {
@@ -79,7 +75,7 @@ impl Tool for ObsidianGetNote {
                 });
             }
         };
-        let resolved = match self.client.resolve_under_vault(&parsed.path, true) {
+        let resolved = match self.client.resolve_note(&parsed.path, true) {
             Ok(p) => p,
             Err(e) => {
                 return ToolOutcome::Failed(AivyxError::Tool {
@@ -88,12 +84,6 @@ impl Tool for ObsidianGetNote {
                 });
             }
         };
-        if !resolved.is_file() {
-            return ToolOutcome::Failed(AivyxError::Tool {
-                tool: self.id,
-                detail: format!("obsidian.get_note: path must be a file: {resolved:?}"),
-            });
-        }
         let content = match tokio::fs::read_to_string(&resolved).await {
             Ok(s) => s,
             Err(e) => {
@@ -105,13 +95,12 @@ impl Tool for ObsidianGetNote {
         };
         let (fm, body) = split_frontmatter(&content);
         let wikilinks = extract_wikilinks(&body);
-        let tags = extract_tags(&body);
+        let tags = note_tags(fm.as_deref(), &body);
 
         let output = json!({
             "path": parsed.path,
             "content": content,
             "frontmatter_raw": fm.map(Value::String).unwrap_or(Value::Null),
-            "body": body,
             "wikilinks": wikilinks,
             "tags": tags,
         });
@@ -240,7 +229,6 @@ mod tests {
         assert_eq!(output["path"], "note.md");
         assert_eq!(output["content"], content);
         assert!(output["frontmatter_raw"].as_str().unwrap().contains("status:"));
-        assert!(output["body"].as_str().unwrap().contains("Hello"));
         assert_eq!(output["wikilinks"][0], "Other");
         assert!(output["tags"]
             .as_array()
@@ -261,7 +249,7 @@ mod tests {
             panic!("not completed");
         };
         assert!(output["frontmatter_raw"].is_null());
-        assert_eq!(output["body"], "just body\n");
+        assert_eq!(output["content"], "just body\n");
         let _ = fs::remove_dir_all(&path);
     }
 

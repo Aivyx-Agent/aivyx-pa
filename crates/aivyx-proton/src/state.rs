@@ -45,7 +45,13 @@ pub fn save(dir: &Path, cursor: &Cursor) -> Result<(), String> {
     let path = dir.join(STATE_FILE);
     let tmp = dir.join(format!("{STATE_FILE}.tmp"));
     let bytes = serde_json::to_vec(cursor).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    let write = || {
+        let mut file = std::fs::File::create(&tmp)?;
+        std::io::Write::write_all(&mut file, &bytes)?;
+        // Else a power cut can leave the new name with nothing in it.
+        file.sync_all()
+    };
+    write().map_err(|e| format!("write {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("write {}: {e}", path.display()))
 }
 

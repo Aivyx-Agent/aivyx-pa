@@ -42,6 +42,23 @@ pub fn kind_of(tool: &str) -> Option<Kind> {
         (_, "write" | "create" | "update") => Kind::Write,
         (_, v) if v.starts_with("create_") || v.starts_with("update_") => Kind::Write,
         (_, "move" | "rename") => Kind::Move,
+        ("workspace", "note") => Kind::Write,
+        ("skills", "invoke") | ("routing" | "ollama", "explain" | "show") => Kind::Read,
+        ("ollama", "pull") => Kind::Fetch,
+        ("n8n", "execute_workflow") => Kind::Run,
+        // Its trigger can start it any time from then on.
+        ("n8n", "activate_workflow" | "deactivate_workflow") => Kind::Write,
+        ("notion", "archive_page") => Kind::Delete,
+        ("drive", "upload_file") => Kind::Write,
+        ("drive", "download_file") => Kind::Fetch,
+        ("calendar", "upcoming") => Kind::Read,
+        ("kitchen", v) => match v.rsplit('.').next() {
+            Some("list" | "search" | "low_stock" | "value") => Kind::Read,
+            _ => Kind::Write,
+        },
+        (_, v) if v.starts_with("delete_") => Kind::Delete,
+        (_, v) if v.starts_with("append_") => Kind::Write,
+        (_, v) if ["get_", "list_", "recent_"].iter().any(|p| v.starts_with(p)) => Kind::Read,
         _ => return None,
     })
 }
@@ -193,7 +210,7 @@ mod tests {
     /// Every tool the manual lists has a verb.
     #[test]
     fn every_documented_tool_has_a_kind() {
-        let docs = include_str!("../../../docs/TOOLS.md");
+        let docs = include_str!("../../../docs/manual/reference/03-tools.md");
         let tools: Vec<&str> = docs
             .lines()
             .filter_map(|l| l.strip_prefix("| `")?.split('`').next())
@@ -202,6 +219,13 @@ mod tests {
         assert!(tools.len() > 40, "{}", tools.len());
         let none: Vec<_> = tools.iter().filter(|t| kind_of(t).is_none()).collect();
         assert!(none.is_empty(), "no kind for {none:?}");
+    }
+
+    #[test]
+    fn a_delete_is_called_one_everywhere() {
+        for tool in ["n8n.delete_workflow", "obsidian.delete_note", "drive.delete_file", "calendar.delete_event"] {
+            assert_eq!(kind_of(tool), Some(Kind::Delete), "{tool}");
+        }
     }
 
     #[test]

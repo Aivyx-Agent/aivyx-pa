@@ -115,14 +115,7 @@ fn parse_input(input: &Value) -> Result<ParsedInput, String> {
     let obj = input
         .as_object()
         .ok_or_else(|| "input must be a JSON object".to_string())?;
-    let page_id = obj
-        .get("page_id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .ok_or_else(|| "input must include a `page_id` string field".to_string())?;
-    if page_id.is_empty() {
-        return Err("`page_id` must not be empty".to_string());
-    }
+    let page_id = super::id_field(input, "page_id")?;
     let properties = obj
         .get("properties")
         .ok_or_else(|| "input must include a `properties` object".to_string())?
@@ -137,7 +130,7 @@ fn parse_input(input: &Value) -> Result<ParsedInput, String> {
         );
     }
     Ok(ParsedInput {
-        page_id: page_id.to_string(),
+        page_id,
         properties,
     })
 }
@@ -167,7 +160,7 @@ mod tests {
 
     fn good_input() -> Value {
         json!({
-            "page_id": "p1",
+            "page_id": "01234567-89ab-cdef-0123-456789abcde0",
             "properties": {
                 "Status": {"status": {"name": "Done"}}
             }
@@ -177,7 +170,7 @@ mod tests {
     #[test]
     fn parse_input_accepts_minimal() {
         let p = parse_input(&good_input()).expect("parse");
-        assert_eq!(p.page_id, "p1");
+        assert_eq!(p.page_id, "01234567-89ab-cdef-0123-456789abcde0");
         assert!(p.properties.is_object());
     }
 
@@ -196,20 +189,20 @@ mod tests {
 
     #[test]
     fn parse_input_rejects_missing_properties() {
-        let e = parse_input(&json!({"page_id": "p1"})).expect_err("must error");
+        let e = parse_input(&json!({"page_id": "01234567-89ab-cdef-0123-456789abcde0"})).expect_err("must error");
         assert!(e.contains("properties"), "{e}");
     }
 
     #[test]
     fn parse_input_rejects_non_object_properties() {
-        let e = parse_input(&json!({"page_id": "p1", "properties": []}))
+        let e = parse_input(&json!({"page_id": "01234567-89ab-cdef-0123-456789abcde0", "properties": []}))
             .expect_err("must error");
         assert!(e.contains("properties"), "{e}");
     }
 
     #[test]
     fn parse_input_rejects_empty_properties_object() {
-        let e = parse_input(&json!({"page_id": "p1", "properties": {}}))
+        let e = parse_input(&json!({"page_id": "01234567-89ab-cdef-0123-456789abcde0", "properties": {}}))
             .expect_err("must error");
         assert!(e.contains("must not be empty"), "{e}");
     }

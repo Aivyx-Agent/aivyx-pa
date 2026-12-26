@@ -54,7 +54,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc
 libc = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time", "sync"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time", "sync", "test-util"] }
 aivyx-audit = { path = "../aivyx-audit" }
 aivyx-crypto = { path = "../aivyx-crypto" }
 tempfile = "3"

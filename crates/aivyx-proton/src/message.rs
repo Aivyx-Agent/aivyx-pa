@@ -29,6 +29,8 @@ pub struct MailMessage {
     /// The From address, lowercased.
     pub from: Option<String>,
     pub from_name: Option<String>,
+    /// Where the sender wants answers, lowercased. The sender's word only.
+    pub reply_to: Vec<String>,
     /// Lowercased addresses.
     pub to: Vec<String>,
     pub cc: Vec<String>,
@@ -107,6 +109,7 @@ pub fn parse(uid: u32, raw: &[u8]) -> Option<MailMessage> {
         subject: m.subject().map(no_control).unwrap_or_default(),
         from: from.and_then(|a| a.address()).map(str::to_ascii_lowercase),
         from_name: from.and_then(|a| a.name()).map(no_control),
+        reply_to: addresses(m.reply_to()),
         to: addresses(m.to()),
         cc: addresses(m.cc()),
         delivered_to,
@@ -250,5 +253,11 @@ mod tests {
         let (s, cut) = cap("ééé", 3);
         assert!(cut);
         assert_eq!(s, "é");
+    }
+
+    #[test]
+    fn reply_to_is_read() {
+        let m = parse(1, b"From: a@x.com\r\nReply-To: Desk <Desk@x.com>\r\n\r\nhi").unwrap();
+        assert_eq!(m.reply_to, vec!["desk@x.com"]);
     }
 }

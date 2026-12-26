@@ -26,10 +26,8 @@
 //!   operator integrates.
 //!
 //! Trusted-tier ceiling is mandatory by default; the
-//! Phase 131 entry doc flags this as the surface
-//! operators are most likely to attenuate further via
-//! role `capability_scopes` (e.g.,
-//! `n8n.write:wf-readonly-templates`).
+//! API key's own rights in n8n are the way to narrow it
+//! further: `n8n.write` has no per-workflow form.
 //!
 //! ## Inactive on create
 //!

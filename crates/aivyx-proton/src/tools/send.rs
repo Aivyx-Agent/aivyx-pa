@@ -105,4 +105,42 @@ mod tests {
         let out = tool.execute(json!({"to": ["ann@x.com"], "subject": "Hi", "body": "x"}), &ctx()).await;
         assert!(matches!(out, ToolOutcome::Failed(_)));
     }
+
+    fn received(from: &str, reply_to: &[&str]) -> crate::message::MailMessage {
+        crate::message::MailMessage {
+            uid: 7,
+            from: Some(from.into()),
+            to: vec!["ann@x.com".into()],
+            reply_to: reply_to.iter().map(|a| a.to_string()).collect(),
+            subject: "Hi".into(),
+            ..Default::default()
+        }
+    }
+
+    async fn reply(mail: crate::message::MailMessage, input: Value) -> (ToolOutcome, Vec<Vec<String>>) {
+        let t = Arc::new(ScriptedTransport::new(InboxStatus::default(), vec![]).with_all_mail(vec![mail]));
+        let out = ProtonSend::new(t.clone(), "Me@proton.me".into()).execute(input, &ctx()).await;
+        (out, t.sent().await.into_iter().map(|m| m.to).collect())
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_would_go_elsewhere_names_the_address_first() {
+        let list = || received("bob@y.com", &["list@z.org"]);
+        let (out, sent) = reply(list(), json!({"reply_to_id": 7, "body": "x"})).await;
+        let ToolOutcome::Failed(e) = out else { panic!("{out:?}") };
+        let e = e.to_string();
+        assert!(e.contains("list@z.org") && e.contains("bob@y.com") && e.contains("`to`"), "{e}");
+        assert!(sent.is_empty());
+
+        let (_, sent) = reply(list(), json!({"reply_to_id": 7, "body": "x", "to": ["list@z.org"]})).await;
+        assert_eq!(sent, [["list@z.org"]]);
+        let same = received("bob@y.com", &["bob@y.com"]);
+        assert_eq!(reply(same, json!({"reply_to_id": 7, "body": "x"})).await.1, [["bob@y.com"]]);
+    }
+
+    #[tokio::test]
+    async fn following_up_on_my_own_mail_goes_to_who_got_it() {
+        let mine = received("me@proton.me", &[]);
+        assert_eq!(reply(mine, json!({"reply_to_id": 7, "body": "x"})).await.1, [["ann@x.com"]]);
+    }
 }

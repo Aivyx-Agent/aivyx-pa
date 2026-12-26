@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 use aivyx_capability::Scope;
 use aivyx_core::{AivyxError, Tool, ToolContext, ToolId, ToolOutcome, Verification};
 
+use super::append_blocks::{append_in_parts, MAX_BLOCKS};
 use crate::notion_client::SharedNotionClient;
 
 pub struct NotionCreatePage {
@@ -97,6 +98,23 @@ impl Tool for NotionCreatePage {
             }
         };
 
+        if let Some(rest) = parsed.children.as_ref().and_then(|c| c.as_array()?.get(MAX_BLOCKS..))
+            && let Err((done, e)) =
+                append_in_parts(&self.client, resp["id"].as_str().unwrap_or(""), rest).await
+        {
+            return ToolOutcome::Failed(AivyxError::Tool {
+                tool: self.id,
+                detail: format!(
+                    "notion.create_page: the page was created (id {}, {}) with the first {} of {} \
+                     blocks, then adding the others failed. Don't create it again; append the \
+                     others. The error: {e}",
+                    resp["id"].as_str().unwrap_or("?"),
+                    resp["url"].as_str().unwrap_or("no url"),
+                    MAX_BLOCKS + done,
+                    MAX_BLOCKS + rest.len(),
+                ),
+            });
+        }
         let title = super::search::extract_title_for_page(&resp);
         let output = json!({
             "id": resp.get("id").cloned().unwrap_or(Value::Null),
@@ -115,8 +133,10 @@ pub(crate) fn build_create_body(parsed: &ParsedInput) -> Value {
     let mut body = serde_json::Map::new();
     body.insert("parent".to_string(), parsed.parent.clone());
     body.insert("properties".to_string(), parsed.properties.clone());
-    if let Some(ref c) = parsed.children {
-        body.insert("children".to_string(), c.clone());
+    if let Some(children) = parsed.children.as_ref().and_then(Value::as_array) {
+        // More than this in one request is an error; the others follow.
+        let first = &children[..children.len().min(MAX_BLOCKS)];
+        body.insert("children".to_string(), Value::Array(first.to_vec()));
     }
     Value::Object(body)
 }
@@ -137,6 +157,12 @@ fn parse_input(input: &Value) -> Result<ParsedInput, String> {
         .ok_or_else(|| "input must include a `parent` object".to_string())?
         .clone();
     validate_parent(&parent)?;
+    let key = if parent["page_id"].as_str().is_some_and(|id| !id.trim().is_empty()) {
+        "page_id"
+    } else {
+        "database_id"
+    };
+    let parent = json!({key: super::id_field(&parent, key)?});
     let properties = obj
         .get("properties")
         .ok_or_else(|| "input must include a `properties` object".to_string())?
@@ -213,7 +239,7 @@ mod tests {
 
     fn good_input() -> Value {
         json!({
-            "parent": {"database_id": "db-xyz"},
+            "parent": {"database_id": "01234567-89ab-cdef-0123-456789abcde1"},
             "properties": {
                 "Name": {"title": [{"text": {"content": "Hi"}}]}
             }
@@ -223,23 +249,23 @@ mod tests {
     #[test]
     fn parse_input_accepts_database_parent() {
         let p = parse_input(&good_input()).expect("parse");
-        assert_eq!(p.parent["database_id"], "db-xyz");
+        assert_eq!(p.parent["database_id"], "01234567-89ab-cdef-0123-456789abcde1");
     }
 
     #[test]
     fn parse_input_accepts_page_parent() {
         let p = parse_input(&json!({
-            "parent": {"page_id": "page-abc"},
+            "parent": {"page_id": "01234567-89ab-cdef-0123-456789abcde4"},
             "properties": {"title": [{"text": {"content": "x"}}]}
         }))
         .expect("parse");
-        assert_eq!(p.parent["page_id"], "page-abc");
+        assert_eq!(p.parent["page_id"], "01234567-89ab-cdef-0123-456789abcde4");
     }
 
     #[test]
     fn parse_input_accepts_children_blocks() {
         let p = parse_input(&json!({
-            "parent": {"page_id": "page"},
+            "parent": {"page_id": "01234567-89ab-cdef-0123-456789abcde3"},
             "properties": {"title": [{"text": {"content": "x"}}]},
             "children": [
                 {"object": "block", "type": "paragraph",
@@ -253,7 +279,7 @@ mod tests {
     #[test]
     fn parse_input_rejects_both_parent_kinds() {
         let e = parse_input(&json!({
-            "parent": {"page_id": "p", "database_id": "d"},
+            "parent": {"page_id": "01234567-89ab-cdef-0123-456789abcde2", "database_id": "01234567-89ab-cdef-0123-456789abcde0"},
             "properties": {}
         }))
         .expect_err("must error");
@@ -286,7 +312,7 @@ mod tests {
 
     #[test]
     fn parse_input_rejects_missing_properties() {
-        let e = parse_input(&json!({"parent": {"page_id": "p"}}))
+        let e = parse_input(&json!({"parent": {"page_id": "01234567-89ab-cdef-0123-456789abcde2"}}))
             .expect_err("must error");
         assert!(e.contains("properties"), "{e}");
     }
@@ -294,7 +320,7 @@ mod tests {
     #[test]
     fn parse_input_rejects_non_object_properties() {
         let e = parse_input(&json!({
-            "parent": {"page_id": "p"},
+            "parent": {"page_id": "01234567-89ab-cdef-0123-456789abcde2"},
             "properties": "not-an-object"
         }))
         .expect_err("must error");
@@ -304,7 +330,7 @@ mod tests {
     #[test]
     fn parse_input_rejects_non_array_children() {
         let e = parse_input(&json!({
-            "parent": {"page_id": "p"},
+            "parent": {"page_id": "01234567-89ab-cdef-0123-456789abcde2"},
             "properties": {"title": []},
             "children": {"not": "array"}
         }))
@@ -316,7 +342,7 @@ mod tests {
     fn build_create_body_emits_parent_and_properties() {
         let p = parse_input(&good_input()).unwrap();
         let body = build_create_body(&p);
-        assert_eq!(body["parent"]["database_id"], "db-xyz");
+        assert_eq!(body["parent"]["database_id"], "01234567-89ab-cdef-0123-456789abcde1");
         assert!(body["properties"].is_object());
         assert!(body.get("children").is_none());
     }
@@ -324,7 +350,7 @@ mod tests {
     #[test]
     fn build_create_body_includes_children_when_present() {
         let p = parse_input(&json!({
-            "parent": {"page_id": "p"},
+            "parent": {"page_id": "01234567-89ab-cdef-0123-456789abcde2"},
             "properties": {"title": []},
             "children": [{"object": "block", "type": "paragraph",
                           "paragraph": {"rich_text": []}}]

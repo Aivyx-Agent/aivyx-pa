@@ -70,8 +70,8 @@ impl Tool for N8nGetExecution {
          debugging a specific run. When false, the \
          response is metadata only: status, mode, \
          startedAt, stoppedAt, finished, retryOf, \
-         workflowId, and (on failure) the error \
-         message. Returns a structured error if the \
+         workflowId. The error message of a failed run \
+         needs `include_data`. Returns a structured error if the \
          execution id does not exist."
     }
 
@@ -129,20 +129,13 @@ fn parse_input(input: &Value) -> Result<(String, bool), String> {
     let obj = input
         .as_object()
         .ok_or_else(|| "input must be a JSON object".to_string())?;
-    let id = obj
-        .get("id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .ok_or_else(|| "input must include an `id` string field".to_string())?;
-    if id.is_empty() {
-        return Err("`id` must not be empty".to_string());
-    }
+    let id = super::id_field(input, "id")?;
     let include_data = match obj.get("include_data") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err("`include_data` must be a boolean".to_string()),
     };
-    Ok((id.to_string(), include_data))
+    Ok((id, include_data))
 }
 
 fn input_schema() -> Value {
@@ -150,7 +143,7 @@ fn input_schema() -> Value {
         "type": "object",
         "properties": {
             "id": {
-                "type": "string",
+                "type": ["string", "integer"],
                 "description": "Execution id from `n8n.list_executions`."
             },
             "include_data": {

@@ -46,7 +46,7 @@ impl Tool for ProtonRead {
 
     fn description(&self) -> &str {
         "Read one Proton Mail message by the `id` from proton.search: \
-         from, to, cc, subject, date, message_id, the text (at most 32 KiB; \
+         from, reply_to (where the sender wants answers, if given), to, cc, subject, date, message_id, the text (at most 32 KiB; \
          `truncated` says if it was cut) and attachment names (their \
          content is not available)."
     }
@@ -70,6 +70,7 @@ impl Tool for ProtonRead {
                     output: json!({
                         "id": m.uid,
                         "from": m.from,
+                        "reply_to": m.reply_to,
                         "to": m.to,
                         "cc": m.cc,
                         "subject": m.subject,

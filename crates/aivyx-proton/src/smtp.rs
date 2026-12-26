@@ -18,7 +18,16 @@ pub enum SmtpError {
     Auth(String),
     #[error("smtp protocol: {0}")]
     Protocol(String),
+    /// The whole message was handed over and no answer came: it may be on
+    /// its way.
+    #[error("no confirmation after handing over the message ({0})")]
+    Unconfirmed(String),
 }
+
+/// How long the server may take to accept a message. Bridge encrypts and
+/// delivers it to Proton before it answers. Less than a turn may take, so
+/// that the model hears what happened.
+pub const CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 
 pub struct Conn<S> {
     stream: BufReader<S>,
@@ -83,6 +92,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         }
         self.command("DATA").await?;
         self.expect(354).await?;
+        // From here on, only a clear "no" means that nothing was sent.
+        match tokio::time::timeout(CONFIRM_TIMEOUT, self.hand_over(data)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e @ SmtpError::Reply { .. })) => Err(e),
+            Ok(Err(e)) => Err(SmtpError::Unconfirmed(e.to_string())),
+            Err(_) => Err(SmtpError::Unconfirmed("it took too long".into())),
+        }
+    }
+
+    async fn hand_over(&mut self, data: &[u8]) -> Result<(), SmtpError> {
         let w = self.stream.get_mut();
         w.write_all(&dot_stuff(data)).await?;
         w.flush().await?;
@@ -280,5 +299,55 @@ mod tests {
         assert!(path("a@x>\r\nRCPT TO:<evil@x").is_err());
         assert!(path("nobody").is_err());
         assert_eq!(path(" a@x ").unwrap(), "a@x");
+    }
+
+    #[tokio::test]
+    async fn losing_the_connection_after_the_message_is_not_a_plain_failure() {
+        let script = |last| {
+            vec![("EHLO", "250 b\r\n"), ("MAIL FROM", "250 ok\r\n"), ("RCPT TO", "250 ok\r\n"), last]
+        };
+        // The server goes away once it has the whole message.
+        let mut whole = script(("DATA", "354 go\r\n"));
+        whole.push((".", ""));
+        let (stream, _srv) = server(false, whole);
+        let mut c = Conn::resume_after_tls(stream).await.unwrap();
+        let e = c.send("a@x.com", &["b@y.com".to_string()], b"x").await.unwrap_err();
+        assert!(matches!(e, SmtpError::Unconfirmed(_)), "{e}");
+
+        // Before that, and when it says no, nothing was sent.
+        let (stream, _srv) = server(false, script(("DATA", "")));
+        let mut c = Conn::resume_after_tls(stream).await.unwrap();
+        let e = c.send("a@x.com", &["b@y.com".to_string()], b"x").await.unwrap_err();
+        assert!(matches!(e, SmtpError::Protocol(_)), "{e}");
+        let mut refused = script(("DATA", "354 go\r\n"));
+        refused.push((".", "554 no\r\n"));
+        let (stream, _srv) = server(false, refused);
+        let mut c = Conn::resume_after_tls(stream).await.unwrap();
+        let e = c.send("a@x.com", &["b@y.com".to_string()], b"x").await.unwrap_err();
+        assert!(matches!(e, SmtpError::Reply { code: 554, .. }), "{e}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_never_confirms_is_given_up_on() {
+        let (client, srv) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let mut srv = BufReader::new(srv);
+            loop {
+                let mut line = String::new();
+                srv.read_line(&mut line).await.unwrap();
+                let reply = match line.trim_end() {
+                    "DATA" => "354 go\r\n",
+                    "." => std::future::pending().await,
+                    l if l.contains(' ') => "250 ok\r\n",
+                    _ => continue,
+                };
+                srv.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let mut c = Conn::resume_after_tls(client).await.unwrap();
+        let to = ["b@y.com".to_string()];
+        let sending = tokio::time::timeout(std::time::Duration::from_secs(3600), c.send("a@x.com", &to, b"x"));
+        let sending = sending.await.expect("it waits forever");
+        assert!(matches!(sending, Err(SmtpError::Unconfirmed(_))), "{sending:?}");
     }
 }

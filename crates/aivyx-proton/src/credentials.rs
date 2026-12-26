@@ -144,6 +144,7 @@ pub fn save(path: &Path, creds: &BridgeCredentials) -> Result<(), String> {
             .open(&tmp)
             .map_err(|e| format!("write {}: {e}", tmp.display()))?;
         f.write_all(text.as_bytes())
+            .and_then(|()| f.sync_all())
             .map_err(|e| format!("write {}: {e}", tmp.display()))?;
     }
     std::fs::rename(&tmp, path).map_err(|e| format!("write {}: {e}", path.display()))
