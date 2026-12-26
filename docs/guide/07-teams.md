@@ -29,10 +29,17 @@ multiplies what your assistant can take on without multiplying what can go wrong
 
 ## The Teams screen
 
-The **Teams** screen shows your active team — the lead and each specialist, their
-roles, what they're trusted to do, and the tools they hold. You can also edit the
-roster here: adjust roles, characters, and scopes, within the nine-member limit.
-Each member can even use its own model.
+**Teams**, under **Team** in the Studio, shows your team: a strip for the lead and
+one for each specialist. Open one to change its job, what it is told, the tools it
+may use and what it may reach. If a specialist asks for more than its lead has,
+the strip says what it won't get.
+
+Changes are kept until you choose **Save the team** or **Put it back**, also when
+you look at another page. A saved team works after a restart. **Have a team
+written for you** lets the model write all eight specialists from your profile;
+it is saved only when you save it.
+
+Each member can use a model of its own, set in the team file.
 
 ## Vertical packs
 

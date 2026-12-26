@@ -24,6 +24,11 @@ All notable changes to Aivyx are recorded here. This project adheres to
   the reason and your choices. A field note says if a tool was seen giving back
   its value. The map and the graph list everything on them below, in sentences,
   so nothing needs a mouse.
+- The Studio's **Team** uses strips too. Agents shows what you told your
+  assistant part by part, what it learned, and every change by day. A suggested
+  skill or tip is written out instead of shown as JSON, and can be reworded
+  before you approve it. A team you are changing, a profile text or a new skill
+  stays until you save it, also when you look at another page.
 - Documents keeps text you haven't saved: when you open something else it asks
   first, and it is still there after a look at another page.
 - A mission started from the Studio that can't be planned puts your words back
@@ -51,6 +56,11 @@ All notable changes to Aivyx are recorded here. This project adheres to
   and much sooner.
 - A suggested field note whose value came from a tool result that looks like a
   prompt injection says so in the Studio.
+- Agents listed the first 50 changes to the character, so newer ones never
+  showed once there were more. It now starts with the newest.
+- Teams: renaming the lead left the team without one, so it couldn't be saved.
+- Skills: a skill that couldn't be saved was cleared from the form, and one that
+  couldn't be forgotten said nothing.
 - The Audit screen showed some entries by their internal name only, and none of
   what they said.
 - The Studio connects again after the daemon restarts. Before, the page stayed

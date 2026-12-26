@@ -76,6 +76,9 @@ later; it is not built here.
 - `memory_view.rs`, `field_notes_view.rs`: the pages of Memory. The check for
   memories that disagree asks the model, so the daemon answers it beside the
   connection (`spawn_conflict_check`) and the page works on meanwhile.
+- `character_view.rs`, `skills_view.rs`, `teams_view.rs`, `playbooks_view.rs`:
+  the pages of Team. A suggested change to the character has its words in
+  `character_view.rs`; a new `PersonaDeltaCategory` needs some there.
 - `map_view.rs`: the map of dots and lines that Memory and Graph draw.
 - `crates/aivyx-desk`: turns stream events and the briefing into strips; shared
   with `aivyx-tui`. It must compile for wasm32.
@@ -97,9 +100,9 @@ An answer button takes a click only once the whole step has been shown and
 | Knowledge | **Wiki** | synthesized per-topic pages, each a strip (LLM summary + co-occurrence backlinks + source-entry count) over read-only IPC | ✅ Live (Ch. Codex) |
 | Knowledge | **Graph** | typed knowledge-graph view, with every entity as a strip under it: entity nodes + directed, predicate-labeled relation edges (force-laid-out) over read-only IPC; distinct from the Memory co-occurrence graph | ✅ Live (Ch. Lattice) |
 | Agent | **Create**\* | the guided agent-creation flow (Profile → Persona seed → access); first-run lands here when the Profile isn't yet declared | ✅ Live (Ch. Genesis) |
-| Agent | **Agents** | persona / soul / profile editor: direct Profile write + persona-governance loop (proposals + revert) — see §9 | ✅ Live (Ch. V) |
-| Agent | **Skills** | the skill library: every skill (operator-taught / agent-authored / agent-refined) with its WH.2 effectiveness, provenance, `domain`, version, lineage + the procedure on demand; pending proposals link to Agents; read-only `GetSkills` IPC | ✅ Live (Ch. Repertoire) |
-| Agent | **Teams** | the Nonagon roster: team header + member cards (role / trust / scopes / tools / soul) — see §10 | ✅ Live (Ch. Y) |
+| Agent | **Agents** | the profile field by field, what was learned, suggested changes, and the approved ones by day, each a strip — see §9 | ✅ Live (Ch. V) |
+| Agent | **Skills** | every skill as a strip with its use and effectiveness; opens to the procedure and lineage; teach, forget, and answer suggested ones | ✅ Live (Ch. Repertoire) |
+| Agent | **Teams** | the Nonagon roster, a strip per member that opens to its form; unsaved changes outlive a look at another page — see §10 | ✅ Live (Ch. Y) |
 | System | **Documents** | the agent workspace + the access-scoped fs_root as strips; a file opens, and is edited, on its own strip — see §11, §14 | ✅ Live (Ch. Z + DW) |
 | System | **Audit** | the audit trail as strips, newest first, 50 entries at a time; opens to every field; bookkeeping entries are counted and left out until asked for | ✅ Live (`/classic` retirement) |
 | System | **Sessions** | every active daemon session (channel, trust tier, created/last-active), replacing `/classic`'s own sessions pane | ✅ Live (`/classic` retirement) |

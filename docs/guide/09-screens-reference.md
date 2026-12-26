@@ -35,9 +35,9 @@ Some of these have their own page in this guide; this is the map.
 | **Wiki** | Your assistant's knowledge as readable per-topic pages (needs the smart memory profile). |
 | **Graph** | Your assistant's knowledge as a map of things and the named relationships between them (needs the smart memory profile — see [Memory](05-memory.md)). |
 | **Settings** | Access level, autonomy and token budgets (see [Access & settings](08-access-and-settings.md)). |
-| **Agents** | Edit the Profile and approve the character changes your assistant proposes (see [Skills & personality](06-skills-and-persona.md)). |
-| **Skills** | The library of things your assistant has learned to do. |
-| **Teams** | View and edit your team of specialists (see [Teams](07-teams.md)). |
+| **Agents** | What you told your assistant, what it learned about you, and the changes to its character it suggests (see [Skills & personality](06-skills-and-persona.md)). |
+| **Skills** | What your assistant has learned to do, and how well each skill works. Teach it one here. |
+| **Teams** | Your team: its lead and specialists, and what each may do (see [Teams](07-teams.md)). |
 | **Documents** | The files your assistant can reach. Open one to read, change, rename or delete it (see below). |
 | **MCP** | The status of any external tool servers you've connected. |
 | **Tools** | A searchable catalog of every tool your assistant has, with the permission each one needs. Each card says in a sentence what the tool does; **Details** shows the full text the model reads. |

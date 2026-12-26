@@ -30,10 +30,11 @@ working well.
 
 ### The Skills screen
 
-The **Skills** screen is your assistant's full skill library. Each skill shows
-how effective it's been, where it came from (you taught it, or it learned it),
-and how it has evolved. It's the read-only inventory; you approve and edit skills
-from the Agents screen.
+**Skills**, under **Team** in the Studio, lists everything your assistant has
+learned to do. Each skill says how often it was used and if it helps. Open one to
+read when it applies, what it does and who wrote it, or to have it forgotten.
+**Teach it a skill** adds one without a conversation. Skills it suggests are the
+yellow strips at the top.
 
 ## Persona — the character it earns
 
@@ -44,19 +45,23 @@ keep or avoid.
 
 Crucially, the assistant never changes its own character silently. When it learns
 something about how to work with you better, it **proposes** a change. You review
-it on the **Agents** screen and:
+it on the **Agents** page, or on the **Line**, and:
 
 - **Approve** it as-is,
-- **Edit** it first, then approve, or
-- **Reject** it.
+- **Change it** first, then approve (on the **Agents** page), or
+- **Turn it down**, with a reason if you like.
 
 Every approved change is recorded and **reversible** — you can revert any of it
-later. This is the self-learning loop, with you holding the steering wheel.
+later with **Take it back**. This is the self-learning loop, with you holding the steering wheel.
 
 ### The Agents screen
 
-The **Agents** screen is where identity lives. From here you:
+**Agents**, under **Team**, is where identity lives:
 
-- Edit the **Profile** directly (the identity you declared at setup).
-- Review and resolve the persona **proposals** your assistant has made.
-- Revert any change it learned that you've changed your mind about.
+- **Suggested to you**: the changes your assistant would like to make, in yellow.
+- **What you told it**: your **Profile**, one strip for each part. Open one,
+  change it, and save it. It is used after a restart. What you typed stays until
+  you save it or put it back.
+- **What it learned**: its persona, by kind.
+- **Changed today**, and on earlier days: every change you approved. Open one to
+  take it back.
