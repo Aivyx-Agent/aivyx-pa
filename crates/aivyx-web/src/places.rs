@@ -34,7 +34,6 @@ impl Place {
             Place::Line => &[
                 View::Command,
                 View::Missions,
-                View::MissionControl,
                 View::Board,
                 View::Schedules,
                 View::Reminders,
@@ -76,6 +75,8 @@ impl Place {
 pub struct Waiting {
     pub line: usize,
     pub board: usize,
+    /// Routines the assistant suggested.
+    pub routines: usize,
     pub notes: usize,
     /// Notifications nobody has looked at. News, not a question.
     pub unseen: usize,
@@ -87,6 +88,7 @@ impl Waiting {
         match view {
             View::Command => self.line,
             View::Board => self.board,
+            View::Schedules => self.routines,
             View::FieldNotes => self.notes,
             _ => 0,
         }
@@ -149,7 +151,7 @@ pub fn Header(view: Signal<View>, light: Signal<bool>, today: String, waiting: W
                         href: "#{v.slug()}",
                         "aria-current": if v == shown { "page" },
                         "{v.label()}"
-                        if here != Place::Line && waiting.at(v) > 0 || v == View::Board && waiting.board > 0 {
+                        if v != View::Command && waiting.at(v) > 0 {
                             span { class: "count", "{waiting.at(v)}" }
                         }
                         if v == View::Notifications && waiting.unseen > 0 {
@@ -226,8 +228,8 @@ mod tests {
 
     #[test]
     fn a_place_counts_what_waits_behind_it() {
-        let w = Waiting { line: 2, board: 1, notes: 3, unseen: 9 };
-        assert_eq!(w.in_place(Place::Line), 3);
+        let w = Waiting { line: 2, board: 1, routines: 1, notes: 3, unseen: 9 };
+        assert_eq!(w.in_place(Place::Line), 4);
         assert_eq!(w.in_place(Place::Memory), 3);
         assert_eq!(w.in_place(Place::Record), 0, "news is not a question");
     }

@@ -83,6 +83,26 @@ pub struct UpcomingItem {
     pub link: String,
 }
 
+/// A routine's name as a person reads it (onboarding audit 3, L2): the
+/// starter routines in words, any other name with its dashes as spaces.
+pub fn routine_words(name: &str) -> String {
+    match name {
+        "environment-review" => "A look over its workspace".into(),
+        "nightly-reflection" => "Tidying up its memory".into(),
+        "health-check" => "A quick check that it's working".into(),
+        "weekly-digest" => "Your weekly digest".into(),
+        "trend-scan" => "A web scan for news you care about".into(),
+        other => {
+            let spaced = other.replace(['-', '_'], " ");
+            let mut chars = spaced.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect(),
+                None => spaced,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,5 +162,13 @@ mod tests {
         }"#;
         let b: Briefing = serde_json::from_str(json).unwrap();
         assert!(!b.spend_untracked);
+    }
+
+    #[test]
+    fn routines_read_in_plain_words() {
+        assert_eq!(routine_words("health-check"), "A quick check that it's working");
+        assert_eq!(routine_words("weekly-digest"), "Your weekly digest");
+        assert_eq!(routine_words("water-the-plants"), "Water the plants");
+        assert_eq!(routine_words(""), "");
     }
 }

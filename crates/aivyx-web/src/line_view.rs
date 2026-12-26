@@ -503,6 +503,7 @@ fn Extras(id: Id, extra: Extra) -> Element {
     let ws = use_context::<Sender>();
     let mut line = use_context::<Signal<LineUi>>();
     let mut sure = use_signal(|| false);
+    let mission = line.peek().desk.board.mission_of(id).map(str::to_string);
     let mut control = move |what: Control| {
         let messages = line.write().control(id, what);
         send(ws, messages);
@@ -534,7 +535,11 @@ fn Extras(id: Id, extra: Extra) -> Element {
                             if sure() { "Yes, stop the mission" } else { "Stop" }
                         }
                     }
-                    a { href: "#mission-control", "Show its steps as a graph" }
+                    a {
+                        href: "#missions",
+                        onclick: move |_| *crate::missions_view::OPEN.write() = mission.clone(),
+                        "Show its steps as a drawing"
+                    }
                 },
             }
         } }

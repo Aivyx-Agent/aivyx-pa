@@ -273,6 +273,23 @@ impl TeamMissionRecord {
     }
 }
 
+/// How a goal starts that the daemon wrote for a task on the board.
+pub const BOARD_BRIEF: &str = "Work this task from the operator's board.";
+
+/// A goal as a title. A task from the board is called what it is called
+/// there, and of any other long goal the first line stands for all of it.
+pub fn goal_title(goal: &str) -> String {
+    let mut lines = goal.trim().lines();
+    let first = lines.next().unwrap_or_default().trim_end();
+    if first == BOARD_BRIEF {
+        let named = |l: &str| l.strip_prefix("Task: ").or_else(|| l.strip_prefix("Task (written by an agent): ")).map(str::to_string);
+        if let Some(task) = lines.clone().find_map(named) {
+            return task;
+        }
+    }
+    if lines.next().is_some() { format!("{first} …") } else { first.to_string() }
+}
+
 /// A client-agnostic projection of a [`TeamMissionRecord`] for the Missions
 /// feed (Chapter L.6). Carries only primitives + this module's own enums so a
 /// client maps it to its view-model without depending on the engine types.
@@ -373,6 +390,15 @@ fn now_millis() -> u64 {
 mod tests {
     use super::*;
     use aivyx_team_types::Step;
+
+    #[test]
+    fn a_board_task_is_called_what_it_is_called_on_the_board() {
+        let brief = |label: &str| format!("{BOARD_BRIEF}\n\nGoal: A book\nProject: Recipes\n{label}: Bake it\n\nTask: not this one\n");
+        assert_eq!(goal_title(&brief("Task")), "Bake it");
+        assert_eq!(goal_title(&brief("Task (written by an agent)")), "Bake it");
+        assert_eq!(goal_title("Bake it\nTask: slowly"), "Bake it …");
+        assert_eq!(goal_title(" Bake it\n"), "Bake it");
+    }
 
     fn sample(id: &str) -> TeamMissionRecord {
         let plan = MissionPlan::new(

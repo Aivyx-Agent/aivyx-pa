@@ -10,10 +10,15 @@ use aivyx_line::visible;
 use dioxus::prelude::*;
 
 use crate::slip::{Slip, Tone};
-use crate::{Sender, get_team_roster_query, lead_scopes, team_display_name, team_name_from_display, trust_from_label, trust_label};
+use crate::{Sender, get_team_roster_query, team_display_name, team_name_from_display, trust_from_label, trust_label};
 
 /// Specialists beside the lead.
 const MOST_SPECIALISTS: usize = 8;
+
+/// What the lead may do. A specialist can't be given more.
+fn lead_scopes(team: &TeamConfig) -> HashSet<String> {
+    team.members.iter().find(|m| m.name == team.lead).map(|m| m.capability_scopes.iter().cloned().collect()).unwrap_or_default()
+}
 
 #[derive(Clone, Default, PartialEq)]
 pub struct TeamsState {

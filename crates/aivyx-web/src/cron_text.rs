@@ -15,7 +15,8 @@ const DAYS: [(&str, &str); 7] = [
     ("SUN", "Sunday"),
 ];
 
-fn day_name(s: &str) -> Option<&'static str> {
+/// A day of the week, from how a pattern writes it.
+pub fn day_name(s: &str) -> Option<&'static str> {
     // Numbered days follow the `cron` crate the scheduler uses:
     // Sunday = 1 … Saturday = 7 (so `1` is *not* Monday).
     if let Ok(n) = s.parse::<usize>() {

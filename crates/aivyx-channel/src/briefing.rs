@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aivyx_audit::{AuditEvent, AutoNotifyOutcomeSummary, PersistentAuditLog, SignedEntry};
-use aivyx_ipc::briefing::{Briefing, LogEntry, NeedsYouAction, NeedsYouItem, UpcomingItem};
+use aivyx_ipc::briefing::{Briefing, LogEntry, NeedsYouAction, NeedsYouItem, UpcomingItem, routine_words};
 use aivyx_storage::DomainHandle;
 
 /// How many log lines the page shows.
@@ -28,25 +28,6 @@ const IN_PROGRESS_CAP: usize = 3;
 /// (onboarding audit 3, L1).
 const UPCOMING_CAP: usize = 5;
 
-/// A routine's name as a person reads it (onboarding audit 3, L2): the
-/// starter routines in words, any other name with its dashes as spaces.
-fn routine_sentence(name: &str) -> String {
-    match name {
-        "environment-review" => "A look over its workspace".into(),
-        "nightly-reflection" => "Tidying up its memory".into(),
-        "health-check" => "A quick check that it's working".into(),
-        "weekly-digest" => "Your weekly digest".into(),
-        "trend-scan" => "A web scan for news you care about".into(),
-        other => {
-            let spaced = other.replace(['-', '_'], " ");
-            let mut chars = spaced.chars();
-            match chars.next() {
-                Some(first) => first.to_uppercase().chain(chars).collect(),
-                None => spaced,
-            }
-        }
-    }
-}
 /// Tool bases whose completed calls aren't "changes" for the log, beside
 /// read-only bases and `memory.*` (which gets its own line).
 /// - `workspace`: the assistant's own notebook; every op (read or write)
@@ -375,7 +356,7 @@ pub fn compose(f: &Facts, now: i64) -> Briefing {
         .take(UPCOMING_CAP)
         .map(|u| UpcomingItem {
             at_unix: Some(u.at_unix),
-            sentence: routine_sentence(&u.name),
+            sentence: routine_words(&u.name),
             link: "schedules".into(),
         })
         .collect();
@@ -742,9 +723,9 @@ pub async fn gather(src: &BriefingSources<'_>, last_here: Option<i64>, now: i64)
             if m.phase == aivyx_ipc::team_mission::TeamMissionPhase::AwaitingApproval
                 && let Some(step) = &m.pending_gate
             {
-                f.team_gates.push(TeamGateFact { mission_id: m.id.clone(), step: step.clone(), goal: m.goal.clone() });
+                f.team_gates.push(TeamGateFact { mission_id: m.id.clone(), step: step.clone(), goal: aivyx_ipc::goal_title(&m.goal) });
             } else if !m.phase.is_terminal() {
-                f.in_progress.push(m.goal.clone());
+                f.in_progress.push(aivyx_ipc::goal_title(&m.goal));
             }
         }
     }
@@ -1033,14 +1014,6 @@ mod tests {
     }
 
     /// Onboarding audit 3 (L2): routines read as words, not their names.
-    #[test]
-    fn routines_read_in_plain_words() {
-        assert_eq!(routine_sentence("health-check"), "A quick check that it's working");
-        assert_eq!(routine_sentence("weekly-digest"), "Your weekly digest");
-        assert_eq!(routine_sentence("water-the-plants"), "Water the plants");
-        assert_eq!(routine_sentence(""), "");
-    }
-
     #[test]
     fn reminders_coming_up_read_soonest_first_with_a_relative_time() {
         let mut f = base();

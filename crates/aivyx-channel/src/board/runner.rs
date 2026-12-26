@@ -55,8 +55,8 @@ fn brief_body(task: &Task, project: &Project, goal: &Goal) -> String {
         "Task"
     };
     let mut out = format!(
-        "Work this task from the operator's board.\n\nGoal: {}\nProject: {}\n{task_label}: {}\n",
-        goal.title, project.title, task.title
+        "{}\n\nGoal: {}\nProject: {}\n{task_label}: {}\n",
+        aivyx_ipc::team_mission::BOARD_BRIEF, goal.title, project.title, task.title
     );
     if !task.description.trim().is_empty() {
         out.push_str(&format!("\n{}\n", task.description.trim()));

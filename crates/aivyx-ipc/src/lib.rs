@@ -68,7 +68,7 @@ pub use persona::{
     ProposedPersonaDelta,
 };
 pub use team_mission::{
-    TeamMissionPhase, TeamMissionRecord, TeamMissionView, TeamStepState, TeamStepView,
+    TeamMissionPhase, TeamMissionRecord, TeamMissionView, TeamStepState, TeamStepView, goal_title,
 };
 // Chapter Y — the team roster types, for the Studio's Teams screen.
 pub use aivyx_team_types::{TeamConfig, TeamMember, TrustTier};

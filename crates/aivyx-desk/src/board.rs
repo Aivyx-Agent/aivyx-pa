@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use aivyx_ipc::briefing::{Briefing, NeedsYouAction, NeedsYouItem};
 use aivyx_ipc::team_mission::ABORTED_BY_OPERATOR;
-use aivyx_ipc::{TeamMissionPhase, TeamMissionRecord, TeamStepState};
+use aivyx_ipc::{TeamMissionPhase, TeamMissionRecord, TeamStepState, goal_title};
 use aivyx_line::{Id, Kind, Line, Note, PageLine, State, Strip};
 use chrono::{DateTime, Local, TimeZone};
 use serde_json::Value;
@@ -789,7 +789,7 @@ impl Board {
             amount: format!("{done} of {total}"),
             page,
             phase: Some(m.goal.clone()),
-            ..Strip::new(0, state, Kind::Member("mission".into()), first_line(&m.goal))
+            ..Strip::new(0, state, Kind::Member("mission".into()), goal_title(&m.goal))
         };
         self.keep(&key, strip, ask);
     }
@@ -884,7 +884,7 @@ impl Board {
         for item in &b.coming_up {
             let Some(at) = item.at_unix else {
                 // The missions' own strips say more.
-                let shown = |m: &TeamMissionRecord| item.sentence.contains(m.goal.as_str());
+                let shown = |m: &TeamMissionRecord| item.sentence.contains(&goal_title(&m.goal));
                 let missions = news.missions.as_deref().unwrap_or_default();
                 if missions.iter().any(shown) || (item.sentence.starts_with("and ") && !missions.is_empty()) {
                     continue;

@@ -13,13 +13,12 @@
 use aivyx_ipc::protocol::{
     DaemonEnvelope, DiscordConfigView, DocEntry, DocFile, EmailConfigView, FrontendMessage,
     GalleryImage, NotificationHistoryEntry, NotifyTargetConfigView, NotifyTargetView,
-    QueryPayload, QueryResponsePayload, ReflectionScheduleConfigView, ReminderView,
+    QueryPayload, QueryResponsePayload, ReflectionScheduleConfigView,
     RoutingStatusView, ScheduleView, SessionSummary, SlackConfigView, StreamEventPayload,
     TelegramConfigView,
 };
 use aivyx_ipc::{
-    LoopRunState, TeamConfig, TeamMissionPhase, TeamMissionView,
-    TeamStepState, TeamStepView, TrustTier,
+    TeamMissionView, TrustTier,
 };
 use std::collections::{HashMap, HashSet};
 use character_view::AgentsState;
@@ -44,7 +43,13 @@ mod guide;
 mod guide_view;
 mod line_state;
 mod line_view;
+mod loop_view;
 mod map_view;
+mod missions_view;
+mod reminders_view;
+mod schedules_view;
+mod steps_view;
+mod when;
 mod mcp_view;
 mod memory_view;
 mod models_view;
@@ -103,12 +108,6 @@ type Sender = Coroutine<FrontendMessage>;
 enum View {
     Command,
     Missions,
-    /// Chapter Mission Control — a live view of ONE active mission's
-    /// LEAD/specialist graph, with drill-in and controls (approve/reject,
-    /// abort, pause/resume). Distinct from `Missions` (a flat list/history
-    /// plus a "start a new mission" bar) — this is the deep-dive,
-    /// one-mission-at-a-time surface.
-    MissionControl,
     /// Chapter Chime — cron routines: config/operator/agent-created
     /// schedules, with create/toggle/delete + the agent-proposal
     /// approval flow.
@@ -171,11 +170,10 @@ impl View {
     /// Every view — drives the command palette + slug lookup. NOT the
     /// header's order: `Audit`/`Sessions` (`/classic` retirement) are appended here
     /// in no particular order; `places` says where each is shown.
-    const ALL: [View; 29] = [
+    const ALL: [View; 28] = [
         View::Command,
         View::Chat,
         View::Missions,
-        View::MissionControl,
         View::Schedules,
         View::Notifications,
         View::Memory,
@@ -208,7 +206,6 @@ impl View {
         match self {
             View::Command => "line",
             View::Missions => "missions",
-            View::MissionControl => "mission-control",
             View::Schedules => "schedules",
             View::Notifications => "notifications",
             View::Chat => "chat",
@@ -244,6 +241,10 @@ impl View {
         if s == "command" {
             return Some(View::Command);
         }
+        // Its graph is on a mission's own page now.
+        if s == "mission-control" {
+            return Some(View::Missions);
+        }
         View::ALL.into_iter().find(|v| v.slug() == s)
     }
 
@@ -252,7 +253,6 @@ impl View {
         match self {
             View::Command => "Today",
             View::Missions => "Missions",
-            View::MissionControl => "Mission Control",
             View::Schedules => "Schedules",
             View::Notifications => "Notifications",
             View::Chat => "Write a strip",
@@ -343,74 +343,6 @@ struct ConsentInfo {
     can_allow_here: bool,
 }
 
-/// Chapter I Phase 188 — the Loop screen's state: the daemon's
-/// autonomous-loop run status, fanned in by `read_task` from
-/// `QueryResponsePayload::LoopStatus`. `loaded` distinguishes "still
-/// loading" from "daemon reports armed=false, nothing running" (same
-/// convention `McpState`/`ToolsState` already use).
-#[derive(Clone, Default, PartialEq)]
-struct LoopUiState {
-    state: LoopRunState,
-    remaining: usize,
-    armed: bool,
-    gate_enabled: bool,
-    max_run_secs: Option<u64>,
-    max_run_tokens: Option<u64>,
-    max_run_usd: Option<f64>,
-    max_idle_iterations: u32,
-    loaded: bool,
-    /// The last Start/Stop attempt's outcome, for the inline banner.
-    /// `None` before any control action this session.
-    last_control_result: Option<(bool, String)>,
-}
-
-/// Chapter I Phase 188 — the Reminders screen's state: pending
-/// reminders, fanned in by `read_task` from
-/// `QueryResponsePayload::Reminders`. Read-only, matching the TUI
-/// Dashboard's own posture for the same data (Phase 186) -- no
-/// set/cancel UI exists in Studio either.
-#[derive(Clone, Default, PartialEq)]
-struct RemindersState {
-    reminders: Vec<ReminderView>,
-    loaded: bool,
-}
-
-/// Chapter I Phase 188 — a reminder's due time as a short relative
-/// offset. Plain integer-second arithmetic, matching
-/// `crates/aivyx-tui/src/render.rs`'s own `format_due_offset` (a
-/// separate, non-wasm crate -- nothing is literally shared, this is
-/// an independent re-implementation of the same approach for the
-/// same reason: no new date/time dependency in this wasm-clean
-/// crate).
-fn format_due_offset(due_unix: i64, now_unix: i64) -> String {
-    let delta = due_unix.saturating_sub(now_unix);
-    let abs = delta.unsigned_abs();
-    let (value, unit) = if abs < 60 {
-        (abs, "s")
-    } else if abs < 3_600 {
-        (abs / 60, "m")
-    } else if abs < 86_400 {
-        (abs / 3_600, "h")
-    } else {
-        (abs / 86_400, "d")
-    };
-    if delta >= 0 {
-        format!("in {value}{unit}")
-    } else {
-        format!("{value}{unit} overdue")
-    }
-}
-
-/// Chapter I Phase 188 — pure Start/Stop button-disabled logic for the
-/// Loop screen. Returns `(start_disabled, stop_disabled)`. Extracted
-/// as its own function so it's testable without rendering anything —
-/// this crate's own established convention (see `mcp_health_chip`).
-fn loop_button_state(armed: bool, active: bool) -> (bool, bool) {
-    let start_disabled = !armed || active;
-    let stop_disabled = !active;
-    (start_disabled, stop_disabled)
-}
-
 /// Studio Gallery state — recent images generated via the `comfyui`
 /// `[[mcp_server]]`, read from ComfyUI's own `/history` API (not the MCP
 /// tool surface). Read-only snapshot fanned in by `ws_task`. `available`
@@ -421,19 +353,6 @@ struct GalleryState {
     available: bool,
     images: Vec<GalleryImage>,
     loaded: bool,
-}
-
-/// Chapter Mission Control — the abort/pause/resume control surface's own
-/// last-outcome banner. A dedicated struct (not a bare `Signal<Option<
-/// (bool, String)>>`) matches every other panel's own state-struct-plus-
-/// notice convention (`SettingsState`, `TeamsState`, ...) and can't
-/// collide with any other context by type the way a bare `Signal<Option<
-/// (bool, String)>>` could.
-#[derive(Clone, Default, PartialEq)]
-struct MissionControlUi {
-    /// Last abort/pause/resume outcome: `(ok, message)`. `None` until the
-    /// first control click fails or succeeds.
-    notice: Option<(bool, String)>,
 }
 
 /// Documents browser state — Chapter Z. The active root + path + the current
@@ -509,16 +428,6 @@ struct NotificationsState {
 #[derive(Clone, Default, PartialEq)]
 struct SessionsState {
     sessions: Vec<SessionSummary>,
-}
-
-/// Chapter Chime — Schedules screen UI state (the list itself lives in
-/// `Dashboard::schedules`, already polled every 5 s).
-#[derive(Clone, Default, PartialEq)]
-struct SchedulesUi {
-    /// `(ok, text)` outcome of the last mutation ack.
-    notice: Option<(bool, String)>,
-    /// Two-step delete: the schedule_id awaiting its confirm click.
-    confirm_delete: Option<String>,
 }
 
 /// POLISH_WAVES.md sub-project 7 plan 2 — notify-target/channel-adapter
@@ -742,10 +651,10 @@ fn App() -> Element {
     let mcp = use_signal(McpState::default);
     let tools = use_signal(ToolsState::default);
     let gallery = use_signal(GalleryState::default);
-    let schedules_ui = use_signal(SchedulesUi::default);
+    let forms = use_signal(form::Forms::default);
     let notifications = use_signal(NotificationsState::default);
-    let loop_ui = use_signal(LoopUiState::default);
-    let reminders_ui = use_signal(RemindersState::default);
+    let loop_ui = use_signal(loop_view::LoopUiState::default);
+    let reminders_ui = use_signal(reminders_view::RemindersState::default);
     let board_ui = use_signal(board_view::BoardUi::default);
     let secrets_ui = use_signal(secrets_view::SecretsUi::default);
     let field_notes_ui = use_signal(field_notes_view::FieldNotesUi::default);
@@ -754,24 +663,6 @@ fn App() -> Element {
     let audit_page = use_signal(record_view::AuditState::default);
     let sessions_page = use_signal(SessionsState::default);
     let session = use_signal(|| None::<String>);
-    // Chapter Mission Control — pure UI-navigation state (which mission's
-    // graph is currently open); never written by `ws_task`'s coroutine, so
-    // deliberately not threaded into its parameter list below. Passed to
-    // `MissionControlPanel` as an explicit prop (see its call site below),
-    // NOT via `use_context_provider` -- `Signal<Option<String>>` is also
-    // `session`'s own context type (above), and Dioxus
-    // contexts are keyed purely by type: a second `use_context_provider`
-    // for the same type in the same scope silently overwrites the first.
-    // Providing this one shadowed `session` and broke every
-    // `use_context::<Signal<Option<String>>>()` read. Do not re-add the
-    // provider call for this signal.
-    let selected_mission = use_signal(|| None::<String>);
-    // Chapter Mission Control — the abort/pause/resume control surface's
-    // last-outcome banner. Safe to provide via context: `MissionControlUi`
-    // is a dedicated struct type (see its definition below), so it can't
-    // collide with any other context the way a bare `Signal<Option<(bool,
-    // String)>>` could.
-    let mission_ui = use_signal(MissionControlUi::default);
     // Routing visibility B4 — the router's state for the header, the
     // Models screen and the Line's consent card.
     let routing = use_signal(RoutingUi::default);
@@ -779,9 +670,9 @@ fn App() -> Element {
     let ws: Sender = use_coroutine(move |rx| {
         ws_task(
             rx, missions, running_overlay, dashboard, memory, wiki, lattice, settings, agents,
-            teams, documents, voice, skills, mcp, tools, gallery, schedules_ui,
+            teams, documents, voice, skills, mcp, tools, gallery, forms,
             notifications, loop_ui, reminders_ui, board_ui, secrets_ui, field_notes_ui, playbooks_ui, notify_config_ui, audit_page, sessions_page, connected, session,
-            mission_ui, server_info, routing, line,
+            server_info, routing, line,
         )
     });
     use_context_provider(|| ws);
@@ -800,7 +691,7 @@ fn App() -> Element {
     use_context_provider(|| mcp);
     use_context_provider(|| tools);
     use_context_provider(|| gallery);
-    use_context_provider(|| schedules_ui);
+    use_context_provider(|| forms);
     use_context_provider(|| notifications);
     use_context_provider(|| loop_ui);
     use_context_provider(|| reminders_ui);
@@ -824,9 +715,7 @@ fn App() -> Element {
     use_context_provider(|| missions);
     // Out here so that a look at another page doesn't lose what was typed.
     use_context_provider(|| Signal::new(documents_view::Draft::default()));
-    use_context_provider(|| running_overlay);
     use_context_provider(|| session);
-    use_context_provider(|| mission_ui);
     use_context_provider(|| routing);
     // The Guide's page, so an empty screen can link straight to its page
     // (`SetupHint`). The only `Signal<usize>` context.
@@ -965,6 +854,7 @@ fn App() -> Element {
     let waiting = places::Waiting {
         line: line.read().desk.board.line.held().len(),
         board: board_view::review_count(&board_ui().snapshot),
+        routines: schedules_view::waiting(&dashboard.read().schedules),
         notes: field_notes_view::queue_count(&field_notes_ui().notebook),
         unseen: {
             let n = notifications();
@@ -1050,7 +940,7 @@ fn App() -> Element {
                             "Load again"
                         }
                         button {
-                            class: "btn btn-glass btn-xs",
+                            class: "btn btn-xs",
                             onclick: move |_| {
                                 // `server_info` is passed PLAIN (non-`mut`) into `App`'s
                                 // `use_coroutine` call per this file's established
@@ -1069,18 +959,15 @@ fn App() -> Element {
                 main { class: "view", id: "main-content", tabindex: "-1",
                     match view() {
                         View::Command | View::Chat => rsx! { line_view::LinePanel {} },
-                        View::Missions => rsx! { MissionsPanel { missions: missions() } },
-                        View::MissionControl => rsx! {
-                            MissionControlPanel { missions: missions(), selected_mission }
-                        },
-                        View::Schedules => rsx! { SchedulesPanel {} },
+                        View::Missions => rsx! { missions_view::MissionsPanel { missions: missions() } },
+                        View::Schedules => rsx! { schedules_view::SchedulesPanel {} },
                         View::Notifications => rsx! { record_view::NotificationsPanel {} },
                         View::Memory => rsx! { memory_view::MemoryPanel {} },
                         View::Wiki => rsx! { memory_view::WikiPanel {} },
                         View::Lattice => rsx! { memory_view::GraphPanel {} },
                         View::Skills => rsx! { skills_view::SkillsPanel {} },
-                        View::Loop => rsx! { LoopPanel {} },
-                        View::Reminders => rsx! { RemindersPanel {} },
+                        View::Loop => rsx! { loop_view::LoopPanel {} },
+                        View::Reminders => rsx! { reminders_view::RemindersPanel {} },
                         View::Board => rsx! { board_view::BoardPanel {} },
                         View::Secrets => rsx! { secrets_view::SecretsPanel {} },
                         View::FieldNotes => rsx! { field_notes_view::FieldNotesPanel {} },
@@ -1226,25 +1113,6 @@ mod guide_page_tests {
     }
 }
 
-/// Generic loading skeleton — `rows` shimmer cards stacked vertically. For
-/// list-style screens (Memory entries, Documents files, Teams roster). Reuses
-/// the `.feed` layout so the swap to real rows causes no shift.
-#[component]
-fn SkeletonList(rows: usize) -> Element {
-    rsx! {
-        div { class: "feed",
-            for i in 0..rows {
-                div { key: "{i}", class: "glass-card",
-                    span { class: "skeleton sk-line sk-w40" }
-                    span { class: "skeleton sk-line sk-w80" }
-                }
-            }
-        }
-    }
-}
-
-/// Generic loading skeleton — `cards` shimmer cards in the auto-fill grid. For
-/// grid-style screens (Skills, MCP).
 /// The index of a Guide page by its id (`"memory"`), or the first page.
 fn guide_index(id: &str) -> usize {
     guide::PAGES.iter().position(|p| p.id == id).unwrap_or(0)
@@ -1288,619 +1156,6 @@ fn SetupHint(
     }
 }
 
-#[component]
-fn SkeletonCards(cards: usize) -> Element {
-    rsx! {
-        div { class: "mcp-grid",
-            for i in 0..cards {
-                div { key: "{i}", class: "glass-card",
-                    span { class: "skeleton sk-line sk-w50" }
-                    span { class: "skeleton sk-line sk-w70" }
-                    span { class: "skeleton sk-line sk-w30" }
-                }
-            }
-        }
-    }
-}
-
-// ── Chapter Chime — the Schedules screen ────────────────────────────────
-
-fn schedules_refresh_query() -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-schedules".to_string(),
-        payload: QueryPayload::GetSchedules,
-    }
-}
-
-fn reflection_schedule_configs_query() -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-reflection-configs".to_string(),
-        payload: QueryPayload::GetReflectionScheduleConfigs,
-    }
-}
-fn set_reflection_schedule_query(entry: ReflectionScheduleConfigView) -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-reflection-set".to_string(),
-        payload: QueryPayload::SetReflectionSchedule {
-            name: entry.name,
-            cron: entry.cron,
-            lookback_window_secs: entry.lookback_window_secs,
-            enabled: entry.enabled,
-        },
-    }
-}
-fn delete_reflection_schedule_query(name: String) -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-reflection-delete".to_string(),
-        payload: QueryPayload::DeleteReflectionSchedule { name },
-    }
-}
-
-/// Sort key: agent proposals awaiting approval first, then enabled
-/// routines, then the rest, each bucket alphabetical.
-fn schedule_sort_key(v: &ScheduleView) -> (u8, String) {
-    let bucket = if v.created_by == "agent" && !v.enabled {
-        0
-    } else if v.enabled {
-        1
-    } else {
-        2
-    };
-    (bucket, v.name.clone())
-}
-
-#[component]
-fn SchedulesPanel() -> Element {
-    let ws = use_context::<Sender>();
-    let dashboard = use_context::<Signal<Dashboard>>();
-    let mut ui = use_context::<Signal<SchedulesUi>>();
-    let connected = use_context::<Signal<bool>>();
-
-    // Fresh list on open (the 5 s poll keeps it live afterwards).
-    use_future(move || async move {
-        ws.send(schedules_refresh_query());
-        ws.send(reflection_schedule_configs_query());
-    });
-
-    let mut name = use_signal(String::new);
-    // Chime UX pass (operator finding): a raw 7-field cron is developer
-    // UX. The builder generates it from frequency + time + day; the raw
-    // field stays available as "Custom (advanced)".
-    let mut freq = use_signal(|| "daily".to_string());
-    let mut at_time = use_signal(|| "09:00".to_string());
-    let mut weekday = use_signal(|| "Mon".to_string());
-    let mut every_hours = use_signal(|| "6".to_string());
-    let mut cron = use_signal(String::new);
-    let mut prompt = use_signal(String::new);
-    let mut start_enabled = use_signal(|| true);
-    // POLISH_WAVES.md sub-project 7 plan 3 — the reflection-schedules
-    // section's own add/edit state, separate from the regular-schedule
-    // form above.
-    let mut refl_editing = use_signal(|| None::<ReflectionScheduleConfigView>);
-    let mut refl_adding = use_signal(|| false);
-
-    // The generated cron + a human sentence, from the builder state.
-    let built = use_memo(move || {
-        let (h, m) = {
-            let t = at_time();
-            let mut it = t.splitn(2, ':');
-            let h = it.next().unwrap_or("9").trim_start_matches('0');
-            let m = it.next().unwrap_or("0").trim_start_matches('0');
-            (
-                if h.is_empty() { "0".to_string() } else { h.to_string() },
-                if m.is_empty() { "0".to_string() } else { m.to_string() },
-            )
-        };
-        match freq().as_str() {
-            "daily" => (
-                format!("0 {m} {h} * * * *"),
-                format!("fires daily at {}", at_time()),
-            ),
-            "weekly" => (
-                format!("0 {m} {h} * * {} *", weekday()),
-                format!("fires every {} at {}", weekday(), at_time()),
-            ),
-            "hourly" => (
-                format!("0 0 */{} * * * *", every_hours()),
-                format!("fires every {} hours", every_hours()),
-            ),
-            _ => (cron().trim().to_string(), "custom cron (advanced)".to_string()),
-        }
-    });
-
-    let mut rows = dashboard().schedules.clone();
-    rows.sort_by_key(schedule_sort_key);
-    let pending: usize = rows
-        .iter()
-        .filter(|r| r.created_by == "agent" && !r.enabled)
-        .count();
-
-    let create = move |_| {
-        let n = name().trim().to_string();
-        let c = built().0;
-        let pr = prompt().trim().to_string();
-        if n.is_empty() || c.is_empty() || pr.is_empty() {
-            ui.write().notice =
-                Some((false, "name, cron, and prompt are all required".into()));
-            return;
-        }
-        ws.send(FrontendMessage::CreateSchedule {
-            id: format!("mc-sched-create-{n}"),
-            name: n,
-            cron: c,
-            prompt: pr,
-            enabled: start_enabled(),
-        });
-        ws.send(schedules_refresh_query());
-        name.set(String::new());
-        cron.set(String::new());
-        prompt.set(String::new());
-    };
-
-    rsx! {
-        if let Some((ok, text)) = ui().notice {
-            div {
-                class: "glass-card",
-                style: if ok {
-                    "border-left: 3px solid var(--ok, #16a34a); margin-bottom: 12px; padding: 8px 12px;"
-                } else {
-                    "border-left: 3px solid var(--danger, #b91c1c); margin-bottom: 12px; padding: 8px 12px;"
-                },
-                p { class: "help", "{text}" }
-            }
-        }
-        div { class: "dash-grid",
-            div { class: "dash-main",
-                section { class: "panel",
-                    div { class: "panel-head",
-                        h3 { "Schedules" }
-                        span { class: "label-tech",
-                            if pending > 0 {
-                                "{rows.len()} total · {pending} awaiting approval"
-                            } else {
-                                "{rows.len()} total"
-                            }
-                        }
-                    }
-                    if rows.is_empty() {
-                        div { class: "glass-card empty",
-                            p { class: "help", "No schedules yet — create one below, or ask the agent to schedule something." }
-                        }
-                    } else {
-                        div { class: "feed",
-                            for r in rows.iter() {
-                                ScheduleAdminRow { schedule: r.clone() }
-                            }
-                        }
-                    }
-                }
-                section { class: "panel",
-                    div { class: "panel-head",
-                        h3 { "Reflection schedules" }
-                        button {
-                            class: "btn btn-primary btn-xs",
-                            onclick: move |_| { refl_editing.set(None); refl_adding.set(true); },
-                            "Add reflection schedule"
-                        }
-                    }
-                    p { class: "help",
-                        "Distinct from regular schedules above — each entry fires a canonical \
-                         reflection turn (outcome-summary input, persistent proposal store) on \
-                         its own cron. role_override/skip_when_idle/min_audit_entries_to_fire \
-                         stay TOML-only for now."
-                    }
-                    if refl_adding() || refl_editing().is_some() {
-                        ReflectionScheduleForm {
-                            key: "{refl_editing().map(|e| e.name.clone()).unwrap_or_else(|| \"new\".to_string())}",
-                            initial: refl_editing(),
-                            on_cancel: move |_| { refl_adding.set(false); refl_editing.set(None); },
-                            on_save: move |entry: ReflectionScheduleConfigView| {
-                                ws.send(set_reflection_schedule_query(entry));
-                                refl_adding.set(false);
-                                refl_editing.set(None);
-                            },
-                        }
-                    } else if dashboard().reflection_schedules.is_empty() {
-                        div { class: "glass-card empty", p { class: "help", "No `[[reflection_schedule]]` entries configured yet." } }
-                    } else {
-                        div { class: "feed",
-                            for r in dashboard().reflection_schedules.iter() {
-                                {
-                                    let r2 = r.clone();
-                                    let rname = r.name.clone();
-                                    rsx! {
-                                        div { key: "{r.name}", class: "glass-card routine-row",
-                                            div { class: "row1",
-                                                span { class: "dot live" }
-                                                span { class: "name", "{r.name}" }
-                                                span { class: "label-tech", title: "{r.cron}", {cron_text::describe_cron(&r.cron).unwrap_or_else(|| r.cron.clone())} }
-                                                span { class: if r.enabled { "chip success" } else { "chip" }, if r.enabled { "enabled" } else { "disabled" } }
-                                            }
-                                            div { style: "display:flex; gap:8px; margin-top:8px;",
-                                                button { class: "btn btn-glass btn-xs", onclick: move |_| { refl_adding.set(false); refl_editing.set(Some(r2.clone())); }, "Edit" }
-                                                button { class: "btn btn-glass btn-xs", onclick: move |_| ws.send(delete_reflection_schedule_query(rname.clone())), "Delete" }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            aside { class: "dash-rail",
-                section { class: "panel",
-                    div { class: "panel-head", h3 { "New schedule" } }
-                    div { class: "glass-card",
-                        label { class: "label-tech", "Name" }
-                        input {
-                            class: "input",
-                            placeholder: "coffee-stock-check",
-                            value: "{name}",
-                            oninput: move |e| name.set(e.value()),
-                        }
-                        label { class: "label-tech", "When" }
-                        select {
-                            class: "input",
-                            value: "{freq}",
-                            onchange: move |e| freq.set(e.value()),
-                            option { value: "daily", "Every day" }
-                            option { value: "weekly", "Once a week" }
-                            option { value: "hourly", "Every few hours" }
-                            option { value: "custom", "Custom (advanced)" }
-                        }
-                        if freq() == "daily" || freq() == "weekly" {
-                            div { style: "display:flex; gap:8px; align-items:center; margin:6px 0;",
-                                if freq() == "weekly" {
-                                    select {
-                                        class: "input",
-                                        style: "flex:1;",
-                                        value: "{weekday}",
-                                        onchange: move |e| weekday.set(e.value()),
-                                        option { value: "Mon", "Monday" }
-                                        option { value: "Tue", "Tuesday" }
-                                        option { value: "Wed", "Wednesday" }
-                                        option { value: "Thu", "Thursday" }
-                                        option { value: "Fri", "Friday" }
-                                        option { value: "Sat", "Saturday" }
-                                        option { value: "Sun", "Sunday" }
-                                    }
-                                }
-                                span { class: "label-tech", "at" }
-                                input {
-                                    class: "input",
-                                    style: "flex:1;",
-                                    r#type: "time",
-                                    value: "{at_time}",
-                                    oninput: move |e| at_time.set(e.value()),
-                                }
-                            }
-                        }
-                        if freq() == "hourly" {
-                            div { style: "display:flex; gap:8px; align-items:center; margin:6px 0;",
-                                span { class: "label-tech", "every" }
-                                select {
-                                    class: "input",
-                                    style: "flex:1;",
-                                    value: "{every_hours}",
-                                    onchange: move |e| every_hours.set(e.value()),
-                                    option { value: "1", "1 hour" }
-                                    option { value: "2", "2 hours" }
-                                    option { value: "3", "3 hours" }
-                                    option { value: "4", "4 hours" }
-                                    option { value: "6", "6 hours" }
-                                    option { value: "12", "12 hours" }
-                                }
-                            }
-                        }
-                        if freq() == "custom" {
-                            label { class: "field-label", "Cron (sec min hour dom month dow year — local time)" }
-                            input {
-                                class: "input",
-                                placeholder: "0 0 9 * * * *",
-                                value: "{cron}",
-                                oninput: move |e| cron.set(e.value()),
-                            }
-                        }
-                        p { class: "help", style: "margin:4px 0;",
-                            "{built().1} · cron: {built().0}"
-                        }
-                        label { class: "field-label", "Prompt (what the agent should do when it fires)" }
-                        textarea {
-                            class: "input",
-                            rows: "4",
-                            placeholder: "Check the workspace journal and summarize anything new.",
-                            value: "{prompt}",
-                            oninput: move |e| prompt.set(e.value()),
-                        }
-                        label { class: "label-tech", style: "display:flex; align-items:center; gap:6px; margin:6px 0;",
-                            input {
-                                r#type: "checkbox",
-                                checked: start_enabled(),
-                                onchange: move |e| start_enabled.set(e.checked()),
-                            }
-                            "start enabled"
-                        }
-                        button {
-                            class: "btn btn-primary btn-xs",
-                            disabled: !connected(),
-                            onclick: create,
-                            "Create schedule"
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// One admin row: provenance badge + live timing + approve / pause /
-/// resume / delete controls. Deleting is a two-step confirm; config
-/// routines expose pause/resume only (the daemon refuses their delete —
-/// the boot sync would resurrect them).
-#[component]
-fn ScheduleAdminRow(schedule: ScheduleView) -> Element {
-    let ws = use_context::<Sender>();
-    let mut ui = use_context::<Signal<SchedulesUi>>();
-    let sid = schedule.schedule_id.clone();
-    let awaiting = schedule.created_by == "agent" && !schedule.enabled;
-    let confirm_armed = ui().confirm_delete.as_deref() == Some(sid.as_str());
-    let next = if schedule.enabled {
-        schedule
-            .next_fire_unix_ms
-            .map(until_time)
-            .unwrap_or_else(|| "—".to_string())
-    } else {
-        "paused".to_string()
-    };
-    let last = schedule
-        .last_fired_unix_ms
-        .map(rel_time)
-        .unwrap_or_else(|| "never".to_string());
-
-    let toggle_id = sid.clone();
-    let toggle_to = !schedule.enabled;
-    let delete_id = sid.clone();
-    let confirm_id = sid.clone();
-
-    rsx! {
-        div { class: "glass-card routine-row",
-            div { class: "row1",
-                span { class: if schedule.enabled { "dot live" } else { "dot off" } }
-                span { class: "name", "{schedule.name}" }
-                span { class: "label-tech", "[{schedule.created_by}]" }
-                if awaiting {
-                    span { class: "label-tech", style: "color: var(--warn, #d97706);", "awaiting approval" }
-                }
-                span { class: "label-tech cron", title: "{schedule.cron}", {cron_text::describe_cron(&schedule.cron).unwrap_or_else(|| schedule.cron.clone())} }
-            }
-            if !schedule.prompt.is_empty() {
-                div { class: "row2 help routine-prompt",
-                    "{schedule.prompt}"
-                }
-            }
-            div { class: "row2 label-tech",
-                span { "next " span { class: "v", "{next}" } }
-                span { "last " span { class: "v", "{last}" } }
-                span { style: "margin-left:auto; display:flex; gap:6px;",
-                    button {
-                        class: "btn btn-glass",
-                        onclick: move |_| {
-                            ws.send(FrontendMessage::UpdateSchedule {
-                                id: format!("mc-sched-toggle-{toggle_id}"),
-                                schedule_id: toggle_id.clone(),
-                                enabled: Some(toggle_to),
-                                cron: None,
-                                prompt: None,
-                            });
-                            ws.send(schedules_refresh_query());
-                        },
-                        if awaiting { "Approve" } else if schedule.enabled { "Pause" } else { "Resume" }
-                    }
-                    if schedule.created_by != "config" {
-                        if confirm_armed {
-                            button {
-                                class: "btn btn-glass",
-                                style: "color: var(--danger, #b91c1c);",
-                                onclick: move |_| {
-                                    ws.send(FrontendMessage::DeleteSchedule {
-                                        id: format!("mc-sched-delete-{delete_id}"),
-                                        schedule_id: delete_id.clone(),
-                                    });
-                                    ws.send(schedules_refresh_query());
-                                },
-                                "Confirm delete"
-                            }
-                        } else {
-                            button {
-                                class: "btn btn-glass",
-                                onclick: move |_| ui.write().confirm_delete = Some(confirm_id.clone()),
-                                "Delete"
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// POLISH_WAVES.md sub-project 7 plan 3 — add/edit form for one
-/// `[[reflection_schedule]]` entry. Duplicates (rather than extracting
-/// into a shared component) the freq/time/day cron builder
-/// `SchedulesPanel`'s own regular-schedule create form already has —
-/// that builder is inline in `SchedulesPanel`, not its own component,
-/// and this is the only other cron-shaped form in the codebase.
-#[component]
-fn ReflectionScheduleForm(
-    initial: Option<ReflectionScheduleConfigView>,
-    on_cancel: EventHandler<()>,
-    on_save: EventHandler<ReflectionScheduleConfigView>,
-) -> Element {
-    let seed = initial.clone().unwrap_or(ReflectionScheduleConfigView {
-        name: String::new(),
-        cron: String::new(),
-        lookback_window_secs: 86_400,
-        enabled: true,
-    });
-    let editing_existing = initial.is_some();
-    let mut ui = use_context::<Signal<SchedulesUi>>();
-    let mut name = use_signal(|| seed.name.clone());
-    // Editing an existing entry must open in "custom" mode so `built()`'s
-    // fallback arm (`_ => cron().trim().to_string()`) reads the real seeded
-    // cron instead of silently recomputing a fresh daily/09:00 cron and
-    // overwriting whatever was actually stored (weekly/hourly/hand-written)
-    // on the next Save.
-    let mut freq = use_signal(|| if editing_existing { "custom".to_string() } else { "daily".to_string() });
-    let mut at_time = use_signal(|| "09:00".to_string());
-    let mut weekday = use_signal(|| "Mon".to_string());
-    let mut every_hours = use_signal(|| "6".to_string());
-    let mut cron = use_signal(|| seed.cron.clone());
-    let mut lookback_hours = use_signal(|| (seed.lookback_window_secs / 3600).max(1).to_string());
-    // Source of truth for the actual value that will be saved — seeded to the
-    // entry's EXACT on-disk value (not the truncated hours display), and only
-    // overwritten when the hours field parses to a valid `>= 1` whole number.
-    // This means an entry whose lookback_window_secs isn't an exact multiple
-    // of 3600 (e.g. hand-edited to 5400) round-trips unchanged if the operator
-    // never touches this field, instead of silently rounding down to 3600 on
-    // every save.
-    let mut lookback_secs = use_signal(|| seed.lookback_window_secs.max(60));
-    let mut enabled = use_signal(|| seed.enabled);
-
-    let built = use_memo(move || {
-        let (h, m) = {
-            let t = at_time();
-            let mut it = t.splitn(2, ':');
-            let h = it.next().unwrap_or("9").trim_start_matches('0');
-            let m = it.next().unwrap_or("0").trim_start_matches('0');
-            (
-                if h.is_empty() { "0".to_string() } else { h.to_string() },
-                if m.is_empty() { "0".to_string() } else { m.to_string() },
-            )
-        };
-        match freq().as_str() {
-            "daily" => format!("0 {m} {h} * * * *"),
-            "weekly" => format!("0 {m} {h} * * {} *", weekday()),
-            "hourly" => format!("0 0 */{} * * * *", every_hours()),
-            _ => cron().trim().to_string(),
-        }
-    });
-
-    rsx! {
-        div { class: "glass-card",
-            div { class: "field-row",
-                label { "Name" }
-                input { class: "input", value: "{name}", disabled: editing_existing, oninput: move |e| name.set(e.value()) }
-            }
-            label { class: "label-tech", "When" }
-            select {
-                class: "input",
-                value: "{freq}",
-                onchange: move |e| freq.set(e.value()),
-                option { value: "daily", "Every day" }
-                option { value: "weekly", "Once a week" }
-                option { value: "hourly", "Every few hours" }
-                option { value: "custom", "Custom (advanced)" }
-            }
-            if freq() == "daily" || freq() == "weekly" {
-                div { style: "display:flex; gap:8px; align-items:center; margin:6px 0;",
-                    if freq() == "weekly" {
-                        select {
-                            class: "input", style: "flex:1;", value: "{weekday}",
-                            onchange: move |e| weekday.set(e.value()),
-                            option { value: "Mon", "Monday" }
-                            option { value: "Tue", "Tuesday" }
-                            option { value: "Wed", "Wednesday" }
-                            option { value: "Thu", "Thursday" }
-                            option { value: "Fri", "Friday" }
-                            option { value: "Sat", "Saturday" }
-                            option { value: "Sun", "Sunday" }
-                        }
-                    }
-                    span { class: "label-tech", "at" }
-                    input { class: "input", style: "flex:1;", r#type: "time", value: "{at_time}", oninput: move |e| at_time.set(e.value()) }
-                }
-            }
-            if freq() == "hourly" {
-                div { style: "display:flex; gap:8px; align-items:center; margin:6px 0;",
-                    span { class: "label-tech", "every" }
-                    select {
-                        class: "input", style: "flex:1;", value: "{every_hours}",
-                        onchange: move |e| every_hours.set(e.value()),
-                        option { value: "1", "1 hour" }
-                        option { value: "2", "2 hours" }
-                        option { value: "3", "3 hours" }
-                        option { value: "4", "4 hours" }
-                        option { value: "6", "6 hours" }
-                        option { value: "12", "12 hours" }
-                    }
-                }
-            }
-            if freq() == "custom" {
-                label { class: "field-label", "Cron (sec min hour dom month dow year — local time)" }
-                input { class: "input", placeholder: "0 0 9 * * * *", value: "{cron}", oninput: move |e| cron.set(e.value()) }
-            }
-            p { class: "help", style: "margin:4px 0;", "cron: {built()}" }
-            div { class: "field-row",
-                label { "Lookback (hours)" }
-                input {
-                    class: "input",
-                    value: "{lookback_hours}",
-                    oninput: move |e| {
-                        let v = e.value();
-                        lookback_hours.set(v.clone());
-                        if let Ok(h) = v.trim().parse::<u64>() {
-                            if h >= 1 {
-                                lookback_secs.set(h.saturating_mul(3600));
-                            }
-                        }
-                        // Invalid/empty input: lookback_secs deliberately keeps
-                        // its last valid value (or the untouched seed) until a
-                        // valid one is typed — Save below re-validates the
-                        // currently-displayed text and blocks if it's invalid.
-                    },
-                }
-            }
-            div { class: "field-row",
-                label { "Enabled" }
-                input { r#type: "checkbox", checked: enabled(), onchange: move |e| enabled.set(e.checked()) }
-            }
-            div { style: "display:flex; gap:8px; margin-top:12px;",
-                button {
-                    class: "btn btn-primary btn-xs",
-                    onclick: move |_| {
-                        let n = name().trim().to_string();
-                        let c = built();
-                        if n.is_empty() || c.is_empty() {
-                            ui.write().notice = Some((false, "name and cron are both required".into()));
-                            return;
-                        }
-                        let hours_raw = lookback_hours().trim().to_string();
-                        let valid = matches!(hours_raw.parse::<u64>(), Ok(h) if h >= 1);
-                        if !valid {
-                            ui.write().notice = Some((
-                                false,
-                                format!(
-                                    "{hours_raw:?} is not a valid whole number of hours (>= 1) — Save was not sent."
-                                ),
-                            ));
-                            return;
-                        }
-                        on_save.call(ReflectionScheduleConfigView {
-                            name: n,
-                            cron: c,
-                            lookback_window_secs: lookback_secs(),
-                            enabled: enabled(),
-                        });
-                    },
-                    "Save"
-                }
-                button { class: "btn btn-glass btn-xs", onclick: move |_| on_cancel.call(()), "Cancel" }
-            }
-        }
-    }
-}
-
 /// Relative time from a unix-ms timestamp, using the browser clock.
 fn rel_time(ms: u64) -> String {
     let now = js_sys::Date::now() as u64;
@@ -1920,479 +1175,9 @@ fn rel_time(ms: u64) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Missions view — the orchestration look
-// ---------------------------------------------------------------------------
-
-#[component]
-fn MissionsPanel(missions: Vec<TeamMissionView>) -> Element {
-    rsx! {
-        NewMissionBar {}
-        div { class: "feed",
-            if missions.is_empty() {
-                div { class: "empty card",
-                    p { "No team missions yet." }
-                    p { class: "help", "Start one above and your team takes it on." }
-                }
-            } else {
-                for m in missions.iter() {
-                    MissionRow { mission: m.clone() }
-                }
-            }
-        }
-    }
-}
-
-#[component]
-fn NewMissionBar() -> Element {
-    let ws = use_context::<Sender>();
-    let connected = use_context::<Signal<bool>>();
-    let mut goal = use_signal(String::new);
-    let ready = connected();
-    rsx! {
-        div { class: "newbar",
-            input {
-                class: "input",
-                "aria-label": "New mission goal",
-                placeholder: if ready { "new mission goal — e.g. \"audit the deps for CVEs\"" } else { "reconnecting…" },
-                disabled: !ready,
-                value: "{goal}",
-                oninput: move |e| goal.set(e.value()),
-                onkeydown: move |e| {
-                    if e.key() == Key::Enter {
-                        let g = goal().trim().to_string();
-                        if !g.is_empty() { ws.send(start_query(g)); goal.set(String::new()); }
-                    }
-                },
-            }
-            button {
-                class: "btn btn-primary",
-                disabled: !ready,
-                onclick: move |_| {
-                    let g = goal().trim().to_string();
-                    if !g.is_empty() { ws.send(start_query(g)); goal.set(String::new()); }
-                },
-                "Run"
-            }
-        }
-    }
-}
-
-#[component]
-fn MissionRow(mission: TeamMissionView) -> Element {
-    let pct = mission.progress.min(100);
-    let awaiting = mission.phase == TeamMissionPhase::AwaitingApproval;
-    rsx! {
-        div { class: "glass-card mission",
-            div { class: "row1",
-                span { class: "chip {phase_class(mission.phase)}", "{phase_label(mission.phase)}" }
-                span { class: "goal", "{mission.goal}" }
-                span { class: "lead label-tech ident", "{mission.lead}" }
-            }
-            // POLISH_WAVES.md sub-project 5, item A — the operator
-            // previously saw REJECTED/HALTED with no explanation;
-            // halt_reason already carries the judge's precise verdict
-            // (or the halt cause) and already flows over the wire.
-            if let Some(reason) = mission.halt_reason.as_ref() {
-                div { class: "notice err", "{reason}" }
-            }
-            div { class: "progress", div { class: "fill", style: "width: {pct}%;" } }
-            div { class: "steps",
-                for step in mission.steps.iter() {
-                    span { class: "step label-tech ident", "{step.label}" }
-                }
-            }
-            if awaiting {
-                if let Some(gate) = mission.pending_gate.clone() {
-                    GateControls { mission_id: mission.id.clone(), step: gate, verify_attempts: mission.verify_attempts }
-                }
-            }
-        }
-    }
-}
-
-/// POLISH_WAVES.md sub-project 5, item B — the gate label, with attempt
-/// context only when this isn't the first attempt (a first-attempt gate
-/// needs no "(attempt 1)" noise). Extracted as a pure function so it's
-/// testable without a Dioxus runtime.
-fn gate_label(step: &str, verify_attempts: u32) -> String {
-    // Final-review fix (POLISH_WAVES.md sub-project 5) — verify_attempts
-    // counts FAILED verifications, so a value of 1 means the mission is
-    // already on its second attempt. The original `> 1` threshold with a
-    // bare `{verify_attempts}` display was both unreachable in practice
-    // (MAX_MISSION_ATTEMPTS caps this at 1) and off-by-one even if it had
-    // fired.
-    if verify_attempts >= 1 {
-        format!("⚑ awaiting approval — {step} (attempt {})", verify_attempts + 1)
-    } else {
-        format!("⚑ awaiting approval — {step}")
-    }
-}
-
-#[component]
-fn GateControls(mission_id: String, step: String, verify_attempts: u32) -> Element {
-    let ws = use_context::<Sender>();
-    let approve = (mission_id.clone(), step.clone());
-    let reject = (mission_id.clone(), step.clone());
-    let label = gate_label(&step, verify_attempts);
-    rsx! {
-        div { class: "gate",
-            span { class: "gate-label", "{label}" }
-            button {
-                class: "btn btn-success",
-                onclick: move |_| ws.send(resolve_team_query(approve.0.clone(), approve.1.clone(), true)),
-                "Approve Sequence"
-            }
-            button {
-                class: "btn btn-ghost-danger",
-                onclick: move |_| ws.send(resolve_team_query(reject.0.clone(), reject.1.clone(), false)),
-                "Reject"
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Mission Control view — one active mission's LEAD/specialist graph
 // (selector only in this task; the real graph is a later chapter task).
 // ---------------------------------------------------------------------------
-
-#[component]
-fn MissionControlPanel(missions: Vec<TeamMissionView>, selected_mission: Signal<Option<String>>) -> Element {
-    let ws = use_context::<Sender>();
-    let teams = use_context::<Signal<TeamsState>>();
-    let mut mission_ui = use_context::<Signal<MissionControlUi>>();
-    use_effect(move || {
-        ws.send(get_team_roster_query());
-    });
-    let mut selected_node = use_signal(|| None::<String>);
-    let watchable = watchable_missions(&missions);
-    let Some(current_id) = selected_mission() else {
-        return rsx! {
-            div { class: "mission-control",
-                div { class: "panel-head", h3 { "Mission Control" } }
-                if let Some((ok, msg)) = mission_ui().notice.clone() {
-                    div { class: if ok { "notice ok" } else { "notice err" }, "{msg}" }
-                }
-                if watchable.is_empty() {
-                    div { class: "empty card",
-                        p { "No mission is currently executing, paused, or awaiting approval." }
-                        p { class: "help", "Start one from the Missions screen." }
-                    }
-                } else {
-                    div { class: "mission-picker",
-                        for m in watchable.iter() {
-                            button {
-                                class: "glass-card mission-pick",
-                                key: "{m.id}",
-                                onclick: {
-                                    let id = m.id.clone();
-                                    move |_| {
-                                        mission_ui.write().notice = None;
-                                        selected_mission.set(Some(id.clone()));
-                                    }
-                                },
-                                span { class: "chip {phase_class(m.phase)}", "{phase_label(m.phase)}" }
-                                span { class: "goal", "{m.goal}" }
-                                span { class: "lead label-tech ident", "{m.lead}" }
-                            }
-                        }
-                    }
-                }
-            }
-        };
-    };
-    // If the selected mission is no longer watchable (finished/halted
-    // while this view was open), fall back to the selector rather than
-    // showing a stale/missing graph.
-    let Some(current) = watchable.iter().find(|m| m.id == current_id) else {
-        selected_mission.set(None);
-        return rsx! { div { class: "mission-control", "…" } };
-    };
-    let Some(roster) = teams().roster else {
-        return rsx! {
-            div { class: "mission-control",
-                div { class: "panel-head",
-                    h3 { "Mission Control" }
-                    button {
-                        class: "btn btn-ghost",
-                        onclick: move |_| {
-                            mission_ui.write().notice = None;
-                            selected_mission.set(None);
-                        },
-                        "← All missions"
-                    }
-                }
-                SkeletonList { rows: 3 }
-            }
-        };
-    };
-    let graph = build_mission_graph(current, &roster);
-    rsx! {
-        div { class: "mission-control",
-            div { class: "panel-head",
-                h3 { "Mission Control" }
-                button {
-                    class: "btn btn-ghost",
-                    onclick: move |_| {
-                        mission_ui.write().notice = None;
-                        selected_mission.set(None);
-                    },
-                    "← All missions"
-                }
-            }
-            if let Some((ok, msg)) = mission_ui().notice.clone() {
-                div { class: if ok { "notice ok" } else { "notice err" }, "{msg}" }
-            }
-            div { class: "row1",
-                span { class: "chip {phase_class(current.phase)}", "{phase_label(current.phase)}" }
-                span { class: "goal", "{current.goal}" }
-            }
-            if graph.nodes.is_empty() {
-                div { class: "empty card",
-                    p { "No roster members to show yet." }
-                }
-            } else {
-                MissionGraphSvg {
-                    graph: graph.clone(),
-                    selected: selected_node(),
-                    on_select: move |name: String| selected_node.set(Some(name)),
-                }
-            }
-            MissionControls { mission: (*current).clone() }
-            if let Some(name) = selected_node() {
-                if let Some(node) = graph.nodes.iter().find(|n| n.name == name) {
-                    SpecialistDrillIn { node: node.clone(), roster: roster.clone(), mission: (*current).clone() }
-                }
-            }
-        }
-    }
-}
-
-/// Chapter Mission Control — one mission's LEAD/specialist graph as a
-/// directed SVG, mirroring `LatticeGraph`'s node/edge/arrow conventions
-/// (Chapter MG) with `layout_mission_nodes`'s deterministic LEAD-centric
-/// ring in place of a force simulation.
-#[component]
-fn MissionGraphSvg(graph: MissionGraph, selected: Option<String>, on_select: EventHandler<String>) -> Element {
-    let pos = layout_mission_nodes(&graph.nodes);
-    let idx: HashMap<&str, usize> = graph.nodes.iter().enumerate().map(|(i, n)| (n.name.as_str(), i)).collect();
-    rsx! {
-        div { class: "glass-card mission-graph",
-            svg {
-                class: "mission-graph-svg",
-                view_box: "0 0 {MC_GRAPH_W} {MC_GRAPH_H}",
-                defs {
-                    marker {
-                        id: "mission-arrow", view_box: "0 0 10 10",
-                        ref_x: "9", ref_y: "5", marker_width: "7", marker_height: "7",
-                        orient: "auto-start-reverse",
-                        path { d: "M 0 0 L 10 5 L 0 10 z", class: "mission-arrowhead" }
-                    }
-                }
-                // Edges first (under the nodes). A step's dependency edge
-                // between two steps owned by the SAME specialist isn't a
-                // meaningful cross-node line, so it's skipped.
-                for e in graph.edges.iter() {
-                    if e.from_member != e.to_member {
-                        if let (Some(&i), Some(&j)) = (idx.get(e.from_member.as_str()), idx.get(e.to_member.as_str())) {
-                            {
-                                let (x1, y1) = pos[i];
-                                let (x2c, y2c) = pos[j];
-                                let dx = x2c - x1;
-                                let dy = y2c - y1;
-                                let d = (dx * dx + dy * dy).sqrt().max(0.01);
-                                let (x2, y2) =
-                                    (x2c - dx / d * (MC_NODE_R + 4.0), y2c - dy / d * (MC_NODE_R + 4.0));
-                                rsx! {
-                                    line {
-                                        x1: "{x1}", y1: "{y1}", x2: "{x2}", y2: "{y2}",
-                                        class: "mission-edge", marker_end: "url(#mission-arrow)",
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                // Nodes.
-                for (i, node) in graph.nodes.iter().enumerate() {
-                    {
-                        let (cx, cy) = pos[i];
-                        let state_class = match node.state {
-                            TeamStepState::Running | TeamStepState::Awaiting => "warning",
-                            TeamStepState::Rejected => "error",
-                            TeamStepState::Done => "success",
-                            TeamStepState::Pending => "",
-                        };
-                        let mut classes = format!("mission-node {state_class}");
-                        if node.is_lead { classes.push_str(" lead"); }
-                        if !node.on_roster { classes.push_str(" off-roster"); }
-                        if selected.as_deref() == Some(node.name.as_str()) { classes.push_str(" selected"); }
-                        let name = node.name.clone();
-                        rsx! {
-                            g { class: "{classes}",
-                                onclick: move |_| on_select.call(name.clone()),
-                                circle { cx: "{cx}", cy: "{cy}", r: "{MC_NODE_R}" }
-                                text { x: "{cx}", y: "{cy + MC_NODE_R + 13.0}", text_anchor: "middle", "{node.name}" }
-                                if node.is_lead {
-                                    text {
-                                        x: "{cx}", y: "{cy - MC_NODE_R - 8.0}", text_anchor: "middle",
-                                        class: "mission-node-badge", "LEAD"
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[component]
-fn MissionControls(mission: TeamMissionView) -> Element {
-    let ws = use_context::<Sender>();
-    let mut mission_ui = use_context::<Signal<MissionControlUi>>();
-    let id = mission.id.clone();
-    let shown = controls_for_phase(mission.phase);
-    rsx! {
-        div { class: "mission-controls",
-            if shown.contains(&"gate") {
-                if let Some(gate) = mission.pending_gate.clone() {
-                    GateControls { mission_id: mission.id.clone(), step: gate, verify_attempts: mission.verify_attempts }
-                }
-            }
-            if shown.contains(&"pause") {
-                button {
-                    class: "btn btn-ghost",
-                    onclick: {
-                        let id = id.clone();
-                        move |_| {
-                            mission_ui.write().notice = None;
-                            ws.send(pause_team_mission_query(id.clone()));
-                        }
-                    },
-                    "Pause"
-                }
-            }
-            if shown.contains(&"abort") {
-                button {
-                    class: "btn btn-ghost-danger",
-                    onclick: {
-                        let id = id.clone();
-                        move |_| {
-                            mission_ui.write().notice = None;
-                            ws.send(abort_team_mission_query(id.clone()));
-                        }
-                    },
-                    "Abort"
-                }
-            }
-            if shown.contains(&"resume") {
-                button {
-                    class: "btn btn-success",
-                    onclick: move |_| {
-                        mission_ui.write().notice = None;
-                        ws.send(resume_team_mission_query(id.clone()));
-                    },
-                    "Resume"
-                }
-            }
-        }
-    }
-}
-
-/// Chapter Mission Control — which controls a mission's current phase
-/// shows, as opaque tags. `MissionControls`'s own rsx! branches on these
-/// tags directly (see its body) rather than re-checking `mission.phase`,
-/// so the two can never drift apart; also exercised standalone by
-/// `mission_controls_shown_for_each_phase` (`#[cfg(test)]`, below)
-/// without needing a Dioxus runtime.
-fn controls_for_phase(phase: TeamMissionPhase) -> Vec<&'static str> {
-    match phase {
-        TeamMissionPhase::Executing => vec!["pause", "abort"],
-        TeamMissionPhase::Paused => vec!["resume"],
-        TeamMissionPhase::AwaitingApproval => vec!["gate"],
-        TeamMissionPhase::Planning
-        | TeamMissionPhase::Done
-        | TeamMissionPhase::Rejected
-        | TeamMissionPhase::Halted => vec![],
-    }
-}
-
-/// Chapter Mission Control / Chapter Y — `lead`'s own declared capability
-/// scopes within `team`, for the NT-02 "inert" hint: a specialist's own
-/// declared scope the lead doesn't also hold is attenuated to nothing at
-/// spawn (never granted). `None` if `lead` isn't a member of `team` at
-/// all — distinct from `Some(<empty set>)` (a real lead with zero
-/// declared scopes, which correctly flags every specialist scope as
-/// inert). An unknown lead should suppress the hint rather than
-/// manufacture a guaranteed false alarm — see `SpecialistDrillIn`.
-fn scopes_of(team: &TeamConfig, lead: &str) -> Option<HashSet<String>> {
-    team.members.iter().find(|m| m.name == lead).map(|m| m.capability_scopes.iter().cloned().collect())
-}
-
-/// Chapter Y — `TeamsPanel`'s own lead-scope lookup. `team.lead` is
-/// always expected to be a real member of `team` (a `TeamConfig`
-/// invariant `TeamsPanel` itself enforces on save), so this collapses
-/// `scopes_of`'s `Option` to an empty set on the should-be-impossible
-/// miss rather than surfacing it. Extracted from `TeamsPanel`'s own
-/// inline computation so both surfaces share one implementation, not two
-/// that could silently drift apart.
-fn lead_scopes(team: &TeamConfig) -> HashSet<String> {
-    scopes_of(team, &team.lead).unwrap_or_default()
-}
-
-#[component]
-fn SpecialistDrillIn(node: MissionGraphNode, roster: TeamConfig, mission: TeamMissionView) -> Element {
-    // The mission's OWN lead, not the current default roster's lead --
-    // a pack-pinned mission's lead can differ from `roster.lead` (see
-    // `scopes_of`'s own doc comment).
-    let scopes = scopes_of(&roster, &mission.lead);
-    let member = roster.members.iter().find(|m| m.name == node.name);
-    let declared: Vec<String> = member.map(|m| m.capability_scopes.clone()).unwrap_or_default();
-    let inert: Vec<String> = match &scopes {
-        Some(s) => declared.iter().filter(|scope| !s.contains(*scope)).cloned().collect(),
-        // The mission's own lead isn't in this (possibly wrong) roster at
-        // all -- we have no real basis to say anything is inert, so stay
-        // silent rather than flag every declared scope as a false alarm.
-        None => Vec::new(),
-    };
-    let current_step_detail = node
-        .current_step
-        .as_ref()
-        .and_then(|id| mission.steps.iter().find(|s| &s.step_id == id));
-    rsx! {
-        div { class: "glass-card drill-in",
-            div { class: "row1",
-                span { class: "goal", "{node.name}" }
-                if node.is_lead { span { class: "chip", "LEAD" } }
-            }
-            if let Some(step) = current_step_detail {
-                p { class: "help", "currently running: {step.label}" }
-            } else {
-                p { class: "help", "idle — no step currently running" }
-            }
-            if !declared.is_empty() {
-                div { class: "scopes",
-                    p { class: "help", "declared capability scopes:" }
-                    for s in declared.iter() {
-                        span { class: "chip ident", "{s}" }
-                    }
-                }
-            }
-            if !inert.is_empty() {
-                p { class: "help inert-hint",
-                    "Lead lacks {inert.join(\", \")} — inert until the lead holds them (attenuated at spawn)."
-                }
-            }
-            if !node.on_roster {
-                p { class: "help roster-hint",
-                    "Not on the daemon's current default roster — this mission's own team config pinned a different roster."
-                }
-            }
-        }
-    }
-}
 
 /// A reply that needs a less trusted endpoint: the model, why and how much
 /// it would send, with a button to allow it and one to send the message
@@ -2457,253 +1242,6 @@ fn ConsentCard(info: ConsentInfo, state: ConsentState) -> Element {
 }
 
 // ---------------------------------------------------------------------------
-// Skills view — Chapter Repertoire (RP.2). The agent's whole repertoire of
-// skills (operator-taught, agent-authored, agent-refined) with their WH.2
-// effectiveness + provenance/lineage. Read-only; governance (approve/edit/
-// reject of skill proposals) stays in the Agents screen — this points there.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// MCP screen — Chapter Lantern (LN.3). The web port of `aivyx-pa mcp status`:
-// each configured MCP server's last-start health (connected + tool count,
-// or failed + reason + captured stderr), read from the daemon's snapshot
-// over GetMcpStatus. Read-only — adding/removing servers stays in
-// aivyx-pa.toml (the screen shows, it does not edit).
-// ---------------------------------------------------------------------------
-
-fn reminders_query() -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "reminders".to_string(),
-        payload: QueryPayload::GetReminders,
-    }
-}
-
-fn loop_status_query() -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "loop-status".to_string(),
-        payload: QueryPayload::LoopStatus,
-    }
-}
-
-fn loop_start_query() -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "loop-start".to_string(),
-        payload: QueryPayload::LoopStart { max_iterations: None },
-    }
-}
-
-fn loop_stop_query() -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "loop-stop".to_string(),
-        payload: QueryPayload::LoopStop,
-    }
-}
-
-#[component]
-fn LoopPanel() -> Element {
-    let ws = use_context::<Sender>();
-    let loop_ui = use_context::<Signal<LoopUiState>>();
-
-    use_future(move || async move {
-        loop {
-            ws.send(loop_status_query());
-            TimeoutFuture::new(POLL_INTERVAL_MS).await;
-        }
-    });
-
-    let l = loop_ui();
-    let (start_disabled, stop_disabled) = loop_button_state(l.armed, l.state.active);
-    rsx! {
-        div { class: "settings",
-            div { class: "panel-head",
-                h3 { "Autonomous Loop" }
-                button {
-                    class: "btn-ghost",
-                    onclick: move |_| { ws.send(loop_status_query()); },
-                    "Refresh"
-                }
-            }
-            if let Some((ok, text)) = l.last_control_result.clone() {
-                div { class: if ok { "notice ok" } else { "notice err" }, "{text}" }
-            }
-            if !l.loaded {
-                SkeletonCards { cards: 1 }
-            } else if !l.armed {
-                SetupHint {
-                    title: "The loop is off",
-                    what: "The loop works through a list of tasks on its own, one attempt at a time, until the list is empty or a limit is reached.",
-                    action: None,
-                    guide_id: "autonomy-and-routines",
-                    p { class: "help",
-                        "To turn it on, add a loop section with its limits to aivyx-pa.toml and restart the daemon. Then add tasks with "
-                        code { "aivyx-pa loop add \"…\"" }
-                        " and press Start here."
-                    }
-                    pre { class: "setup-code", code { "[loop]\nenabled = true\nmax_iterations = 20" } }
-                }
-            } else {
-                div { class: "glass-card",
-                    p {
-                        if l.state.consecutive_idle > 0 && l.state.active {
-                            "Stalled ({l.state.consecutive_idle} consecutive idle iterations)"
-                        } else if l.state.active {
-                            "Running -- iteration {l.state.iteration}/{l.state.max_iterations}"
-                        } else {
-                            {
-                                let reason = l.state.last_stop_reason.as_deref().unwrap_or("never run");
-                                rsx! { "Idle ({reason})" }
-                            }
-                        }
-                    }
-                    p { class: "help",
-                        "Spend: ${(l.state.spent_cents as f64 / 100.0):.2} -- {l.state.tokens_used / 1000}k tokens -- backlog: {l.remaining} remaining"
-                    }
-                    div { style: "display:flex; gap:10px; margin-top:12px;",
-                        button {
-                            class: "btn btn-primary",
-                            disabled: start_disabled,
-                            onclick: move |_| {
-                                ws.send(loop_start_query());
-                                ws.send(loop_status_query());
-                            },
-                            "Start"
-                        }
-                        button {
-                            class: "btn-ghost",
-                            disabled: stop_disabled,
-                            onclick: move |_| {
-                                ws.send(loop_stop_query());
-                                ws.send(loop_status_query());
-                            },
-                            "Stop"
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[component]
-fn RemindersPanel() -> Element {
-    let ws = use_context::<Sender>();
-    let reminders_ui = use_context::<Signal<RemindersState>>();
-
-    use_future(move || async move {
-        loop {
-            ws.send(reminders_query());
-            TimeoutFuture::new(POLL_INTERVAL_MS).await;
-        }
-    });
-
-    let r = reminders_ui();
-    let now_unix = js_sys::Date::now() as i64 / 1000;
-    rsx! {
-        div { class: "settings",
-            div { class: "panel-head",
-                h3 { "Reminders" }
-                if r.loaded && !r.reminders.is_empty() {
-                    span { class: "label-tech", "{r.reminders.len()} pending" }
-                }
-                button {
-                    class: "btn-ghost",
-                    onclick: move |_| { ws.send(reminders_query()); },
-                    "Refresh"
-                }
-            }
-            if !r.loaded {
-                SkeletonCards { cards: 2 }
-            } else if r.reminders.is_empty() {
-                div { class: "glass-card empty",
-                    p { class: "help", "No pending reminders." }
-                }
-            } else {
-                {
-                    let mut sorted: Vec<_> = r.reminders.iter().collect();
-                    sorted.sort_by_key(|reminder| (reminder.due_unix, reminder.id.clone()));
-                    rsx! {
-                        div { class: "mcp-grid",
-                            for reminder in sorted.iter() {
-                                div {
-                                    key: "{reminder.id}",
-                                    class: "glass-card",
-                                    style: "display:flex; flex-direction:column; gap:6px;",
-                                    span { class: "label-tech", "{format_due_offset(reminder.due_unix, now_unix)}" }
-                                    span { "{reminder.message}" }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod loop_and_reminder_tests {
-    use super::*;
-
-    #[test]
-    fn loop_button_state_both_enabled_when_armed_and_idle() {
-        let (start_disabled, stop_disabled) = loop_button_state(true, false);
-        assert!(!start_disabled, "armed + idle: Start should be enabled");
-        assert!(stop_disabled, "idle: Stop should stay disabled");
-    }
-
-    #[test]
-    fn loop_button_state_stop_enabled_when_active() {
-        let (start_disabled, stop_disabled) = loop_button_state(true, true);
-        assert!(start_disabled, "already active: Start should be disabled");
-        assert!(!stop_disabled, "active: Stop should be enabled");
-    }
-
-    #[test]
-    fn loop_button_state_start_disabled_when_not_armed() {
-        let (start_disabled, stop_disabled) = loop_button_state(false, false);
-        assert!(start_disabled, "not armed: nothing to start");
-        assert!(stop_disabled, "not armed and idle: nothing to stop");
-    }
-
-    #[test]
-    fn loop_button_state_stop_enabled_even_when_not_armed_if_somehow_active() {
-        // Defensive case: armed=false but active=true shouldn't happen in
-        // practice (armed reflects [loop] config presence, active reflects
-        // a running driver), but Stop must never be the wrong answer if it
-        // does -- an operator must always be able to stop a running loop.
-        let (start_disabled, stop_disabled) = loop_button_state(false, true);
-        assert!(start_disabled);
-        assert!(!stop_disabled);
-    }
-
-    #[test]
-    fn format_due_offset_future_minutes() {
-        assert_eq!(format_due_offset(660, 60), "in 10m");
-    }
-
-    #[test]
-    fn format_due_offset_future_hours() {
-        assert_eq!(format_due_offset(7_260, 60), "in 2h");
-    }
-
-    #[test]
-    fn format_due_offset_future_days() {
-        assert_eq!(format_due_offset(90_060, 60), "in 1d");
-    }
-
-    #[test]
-    fn format_due_offset_overdue() {
-        assert_eq!(format_due_offset(60, 660), "10m overdue");
-    }
-
-    #[test]
-    fn format_due_offset_exactly_now() {
-        assert_eq!(format_due_offset(60, 60), "in 0s");
-    }
-
-}
-
-// ---------------------------------------------------------------------------
 // Studio Gallery — recent images generated via the `comfyui` `[[mcp_server]]`.
 // The daemon reads ComfyUI's own `/history` API directly (not the MCP tool
 // surface — see memory `comfyui-mcp-integration`) and this screen renders
@@ -2760,16 +1298,17 @@ fn GalleryPanel() -> Element {
 
     let g = gallery();
     rsx! {
-        div { class: "gallery",
-            div { class: "panel-head",
-                h3 { "Gallery" }
-                if g.loaded && g.available && !g.images.is_empty() {
-                    span { class: "label-tech", "{g.images.len()} image(s)" }
-                }
-                button { class: "btn-ghost", onclick: move |_| ws.send(gallery_query()), "Refresh" }
+        section { class: "place",
+            div { class: "place-head",
+                h2 { class: "place-day", match (g.loaded && g.available, g.images.len()) {
+                    (false, _) | (_, 0) => "Gallery".to_string(),
+                    (_, 1) => "1 picture".into(),
+                    (_, n) => format!("{n} pictures"),
+                } }
+                button { class: "btn", onclick: move |_| ws.send(gallery_query()), "Look again" }
             }
             if !g.loaded {
-                SkeletonCards { cards: 6 }
+                p { class: "place-note", "Loading." }
             } else if !g.available {
                 SetupHint {
                     title: "The gallery is off",
@@ -2783,22 +1322,20 @@ fn GalleryPanel() -> Element {
                     }
                 }
             } else if g.images.is_empty() {
-                div { class: "glass-card empty",
-                    p { class: "help", "No images generated yet." }
-                }
+                p { class: "place-note", "None yet. Ask your assistant to make one." }
             } else {
                 div { class: "gallery-grid",
                     for (i , img) in g.images.iter().enumerate() {
-                        div {
+                        button {
                             key: "{img.prompt_id}",
-                            class: "glass-card gallery-card",
+                            class: "gallery-card",
                             onclick: move |_| open_index.set(Some(i)),
-                            img { class: "gallery-thumb", src: gallery_asset_url(img), loading: "lazy" }
+                            img { class: "gallery-thumb", src: gallery_asset_url(img), loading: "lazy", alt: if img.caption.is_some() { "" } else { "A picture without a description" } }
                             if let Some(caption) = img.caption.as_ref() {
-                                p { class: "gallery-caption", "{caption}" }
+                                span { class: "gallery-caption", "{caption}" }
                             }
                             if let Some(ts) = img.created_unix {
-                                span { class: "label-tech", "{rel_time_secs(ts)}" }
+                                span { "{rel_time_secs(ts)}" }
                             }
                         }
                     }
@@ -2810,14 +1347,14 @@ fn GalleryPanel() -> Element {
             if let Some(img) = g.images.get(i) {
                 div { class: "modal-scrim", onclick: move |_| open_index.set(None),
                     div {
-                        class: "glass-card modal gallery-lightbox",
+                        class: "glass-card modal gallery-lightbox", role: "dialog", "aria-modal": "true", "aria-label": "Picture",
                         onclick: move |e| e.stop_propagation(),
-                        img { class: "gallery-full", src: gallery_asset_url(img) }
+                        img { class: "gallery-full", src: gallery_asset_url(img), alt: img.caption.clone().unwrap_or_else(|| "A picture without a description".into()) }
                         if let Some(caption) = img.caption.as_ref() {
                             p { "{caption}" }
                         }
                         div { class: "actions",
-                            button { class: "btn btn-glass", onclick: move |_| open_index.set(None), "Close" }
+                            button { class: "btn", autofocus: true, onclick: move |_| open_index.set(None), "Close" }
                         }
                     }
                 }
@@ -2825,16 +1362,6 @@ fn GalleryPanel() -> Element {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tools screen — Chapter Almanac. A read-only, searchable catalog of every
-// tool the daemon has registered: name, description, capability base, and
-// the minimum trust tier a channel needs before the tool becomes reachable
-// at all (see `TrustTier::min_for_scope` in aivyx-capability). Distinct
-// from the MCP screen (server health) and from `aivyx-pa tools` / GetToolStats
-// (audit-derived call counts) — this is a pure registry browse, grouped by
-// domain (the tool name's leading segment: `fs.read` → `fs`).
-// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // Models — the model router's state (routing visibility B4)
@@ -2863,16 +1390,6 @@ fn until_time(ms: u64) -> String {
         format!("in {}d", secs / 86_400)
     }
 }
-
-// ---------------------------------------------------------------------------
-// Settings — the first config write surface (Chapter U)
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Voice — the host voice channel, configured (Chapter Voice). A config-write
-// screen for [voice] + a readiness check + the launch command. The audio loop
-// (mic/ASR/TTS) is a host process; this screen never touches audio.
-// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // Agents — the identity editor (Chapter V)
@@ -2942,50 +1459,9 @@ fn opt_list(v: &[String]) -> Option<Vec<String>> {
     }
 }
 
-// ── Persona governance queries (Chapter V.4) — all over existing IPC. ──
-
-// ── GE.3 — Genesis onboarding: LLM-drafted Profile (step 1). ──
-
-// ── X.3 — persona seed onboarding (web authoring + LLM draft). ──
-
 // ---------------------------------------------------------------------------
 // Wire helpers + the WebSocket task (unchanged from Chapter M)
 // ---------------------------------------------------------------------------
-
-fn start_query(goal: String) -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-start".to_string(),
-        payload: QueryPayload::TeamRunGoal { goal, config: None },
-    }
-}
-
-fn resolve_team_query(mission_id: String, step: String, approve: bool) -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-gate".to_string(),
-        payload: QueryPayload::ResolveTeamGate { mission_id, step, approve },
-    }
-}
-
-fn abort_team_mission_query(mission_id: String) -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-abort".to_string(),
-        payload: QueryPayload::AbortTeamMission { mission_id },
-    }
-}
-
-fn pause_team_mission_query(mission_id: String) -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-pause".to_string(),
-        payload: QueryPayload::PauseTeamMission { mission_id },
-    }
-}
-
-fn resume_team_mission_query(mission_id: String) -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-resume".to_string(),
-        payload: QueryPayload::ResumeTeamMission { mission_id },
-    }
-}
 
 /// Routing visibility B4 — the router's state, with this conversation's
 /// model and pin when `session_id` is given.
@@ -3013,718 +1489,6 @@ fn allow_shared_query(session_id: String) -> FrontendMessage {
     }
 }
 
-fn phase_label(p: TeamMissionPhase) -> &'static str {
-    match p {
-        TeamMissionPhase::Planning => "planning",
-        TeamMissionPhase::Executing => "executing",
-        TeamMissionPhase::AwaitingApproval => "awaiting approval",
-        TeamMissionPhase::Paused => "paused",
-        TeamMissionPhase::Done => "done",
-        TeamMissionPhase::Rejected => "rejected",
-        TeamMissionPhase::Halted => "halted",
-    }
-}
-
-fn phase_class(p: TeamMissionPhase) -> &'static str {
-    match p {
-        TeamMissionPhase::AwaitingApproval => "warning",
-        TeamMissionPhase::Paused => "warning",
-        TeamMissionPhase::Done => "success",
-        TeamMissionPhase::Rejected => "error",
-        TeamMissionPhase::Halted => "error",
-        _ => "",
-    }
-}
-
-/// Chapter Mission Control — apply a live `TeamMissionUpdated` broadcast to
-/// the current missions list: replace the entry with a matching id, or
-/// append it if this is a mission the client hasn't seen yet (e.g. it was
-/// created after the last poll). Pure and Signal-free so it's unit-testable
-/// without a Dioxus runtime.
-fn upsert_mission_view(missions: &mut Vec<TeamMissionView>, updated: TeamMissionView) {
-    if let Some(existing) = missions.iter_mut().find(|m| m.id == updated.id) {
-        *existing = updated;
-    } else {
-        missions.push(updated);
-    }
-}
-
-/// Chapter Mission Control — which missions this view's selector offers:
-/// genuinely worth watching or acting on right now — not merely
-/// non-terminal: a `Halted` mission has nothing left to watch or resume,
-/// so it's excluded here.
-fn watchable_missions(missions: &[TeamMissionView]) -> Vec<&TeamMissionView> {
-    missions
-        .iter()
-        .filter(|m| {
-            matches!(
-                m.phase,
-                TeamMissionPhase::Executing
-                    | TeamMissionPhase::Paused
-                    | TeamMissionPhase::AwaitingApproval
-            )
-        })
-        .collect()
-}
-
-/// Chapter Mission Control — per-mission set of step INDICES (position in
-/// `TeamMissionView.steps`) the daemon's last broadcast said are running
-/// right now. Fed by `DaemonEnvelope::TeamMissionUpdated`; re-applied by
-/// the poll (`QueryResponsePayload::TeamMissionList`) after each refresh,
-/// since the poll re-projects raw records client-side via `to_view()`,
-/// which never yields `Running` on its own — without this overlay, the
-/// poll would silently erase every live signal within one poll interval.
-/// Index-keyed rather than step-id-keyed: a mission's step order is
-/// stable for the mission's whole lifetime (the `plan` never changes
-/// after creation), so position is already a safe, sufficient key for
-/// aligning two same-shaped step lists (last poll vs. this poll) --
-/// `TeamStepView` does also carry a real `step_id` now (Task 1), but this
-/// overlay has no need to look anything up by it.
-fn running_step_indices(view: &TeamMissionView) -> HashSet<usize> {
-    view.steps
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.state == TeamStepState::Running)
-        .map(|(i, _)| i)
-        .collect()
-}
-
-/// Chapter Mission Control — re-apply `overlay`'s remembered running
-/// indices onto `views` (a freshly poll-projected list), and prune the
-/// overlay in the same pass: an index only stays overlaid (and only stays
-/// in `overlay`) if the fresh poll's own checkpoint-derived state for that
-/// step is still `Pending` — once a step's real output lands (`Done`/
-/// `Rejected`/`Awaiting`), that is strictly more authoritative than a
-/// possibly-stale remembered "was running" marker (e.g. if a broadcast was
-/// missed on a lagged/reconnecting WebSocket), so the overlay self-heals
-/// and never leaks a stale entry forever. Returns nothing; mutates both
-/// arguments in place.
-fn apply_running_overlay(views: &mut [TeamMissionView], overlay: &mut HashMap<String, HashSet<usize>>) {
-    for view in views.iter_mut() {
-        let Some(indices) = overlay.get_mut(&view.id) else { continue };
-        indices.retain(|&i| {
-            let Some(step) = view.steps.get_mut(i) else { return false };
-            if step.state == TeamStepState::Pending {
-                step.state = TeamStepState::Running;
-                true
-            } else {
-                false
-            }
-        });
-        if indices.is_empty() {
-            overlay.remove(&view.id);
-        }
-    }
-}
-
-/// Chapter Mission Control — one node in a mission's live graph: the LEAD
-/// or a specialist, with the "worst" (most attention-worthy) state across
-/// every step of theirs in this mission.
-#[derive(Debug, Clone, PartialEq)]
-struct MissionGraphNode {
-    name: String,
-    is_lead: bool,
-    state: TeamStepState,
-    /// The step id this node is currently `Running`, if any -- for the
-    /// drill-in panel (Task 5) to show "doing: <step>".
-    current_step: Option<String>,
-    /// False if `name` is not a member of the roster this graph was built
-    /// against (`TeamsState.roster` -- the daemon's *current default*
-    /// team, which a pack-pinned mission's own config can differ from;
-    /// `TeamMissionView` doesn't expose the mission's own pinned config).
-    /// A step-touching member always gets a node either way -- this only
-    /// controls whether the UI flags it as off the visible default roster.
-    on_roster: bool,
-}
-
-/// Chapter Mission Control — one dependency edge between two steps
-/// (`TeamStepView::deps`, Task 1), carrying the owning member of each end
-/// so the graph can draw a node-to-node line without re-deriving step
-/// ownership at render time.
-#[derive(Debug, Clone, PartialEq)]
-struct MissionGraphEdge {
-    from_step: String,
-    to_step: String,
-    from_member: String,
-    to_member: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Default)]
-struct MissionGraph {
-    nodes: Vec<MissionGraphNode>,
-    edges: Vec<MissionGraphEdge>,
-}
-
-/// Chapter Mission Control — the pure transform the rendering layer
-/// consumes: project one mission's live steps onto the team roster's real
-/// member list, so every roster member gets a node (including one with no
-/// step run yet -- genuinely idle, not merely absent from the DAG), PLUS a
-/// node for any step-touching member absent from that roster (a
-/// pack-pinned mission's own team can differ from the current default —
-/// see `MissionGraphNode::on_roster`'s doc comment). Edges come from each
-/// step's real `deps` (Task 1), not from parsing `label`. `is_lead` is
-/// read from `mission.lead` (the mission's own real lead), never
-/// `roster.lead` (which may not even be this mission's lead if the
-/// rosters differ).
-fn build_mission_graph(mission: &TeamMissionView, roster: &TeamConfig) -> MissionGraph {
-    let mut nodes: Vec<MissionGraphNode> =
-        roster.members.iter().map(|member| mission_graph_node(mission, &member.name, true)).collect();
-
-    let mut known: HashSet<&str> = roster.members.iter().map(|m| m.name.as_str()).collect();
-    let mut unrostered: Vec<&str> =
-        mission.steps.iter().map(|s| s.member.as_str()).filter(|name| !known.contains(name)).collect();
-    unrostered.sort_unstable();
-    unrostered.dedup();
-    for name in unrostered {
-        nodes.push(mission_graph_node(mission, name, false));
-        known.insert(name);
-    }
-    // The mission's own LEAD must always get a node -- even one who
-    // isn't on the current default roster AND touches no step of their
-    // own (e.g. a pack-pinned lead that only ever delegates/reviews).
-    // Without this, `layout_mission_nodes` has no LEAD to center the
-    // ring on and silently promotes an arbitrary specialist to the hub.
-    if !known.contains(mission.lead.as_str()) {
-        nodes.push(mission_graph_node(mission, &mission.lead, false));
-    }
-
-    let step_member: HashMap<&str, &str> =
-        mission.steps.iter().map(|s| (s.step_id.as_str(), s.member.as_str())).collect();
-    let mut edges = Vec::new();
-    for step in mission.steps.iter() {
-        for dep in step.deps.iter() {
-            if let Some(&from_member) = step_member.get(dep.as_str()) {
-                edges.push(MissionGraphEdge {
-                    from_step: dep.clone(),
-                    to_step: step.step_id.clone(),
-                    from_member: from_member.to_string(),
-                    to_member: step.member.clone(),
-                });
-            }
-        }
-    }
-    MissionGraph { nodes, edges }
-}
-
-/// One `MissionGraphNode` for `name`, from `name`'s own steps in
-/// `mission` (empty if `name` has none — genuinely idle).
-fn mission_graph_node(mission: &TeamMissionView, name: &str, on_roster: bool) -> MissionGraphNode {
-    let member_steps: Vec<&TeamStepView> = mission.steps.iter().filter(|s| s.member == name).collect();
-    let state = step_state_priority(&member_steps);
-    let current_step =
-        member_steps.iter().find(|s| s.state == TeamStepState::Running).map(|s| s.step_id.clone());
-    MissionGraphNode { name: name.to_string(), is_lead: name == mission.lead, state, current_step, on_roster }
-}
-
-/// Chapter Mission Control — the single most attention-worthy state across
-/// a specialist's own steps in this mission, in priority order: `Running`
-/// (something's happening right now), then `Awaiting` (blocked on a
-/// decision), then `Pending` (still work to do, even if some of their
-/// steps are `Done`), then `Rejected`, then `Done` (only if every one of
-/// their steps is `Done`), and `Pending` again for genuinely idle (no
-/// steps at all). Priority order chosen so a specialist with mixed
-/// Done/Pending steps never reads as "finished."
-fn step_state_priority(steps: &[&TeamStepView]) -> TeamStepState {
-    if steps.is_empty() {
-        return TeamStepState::Pending;
-    }
-    if steps.iter().any(|s| s.state == TeamStepState::Running) {
-        return TeamStepState::Running;
-    }
-    if steps.iter().any(|s| s.state == TeamStepState::Awaiting) {
-        return TeamStepState::Awaiting;
-    }
-    if steps.iter().any(|s| s.state == TeamStepState::Pending) {
-        return TeamStepState::Pending;
-    }
-    if steps.iter().any(|s| s.state == TeamStepState::Rejected) {
-        return TeamStepState::Rejected;
-    }
-    TeamStepState::Done
-}
-
-/// Chapter Mission Control — the graph canvas size (SVG viewBox units).
-/// Deliberately smaller than the Lattice/Memory graphs' 760x460 canvas --
-/// a mission's roster is LEAD + a handful of specialists, not an
-/// open-ended knowledge graph.
-const MC_GRAPH_W: f64 = 520.0;
-const MC_GRAPH_H: f64 = 360.0;
-const MC_NODE_R: f64 = 26.0;
-
-/// Chapter Mission Control — deterministic LEAD-centric layout: the LEAD
-/// sits at the canvas center, every other node is placed evenly around a
-/// fixed-radius ring centered on the LEAD (first specialist at 12
-/// o'clock, clockwise). No force simulation, unlike `compute_layout`
-/// (Chapter MG) -- a mission's roster is small and inherently star-shaped
-/// around its LEAD. Returns one `(x, y)` per node, index-aligned with
-/// `nodes` (mirrors `compute_layout`'s own return convention). Panics
-/// never: an empty slice returns an empty vec. If no node has `is_lead`
-/// set (should not happen — `build_mission_graph` always gives the
-/// mission's own lead a node), `nodes[0]` is centered instead of a real
-/// LEAD; this is a defensive fallback, not the intended path.
-fn layout_mission_nodes(nodes: &[MissionGraphNode]) -> Vec<(f64, f64)> {
-    if nodes.is_empty() {
-        return Vec::new();
-    }
-    let center = (MC_GRAPH_W / 2.0, MC_GRAPH_H / 2.0);
-    let lead_idx = nodes.iter().position(|n| n.is_lead).unwrap_or(0);
-    let others: Vec<usize> = (0..nodes.len()).filter(|&i| i != lead_idx).collect();
-    let radius = (MC_GRAPH_W.min(MC_GRAPH_H) / 2.0 - MC_NODE_R - 24.0).max(40.0);
-    let mut pos = vec![(0.0_f64, 0.0_f64); nodes.len()];
-    pos[lead_idx] = center;
-    let n = others.len().max(1) as f64;
-    for (k, &i) in others.iter().enumerate() {
-        let ang = -std::f64::consts::FRAC_PI_2 + (k as f64) * (2.0 * std::f64::consts::PI) / n;
-        pos[i] = (center.0 + radius * ang.cos(), center.1 + radius * ang.sin());
-    }
-    pos
-}
-
-#[cfg(test)]
-mod mission_control_tests {
-    use super::*;
-    use aivyx_ipc::TeamStepView;
-
-    fn view(id: &str, progress: u16) -> TeamMissionView {
-        TeamMissionView {
-            id: id.to_string(),
-            goal: "goal".into(),
-            lead: "coordinator".into(),
-            phase: TeamMissionPhase::Executing,
-            pending_gate: None,
-            halt_reason: None,
-            verify_attempts: 0,
-            progress,
-            steps: vec![],
-        }
-    }
-
-    /// Verified real `TeamMember` shape (`crates/aivyx-team-types/src/config.rs`)
-    /// has 8 fields, not just `name`/`capability_scopes` — this literal
-    /// matches the exact construction pattern already used elsewhere in
-    /// this same file (`TeamsPanel`'s own "add specialist" button, which
-    /// pushes a `TeamMember { .. }` literal with all 8 fields).
-    fn sample_member(name: &str) -> aivyx_ipc::TeamMember {
-        aivyx_ipc::TeamMember {
-            name: name.to_string(),
-            role: "Specialist".to_string(),
-            soul: String::new(),
-            tool_allowlist: vec!["team.message".to_string()],
-            capability_scopes: vec![],
-            trust_ceiling: TrustTier::SemiTrusted,
-            model: None,
-            base_url: None,
-        }
-    }
-
-    /// `TeamConfig` also carries `name`/`description`/`dialogue`, not just
-    /// `lead`/`members` (verified against the real struct in
-    /// `crates/aivyx-team-types/src/config.rs`, which has no `Default` impl
-    /// of its own) -- `dialogue` uses `Default::default()` since
-    /// `DialogueConfig` itself does derive-free-`impl Default` but isn't
-    /// re-exported through `aivyx_ipc`, so it's inferred from the field's
-    /// type rather than named directly.
-    fn sample_roster() -> TeamConfig {
-        TeamConfig {
-            name: "test-team".to_string(),
-            description: String::new(),
-            lead: "coordinator".to_string(),
-            members: vec![
-                sample_member("coordinator"),
-                sample_member("inventory"),
-                sample_member("purchasing"),
-            ],
-            dialogue: Default::default(),
-        }
-    }
-
-    #[test]
-    fn upsert_replaces_an_existing_mission_by_id() {
-        let mut missions = vec![view("m1", 10), view("m2", 50)];
-        upsert_mission_view(&mut missions, view("m1", 30));
-        assert_eq!(missions.len(), 2, "no duplicate inserted");
-        assert_eq!(missions[0].progress, 30);
-        assert_eq!(missions[1].progress, 50, "m2 untouched");
-    }
-
-    #[test]
-    fn upsert_appends_an_unseen_mission() {
-        let mut missions = vec![view("m1", 10)];
-        upsert_mission_view(&mut missions, view("m2", 0));
-        assert_eq!(missions.len(), 2);
-        assert_eq!(missions[1].id, "m2");
-    }
-
-    #[test]
-    fn running_step_indices_finds_the_running_positions() {
-        let mut v = view("m1", 10);
-        v.steps = vec![
-            TeamStepView {
-                label: "a".into(),
-                state: TeamStepState::Done,
-                step_id: "a".into(),
-                member: "m".into(),
-                kind: "delegate".into(),
-                deps: vec![],
-            },
-            TeamStepView {
-                label: "b".into(),
-                state: TeamStepState::Running,
-                step_id: "b".into(),
-                member: "m".into(),
-                kind: "delegate".into(),
-                deps: vec!["a".into()],
-            },
-            TeamStepView {
-                label: "c".into(),
-                state: TeamStepState::Pending,
-                step_id: "c".into(),
-                member: "m".into(),
-                kind: "delegate".into(),
-                deps: vec!["b".into()],
-            },
-        ];
-        let indices = running_step_indices(&v);
-        assert_eq!(indices, [1].into_iter().collect());
-    }
-
-    #[test]
-    fn apply_running_overlay_marks_a_still_pending_step_running() {
-        let mut v = view("m1", 0);
-        v.steps = vec![TeamStepView {
-            label: "a".into(),
-            state: TeamStepState::Pending,
-            step_id: "a".into(),
-            member: "m".into(),
-            kind: "delegate".into(),
-            deps: vec![],
-        }];
-        let mut views = vec![v];
-        let mut overlay: HashMap<String, HashSet<usize>> =
-            [("m1".to_string(), [0usize].into_iter().collect())].into_iter().collect();
-        apply_running_overlay(&mut views, &mut overlay);
-        assert_eq!(views[0].steps[0].state, TeamStepState::Running);
-        assert!(overlay.contains_key("m1"), "still tracked -- still pending after overlay applied");
-    }
-
-    #[test]
-    fn watchable_missions_excludes_terminal_and_halted() {
-        let mut done = view("m1", 100);
-        done.phase = TeamMissionPhase::Done;
-        let mut rejected = view("m2", 0);
-        rejected.phase = TeamMissionPhase::Rejected;
-        let mut halted = view("m3", 50);
-        halted.phase = TeamMissionPhase::Halted;
-        let mut executing = view("m4", 20);
-        executing.phase = TeamMissionPhase::Executing;
-        let mut paused = view("m5", 60);
-        paused.phase = TeamMissionPhase::Paused;
-        let mut awaiting = view("m6", 40);
-        awaiting.phase = TeamMissionPhase::AwaitingApproval;
-
-        let all = vec![done, rejected, halted, executing.clone(), paused.clone(), awaiting.clone()];
-        let watchable = watchable_missions(&all);
-        let ids: Vec<&str> = watchable.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, vec!["m4", "m5", "m6"], "only Executing/Paused/AwaitingApproval, in original order");
-    }
-
-    #[test]
-    fn apply_running_overlay_prunes_a_resolved_step_and_does_not_downgrade_it() {
-        // The fresh poll already shows this step Done -- the overlay must
-        // NOT downgrade it back to Running, and must stop tracking it.
-        let mut v = view("m1", 100);
-        v.steps = vec![TeamStepView {
-            label: "a".into(),
-            state: TeamStepState::Done,
-            step_id: "a".into(),
-            member: "m".into(),
-            kind: "delegate".into(),
-            deps: vec![],
-        }];
-        let mut views = vec![v];
-        let mut overlay: HashMap<String, HashSet<usize>> =
-            [("m1".to_string(), [0usize].into_iter().collect())].into_iter().collect();
-        apply_running_overlay(&mut views, &mut overlay);
-        assert_eq!(views[0].steps[0].state, TeamStepState::Done, "checkpoint wins, not overwritten");
-        assert!(!overlay.contains_key("m1"), "pruned once resolved");
-    }
-
-    #[test]
-    fn build_mission_graph_has_one_node_per_roster_member_including_idle_ones() {
-        let mut m = view("v1", 33);
-        m.lead = "coordinator".to_string();
-        m.steps = vec![
-            TeamStepView { label: "count — inventory (delegate)".into(), state: TeamStepState::Running, step_id: "count".into(), member: "inventory".into(), kind: "delegate".into(), deps: vec![] },
-        ];
-        let roster = sample_roster();
-        let graph = build_mission_graph(&m, &roster);
-        // All 3 roster members get a node, even "purchasing" (idle -- no
-        // step of theirs has run or is running yet).
-        let names: Vec<&str> = graph.nodes.iter().map(|n| n.name.as_str()).collect();
-        assert!(names.contains(&"coordinator"));
-        assert!(names.contains(&"inventory"));
-        assert!(names.contains(&"purchasing"));
-        let lead_node = graph.nodes.iter().find(|n| n.name == "coordinator").unwrap();
-        assert!(lead_node.is_lead);
-        let inventory_node = graph.nodes.iter().find(|n| n.name == "inventory").unwrap();
-        assert!(!inventory_node.is_lead);
-        assert_eq!(inventory_node.state, TeamStepState::Running, "inventory is running the 'count' step");
-        let purchasing_node = graph.nodes.iter().find(|n| n.name == "purchasing").unwrap();
-        assert_eq!(purchasing_node.state, TeamStepState::Pending, "idle -- no step touches purchasing yet");
-    }
-
-    #[test]
-    fn build_mission_graph_edges_reflect_step_deps() {
-        let mut m = view("v1", 0);
-        m.steps = vec![
-            TeamStepView { label: "a".into(), state: TeamStepState::Done, step_id: "a".into(), member: "inventory".into(), kind: "delegate".into(), deps: vec![] },
-            TeamStepView { label: "b".into(), state: TeamStepState::Pending, step_id: "b".into(), member: "purchasing".into(), kind: "delegate".into(), deps: vec!["a".to_string()] },
-        ];
-        let roster = sample_roster();
-        let graph = build_mission_graph(&m, &roster);
-        assert_eq!(graph.edges.len(), 1);
-        assert_eq!(graph.edges[0].from_step, "a");
-        assert_eq!(graph.edges[0].to_step, "b");
-    }
-
-    #[test]
-    fn build_mission_graph_a_specialist_with_multiple_steps_shows_the_most_attention_worthy_state() {
-        // A specialist who ran one step to Done and has another Pending
-        // should show Pending (still work to do), not Done (which would
-        // read as "finished" when they aren't).
-        let mut m = view("v1", 0);
-        m.steps = vec![
-            TeamStepView { label: "a".into(), state: TeamStepState::Done, step_id: "a".into(), member: "inventory".into(), kind: "delegate".into(), deps: vec![] },
-            TeamStepView { label: "b".into(), state: TeamStepState::Pending, step_id: "b".into(), member: "inventory".into(), kind: "delegate".into(), deps: vec!["a".to_string()] },
-        ];
-        let roster = sample_roster();
-        let graph = build_mission_graph(&m, &roster);
-        let inventory_node = graph.nodes.iter().find(|n| n.name == "inventory").unwrap();
-        assert_eq!(inventory_node.state, TeamStepState::Pending);
-    }
-
-    #[test]
-    fn build_mission_graph_includes_a_specialist_pinned_off_the_current_default_roster() {
-        // A pack-pinned mission's own TeamConfig can differ from the daemon's
-        // current default roster (all `build_mission_graph` is given --
-        // `TeamMissionView` doesn't expose the mission's own pinned config).
-        // A specialist named in `mission.steps` but absent from
-        // `roster.members` must still get a node -- not silently vanish --
-        // marked `on_roster: false`.
-        let mut m = view("v1", 0);
-        m.lead = "coordinator".to_string();
-        m.steps = vec![TeamStepView {
-            label: "audit".into(),
-            state: TeamStepState::Running,
-            step_id: "audit".into(),
-            member: "auditor".into(),
-            kind: "delegate".into(),
-            deps: vec![],
-        }];
-        let roster = sample_roster(); // coordinator/inventory/purchasing -- no "auditor"
-        let graph = build_mission_graph(&m, &roster);
-        let node = graph
-            .nodes
-            .iter()
-            .find(|n| n.name == "auditor")
-            .expect("an unrostered but step-touching member still gets a node");
-        assert!(!node.on_roster, "auditor is not on the current default roster");
-        assert!(!node.is_lead);
-        assert_eq!(node.state, TeamStepState::Running);
-        assert!(graph.nodes.iter().any(|n| n.name == "coordinator" && n.on_roster));
-    }
-
-    #[test]
-    fn build_mission_graph_is_lead_follows_the_missions_own_lead_not_the_default_rosters() {
-        let mut m = view("v1", 0);
-        m.lead = "inventory".to_string(); // differs from roster.lead ("coordinator")
-        let roster = sample_roster();
-        let graph = build_mission_graph(&m, &roster);
-        let inventory_node = graph.nodes.iter().find(|n| n.name == "inventory").unwrap();
-        assert!(inventory_node.is_lead, "is_lead follows mission.lead, not roster.lead");
-        let coordinator_node = graph.nodes.iter().find(|n| n.name == "coordinator").unwrap();
-        assert!(!coordinator_node.is_lead);
-    }
-
-    #[test]
-    fn build_mission_graph_gives_the_missions_own_lead_a_node_even_when_they_touch_no_step() {
-        // A pack-pinned lead who only ever delegates/reviews (owns no step of
-        // their own) and isn't a member of the current default roster must
-        // still get a node -- otherwise there's no LEAD to center the graph
-        // on.
-        let mut m = view("v1", 0);
-        m.lead = "packlead".to_string();
-        m.steps = vec![TeamStepView {
-            label: "count".into(),
-            state: TeamStepState::Pending,
-            step_id: "count".into(),
-            member: "inventory".into(),
-            kind: "delegate".into(),
-            deps: vec![],
-        }];
-        let roster = sample_roster(); // coordinator/inventory/purchasing -- no "packlead"
-        let graph = build_mission_graph(&m, &roster);
-        let lead_node = graph
-            .nodes
-            .iter()
-            .find(|n| n.name == "packlead")
-            .expect("the mission's own lead always gets a node, even off-roster and step-touching-free");
-        assert!(lead_node.is_lead);
-        assert!(!lead_node.on_roster);
-    }
-
-    #[test]
-    fn build_mission_graph_does_not_duplicate_an_off_roster_lead_who_also_touches_a_step() {
-        // The more likely pack-pinned shape: the lead is off-roster AND
-        // owns a step themselves (unlike the previous test, where the
-        // lead touches no step at all). The `unrostered` loop already
-        // gives them a node from their own step -- the later "give the
-        // lead a node" union must recognize that and NOT add a second
-        // one, or the graph would draw two circles for the same person
-        // (one centered, one on the ring), both badged LEAD, with edges
-        // landing on whichever one a name-keyed lookup finds last.
-        let mut m = view("v1", 0);
-        m.lead = "packlead".to_string();
-        m.steps = vec![TeamStepView {
-            label: "audit".into(),
-            state: TeamStepState::Running,
-            step_id: "audit".into(),
-            member: "packlead".into(),
-            kind: "delegate".into(),
-            deps: vec![],
-        }];
-        let roster = sample_roster(); // coordinator/inventory/purchasing -- no "packlead"
-        let graph = build_mission_graph(&m, &roster);
-        let count = graph.nodes.iter().filter(|n| n.name == "packlead").count();
-        assert_eq!(count, 1, "an off-roster, step-touching lead gets exactly one node, not two");
-    }
-
-    #[test]
-    fn build_mission_graph_skips_an_edge_whose_dep_step_id_is_not_in_the_mission() {
-        let mut m = view("v1", 0);
-        m.steps = vec![TeamStepView {
-            label: "b".into(),
-            state: TeamStepState::Pending,
-            step_id: "b".into(),
-            member: "inventory".into(),
-            kind: "delegate".into(),
-            deps: vec!["nope".to_string()],
-        }];
-        let roster = sample_roster();
-        let graph = build_mission_graph(&m, &roster);
-        assert!(graph.edges.is_empty(), "a dep referencing an unknown step id is skipped, not fabricated");
-    }
-
-    #[test]
-    fn layout_mission_nodes_centers_the_lead_and_rings_the_specialists_equidistant() {
-        let nodes = vec![
-            MissionGraphNode {
-                name: "inventory".into(), is_lead: false, state: TeamStepState::Pending,
-                current_step: None, on_roster: true,
-            },
-            MissionGraphNode {
-                name: "coordinator".into(), is_lead: true, state: TeamStepState::Pending,
-                current_step: None, on_roster: true,
-            },
-            MissionGraphNode {
-                name: "purchasing".into(), is_lead: false, state: TeamStepState::Pending,
-                current_step: None, on_roster: true,
-            },
-        ];
-        let pos = layout_mission_nodes(&nodes);
-        assert_eq!(pos.len(), 3);
-        let center = (MC_GRAPH_W / 2.0, MC_GRAPH_H / 2.0);
-        assert_eq!(pos[1], center, "the LEAD (deliberately at index 1, not 0) sits at the canvas center");
-        let dist = |p: (f64, f64)| ((p.0 - center.0).powi(2) + (p.1 - center.1).powi(2)).sqrt();
-        let (d0, d2) = (dist(pos[0]), dist(pos[2]));
-        assert!(d0 > 10.0, "specialists are not collapsed onto the LEAD");
-        assert!((d0 - d2).abs() < 0.01, "every specialist sits on the same ring around the LEAD");
-        assert!(
-            (pos[0].0 - pos[2].0).abs() > 1.0 || (pos[0].1 - pos[2].1).abs() > 1.0,
-            "distinct specialists get distinct positions"
-        );
-    }
-
-    #[test]
-    fn layout_mission_nodes_handles_a_lead_only_roster() {
-        let nodes = vec![MissionGraphNode {
-            name: "coordinator".into(), is_lead: true, state: TeamStepState::Pending,
-            current_step: None, on_roster: true,
-        }];
-        let pos = layout_mission_nodes(&nodes);
-        assert_eq!(pos, vec![(MC_GRAPH_W / 2.0, MC_GRAPH_H / 2.0)]);
-    }
-
-    #[test]
-    fn lead_scopes_returns_the_leads_own_declared_scopes() {
-        let mut roster = sample_roster();
-        roster.members[0].capability_scopes = vec!["fs.write".to_string(), "net.fetch".to_string()];
-        // A non-lead member ("inventory", `members[1]` -- confirmed not the
-        // lead, which is "coordinator" at `members[0]` per `sample_roster`)
-        // with DIFFERENT scopes -- these must NOT leak into lead_scopes's
-        // result, or a "union of all members" bug (instead of "just the
-        // lead's own scopes") would silently pass.
-        roster.members[1].capability_scopes = vec!["shell.exec".to_string()];
-        let scopes = lead_scopes(&roster);
-        assert!(scopes.contains("fs.write"));
-        assert!(scopes.contains("net.fetch"));
-        assert!(!scopes.contains("shell.exec"), "a non-lead member's own scope must not leak into lead_scopes");
-        assert_eq!(scopes.len(), 2);
-    }
-
-    #[test]
-    fn lead_scopes_is_empty_when_the_lead_is_not_in_members() {
-        let mut roster = sample_roster();
-        roster.lead = "nobody".to_string();
-        assert!(lead_scopes(&roster).is_empty());
-    }
-
-    #[test]
-    fn scopes_of_returns_the_named_leads_own_scopes_not_the_default_rosters_lead() {
-        let mut roster = sample_roster(); // lead = "coordinator"
-        roster.members[0].capability_scopes = vec!["fs.write".to_string()]; // coordinator
-        roster.members[1].capability_scopes = vec!["net.fetch".to_string()]; // inventory
-        let scopes = scopes_of(&roster, "inventory");
-        assert_eq!(scopes, Some(["net.fetch".to_string()].into_iter().collect()));
-    }
-
-    #[test]
-    fn scopes_of_returns_none_for_a_lead_not_on_the_given_roster() {
-        let roster = sample_roster();
-        assert_eq!(scopes_of(&roster, "packlead"), None);
-    }
-
-    #[test]
-    fn gate_label_omits_attempt_suffix_on_first_attempt() {
-        assert_eq!(
-            gate_label("gate_review_brief", 0),
-            "⚑ awaiting approval — gate_review_brief"
-        );
-    }
-
-    #[test]
-    fn gate_label_includes_attempt_suffix_on_retry() {
-        // verify_attempts == 1 means one verification has already failed —
-        // the mission is on its 2nd attempt (MAX_MISSION_ATTEMPTS caps this
-        // count at 1, so this is the only value that ever fires in practice).
-        assert_eq!(
-            gate_label("gate_review_brief", 1),
-            "⚑ awaiting approval — gate_review_brief (attempt 2)"
-        );
-    }
-
-    #[test]
-    fn mission_controls_shown_for_each_phase() {
-        assert!(controls_for_phase(TeamMissionPhase::Planning).is_empty());
-        assert_eq!(controls_for_phase(TeamMissionPhase::Executing), vec!["pause", "abort"]);
-        assert_eq!(controls_for_phase(TeamMissionPhase::Paused), vec!["resume"]);
-        assert_eq!(controls_for_phase(TeamMissionPhase::AwaitingApproval), vec!["gate"]);
-        assert!(controls_for_phase(TeamMissionPhase::Done).is_empty());
-        assert!(controls_for_phase(TeamMissionPhase::Rejected).is_empty());
-        assert!(controls_for_phase(TeamMissionPhase::Halted).is_empty());
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Teams — the Nonagon roster (Chapters Y read + Roster RO.3 edit). Renders the
 // daemon's active TeamConfig as an editable form: team name/description, the
@@ -3733,6 +1497,18 @@ mod mission_control_tests {
 // team is adopted on the next daemon restart). NT-02 is unchanged — a member
 // scope the lead lacks is flagged inert, never granted.
 // ---------------------------------------------------------------------------
+
+/// What to ask again once something was done on a page.
+fn look_again(form: &str) -> Vec<FrontendMessage> {
+    match form.split('/').next().unwrap_or_default() {
+        "board" => vec![board_view::snapshot_query()],
+        "routines" => vec![schedules_view::schedules_query(), schedules_view::look_backs_query()],
+        "reminders" => vec![reminders_view::reminders_query()],
+        "missions" => vec![FrontendMessage::Query { id: "missions".into(), payload: QueryPayload::TeamMissionList }],
+        "loop" => loop_view::list_queries().into_iter().chain([loop_view::status_query()]).collect(),
+        _ => vec![],
+    }
+}
 
 fn get_team_roster_query() -> FrontendMessage {
     FrontendMessage::Query {
@@ -3995,10 +1771,10 @@ async fn ws_task(
     mcp: Signal<McpState>,
     tools: Signal<ToolsState>,
     gallery: Signal<GalleryState>,
-    schedules_ui: Signal<SchedulesUi>,
+    forms: Signal<form::Forms>,
     notifications: Signal<NotificationsState>,
-    loop_ui: Signal<LoopUiState>,
-    reminders_ui: Signal<RemindersState>,
+    loop_ui: Signal<loop_view::LoopUiState>,
+    reminders_ui: Signal<reminders_view::RemindersState>,
     board_ui: Signal<board_view::BoardUi>,
     secrets_ui: Signal<secrets_view::SecretsUi>,
     field_notes_ui: Signal<field_notes_view::FieldNotesUi>,
@@ -4008,7 +1784,6 @@ async fn ws_task(
     sessions_page: Signal<SessionsState>,
     mut connected: Signal<bool>,
     session: Signal<Option<String>>,
-    mission_ui: Signal<MissionControlUi>,
     server_info: Signal<ServerInfoUi>,
     routing: Signal<RoutingUi>,
     line: Signal<line_state::LineUi>,
@@ -4050,9 +1825,9 @@ async fn ws_task(
 
         spawn(read_task(
             read, missions, running_overlay, dashboard, memory, wiki, lattice, settings, agents,
-            teams, documents, voice, skills, mcp, tools, gallery, schedules_ui,
+            teams, documents, voice, skills, mcp, tools, gallery, forms,
             notifications, loop_ui, reminders_ui, board_ui, secrets_ui, field_notes_ui, playbooks_ui, notify_config_ui, audit_page, sessions_page, connected, session,
-            mission_ui, server_info, routing, line, closed,
+            server_info, routing, line, closed,
         ));
 
         // (Re)hydrate the dashboard one-shots — on a fresh page load this
@@ -4151,10 +1926,10 @@ async fn read_task(
     mut mcp: Signal<McpState>,
     mut tools: Signal<ToolsState>,
     mut gallery: Signal<GalleryState>,
-    mut schedules_ui: Signal<SchedulesUi>,
+    mut forms: Signal<form::Forms>,
     mut notifications: Signal<NotificationsState>,
-    mut loop_ui: Signal<LoopUiState>,
-    mut reminders_ui: Signal<RemindersState>,
+    mut loop_ui: Signal<loop_view::LoopUiState>,
+    mut reminders_ui: Signal<reminders_view::RemindersState>,
     mut board_ui: Signal<board_view::BoardUi>,
     mut secrets_ui: Signal<secrets_view::SecretsUi>,
     mut field_notes_ui: Signal<field_notes_view::FieldNotesUi>,
@@ -4164,7 +1939,6 @@ async fn read_task(
     mut sessions_page: Signal<SessionsState>,
     mut connected: Signal<bool>,
     mut session: Signal<Option<String>>,
-    mut mission_ui: Signal<MissionControlUi>,
     mut server_info: Signal<ServerInfoUi>,
     mut routing: Signal<RoutingUi>,
     mut line: Signal<line_state::LineUi>,
@@ -4202,6 +1976,18 @@ async fn read_task(
                 }
                 continue;
             }
+            if let Some(answer) = form::answer(&env) {
+                if let Some(mission) = answer.mission {
+                    *missions_view::OPEN.write() = Some(mission);
+                }
+                let mut f = forms.write();
+                f.restart_required |= answer.restart;
+                f.answered(&answer.form, answer.result);
+                for q in look_again(&answer.form) {
+                    ws.send(q);
+                }
+                continue;
+            }
             match env {
                 DaemonEnvelope::SessionStarted { session_id } => {
                     connected.set(true);
@@ -4212,6 +1998,7 @@ async fn read_task(
                     settings.write().connected();
                     mcp.write().connected();
                     voice.write().connected();
+                    forms.write().connected();
                     line.write().session_started(session_id.clone());
                     let first = line.write().look(web_time::Instant::now());
                     for query in first {
@@ -4230,13 +2017,14 @@ async fn read_task(
                     r.pin_notice = None;
                 }
                 DaemonEnvelope::QueryResponse {
-                    payload: QueryResponsePayload::TeamMissionList { missions: records },
+                    payload: QueryResponsePayload::TeamMissionList { missions: mut records },
                     ..
                 } => {
+                    records.sort_by_key(|r| std::cmp::Reverse(r.started_at_unix_ms));
                     let mut views: Vec<TeamMissionView> =
                         records.iter().map(|r| r.to_view()).collect();
                     let mut overlay = running_overlay();
-                    apply_running_overlay(&mut views, &mut overlay);
+                    missions_view::apply_running_overlay(&mut views, &mut overlay);
                     running_overlay.set(overlay);
                     missions.set(views);
                 }
@@ -4245,7 +2033,7 @@ async fn read_task(
                 // stays as-is (a reconnect/missed-broadcast reconciliation
                 // fallback), not removed.
                 DaemonEnvelope::TeamMissionUpdated { view } => {
-                    let indices = running_step_indices(&view);
+                    let indices = missions_view::running_step_indices(&view);
                     let mut overlay = running_overlay();
                     if indices.is_empty() {
                         overlay.remove(&view.id);
@@ -4254,7 +2042,7 @@ async fn read_task(
                     }
                     running_overlay.set(overlay);
                     let mut current = missions();
-                    upsert_mission_view(&mut current, view);
+                    missions_view::upsert_mission_view(&mut current, view);
                     missions.set(current);
                 }
                 DaemonEnvelope::QueryResponse {
@@ -4452,35 +2240,18 @@ async fn read_task(
                     mcp.write().on_configs(servers);
                 }
                 DaemonEnvelope::QueryResponse {
-                    payload: QueryResponsePayload::LoopStatus {
-                        state,
-                        remaining,
-                        armed,
-                        gate_enabled,
-                        max_run_secs,
-                        max_run_tokens,
-                        max_run_usd,
-                        max_idle_iterations,
-                    },
+                    payload: QueryResponsePayload::LoopStatus { state, armed, max_run_secs, max_run_tokens, .. },
                     ..
                 } => {
                     let mut l = loop_ui.write();
                     l.state = state;
-                    l.remaining = remaining;
                     l.armed = armed;
-                    l.gate_enabled = gate_enabled;
                     l.max_run_secs = max_run_secs;
                     l.max_run_tokens = max_run_tokens;
-                    l.max_run_usd = max_run_usd;
-                    l.max_idle_iterations = max_idle_iterations;
                     l.loaded = true;
                 }
-                DaemonEnvelope::QueryResponse {
-                    payload: QueryResponsePayload::LoopControl { ok, message },
-                    ..
-                } => {
-                    loop_ui.write().last_control_result = Some((ok, message));
-                }
+                DaemonEnvelope::QueryResponse { payload: QueryResponsePayload::LoopBacklog { stories }, .. } => loop_ui.write().stories = stories,
+                DaemonEnvelope::QueryResponse { payload: QueryResponsePayload::LoopProgressLog { notes }, .. } => loop_ui.write().notes = notes,
                 DaemonEnvelope::QueryResponse {
                     payload: QueryResponsePayload::Board { snapshot },
                     ..
@@ -4488,28 +2259,10 @@ async fn read_task(
                     board_ui.write().on_snapshot(snapshot);
                 }
                 DaemonEnvelope::QueryResponse {
-                    payload:
-                        QueryResponsePayload::BoardAck
-                        | QueryResponsePayload::BoardCreated { .. }
-                        | QueryResponsePayload::BoardStarted { .. }
-                        | QueryResponsePayload::BoardAgents { .. }
-                        | QueryResponsePayload::BoardWorkspaces { .. },
-                    ..
-                } => {
-                    ws.send(board_view::snapshot_query());
-                }
-                DaemonEnvelope::QueryResponse {
-                    payload: QueryResponsePayload::BoardWoke { .. },
-                    ..
-                } => {
-                    board_ui.write().on_woke();
-                    ws.send(board_view::snapshot_query());
-                }
-                DaemonEnvelope::QueryResponse {
                     id,
                     payload: QueryResponsePayload::QueryError { message, .. },
                 } if id.starts_with("board-") => {
-                    board_ui.write().on_error(message);
+                    board_ui.write().missing = Some(message);
                 }
                 DaemonEnvelope::QueryResponse {
                     payload: QueryResponsePayload::Secrets { secrets },
@@ -4677,13 +2430,6 @@ async fn read_task(
                 } => {
                     dashboard.write().reflection_schedules = schedules;
                 }
-                DaemonEnvelope::QueryResponse {
-                    payload: QueryResponsePayload::ReflectionScheduleConfigApplied { schedules, .. },
-                    ..
-                } => {
-                    dashboard.write().reflection_schedules = schedules;
-                    schedules_ui.write().notice = Some((true, "Saved — restart the daemon to apply.".to_string()));
-                }
                 // `/classic` retirement — the self-learning digest. `proposals`
                 // and `persona_selection` are intentionally dropped here: this
                 // panel surfaces the digest only, matching the legacy pane's
@@ -4765,15 +2511,6 @@ async fn read_task(
                 DaemonEnvelope::QueryResponse { payload: QueryResponsePayload::SlackConfigApplied { config, .. }, .. } => {
                     notifications.write().slack = Some(config);
                     notify_config_ui.write().notice = Some((true, "Saved — restart the daemon to apply.".to_string()));
-                }
-                DaemonEnvelope::ScheduleMutated { ok, schedule_id, error, .. } => {
-                    let mut ui = schedules_ui.write();
-                    ui.confirm_delete = None;
-                    ui.notice = Some(if ok {
-                        (true, format!("Schedule {schedule_id} saved."))
-                    } else {
-                        (false, error.unwrap_or_else(|| "schedule change failed".into()))
-                    });
                 }
                 DaemonEnvelope::QueryResponse {
                     id,
@@ -4969,49 +2706,6 @@ async fn read_task(
                 } if id.starts_with("mc-notify") => {
                     notify_config_ui.write().notice = Some((false, message));
                 }
-                // POLISH_WAVES.md sub-project 7 plan 3 — a reflection-
-                // schedule config save/delete failure. Ids are prefixed
-                // `mc-reflection` so it lands on the Schedules screen's
-                // banner (shared with the regular-schedule mutations'
-                // own `ScheduleMutated` notice).
-                DaemonEnvelope::QueryResponse {
-                    id,
-                    payload: QueryResponsePayload::QueryError { message, .. },
-                } if id.starts_with("mc-reflection") => {
-                    schedules_ui.write().notice = Some((false, message));
-                }
-                // Chapter Mission Control — an abort/pause/resume rejected by
-                // the daemon (e.g. resume on a mission that isn't paused).
-                // Ids are prefixed `mc-abort`/`mc-pause`/`mc-resume` so it
-                // lands on the Mission Control banner, not silently dropped.
-                DaemonEnvelope::QueryResponse {
-                    id,
-                    payload: QueryResponsePayload::QueryError { message, .. },
-                } if id.starts_with("mc-abort") || id.starts_with("mc-pause") || id.starts_with("mc-resume") => {
-                    mission_ui.write().notice = Some((false, message));
-                }
-                // Chapter Mission Control — the abort/pause requests
-                // succeeded (they always do once the daemon accepts them;
-                // the mission itself halts/pauses asynchronously at its
-                // next wave boundary, reflected later via the existing
-                // `TeamMissionUpdated` broadcast, not here).
-                DaemonEnvelope::QueryResponse {
-                    payload:
-                        QueryResponsePayload::TeamMissionAborted { message, .. }
-                        | QueryResponsePayload::TeamMissionPaused { message, .. },
-                    ..
-                } => {
-                    mission_ui.write().notice = Some((true, message));
-                }
-                // Chapter Mission Control — the resume succeeded; the
-                // mission moves back to `Executing` and drives in the
-                // background (again reflected via `TeamMissionUpdated`).
-                DaemonEnvelope::QueryResponse {
-                    payload: QueryResponsePayload::TeamMissionResumed { phase, .. },
-                    ..
-                } => {
-                    mission_ui.write().notice = Some((true, format!("Resumed — now {}.", phase_label(phase))));
-                }
                 // The reply stopped to ask whether it may use a less trusted
                 // endpoint: `ConsentCard`.
                 DaemonEnvelope::StreamEvent {
@@ -5087,6 +2781,7 @@ async fn read_task(
                         teams.write().restart_required = false;
                         settings.write().restart_required = false;
                         mcp.write().restart_required = false;
+                        forms.write().restart_required = false;
                     }
                     server_info.set(apply_server_info(&current, boot_id, instance));
                 }
