@@ -55,6 +55,9 @@ All notable changes to Aivyx are recorded here. This project adheres to
   the reply goes on after your answer instead of ending there.
 - A no can say why: `d` in the terminal UI sends a step back with a note, and
   the assistant is told it (`ResolveApproval` has an optional `note`).
+- The desktop app has a new icon, and its setup page has the Studio's new look.
+  The page no longer offers a cloud account for the model: Aivyx PA only uses
+  models on your computer or your own network.
 
 ### Fixed
 

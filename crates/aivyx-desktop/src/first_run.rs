@@ -99,6 +99,31 @@ fn escape(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// The look both pages share: the Studio's colours, and one open strip. The
+/// Studio's own files aren't reachable yet, so the type falls back to the
+/// system's.
+const STYLE: &str = "\
+:root { --board:#1b3b42; --strip:#e6ebe3; --signal:#f2d64b; --page:#f8faf5; --ink:#14262a; --quiet:#3d5a60; }
+@media (prefers-color-scheme: light) { :root { --board:#cfdcdd; --strip:#ffffff; } }
+body { margin:0; background:var(--board); color:var(--ink); font:500 17px/1.5 'Barlow Semi Condensed', system-ui, sans-serif; }
+main { max-width:680px; margin:10vh auto; padding:0 24px; }
+.strip { display:flex; background:var(--signal); font-weight:700; }
+.strip span { padding:12px 16px; border-right:1px solid var(--ink); font-weight:500; }
+.strip h1 { font-size:1.25rem; line-height:1.5; margin:0; padding:11px 16px; }
+.page { background:var(--page); padding:20px 24px 24px; }
+.page > :first-child { margin-top:0; }
+p.quiet, p.quiet pre { color:var(--quiet); }
+p.note { font-weight:700; }
+pre { white-space:pre-wrap; font-size:.9rem; }
+code { font-size:.95em; overflow-wrap:anywhere; }
+ol { padding-left:1.2em; } li { margin:.4em 0; }
+.actions { display:flex; gap:12px; flex-wrap:wrap; margin-top:20px; }
+button { padding:10px 22px; border:2px solid var(--ink); border-radius:0; background:transparent; color:var(--ink); font:inherit; font-weight:700; cursor:pointer; }
+button.do { background:var(--ink); color:#ffffff; }
+button:focus-visible { outline:3px solid #0a4f86; outline-offset:2px; }
+button:disabled { opacity:.6; cursor:default; }
+";
+
 /// The page shown in place of the Studio: what happened, how to fix it, and a
 /// **Try again** button (it posts `retry` to the shell over the webview IPC).
 pub fn setup_page_html(problem: &SetupProblem) -> String {
@@ -145,25 +170,16 @@ pub fn setup_page_html(problem: &SetupProblem) -> String {
     format!(
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Aivyx PA — setup needed</title>
-<style>
-:root {{ --bg:#11151c; --card:#1b2029; --ink:#e7e2d6; --muted:#9aa3ad; --accent:#c9a24b; }}
-@media (prefers-color-scheme: light) {{ :root {{ --bg:#f6f3ec; --card:#fffdf8; --ink:#1d2129; --muted:#5b6470; }} }}
-body {{ margin:0; background:var(--bg); color:var(--ink); font:16px/1.55 system-ui, sans-serif; }}
-main {{ max-width:640px; margin:10vh auto; padding:0 24px; }}
-.card {{ background:var(--card); border-radius:12px; padding:28px 32px; }}
-h1 {{ font-size:1.4rem; margin:0 0 8px; }}
-p.detail, p.detail pre {{ color:var(--muted); }}
-pre {{ white-space:pre-wrap; font-size:.85rem; }}
-code {{ font-size:.9em; word-break:break-all; }}
-ol {{ padding-left:1.2em; }} li {{ margin:.4em 0; }}
-button {{ margin-top:12px; padding:10px 22px; border:0; border-radius:8px; background:var(--accent); color:#11151c; font-weight:600; font-size:1rem; cursor:pointer; }}
-</style></head>
-<body><main><div class="card">
-<h1>Aivyx PA isn't running yet</h1>
+<style>{STYLE}</style></head>
+<body><main>
+<div class="strip"><span>Start</span><h1>Aivyx PA isn't running yet</h1></div>
+<div class="page">
 <p>{lead}</p>
-<p class="detail">{detail}</p>
+<p class="quiet">{detail}</p>
 <ol>{steps}</ol>
-<button id="retry" onclick="this.disabled=true;this.textContent='Trying…';window.ipc.postMessage('retry')">Try again</button>
+<div class="actions">
+<button id="retry" class="do" onclick="this.disabled=true;this.textContent='Trying…';window.ipc.postMessage('retry')">Try again</button>
+</div>
 </div></main></body></html>"#
     )
 }
@@ -183,35 +199,21 @@ fn welcome_page_html(bin: &str, terminal_failed: bool) -> String {
     format!(
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Aivyx PA — welcome</title>
-<style>
-:root {{ --bg:#11151c; --card:#1b2029; --ink:#e7e2d6; --muted:#9aa3ad; --accent:#c9a24b; --line:#2a313d; }}
-@media (prefers-color-scheme: light) {{ :root {{ --bg:#f6f3ec; --card:#fffdf8; --ink:#1d2129; --muted:#5b6470; --accent:#7f6223; --line:#ddd5c2; }} }}
-body {{ margin:0; background:var(--bg); color:var(--ink); font:16px/1.55 system-ui, sans-serif; }}
-main {{ max-width:640px; margin:10vh auto; padding:0 24px; }}
-.card {{ background:var(--card); border-radius:12px; padding:28px 32px; }}
-h1 {{ font-size:1.5rem; margin:0 0 8px; }}
-p.muted {{ color:var(--muted); }}
-p.note {{ border-left:3px solid var(--accent); padding-left:12px; }}
-code {{ font-size:.9em; word-break:break-all; }}
-ol {{ padding-left:1.2em; }} li {{ margin:.4em 0; }}
-.actions {{ display:flex; gap:12px; flex-wrap:wrap; margin-top:16px; }}
-button {{ padding:10px 22px; border-radius:8px; font-weight:600; font-size:1rem; cursor:pointer; }}
-button.primary {{ border:0; background:var(--accent); color:var(--bg); }}
-button.secondary {{ border:1px solid var(--line); background:transparent; color:var(--ink); }}
-</style></head>
-<body><main><div class="card">
-<h1>Welcome to Aivyx PA</h1>
+<style>{STYLE}</style></head>
+<body><main>
+<div class="strip"><span>Set up</span><h1>Welcome to Aivyx PA</h1></div>
+<div class="page">
 <p>Before your assistant can start, it needs a one-time setup. It takes a few minutes:</p>
 <ol>
-<li>pick the AI model it uses (one running on this computer, or a cloud account),</li>
+<li>pick the AI model it uses (one running on this computer or your own network),</li>
 <li>a few questions about you and what you want it for,</li>
 <li>a passphrase that keeps its memory encrypted.</li>
 </ol>
-<p class="muted">Setup runs in a terminal window. Answer its questions there, then come back here.</p>
+<p class="quiet">Setup runs in a terminal window. Answer its questions there, then come back here.</p>
 {fallback}
 <div class="actions">
-<button class="primary" onclick="window.ipc.postMessage('setup')">Open setup</button>
-<button class="secondary" onclick="this.disabled=true;this.textContent='Starting…';window.ipc.postMessage('retry')">Setup's done — continue</button>
+<button class="do" onclick="window.ipc.postMessage('setup')">Open setup</button>
+<button onclick="this.disabled=true;this.textContent='Starting…';window.ipc.postMessage('retry')">Setup's done — continue</button>
 </div>
 </div></main></body></html>"#
     )
