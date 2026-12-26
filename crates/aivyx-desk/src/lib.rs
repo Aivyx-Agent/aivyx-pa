@@ -13,4 +13,4 @@ pub mod strips;
 
 pub use board::{Ask, Board, Part, Words};
 pub use desk::{Desk, Do, LOST, Owed};
-pub use news::{Answer, News};
+pub use news::{Answer, News, Told};

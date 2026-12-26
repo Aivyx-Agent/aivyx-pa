@@ -28,3 +28,4 @@ mod terminal;
 
 pub use aivyx_line::palette::Theme;
 pub use app::run;
+pub use terminal::put_back;

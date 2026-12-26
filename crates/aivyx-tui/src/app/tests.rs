@@ -392,7 +392,7 @@ fn a_parked_step_needs_tab_before_it_takes_a_key() {
     assert!(!t.app.desk.news(&parked("p-1"), changes - 1));
     t.news(parked("p-1"));
     assert_eq!(t.strip("Lunch").state, State::Running);
-    t.app.came(Came::Gave { strip: *strip, answer, told: Ok(Some("Sent.".into())) });
+    t.app.came(Came::Gave { strip: *strip, answer, told: Told::Done(Some("Sent.".into())) });
     t.news(with(vec![]));
     let strip = t.strip("Lunch");
     assert!(strip.state == State::Done && strip.signed && words(&strip).contains("Sent."), "{strip:?}");
@@ -415,7 +415,7 @@ fn an_answer_that_fails_waits_again() {
     t.press(KeyCode::Tab);
     let todo = t.key('y');
     let [Do::Give { strip, answer, .. }] = &todo[..] else { panic!("{todo:?}") };
-    t.app.came(Came::Gave { strip: *strip, answer: answer.clone(), told: Err("no network".into()) });
+    t.app.came(Came::Gave { strip: *strip, answer: answer.clone(), told: Told::NotTaken("no network".into()) });
     let strip = t.strip("Lunch");
     assert!(strip.state == State::Held && !strip.signed, "{strip:?}");
     assert!(t.screen().contains("no network"));
@@ -600,8 +600,10 @@ fn commands_are_done_here_or_sent_and_typos_are_neither() {
     }
     assert_eq!(t.send("/mission tidy the notes"), [Do::Mission("tidy the notes".into())]);
     assert_eq!(t.strip("tidy the notes").state, State::Running);
-    t.app.came(Came::Mission(Err("no team".into())));
+    t.app.came(Came::Mission { goal: "tidy the notes".into(), told: Err("no team".into()) });
     assert!(t.screen().contains("no team"));
+    assert_eq!(t.app.input.lines(), ["/mission tidy the notes"], "not lost");
+    t.app.set_input("");
     assert_eq!(t.send("/tools"), [Do::Tools]);
     assert_eq!(t.send("/record"), [Do::Record(None)]);
     let entry = AuditEntrySummary {
@@ -614,6 +616,10 @@ fn commands_are_done_here_or_sent_and_typos_are_neither() {
     t.app.came(Came::Record(Ok((vec![entry], 41))));
     assert!(t.screen().contains("tool fs.read"));
     assert_eq!(t.send("/record older"), [Do::Record(Some(40))]);
+    t.app.record_from = Some(0);
+    assert_eq!(t.send("/record older"), [], "there is nothing older");
+    assert!(t.screen().contains("goes back no further"));
+    t.app.set_input("");
     assert_eq!(t.send("/models"), [Do::Submit("/models".into())]);
     assert_eq!(t.send("/quit"), [Do::Quit]);
 }
@@ -655,7 +661,9 @@ fn a_lost_connection_keeps_what_was_typed_and_says_so() {
     assert_eq!(t.send("hello?"), []);
     assert_eq!(t.app.input.lines(), ["hello?"]);
     assert!(t.screen().contains("not connected"));
+    t.app.desk.model = Some("old-pin".into());
     t.app.desk.back();
+    assert_eq!(t.app.desk.model, None, "a new conversation");
     assert_eq!(t.press(KeyCode::Enter), [Do::Submit("hello?".into())]);
 }
 
@@ -668,4 +676,87 @@ fn it_draws_at_any_size() {
             t.draw_at(width, height);
         }
     }
+}
+
+// ---- found in the core audit -------------------------------------------
+
+/// Signs the parked step; the strip and the answer that went out.
+fn signed(t: &mut T) -> (Id, Answer) {
+    t.news(parked("p-1"));
+    t.press(KeyCode::Tab);
+    match &t.key('y')[..] {
+        [Do::Give { strip, answer, .. }] => (*strip, answer.clone()),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_signed_step_that_fails_does_not_wait_again() {
+    // With and without a look while it ran: the daemon no longer lists it.
+    for looked in [false, true] {
+        let mut t = T::new();
+        let (strip, answer) = signed(&mut t);
+        if looked {
+            t.news(with(vec![]));
+        }
+        let mut step = parked("p-1").parked.remove(0);
+        (step.state, step.result) = (ParkedState::Failed, Some("mailbox full".into()));
+        t.app.came(Came::Gave { strip, answer, told: Told::of(step, true) });
+        t.news(with(vec![]));
+        let strip = t.strip("Lunch");
+        assert_eq!(strip.state, State::Failed, "looked: {looked}");
+        assert!(words(&strip).contains("mailbox full"), "{strip:?}");
+        t.press(KeyCode::Tab);
+        assert_eq!(t.key('y'), [], "it can't be signed twice");
+    }
+}
+
+#[test]
+fn an_answer_not_taken_does_not_bring_back_what_no_longer_waits() {
+    let mut t = T::new();
+    let (strip, answer) = signed(&mut t);
+    t.news(with(vec![]));
+    t.app.came(Came::Gave { strip, answer, told: Told::NotTaken("it was answered elsewhere".into()) });
+    assert_eq!(t.strip("Lunch").state, State::Failed);
+}
+
+#[test]
+fn what_goes_wrong_while_it_is_open_is_shown() {
+    let mut t = T::new();
+    t.news(with(vec![]));
+    let entry = |at, s: &str, warn, link: &str| LogEntry { at_unix: at, sentence: s.into(), warn, link: link.into() };
+    let mut news = with(vec![]);
+    news.briefing.as_mut().unwrap().log = vec![
+        entry(1, "A notification to phone failed (timeout).", true, "notifications"),
+        entry(2, "A parked step lapsed unreviewed: gmail.send.", true, "command"),
+        entry(3, "I sent a notification to phone.", false, "notifications"),
+        entry(4, "A parked step you approved failed: gmail.send.", true, "command"),
+    ];
+    t.news(news);
+    let titles: Vec<String> = t.strips().into_iter().map(|s| s.title).collect();
+    assert_eq!(titles, ["A parked step lapsed unreviewed: gmail.send.", "A notification to phone failed (timeout)."]);
+}
+
+#[test]
+fn output_cut_in_the_middle_of_a_line_is_put_together() {
+    let mut t = T::new();
+    t.send("fetch it");
+    t.call("web.fetch", json!({"url": "https://x.example"}));
+    for chunk in ["one\ntw", "o\r", "\nthree\n", "four"] {
+        t.event(StreamEventPayload::ToolOutput { tool_id: "w".into(), tool_name: "web.fetch".into(), chunk: chunk.into() });
+    }
+    t.result("web.fetch", "completed");
+    let page = t.strip("x.example").page;
+    let code: Vec<&str> = page.iter().filter_map(|l| match l { PageLine::Code(c) => Some(c.as_str()), _ => None }).collect();
+    assert_eq!(code, ["one", "two", "three", "four"]);
+}
+
+#[test]
+fn the_hint_says_what_escape_will_do() {
+    let mut t = T::new();
+    t.send("one");
+    t.send("two");
+    assert!(t.screen().contains("esc takes back"));
+    t.app.set_input("half a thought");
+    assert!(!t.screen().contains("esc takes back"), "with text in the box it stops the reply");
 }

@@ -14,6 +14,7 @@
 /// Kill every command still running, then exit with `code`.
 pub(crate) fn exit(code: i32) -> ! {
     aivyx_core::kill_all_process_groups();
+    aivyx_tui::put_back();
     std::process::exit(code)
 }
 

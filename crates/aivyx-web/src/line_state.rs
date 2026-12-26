@@ -8,9 +8,8 @@
 use std::collections::{HashMap, HashSet};
 
 use aivyx_desk::strips::first_line;
-use aivyx_desk::{Answer, Desk, Do, News, Words};
+use aivyx_desk::{Answer, Desk, Do, News, Told, Words};
 use aivyx_ipc::briefing::NeedsYouAction;
-use aivyx_ipc::parked::ParkedState;
 use aivyx_ipc::protocol::{
     DaemonEnvelope, FrontendMessage, PersonaProposalResolution, QueryPayload, QueryResponsePayload,
     StreamEventPayload,
@@ -131,7 +130,7 @@ impl LineUi {
         for (_, asked) in std::mem::take(&mut self.asked) {
             let why = "the connection was lost".to_string();
             match asked {
-                Asked::Give { strip, answer, .. } => self.desk.gave(strip, answer, Err(why)),
+                Asked::Give { strip, answer, .. } => self.desk.gave(strip, answer, Told::NotTaken(why)),
                 Asked::Mission { goal } => self.no_mission(goal, why),
                 Asked::Reminder { .. } | Asked::Control(_) => {}
             }
@@ -168,7 +167,7 @@ impl LineUi {
             DaemonEnvelope::PersonaProposalResolved { id, ok, error, .. } => {
                 if let Some(Asked::Give { strip, answer, .. }) = self.asked.remove(&id) {
                     let why = || error.unwrap_or_else(|| "it was not accepted".into());
-                    self.desk.gave(strip, answer, if ok { Ok(None) } else { Err(why()) });
+                    self.desk.gave(strip, answer, if ok { Told::Done(None) } else { Told::NotTaken(why()) });
                 }
                 self.look(now)
             }
@@ -193,13 +192,11 @@ impl LineUi {
         };
         match asked {
             Asked::Give { strip, answer, signed } => {
-                let told = payload.and_then(|p| match p {
-                    QueryResponsePayload::ParkedStepResolved { step } if step.state == ParkedState::Failed => {
-                        Err(step.result.unwrap_or_else(|| "the step failed".into()))
-                    }
-                    QueryResponsePayload::ParkedStepResolved { step } => Ok(step.result.filter(|_| signed)),
-                    _ => Ok(None),
-                });
+                let told = match payload {
+                    Ok(QueryResponsePayload::ParkedStepResolved { step }) => Told::of(step, signed),
+                    Ok(_) => Told::Done(None),
+                    Err(why) => Told::NotTaken(why),
+                };
                 self.desk.gave(strip, answer, told);
             }
             Asked::Mission { goal } => match payload {
@@ -572,7 +569,7 @@ mod tests {
             payload: QueryPayload::ResolveParkedStep { approve: true, .. }, ..
         }]));
         let (_, mut step) = parked();
-        step.state = ParkedState::Approved;
+        step.state = aivyx_ipc::parked::ParkedState::Approved;
         step.result = Some("deleted".into());
         reply(&mut l, &asked[0], QueryResponsePayload::ParkedStepResolved { step });
         let strip = l.desk.board.line.get(id).unwrap();

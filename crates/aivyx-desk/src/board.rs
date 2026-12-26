@@ -24,6 +24,8 @@ use crate::strips::{
 const REPLY_LINES: usize = 3000;
 /// Lines of a tool's output kept, before the oldest start being dropped.
 const OUTPUT_LINES: usize = 200;
+/// Bytes after which a line of output goes on in the next one.
+const OUTPUT_LINE: usize = 2000;
 /// What was said before a call, at most this much of it, goes in the margin.
 const REASON_CHARS: usize = 240;
 /// What finished before this session folds together under this name.
@@ -414,8 +416,12 @@ impl Board {
     pub fn output(&mut self, tool: &str, chunk: &str) {
         let Some(i) = self.running(tool) else { return };
         let call = &mut self.calls[i];
-        for line in chunk.trim_end_matches('\n').split('\n') {
-            call.output.push_back(line.trim_end_matches('\r').to_string());
+        // A chunk ends anywhere, also in the middle of a line.
+        for part in chunk.split_inclusive('\n') {
+            match call.output.back_mut().filter(|l| !l.ends_with('\n') && l.len() < OUTPUT_LINE) {
+                Some(line) => line.push_str(part),
+                None => call.output.push_back(part.to_string()),
+            }
         }
         while call.output.len() > OUTPUT_LINES {
             call.output.pop_front();
@@ -437,7 +443,7 @@ impl Board {
         if call.dropped > 0 {
             more.push(PageLine::Text(format!("{} earlier lines", call.dropped)));
         }
-        more.extend(call.output.into_iter().map(PageLine::Code));
+        more.extend(call.output.iter().map(|l| PageLine::Code(l.trim_end_matches(['\r', '\n']).to_string())));
         let ok = outcome.starts_with("completed");
         if !ok {
             gap(&mut more, text(outcome));
@@ -568,8 +574,22 @@ impl Board {
         });
     }
 
+    /// What was signed failed. It can't be signed again.
+    pub fn failed(&mut self, id: Id, why: &str) {
+        self.notice = Some(format!("That didn't work: {}", first_line(why)));
+        self.line.update(id, |s| {
+            s.state = State::Failed;
+            s.status.clear();
+            gap(&mut s.page, text(why));
+        });
+    }
+
     /// The answer didn't get through: it waits again.
     pub fn refused(&mut self, id: Id, ask: Ask, why: &str) {
+        // The daemon stopped listing it meanwhile: it no longer waits.
+        if !self.known.values().any(|known| *known == id) {
+            return self.failed(id, why);
+        }
         self.notice = Some(format!("That didn't work: {}", first_line(why)));
         self.settled.retain(|k| match (&ask, self.known.iter().find(|(_, i)| **i == id)) {
             (_, Some((key, _))) => !k.starts_with(key.as_str()),
@@ -692,7 +712,9 @@ impl Board {
             self.line.put(Strip { phase: Some(EARLIER.into()), ..Strip::new(id, State::Done, Kind::Check, title) });
         }
         for entry in &b.log {
-            let elsewhere = entry.link == "schedules";
+            // A step signed here says on its own strip that it failed.
+            let elsewhere = entry.link == "schedules"
+                || (entry.warn && !entry.sentence.starts_with("A parked step you approved"));
             if !logged.insert((entry.at_unix, entry.sentence.clone())) || !(first || elsewhere) {
                 continue;
             }

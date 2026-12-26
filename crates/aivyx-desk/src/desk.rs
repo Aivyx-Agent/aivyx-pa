@@ -10,7 +10,7 @@ use chrono::Local;
 use web_time::{Duration, Instant};
 
 use crate::board::{Ask, Board, Part, Words};
-use crate::news::{Answer, News};
+use crate::news::{Answer, News, Told};
 use crate::strips::{first_line, written_out};
 
 /// Something for the interface to do.
@@ -232,6 +232,7 @@ impl Desk {
     /// It is there again.
     pub fn back(&mut self) {
         self.connected = true;
+        self.model = None;
         self.cancelled = false;
         self.changes += 1;
         self.board.notice =
@@ -271,12 +272,13 @@ impl Desk {
     }
 
     /// What became of a [`Do::Give`].
-    pub fn gave(&mut self, strip: Id, answer: Answer, told: Result<Option<String>, String>) {
+    pub fn gave(&mut self, strip: Id, answer: Answer, told: Told) {
         self.changes += 1;
         let ends = !matches!(answer, Answer::Team { .. });
         match told {
-            Ok(said) => self.board.accepted(strip, said, ends),
-            Err(why) => self.board.refused(strip, Ask::Other(answer), &why),
+            Told::Done(said) => self.board.accepted(strip, said, ends),
+            Told::Failed(why) => self.board.failed(strip, &why),
+            Told::NotTaken(why) => self.board.refused(strip, Ask::Other(answer), &why),
         }
     }
 

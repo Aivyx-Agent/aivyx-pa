@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use aivyx_channel::daemon_client as client;
 use aivyx_channel::daemon_ipc::PersonaProposalResolution;
-use aivyx_desk::{Answer, News};
+use aivyx_desk::{Answer, News, Told};
 use aivyx_ipc::briefing::NeedsYouAction;
 
 pub(crate) async fn fetch(socket: PathBuf) -> News {
@@ -37,31 +37,27 @@ pub(crate) async fn fetch(socket: PathBuf) -> News {
     }
 }
 
-/// Gives the answer. `Ok` holds a word or two for the strip when there is
-/// more to say than "signed"; `Err` why it didn't work.
+/// Gives the answer.
 pub(crate) async fn give(
     socket: PathBuf,
     answer: Answer,
     signed: bool,
     note: Option<String>,
-) -> Result<Option<String>, String> {
+) -> Told {
     let told = match answer {
         Answer::Team { mission, step } => {
-            client::resolve_team_gate(&socket, mission, step, signed).await.map(|_| None)
+            client::resolve_team_gate(&socket, mission, step, signed).await.map(|_| Told::Done(None))
         }
-        Answer::Parked { id } => match client::resolve_parked_step(&socket, id, signed).await {
-            Ok(step) if step.state == aivyx_ipc::parked::ParkedState::Failed => {
-                return Err(step.result.unwrap_or_else(|| "the step failed".into()));
-            }
-            other => other.map(|step| step.result.filter(|_| signed)),
-        },
+        Answer::Parked { id } => {
+            client::resolve_parked_step(&socket, id, signed).await.map(|step| Told::of(step, signed))
+        }
         Answer::Proposal { id } => {
             let how = match signed {
                 true => PersonaProposalResolution::Approve,
                 false => PersonaProposalResolution::Reject { reason: note },
             };
-            client::resolve_persona_proposal(&socket, &id, how).await.map(|_| None)
+            client::resolve_persona_proposal(&socket, &id, how).await.map(|_| Told::Done(None))
         }
     };
-    told.map_err(|e| e.to_string())
+    told.unwrap_or_else(|e| Told::NotTaken(e.to_string()))
 }

@@ -4620,7 +4620,8 @@ pub(crate) mod tests {
     /// fake provider settles in microseconds; this just yields to the spawned
     /// drive task.
     async fn wait_for(svc: &TeamMissionService, id: &str, want: TeamMissionPhase) {
-        for _ in 0..200 {
+        // Each step is written to disk, which takes seconds on a busy machine.
+        for _ in 0..2000 {
             if svc.snapshot(id).map(|r| r.phase) == Some(want) {
                 return;
             }

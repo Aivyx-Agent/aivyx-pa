@@ -232,6 +232,17 @@ All notable changes to Aivyx are recorded here. This project adheres to
   - Sending a message again without a connection puts it back in the box, and an
     answer to a suggestion can be given again after the connection was lost.
   - Help on Secrets and Field notes opens their own chapters.
+- In the terminal UI:
+  - Ending it from outside (`kill`, a closing session) leaves your shell as it
+    was. Typing stayed invisible until you ran `reset`.
+  - A step you signed that then fails shows as failed, with the reason. It went
+    back to waiting for you and could never be signed. The Studio did the same.
+  - A notification that can't be sent and a step that lapses are shown while it
+    is open, in the Studio too. You saw them only after opening it again.
+  - A mission that can't start puts its text back in the box.
+  - What a tool prints is no longer broken in the middle of a line.
+  - `/record older` says when there is nothing older; it went back to the newest.
+  - The hint for Esc is right when a message waits and there is text in the box.
 
 ### Security
 

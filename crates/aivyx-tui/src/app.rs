@@ -25,7 +25,7 @@ use tokio::sync::mpsc;
 use tui_textarea::TextArea;
 
 use aivyx_desk::approval::{Approval, takes_a_note};
-use aivyx_desk::{Answer, Ask, Desk, Do, LOST, News, Words};
+use aivyx_desk::{Answer, Ask, Desk, Do, LOST, News, Told, Words};
 use crate::input::{SlashInput, WELCOME, classify_slash, complete_slash, enter_is_part_of_paste, fitting, help, with_room};
 use crate::news;
 use crate::page::Page;
@@ -48,8 +48,8 @@ const WORDS: Words = Words {
 /// What came back from something done in the background.
 enum Came {
     News { asked_at: u64, news: Box<News> },
-    Gave { strip: Id, answer: Answer, told: Result<Option<String>, String> },
-    Mission(Result<String, String>),
+    Gave { strip: Id, answer: Answer, told: Told },
+    Mission { goal: String, told: Result<String, String> },
     Record(Result<(Vec<AuditEntrySummary>, u64), String>),
     Tools(Result<Vec<ToolStat>, String>),
     Reminder { strip: Id, done: bool, told: Result<bool, String> },
@@ -223,8 +223,8 @@ async fn perform(what: Do, live: &LiveSession, socket: &Path, tx: &mpsc::Unbound
         }
         Do::Mission(goal) => {
             tokio::spawn(async move {
-                let told = client::team_run_goal(&socket, goal, None).await.map_err(|e| e.to_string());
-                let _ = tx.send(Came::Mission(told));
+                let told = client::team_run_goal(&socket, goal.clone(), None).await.map_err(|e| e.to_string());
+                let _ = tx.send(Came::Mission { goal, told });
             });
         }
         Do::Record(before) => {
@@ -302,7 +302,13 @@ impl App {
     fn came(&mut self, back: Came) {
         match back {
             Came::Gave { strip, answer, told } => self.desk.gave(strip, answer, told),
-            Came::Mission(told) => self.desk.mission_told(told.map(|_| ())),
+            Came::Mission { goal, told } => {
+                // Not lost, unless something else is being written.
+                if told.is_err() && self.input.is_empty() {
+                    self.set_input(&format!("/mission {goal}"));
+                }
+                self.desk.mission_told(told.map(|_| ()));
+            }
             Came::Record(Ok((entries, total))) => self.show_record(&entries, total),
             Came::Tools(Ok(tools)) => {
                 let page = tools.iter().filter(|t| t.registered || t.calls > 0).map(|t| {
@@ -454,7 +460,11 @@ impl App {
                 self.desk.board.mission_starting(Some(&rest));
                 vec![Do::Mission(rest)]
             }
-            "/record" => vec![Do::Record(self.record_from.filter(|from| rest == "older" && *from > 0))],
+            "/record" if rest == "older" && self.record_from == Some(0) => {
+                self.desk.board.notice = Some("The record goes back no further.".into());
+                return Vec::new();
+            }
+            "/record" => vec![Do::Record(self.record_from.filter(|_| rest == "older"))],
             "/tools" => vec![Do::Tools],
             "/done" | "/snooze" => match self.desk.board.open_reminder() {
                 Some((strip, id)) => vec![Do::Reminder { strip, id, done: name == "/done" }],
@@ -658,7 +668,7 @@ impl App {
             "enter unfolds   esc back"
         } else if self.desk.board.is_picked() {
             "ctrl+down next strip   esc back"
-        } else if !self.desk.queued.is_empty() {
+        } else if !self.desk.queued.is_empty() && self.input.is_empty() {
             "esc takes back the last queued message"
         } else if !self.desk.board.line.held().is_empty() {
             "tab picks up what waits   /help"
