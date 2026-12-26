@@ -45,6 +45,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -151,7 +152,10 @@ async fn scratch_storage(suffix: &str) -> (Arc<dyn Storage>, PathBuf) {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let pid = std::process::id();
-    let parent = PathBuf::from(tmp).join(format!("aivyx-discord-{suffix}-{pid}-{nanos}"));
+    // Two tests can start in the same nanosecond; the count tells them apart.
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    let parent = PathBuf::from(tmp).join(format!("aivyx-discord-{suffix}-{pid}-{nanos}-{count}"));
     std::fs::create_dir_all(&parent).expect("scratch store parent must be creatable");
     let store_path = parent.join("store.redb");
     let storage: Arc<dyn Storage> = RedbStorage::open(

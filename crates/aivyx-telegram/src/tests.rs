@@ -4016,13 +4016,16 @@ mod manual_areas {
     async fn setup(
         areas: ConfirmAllAreas,
     ) -> (TelegramSessionConfig, Arc<AtomicUsize>, Arc<dyn LlmProvider>, Arc<dyn AuditHook>) {
+        // Two tests can start in the same nanosecond; the count tells them apart.
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "aivyx-tg-manual-{}-{}",
+            "aivyx-tg-manual-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
-                .unwrap_or(0)
+                .unwrap_or(0),
+            COUNT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let storage: Arc<dyn Storage> = RedbStorage::open(
