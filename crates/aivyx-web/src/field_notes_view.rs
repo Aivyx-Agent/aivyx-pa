@@ -8,9 +8,11 @@ use aivyx_fieldnotes::{
     Fact, MAX_TTL_DAYS, Notebook, Op, OpResult, Proposal, Source, Target, TargetKind, validate, ymd,
 };
 use aivyx_ipc::protocol::{FrontendMessage, NewTargetWire, QueryPayload};
+use aivyx_line::visible;
 use dioxus::prelude::*;
 
 use crate::Sender;
+use crate::slip::{Pairs, Slip, Tone, sentence};
 
 const DAY_SECS: u64 = 86_400;
 
@@ -205,7 +207,7 @@ pub fn approve_op(id: u64, edited: Option<&str>, force: bool) -> Op {
 fn op_notice(r: &OpResult) -> String {
     match r {
         OpResult::Approved { target, key } => format!("Approved {target}.{key}"),
-        OpResult::Rejected { target, key } => format!("Rejected {target}.{key}"),
+        OpResult::Rejected { target, key } => format!("Turned down {target}.{key}"),
         OpResult::Imported { summary } => format!(
             "Imported: {} added, {} changed, {} unchanged, {} new targets",
             summary.added, summary.changed, summary.unchanged, summary.new_targets
@@ -225,10 +227,10 @@ pub fn expiry_label(fact: &Fact, now: u64) -> String {
 
 pub fn source_label(s: &Source) -> String {
     match s {
-        Source::Operator => "operator".into(),
-        Source::Agent { tool: Some(t), .. } => format!("agent (cited {t})"),
-        Source::Agent { tool: None, .. } => "agent (uncited)".into(),
-        Source::Import { file } => format!("import {file}"),
+        Source::Operator => "from you".into(),
+        Source::Agent { tool: Some(t), .. } => format!("suggested, and seen in what {t} gave back"),
+        Source::Agent { tool: None, .. } => "suggested, not confirmed by a tool".into(),
+        Source::Import { file } => format!("brought in from {file}"),
     }
 }
 
@@ -244,7 +246,7 @@ pub fn fact_row(key: &str, fact: &Fact, now: u64) -> FactRow {
     FactRow {
         line: format!("{key} = {}", fact.value),
         detail: format!(
-            "{} · checked {} · {}",
+            "{}, checked {}, {}",
             source_label(&fact.source),
             ymd(fact.checked_at),
             expiry_label(fact, now)
@@ -345,383 +347,412 @@ fn download_text(name: &str, s: &str) {
     ));
 }
 
+/// Which strip of the page is open.
+#[derive(Clone, PartialEq)]
+enum Opened {
+    Proposal(u64),
+    Target(String),
+    NewTarget,
+    Transfer,
+}
+
 #[component]
 pub fn FieldNotesPanel() -> Element {
     let ws = use_context::<Sender>();
     let mut ui = use_context::<Signal<FieldNotesUi>>();
+    let mut open = use_signal(|| None::<Opened>);
+    use_hook(|| ws.send(list_query()));
+    let mut toggle = move |what: Opened| {
+        let was = open.peek().as_ref() == Some(&what);
+        open.set((!was).then_some(what));
+    };
+    let is = |what: &Opened| open.read().as_ref() == Some(what);
 
-    use_effect(move || {
-        ws.send(list_query());
-    });
-
-    let s = ui();
-    let waiting = queue_count(&s.notebook);
+    let s = ui.read();
+    let now = now_secs();
     rsx! {
-        div { class: "settings",
-            div { class: "panel-head",
-                h3 { "Field notes" }
-                if s.loaded {
-                    span { class: "label-tech", "{waiting} waiting · {s.notebook.targets.len()} targets" }
-                }
-                button { class: "btn-ghost", onclick: move |_| { ws.send(list_query()); }, "Refresh" }
-            }
-            p { class: "help",
-                "Facts about your machines, services and repos. The assistant can only propose a fact; nothing is trusted until you approve it."
+        div { class: "place",
+            p { class: "place-note",
+                "Facts about your machines, services and repositories. Your assistant can only suggest one; it counts once you approve it."
             }
             if let Some(err) = s.error.clone() {
-                div { class: "notice err", role: "alert",
-                    "{err} "
-                    button { class: "btn-ghost", onclick: move |_| ui.write().error = None, "Dismiss" }
+                p { class: "notice err", role: "alert",
+                    {visible(&err).into_owned()} " "
+                    button { class: "quiet-btn", onclick: move |_| ui.write().error = None, "Close" }
                 }
             }
             if let Some(n) = s.notice.clone() {
-                div { class: "notice ok", role: "status", "{n}" }
+                p { class: "notice ok", role: "status", {visible(&n).into_owned()} }
             }
-            div { class: "glass-card", style: "margin-top:16px;",
-                h4 { "Queue" }
-                if s.notebook.queue.is_empty() {
-                    p { class: "help", "No proposals waiting." }
-                }
-                for p in s.notebook.queue.iter() {
-                    ProposalCard { key: "{p.id}", p: p.clone(), conflict: s.conflicts.get(&p.id).cloned() }
+            if !s.notebook.queue.is_empty() {
+                h2 { class: "place-day", "Suggested to you" }
+                ol { class: "strips", "aria-label": "Suggested to you",
+                    for p in s.notebook.queue.clone() {
+                        ProposalStrip {
+                            key: "{p.id}",
+                            conflict: s.conflicts.get(&p.id).cloned(),
+                            open: is(&Opened::Proposal(p.id)),
+                            press: { let id = p.id; move |_| toggle(Opened::Proposal(id)) },
+                            p: p.clone(),
+                        }
+                    }
                 }
             }
-            TargetsSection {}
-            TransferSection {}
+            h2 { class: "place-day", "What you approved" }
+            ol { class: "strips", "aria-label": "What you approved",
+                for (name, t) in s.notebook.targets.clone() {
+                    {
+                        let stale = t.facts.values().filter(|f| f.is_stale(now)).count();
+                        rsx! {
+                            Slip {
+                                key: "{name}",
+                                kind: t.kind.as_str(),
+                                title: name.clone(),
+                                amount: if t.facts.len() == 1 { "1 fact".to_string() } else { format!("{} facts", t.facts.len()) },
+                                status: if stale > 0 { format!("{stale} expired") } else { String::new() },
+                                tone: Tone::There,
+                                open: is(&Opened::Target(name.clone())),
+                                press: { let name = name.clone(); move |_| toggle(Opened::Target(name.clone())) },
+                                TargetPage { name: name.clone(), t, on_gone: move |_| open.set(None) }
+                            }
+                        }
+                    }
+                }
+                Slip {
+                    kind: "new", title: "Add a machine, service or repository", tone: Tone::Folded,
+                    open: is(&Opened::NewTarget), press: move |_| toggle(Opened::NewTarget),
+                    div { class: "page",
+                        TargetForm { on_save: move |(name, op)| { open.set(Some(Opened::Target(name))); send_op(ws, ui, op) } }
+                    }
+                }
+                Slip {
+                    kind: "file", title: "Take the notes out, or bring some in", tone: Tone::Folded,
+                    open: is(&Opened::Transfer), press: move |_| toggle(Opened::Transfer),
+                    TransferPage {}
+                }
+            }
         }
     }
 }
 
+/// Whether a tool really gave back this value. The daemon checks that; which
+/// tool the assistant names is only its word.
+fn seen(p: &Proposal) -> String {
+    match (citation_badge(p), &p.evidence) {
+        (Ok(tool), _) => format!("Yes, in what {tool} gave back."),
+        (Err(()), Some(e)) => format!("Not confirmed. It says {e}, but no tool was seen giving back this value."),
+        (Err(()), None) => "Not confirmed. No tool was seen giving back this value.".to_string(),
+    }
+}
+
+/// A fact the assistant suggests, with why, and where it has it from.
 #[component]
-fn ProposalCard(p: Proposal, conflict: Option<Option<String>>) -> Element {
+fn ProposalStrip(p: Proposal, conflict: Option<Option<String>>, open: bool, press: EventHandler<()>) -> Element {
     let ws = use_context::<Sender>();
     let ui = use_context::<Signal<FieldNotesUi>>();
-    let mut editing = use_signal(|| false);
-    let mut edited = use_signal(|| p.value.clone());
+    let mut edited = use_signal(|| None::<String>);
     let id = p.id;
-    let title = proposal_title(&p);
-    let badge = citation_badge(&p);
-    let approve = move |force: bool, value: Option<String>| {
-        act(
-            ws,
-            ui,
-            format!("notes-approve-{id}"),
-            QueryPayload::NotesOp { op: approve_op(id, value.as_deref(), force) },
-        );
+    let mut pairs = vec![("why".to_string(), p.reason.clone()), ("seen".to_string(), seen(&p))];
+    pairs.extend(p.base.clone().map(|b| ("now it is".to_string(), b)));
+    let approve = move |force: bool| {
+        let value = edited.peek().clone();
+        act(ws, ui, format!("notes-approve-{id}"), QueryPayload::NotesOp { op: approve_op(id, value.as_deref(), force) });
     };
-
+    let changed = conflict.is_some();
     rsx! {
-        div { style: "padding:8px 0; border-top:1px solid var(--border, #3333);",
-            strong { "{title}" }
-            " "
-            match badge {
-                Ok(tool) => rsx! { span { class: "label-tech", "cited: {tool}" } },
-                Err(()) => rsx! { span { class: "notice err", style: "padding:2px 8px;", "uncited" } },
-            }
-            for f in p.flags.iter() {
-                " "
-                span { class: "notice err", style: "padding:2px 8px;", "flag: {f}" }
-            }
-            div { class: "help", "Reason: {p.reason}" }
-            if let Some(e) = p.evidence.clone() {
-                div { class: "help", "Evidence: {e}" }
-            }
-            if let Some(b) = p.base.clone() {
-                div { class: "help", "Current value: {b}" }
-            }
-            if let Some(cur) = conflict {
-                div { class: "notice err", role: "alert", style: "margin-top:6px;",
-                    "{conflict_text(cur.as_deref())} "
+        Slip {
+            kind: "note", title: proposal_title(&p), status: "Approve this?", tone: Tone::Needs, open, press,
+            Pairs { pairs }
+            div { class: "foot",
+                if p.citation.as_ref().is_some_and(|c| c.suspicious) {
+                    p { class: "warning", "Look twice: what the tool gave back looks like it tries to give your assistant orders." }
+                }
+                for f in p.flags.clone() {
+                    p { class: "warning", "Look twice: {visible(&f)}" }
+                }
+                if let Some(now) = conflict {
+                    p { class: "warning", role: "alert", {visible(&conflict_text(now.as_deref())).into_owned()} }
+                }
+                if let Some(value) = edited() {
+                    div { class: "name-form",
+                        label { r#for: "note-{id}", "Approve it as" }
+                        input { id: "note-{id}", class: "input", value: "{value}", oninput: move |e| edited.set(Some(e.value())) }
+                    }
+                }
+                div { class: "answers",
+                    button { class: "answer first", onclick: move |_| approve(changed), if changed { "Approve anyway" } else { "Approve" } }
                     button {
-                        class: "btn-ghost",
-                        onclick: move |_| {
-                            let v = if editing() { Some(edited()) } else { None };
-                            approve(true, v);
-                        },
-                        "Approve anyway"
+                        class: "answer",
+                        onclick: { let value = p.value.clone(); move |_| {
+                            let now = if edited.peek().is_some() { None } else { Some(value.clone()) };
+                            edited.set(now);
+                        } },
+                        if edited().is_some() { "Leave it as suggested" } else { "Change it" }
                     }
+                    button { class: "answer", onclick: move |_| send_op(ws, ui, Op::Reject { id }), "Turn down" }
                 }
-            }
-            div { style: "display:flex; gap:8px; margin-top:6px;",
-                button { class: "btn", onclick: move |_| approve(false, if editing() { Some(edited()) } else { None }), "Approve" }
-                button { class: "btn-ghost", onclick: move |_| {
-                    if !editing() {
-                        edited.set(p.value.clone());
-                    }
-                    editing.set(!editing());
-                }, "Edit" }
-                button {
-                    class: "btn-ghost",
-                    onclick: move |_| send_op(ws, ui, Op::Reject { id }),
-                    "Reject"
-                }
-            }
-            if editing() {
-                input { class: "input", "aria-label": "Edited value", value: "{edited}", oninput: move |e| edited.set(e.value()) }
             }
         }
     }
 }
 
+/// What is known about one target, and everything that can be done with it.
 #[component]
-fn TargetsSection() -> Element {
-    let ws = use_context::<Sender>();
-    let mut ui = use_context::<Signal<FieldNotesUi>>();
-    let mut selected = use_signal(|| Option::<String>::None);
-    let mut t_name = use_signal(String::new);
-    let mut t_kind = use_signal(|| TargetKind::Other.as_str().to_string());
-    let mut t_desc = use_signal(String::new);
-    let mut t_ttl = use_signal(String::new);
-    let mut confirm = use_signal(|| false);
-
-    let s = ui();
-    let names: Vec<String> = s.notebook.targets.keys().cloned().collect();
-    let current: Option<(String, Target)> = selected()
-        .and_then(|n| s.notebook.targets.get(&n).map(|t| (n, t.clone())));
-
-    rsx! {
-        div { class: "glass-card", style: "margin-top:16px;",
-            h4 { "Targets" }
-            if names.is_empty() {
-                p { class: "help", "No targets yet." }
-            }
-            div { style: "display:flex; gap:8px; flex-wrap:wrap;",
-                for n in names {
-                    button {
-                        key: "{n}",
-                        class: if selected().as_deref() == Some(n.as_str()) { "btn" } else { "btn-ghost" },
-                        onclick: {
-                            let n = n.clone();
-                            move |_| {
-                                confirm.set(false);
-                                selected.set(Some(n.clone()));
-                            }
-                        },
-                        "{n}"
-                    }
-                }
-            }
-            if let Some((name, t)) = current {
-                div { style: "margin-top:12px;",
-                    strong { "{name}" }
-                    span { class: "help",
-                        " {t.kind.as_str()} · default expiry {t.ttl_days()} days"
-                        if let Some(d) = t.description.clone() { " · {d}" }
-                    }
-                    div { style: "display:flex; gap:8px; margin-top:6px;",
-                        button {
-                            class: "btn-ghost",
-                            onclick: {
-                                let name = name.clone();
-                                let t = t.clone();
-                                move |_| {
-                                    t_name.set(name.clone());
-                                    t_kind.set(t.kind.as_str().to_string());
-                                    t_desc.set(t.description.clone().unwrap_or_default());
-                                    t_ttl.set(ttl_field(&t));
-                                }
-                            },
-                            "Edit target"
-                        }
-                        if confirm() {
-                            span { class: "help", "Delete {name} and all its facts? " }
-                            button {
-                                class: "btn-ghost",
-                                onclick: {
-                                    let name = name.clone();
-                                    move |_| {
-                                        confirm.set(false);
-                                        selected.set(None);
-                                        send_op(ws, ui, Op::RemoveTarget { name: name.clone() });
-                                    }
-                                },
-                                "Yes, delete"
-                            }
-                            button { class: "btn-ghost", onclick: move |_| confirm.set(false), "Cancel" }
-                        } else {
-                            button { class: "btn-ghost", onclick: move |_| confirm.set(true), "Delete target" }
-                        }
-                    }
-                    if t.facts.is_empty() {
-                        p { class: "help", "No facts yet." }
-                    }
-                    for (key, fact) in t.facts.iter() {
-                        FactRowView { key: "{name}.{key}", target: name.clone(), fact_key: key.clone(), fact: fact.clone() }
-                    }
-                    FactForm { target: name.clone() }
-                }
-            }
-            h4 { style: "margin-top:16px;", "Add or edit a target" }
-            input { class: "input", placeholder: "Name (a-z, 0-9, . _ -)", "aria-label": "Target name", value: "{t_name}", oninput: move |e| t_name.set(e.value()) }
-            select {
-                class: "input",
-                "aria-label": "Kind",
-                value: "{t_kind}",
-                onchange: move |e| t_kind.set(e.value()),
-                for k in TargetKind::ALL {
-                    option { value: "{k.as_str()}", selected: t_kind() == k.as_str(), "{k.as_str()}" }
-                }
-            }
-            input { class: "input", placeholder: "Description", "aria-label": "Description", value: "{t_desc}", oninput: move |e| t_desc.set(e.value()) }
-            input { class: "input", placeholder: "Default expiry, 1 to 3650 days (blank: standard 90)", "aria-label": "Default expiry days", value: "{t_ttl}", oninput: move |e| t_ttl.set(e.value()) }
-            button {
-                class: "btn",
-                onclick: move |_| {
-                    match target_op(&t_name(), &t_kind(), &t_desc(), &t_ttl()) {
-                        Ok(op) => {
-                            selected.set(Some(t_name().trim().to_string()));
-                            send_op(ws, ui, op);
-                        }
-                        Err(e) => ui.write().on_error(e),
-                    }
-                },
-                "Save target"
-            }
-        }
-    }
-}
-
-#[component]
-fn FactRowView(target: String, fact_key: String, fact: Fact) -> Element {
+fn TargetPage(name: String, t: Target, on_gone: EventHandler<()>) -> Element {
     let ws = use_context::<Sender>();
     let ui = use_context::<Signal<FieldNotesUi>>();
-    let mut days = use_signal(String::new);
-    let row = fact_row(&fact_key, &fact, now_secs());
-    let (t1, k1) = (target.clone(), fact_key.clone());
-    let (t2, k2) = (target.clone(), fact_key.clone());
-    let (t3, k3) = (target, fact_key);
-    let mut ui_w = ui;
-
+    // The fact that is being changed, or an empty key for a new one.
+    let mut editing = use_signal(|| None::<String>);
+    let mut settings = use_signal(|| false);
+    let mut sure = use_signal(|| false);
     rsx! {
-        div { style: "padding:8px 0; border-top:1px solid var(--border, #3333);",
-            strong { "{row.line}" }
-            if row.stale {
-                " "
-                span { class: "notice err", style: "padding:2px 8px;", "STALE" }
-            }
-            div { class: "help", "{row.detail}" }
-            div { style: "display:flex; gap:8px; margin-top:6px; align-items:center;",
-                input { class: "input", style: "max-width:90px;", placeholder: "days", "aria-label": "Expiry days", value: "{days}", oninput: move |e| days.set(e.value()) }
-                button {
-                    class: "btn-ghost",
-                    onclick: move |_| match expiry_op(&t1, &k1, &days(), false, now_secs()) {
-                        Ok(op) => send_op(ws, ui, op),
-                        Err(e) => ui_w.write().on_error(e),
-                    },
-                    "Set expiry"
+        div { class: "page",
+            div { class: "page-main",
+                if let Some(d) = t.description.clone() {
+                    p { {visible(&d).into_owned()} }
                 }
-                button {
-                    class: "btn-ghost",
-                    onclick: move |_| {
-                        if let Ok(op) = expiry_op(&t2, &k2, "", true, 0) {
-                            send_op(ws, ui, op);
+                if t.facts.is_empty() {
+                    p { class: "quiet", "No facts yet." }
+                }
+                for (key, fact) in t.facts.clone() {
+                    {
+                        let row = fact_row(&key, &fact, now_secs());
+                        let on = editing().as_deref() == Some(key.as_str());
+                        rsx! {
+                            div { key: "{key}", class: "kept fact",
+                                p { strong { {visible(&row.line).into_owned()} } }
+                                p { class: if row.stale { "trouble" } else { "remark" }, {sentence(&visible(&row.detail))} }
+                                if on {
+                                    FactForm { target: name.clone(), fact_key: key.clone(), value: fact.value.clone(), on_done: move |_| editing.set(None) }
+                                } else {
+                                    button {
+                                        class: "quiet-btn", "aria-label": "Change {key}",
+                                        onclick: { let key = key.clone(); move |_| editing.set(Some(key.clone())) },
+                                        "Change"
+                                    }
+                                }
+                            }
                         }
-                    },
-                    "Never expires"
+                    }
                 }
-                button {
-                    class: "btn-ghost",
-                    onclick: move |_| send_op(ws, ui, Op::RemoveFact { target: t3.clone(), key: k3.clone() }),
-                    "Delete fact"
+                if editing().as_deref() == Some("") {
+                    div { class: "kept",
+                        FactForm { target: name.clone(), fact_key: "", value: "", on_done: move |_| editing.set(None) }
+                    }
+                }
+            }
+            if settings() {
+                TargetForm {
+                    // Fresh boxes after a save.
+                    key: "{t.kind.as_str()} {t.description:?} {t.default_ttl_days:?}",
+                    initial: Some((name.clone(), t.clone())),
+                    on_save: move |(_, op)| { settings.set(false); send_op(ws, ui, op) },
                 }
             }
         }
+        div { class: "foot plain", div { class: "answers",
+            button { class: "answer first", onclick: move |_| editing.set(Some(String::new())), "Add a fact" }
+            button { class: "answer", onclick: move |_| settings.toggle(), if settings() { "Leave it as it is" } else { "Change what it is" } }
+            button {
+                class: "answer",
+                onclick: { let name = name.clone(); move |_| {
+                    if sure() {
+                        send_op(ws, ui, Op::RemoveTarget { name: name.clone() });
+                        on_gone.call(());
+                    } else {
+                        sure.set(true);
+                    }
+                } },
+                if sure() { "Yes, delete it with all its facts" } else { "Delete" }
+            }
+        } }
     }
 }
 
+/// Writes a new fact, or changes one: its value, and how long it holds.
 #[component]
-fn FactForm(target: String) -> Element {
+fn FactForm(target: String, fact_key: String, value: String, on_done: EventHandler<()>) -> Element {
     let ws = use_context::<Sender>();
     let mut ui = use_context::<Signal<FieldNotesUi>>();
-    let mut key = use_signal(String::new);
-    let mut value = use_signal(String::new);
+    let is_new = fact_key.is_empty();
+    let mut key = use_signal(|| fact_key.clone());
+    let mut said = use_signal(|| value.clone());
+    let mut days = use_signal(String::new);
+    let mut give = move |op: Result<Op, String>| match op {
+        Ok(op) => {
+            send_op(ws, ui, op);
+            on_done.call(());
+        }
+        Err(e) => ui.write().on_error(e),
+    };
+    let (t1, t2, t3) = (target.clone(), target.clone(), target);
     rsx! {
-        div { style: "margin-top:12px;",
-            input { class: "input", placeholder: "Fact key (e.g. os)", "aria-label": "Fact key", value: "{key}", oninput: move |e| key.set(e.value()) }
-            input { class: "input", placeholder: "Value", "aria-label": "Fact value", value: "{value}", oninput: move |e| value.set(e.value()) }
-            button {
-                class: "btn",
-                onclick: move |_| match fact_op(&target, &key(), &value()) {
-                    Ok(op) => {
-                        send_op(ws, ui, op);
-                        value.set(String::new());
+        div { class: "form",
+            if is_new {
+                div { class: "field-row",
+                    label { r#for: "fact-key", "Name" }
+                    input { id: "fact-key", class: "input", placeholder: "os", value: "{key}", oninput: move |e| key.set(e.value()) }
+                }
+            }
+            div { class: "field-row",
+                label { r#for: "fact-value", "Value" }
+                input { id: "fact-value", class: "input", value: "{said}", oninput: move |e| said.set(e.value()) }
+            }
+            if !is_new {
+                div { class: "field-row",
+                    label { r#for: "fact-days", "Holds for, in days" }
+                    input { id: "fact-days", class: "input", inputmode: "numeric", placeholder: "Leave empty to keep it as it is", value: "{days}", oninput: move |e| days.set(e.value()) }
+                }
+            }
+            div { class: "answers",
+                button {
+                    class: "answer first",
+                    onclick: move |_| {
+                        // Each op is one message, and a new value starts the time again.
+                        let (key, said, days) = (key.peek().clone(), said.peek().clone(), days.peek().clone());
+                        if days.trim().is_empty() {
+                            give(fact_op(&t1, &key, &said));
+                            return;
+                        }
+                        match (fact_op(&t1, &key, &said), expiry_op(&t1, &key, &days, false, now_secs())) {
+                            (Ok(fact), Ok(expiry)) => {
+                                if said.trim() != value.trim() {
+                                    send_op(ws, ui, fact);
+                                }
+                                give(Ok(expiry));
+                            }
+                            (Err(e), _) | (_, Err(e)) => give(Err(e)),
+                        }
+                    },
+                    "Save"
+                }
+                if !is_new {
+                    button { class: "answer", onclick: { let key = fact_key.clone(); move |_| give(expiry_op(&t2, &key, "", true, 0)) }, "Never expires" }
+                    button { class: "answer", onclick: { let key = fact_key.clone(); move |_| give(Ok(Op::RemoveFact { target: t3.clone(), key: key.clone() })) }, "Delete this fact" }
+                }
+                button { class: "answer", onclick: move |_| on_done.call(()), "Cancel" }
+            }
+        }
+    }
+}
+
+/// A target's own fields. Its name is its identity, so only a new one has a
+/// box for it.
+#[component]
+fn TargetForm(#[props(default)] initial: Option<(String, Target)>, on_save: EventHandler<(String, Op)>) -> Element {
+    let mut ui = use_context::<Signal<FieldNotesUi>>();
+    let is_new = initial.is_none();
+    let was = initial.as_ref();
+    let mut name = use_signal(|| was.map(|(n, _)| n.clone()).unwrap_or_default());
+    let mut kind = use_signal(|| was.map(|(_, t)| t.kind).unwrap_or(TargetKind::Other).as_str().to_string());
+    let mut desc = use_signal(|| was.and_then(|(_, t)| t.description.clone()).unwrap_or_default());
+    let mut ttl = use_signal(|| was.map(|(_, t)| ttl_field(t)).unwrap_or_default());
+    rsx! {
+        div { class: "page-main form",
+            if is_new {
+                div { class: "field-row",
+                    label { r#for: "target-name", "Name" }
+                    input { id: "target-name", class: "input", placeholder: "Letters, digits, . _ and -", value: "{name}", oninput: move |e| name.set(e.value()) }
+                }
+            }
+            div { class: "field-row",
+                label { r#for: "target-kind", "Kind" }
+                select {
+                    id: "target-kind", class: "input", value: "{kind}", onchange: move |e| kind.set(e.value()),
+                    for k in TargetKind::ALL {
+                        option { value: "{k.as_str()}", selected: kind() == k.as_str(), {sentence(k.as_str())} }
                     }
-                    Err(e) => ui.write().on_error(e),
-                },
-                "Save fact"
+                }
+            }
+            div { class: "field-row",
+                label { r#for: "target-desc", "Description" }
+                input { id: "target-desc", class: "input", value: "{desc}", oninput: move |e| desc.set(e.value()) }
+            }
+            div { class: "field-row",
+                label { r#for: "target-ttl", "Facts hold for, in days" }
+                input { id: "target-ttl", class: "input", inputmode: "numeric", placeholder: "90, unless you say otherwise", value: "{ttl}", oninput: move |e| ttl.set(e.value()) }
+            }
+            div { class: "answers",
+                button {
+                    class: "answer first",
+                    onclick: move |_| match target_op(&name(), &kind(), &desc(), &ttl()) {
+                        Ok(op) => on_save.call((name().trim().to_string(), op)),
+                        Err(e) => ui.write().on_error(e),
+                    },
+                    "Save"
+                }
             }
         }
     }
 }
 
 #[component]
-fn TransferSection() -> Element {
+fn TransferPage() -> Element {
     let ws = use_context::<Sender>();
     let mut ui = use_context::<Signal<FieldNotesUi>>();
     let mut paste = use_signal(String::new);
-    let s = ui();
+    let s = ui.read();
     rsx! {
-        div { class: "glass-card", style: "margin-top:16px;",
-            h4 { "Export" }
-            button {
-                class: "btn",
-                onclick: move |_| act(ws, ui, "notes-export".into(), QueryPayload::NotesExport),
-                "Export TOML"
+        div { class: "page", div { class: "page-main form",
+            h3 { "Take them out" }
+            div { class: "answers",
+                if let Some(toml) = s.exported.clone() {
+                    button { class: "answer first", onclick: { let t = toml.clone(); move |_| download_text("field-notes.toml", &t) }, "Save as a file" }
+                    button { class: "answer", onclick: { let t = toml.clone(); move |_| copy_text(&t) }, "Copy" }
+                } else {
+                    button { class: "answer first", onclick: move |_| act(ws, ui, "notes-export".into(), QueryPayload::NotesExport), "Write them out" }
+                }
             }
             if let Some(toml) = s.exported.clone() {
-                div { style: "display:flex; gap:8px; margin-top:6px;",
-                    button { class: "btn-ghost", onclick: { let t = toml.clone(); move |_| download_text("field-notes.toml", &t) }, "Download" }
-                    button { class: "btn-ghost", onclick: { let t = toml.clone(); move |_| copy_text(&t) }, "Copy" }
-                }
-                textarea { class: "input", readonly: true, rows: "8", "aria-label": "Exported TOML", value: "{toml}" }
+                pre { class: "long", tabindex: "0", {toml.lines().map(visible).collect::<Vec<_>>().join("\n")} }
             }
-            h4 { style: "margin-top:16px;", "Import" }
+            h3 { "Bring some in" }
             textarea {
-                class: "input",
-                rows: "8",
-                placeholder: "Paste an exported TOML here",
-                "aria-label": "Import TOML",
+                class: "file-text", rows: "6", placeholder: "Paste notes that were written out before", "aria-label": "Notes to bring in", spellcheck: "false",
                 value: "{paste}",
                 oninput: move |e| {
                     paste.set(e.value());
                     ui.write().invalidate_preview();
                 },
             }
-            button {
-                class: "btn",
-                disabled: paste().trim().is_empty(),
-                onclick: move |_| {
-                    let t = paste();
-                    ui.write().begin_preview(t.clone());
-                    act(ws, ui, "notes-preview".into(), QueryPayload::NotesImportPreview { toml: t });
-                },
-                "Preview"
-            }
             if let Some(d) = s.diff.clone() {
-                div { style: "margin-top:8px;",
-                    p { class: "help", "{diff_summary(&d)}" }
-                    for (t, k, v) in d.added.iter() {
-                        div { class: "help", "+ {t}.{k} = {v}" }
-                    }
-                    for (t, k, old, new) in d.changed.iter() {
-                        div { class: "help", "~ {t}.{k}: {old} -> {new}" }
-                    }
-                    for nt in d.new_targets.iter() {
-                        div { class: "help", "new target {new_target_label(nt)}" }
-                    }
+                p { strong { {sentence(&diff_summary(&d))} } }
+                for (t, k, v) in d.added.iter() {
+                    p { {visible(&format!("New: {t}.{k} = {v}")).into_owned()} }
+                }
+                for (t, k, old, new) in d.changed.iter() {
+                    p { {visible(&format!("Changed: {t}.{k}, from {old} to {new}")).into_owned()} }
+                }
+                for nt in d.new_targets.iter() {
+                    p { {visible(&format!("New target: {}", new_target_label(nt))).into_owned()} }
+                }
+            }
+            div { class: "answers",
+                if s.diff.is_some() {
                     button {
-                        class: "btn",
+                        class: "answer first",
                         onclick: move |_| {
-                            let op = ui().apply_op();
+                            let op = ui.peek().apply_op();
                             if let Some(op) = op {
                                 send_op(ws, ui, op);
                             }
                         },
-                        "Apply"
+                        "Bring them in"
+                    }
+                } else {
+                    button {
+                        class: "answer first",
+                        disabled: paste().trim().is_empty(),
+                        onclick: move |_| {
+                            let t = paste();
+                            ui.write().begin_preview(t.clone());
+                            act(ws, ui, "notes-preview".into(), QueryPayload::NotesImportPreview { toml: t });
+                        },
+                        "Show what would change"
                     }
                 }
             }
-        }
+        } }
     }
 }
 
@@ -762,6 +793,9 @@ mod tests {
         assert_eq!(proposal_title(&proposal(None)), "web.os = debian 12");
         assert_eq!(citation_badge(&proposal(Some("shell.exec"))), Ok("shell.exec".into()));
         assert_eq!(citation_badge(&proposal(None)), Err(()));
+        let named = Proposal { evidence: Some("shell.exec".into()), ..proposal(None) };
+        assert!(seen(&named).starts_with("Not confirmed. It says shell.exec"), "its word isn't proof");
+        assert!(seen(&proposal(Some("shell.exec"))).starts_with("Yes"));
     }
 
     #[test]
@@ -814,7 +848,7 @@ mod tests {
     fn fact_row_shows_source_checked_date_expiry_and_stale() {
         let live = fact_row("os", &fact(Some(10 * 86_400)), 86_400);
         assert_eq!(live.line, "os = debian 12");
-        assert_eq!(live.detail, "operator · checked 1970-01-02 · expires 1970-01-11");
+        assert_eq!(live.detail, "from you, checked 1970-01-02, expires 1970-01-11");
         assert!(!live.stale);
         let stale = fact_row("os", &fact(Some(86_400)), 2 * 86_400);
         assert!(stale.stale);

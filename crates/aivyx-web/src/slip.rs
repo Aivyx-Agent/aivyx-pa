@@ -14,6 +14,8 @@ pub enum Tone {
     /// Something that was done.
     Done,
     Failed,
+    /// It waits for the operator.
+    Needs,
     /// Several strips in one.
     Folded,
 }
@@ -35,6 +37,7 @@ pub fn Slip(
         Tone::There => "running",
         Tone::Done | Tone::Folded => "done",
         Tone::Failed => "failed",
+        Tone::Needs => "held",
     };
     rsx! {
         li { class: if open { "strip-row {tone_class} open" } else { "strip-row {tone_class}" },
@@ -102,6 +105,14 @@ pub fn day(ms: u64, now: DateTime<Local>) -> String {
     }
 }
 
+/// `today`, `yesterday`, or `on Friday 25 December`.
+pub fn in_sentence(day: &str) -> String {
+    match day {
+        "Today" | "Yesterday" => day.to_lowercase(),
+        date => format!("on {date}"),
+    }
+}
+
 /// Newest first, under a heading for each day.
 pub fn by_day<T>(rows: impl IntoIterator<Item = (u64, T)>, now: DateTime<Local>) -> Vec<(String, Vec<T>)> {
     let mut days: Vec<(String, Vec<T>)> = Vec::new();
@@ -130,5 +141,6 @@ mod tests {
         assert_eq!(days[0], ("Today".to_string(), vec!['a', 'b']));
         assert_eq!(days[1], ("Yesterday".to_string(), vec!['c']));
         assert_eq!(days[2].0, "Friday 21 November 2025");
+        assert_eq!((in_sentence(&days[0].0), in_sentence(&days[2].0)), ("today".into(), "on Friday 21 November 2025".into()));
     }
 }

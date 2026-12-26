@@ -392,6 +392,27 @@ pre { font-size: 16px; }
   border: 2px solid var(--ink); font-family: var(--font-mono); font-size: 16px; line-height: 1.45;
 }
 
+.place-head .input { flex: 1 1 260px; }
+.place-head .input + .btn { margin-top: 0; }
+.place-head .place-day { margin: 0; flex: 1; }
+.kept + .kept { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--done); }
+.kept .quiet-btn { color: var(--ink); }
+.answer:disabled { opacity: 0.55; cursor: default; }
+/* The map. Its names are 11 units high, so below this width they'd be too small to read. */
+.map { margin-bottom: 22px; }
+.map-frame { overflow-x: auto; }
+.map svg { display: block; width: 100%; min-width: 1110px; height: auto; cursor: grab; }
+.map svg:active { cursor: grabbing; }
+.map text { font-family: inherit; font-size: 11px; fill: var(--chalk); pointer-events: none; stroke: var(--color-bg-base); stroke-width: 3px; paint-order: stroke; }
+.map-tie { stroke: var(--chalk); opacity: 0.45; }
+.map-arrow { fill: var(--chalk); }
+.map-dot { cursor: pointer; }
+.map-dot circle { fill: var(--done); stroke: var(--chalk); stroke-width: 1.5; }
+.map-dot:hover circle { fill: var(--strip); }
+.map-foot { display: flex; align-items: center; gap: 10px; margin-top: 10px; font-size: 16px; }
+.map-foot p { margin: 0; }
+@media (max-width: 719px) { .wide-only { display: none; } }
+
 /* ── The other places ─────────────────────────────────────────────────────────
    Recoloured, not redesigned: each place gets its own turn. */
 
@@ -418,7 +439,6 @@ pre.setup-code code { background: none; padding: 0; font-size: inherit; }
   background: var(--color-bg-code); color: var(--color-text-primary);
 }
 .setup-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
-.lattice > .setup-hint, .lattice > .empty { margin-top: 10px; }
 .mission { display: flex; flex-direction: column; gap: 10px; }
 .mission .row1 { display: flex; gap: 12px; align-items: baseline; }
 .mission .goal { flex: 1; font-weight: 500; color: var(--color-text-primary); }
@@ -446,47 +466,7 @@ pre.setup-code code { background: none; padding: 0; font-size: inherit; }
 .panel-head h3 { font-size: 16px; }
 
 /* ── Memory view ───────────────────────────────────────────────────────────── */
-.mem { display: grid; grid-template-columns: 220px 1fr; gap: 18px; align-items: start; }
-@media (max-width: 860px) { .mem { grid-template-columns: 1fr; } }
-.mem-rail { display: flex; flex-direction: column; gap: 4px; }
-.mem-topic {
-  display: flex; align-items: center; gap: 6px;
-  text-align: left; font: inherit; font-size: 16px; cursor: pointer;
-  background: transparent; border: 0;
-  padding: 8px 11px; color: var(--color-text-secondary);
-}
-.mem-topic span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-.mem-topic:hover { background: var(--color-bg-elevated); color: var(--color-text-primary); }
-.mem-topic.active { background: var(--color-bg-elevated); color: var(--color-primary); text-decoration: underline; text-underline-offset: 4px; }
-
-.mem-main { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
-.mem-search { display: flex; gap: 10px; }
-.mem-search .input { flex: 1; }
-.btn-glass.on { border-color: var(--color-secondary); color: var(--color-secondary-text); }
-
-.mem-entries { display: flex; flex-direction: column; gap: 12px; }
-
-.mem-topic-flag { flex-shrink: 0; }
-
-/* POLISH_WAVES.md sub-project 5, item E — the per-topic contradiction
-   resolve/dismiss panel. */
-.conflicts { display: flex; flex-direction: column; gap: 12px; margin-top: 8px; }
-.conflict { display: flex; flex-direction: column; gap: 8px; padding: 14px; }
-.conflict-side { display: flex; flex-direction: column; gap: 2px; }
-.conflict-side p { margin: 0; font-size: 16px; color: var(--color-text-primary); }
-.conflict-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
-.mem-entry { display: flex; flex-direction: column; gap: 8px; }
-.mem-entry-head { display: flex; align-items: center; gap: 10px; }
-.mem-entry-head .when { margin-left: auto; }
-.mem-entry-head .seq { color: var(--color-tertiary); }
 .mem-body { margin: 0; color: var(--color-text-primary); font-size: 16px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
-/* Chapter Codex — knowledge-wiki backlink chips. */
-.wiki-backlinks { display: flex; flex-wrap: wrap; gap: 6px; }
-.wiki-backlinks .chip { cursor: pointer; border: none; }
-/* Chapter Lattice — directed typed knowledge-graph edges + labels. */
-.lattice-edge { stroke: var(--color-primary); stroke-width: 1.4; opacity: 0.5; }
-.lattice-arrowhead { fill: var(--color-primary); opacity: 0.7; }
-.lattice-edge-label { fill: var(--color-text-secondary); font-size: 8px; pointer-events: none; }
 
 /* Chapter Repertoire — the Skills library. */
 .skills { display: flex; flex-direction: column; gap: 12px; }
@@ -713,23 +693,6 @@ textarea.input { width: 100%; resize: vertical; line-height: 1.5; font-family: i
 .voice .kv-grid > div { flex-direction: row; align-items: center; justify-content: space-between; gap: 12px; }
 
 /* ── Memory knowledge graph . ── */
-.mem-viewtoggle { display: flex; gap: 6px; margin-left: auto; }
-.mem-graph-card { padding: 8px; }
-.mem-graph { width: 100%; height: auto; display: block; cursor: grab; }
-.mem-graph:active { cursor: grabbing; }
-.mem-edge { stroke: var(--color-secondary); }
-.mem-node { cursor: pointer; }
-.mem-node circle {
-  fill: var(--color-secondary-dim); stroke: var(--color-secondary);
-  stroke-width: 1.5;
-}
-.mem-node:hover circle { fill: var(--color-primary); stroke: var(--color-primary); }
-.mem-node text {
-  font-family: var(--font-mono); font-size: 11px; fill: var(--color-text-secondary);
-  pointer-events: none;
-}
-.mem-node:hover text { fill: var(--color-primary); }
-
 /* ── Mission Control  — LEAD-centric graph. ── */
 .mission-control { display: flex; flex-direction: column; gap: 14px; }
 .mission-control .row1 { display: flex; gap: 12px; align-items: baseline; }
@@ -893,7 +856,7 @@ textarea.input { width: 100%; resize: vertical; line-height: 1.5; font-family: i
     grid-template-columns: 1fr; align-items: start; gap: 6px;
   }
   .kv-grid { grid-template-columns: 1fr; }
-  .newbar, .mem-search { flex-wrap: wrap; }
+  .newbar { flex-wrap: wrap; }
 }
 
 /* ── Routine rows (Schedules screen) ───────────────────────────────────── */
@@ -948,7 +911,7 @@ button.glass-card { border: 0; text-align: left; cursor: pointer; }
 textarea.input { font-family: inherit; }
 .glass-card > .input { margin-top: 8px; }
 .input + .btn { margin-top: 10px; }
-.add-row .input + .btn, .newbar .input + .btn, .mem-search .btn, .tools-search .btn { margin-top: 0; }
+.add-row .input + .btn, .newbar .input + .btn, .tools-search .btn { margin-top: 0; }
 
 .chip {
   display: inline-flex; align-items: center; gap: 6px; padding: 1px 8px;

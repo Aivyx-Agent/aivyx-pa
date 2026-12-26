@@ -13,7 +13,7 @@ use chrono::Local;
 use dioxus::prelude::*;
 
 use crate::sessions;
-use crate::slip::{Pairs, Slip, Tone, by_day, clock};
+use crate::slip::{Pairs, Slip, Tone, by_day, clock, in_sentence};
 use crate::{Dashboard, NotificationsState, NotifyConfigUi, Sender, SessionsState, rel_time};
 
 // ---- the audit trail -----------------------------------------------------
@@ -392,7 +392,7 @@ pub fn NotificationsPanel() -> Element {
                 p { class: "place-note", "Nothing was sent yet." }
             }
             for (day, rows) in days {
-                h2 { class: "place-day", key: "{day}", "Sent {day.to_lowercase_first()}" }
+                h2 { class: "place-day", key: "{day}", "Sent {in_sentence(&day)}" }
                 ol { class: "strips", key: "{day} strips", "aria-label": "Sent {day}",
                     for e in rows {
                         SentStrip {
@@ -405,20 +405,6 @@ pub fn NotificationsPanel() -> Element {
                     }
                 }
             }
-        }
-    }
-}
-
-/// `Today` as `today`; a weekday keeps its capital.
-trait InSentence {
-    fn to_lowercase_first(&self) -> String;
-}
-
-impl InSentence for String {
-    fn to_lowercase_first(&self) -> String {
-        match self.as_str() {
-            "Today" | "Yesterday" => self.to_lowercase(),
-            date => format!("on {date}"),
         }
     }
 }

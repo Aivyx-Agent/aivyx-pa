@@ -13,7 +13,7 @@
 use aivyx_ipc::protocol::{
     DaemonEnvelope, DiscordConfigView, DocEntry, DocFile, EffectivePersonaSummary,
     EmailConfigView, EmbeddingConfigView, FrontendMessage,
-    GalleryImage, McpServerCallStats, McpServerConfigView, McpServerStatusView, MemoryEntrySummary, MemoryGraphNode,
+    GalleryImage, McpServerCallStats, McpServerConfigView, McpServerStatusView,
     MemoryProfileConfigView,
     NotificationHistoryEntry, NotifyTargetConfigView, NotifyTargetView, PersonaDeltaSummary,
     PersonaProposalResolution,
@@ -23,11 +23,9 @@ use aivyx_ipc::protocol::{
     ToolCatalogEntry, VoiceSettingsSnapshot,
 };
 use aivyx_ipc::{
-    LoopRunState, PairScore, ProposedPersonaDelta, TeamConfig, TeamMember, TeamMissionPhase, TeamMissionView,
+    LoopRunState, ProposedPersonaDelta, TeamConfig, TeamMember, TeamMissionPhase, TeamMissionView,
     TeamStepState, TeamStepView, TrustTier,
 };
-use aivyx_ipc::wiki::{WikiPage, WikiPageSummary};
-use aivyx_ipc::graph::{GraphEntity, GraphTriple};
 use std::collections::{HashMap, HashSet};
 
 mod board_view;
@@ -41,6 +39,8 @@ mod cron_text;
 mod guide;
 mod line_state;
 mod line_view;
+mod map_view;
+mod memory_view;
 mod places;
 /// Pure helpers for the Models screen, the model's name in Record and
 /// Settings, and the shared-consent card.
@@ -52,8 +52,6 @@ mod tool_text;
 /// Chapter Herald — how many recent notification-history entries the
 /// poll keeps in view (mirrors the audit feed's self-correcting window).
 const NOTIFICATION_FEED_N: u32 = 50;
-/// Page size for memory topic-entry and search queries.
-const MEMORY_LIMIT: u32 = 50;
 
 use dioxus::prelude::*;
 use futures_util::future::Either;
@@ -272,35 +270,6 @@ impl View {
     }
 }
 
-/// Memory browser state — read-only snapshots fanned in by `ws_task`.
-#[derive(Clone, Default, PartialEq)]
-struct MemoryState {
-    topics: Vec<String>,
-    entries: Vec<MemoryEntrySummary>,
-    /// True when a semantic search was transparently served by the keyword path.
-    fell_back: bool,
-    /// MG — the knowledge-graph nodes (topics + entry counts).
-    graph_nodes: Vec<MemoryGraphNode>,
-    /// MG — the weighted co-occurrence edges (empty ⇒ a topic cloud).
-    graph_edges: Vec<PairScore>,
-    /// `false` until the first entries snapshot arrives — distinguishes "still
-    /// loading" from "genuinely no memories yet" so the panel shows a skeleton.
-    loaded: bool,
-    /// POLISH_WAVES.md sub-project 5, item E — Concord-detected memory
-    /// contradictions, refreshed on view-open and after every
-    /// resolve/dismiss ack.
-    conflicts: Vec<aivyx_ipc::conflict::MemoryConflict>,
-}
-
-/// Chapter Codex — knowledge-wiki browser state. `pages` is the index
-/// (compact rows); `selected` is the open page (full summary + backlinks
-/// + source seqs). Read-only snapshots fanned in by `ws_task`.
-#[derive(Clone, Default, PartialEq)]
-struct WikiState {
-    pages: Vec<WikiPageSummary>,
-    selected: Option<WikiPage>,
-}
-
 /// Chapter Repertoire — Skills library state: the skill inventory (each
 /// `SkillView` = a `LearnedSkill` + its WH.2 effectiveness) + the count of
 /// pending skill proposals (governed in Agents). Read-only snapshot fanned
@@ -310,14 +279,6 @@ struct SkillsState {
     skills: Vec<SkillView>,
     pending_proposals: usize,
     loaded: bool,
-}
-
-/// Chapter Lattice — typed knowledge-graph state: entity nodes + the
-/// directed typed edges, fanned in by `ws_task`.
-#[derive(Clone, Default, PartialEq)]
-struct GraphKnowledgeState {
-    entities: Vec<GraphEntity>,
-    edges: Vec<GraphTriple>,
 }
 
 /// Chapter Lantern — MCP screen state: each configured server's last-start
@@ -693,14 +654,6 @@ struct SkillsUi {
     notice: Option<(bool, String)>,
 }
 
-/// POLISH_WAVES.md sub-project 5, item E — Memory screen UI state
-/// (resolve/dismiss action feedback), mirroring `SkillsUi`/`SchedulesUi`'s
-/// own minimal shape exactly.
-#[derive(Clone, Default, PartialEq)]
-struct MemoryUi {
-    notice: Option<(bool, String)>,
-}
-
 /// POLISH_WAVES.md sub-project 7, item B — MCP config-write UI state
 /// (save/delete outcome feedback), mirroring `MemoryUi`'s own minimal shape.
 #[derive(Clone, Default, PartialEq)]
@@ -921,9 +874,9 @@ fn App() -> Element {
     let dashboard = use_signal(Dashboard::default);
     let line = use_signal(line_state::LineUi::default);
     use_context_provider(|| line);
-    let memory = use_signal(MemoryState::default);
-    let wiki = use_signal(WikiState::default);
-    let lattice = use_signal(GraphKnowledgeState::default);
+    let memory = use_signal(memory_view::MemoryState::default);
+    let wiki = use_signal(memory_view::WikiState::default);
+    let lattice = use_signal(memory_view::GraphKnowledgeState::default);
     let settings = use_signal(SettingsState::default);
     let agents = use_signal(AgentsState::default);
     let teams = use_signal(TeamsState::default);
@@ -931,7 +884,6 @@ fn App() -> Element {
     let voice = use_signal(VoiceState::default);
     let skills = use_signal(SkillsState::default);
     let skills_ui = use_signal(SkillsUi::default);
-    let memory_ui = use_signal(MemoryUi::default);
     let server_info = use_signal(ServerInfoUi::default);
     let mcp = use_signal(McpState::default);
     let mcp_config_ui = use_signal(McpConfigUi::default);
@@ -973,7 +925,7 @@ fn App() -> Element {
 
     let ws: Sender = use_coroutine(move |rx| {
         ws_task(
-            rx, missions, running_overlay, dashboard, memory, memory_ui, wiki, lattice, settings, agents,
+            rx, missions, running_overlay, dashboard, memory, wiki, lattice, settings, agents,
             teams, documents, voice, skills, skills_ui, mcp, mcp_config_ui, tools, gallery, schedules_ui,
             notifications, loop_ui, reminders_ui, board_ui, secrets_ui, field_notes_ui, playbooks_ui, notify_config_ui, audit_page, sessions_page, connected, session,
             mission_ui, server_info, routing, line,
@@ -984,7 +936,6 @@ fn App() -> Element {
     // gate on a live socket instead of sending into a zombie page.
     use_context_provider(|| connected);
     use_context_provider(|| memory);
-    use_context_provider(|| memory_ui);
     use_context_provider(|| wiki);
     use_context_provider(|| lattice);
     use_context_provider(|| settings);
@@ -1274,9 +1225,9 @@ fn App() -> Element {
                         },
                         View::Schedules => rsx! { SchedulesPanel {} },
                         View::Notifications => rsx! { record_view::NotificationsPanel {} },
-                        View::Memory => rsx! { MemoryPanel {} },
-                        View::Wiki => rsx! { WikiPanel {} },
-                        View::Lattice => rsx! { LatticePanel {} },
+                        View::Memory => rsx! { memory_view::MemoryPanel {} },
+                        View::Wiki => rsx! { memory_view::WikiPanel {} },
+                        View::Lattice => rsx! { memory_view::GraphPanel {} },
                         View::Skills => rsx! { SkillsPanel {} },
                         View::Loop => rsx! { LoopPanel {} },
                         View::Reminders => rsx! { RemindersPanel {} },
@@ -2923,464 +2874,6 @@ fn ConsentCard(info: ConsentInfo, state: ConsentState) -> Element {
 }
 
 // ---------------------------------------------------------------------------
-// Memory view — the self-learning knowledge browser (read-only)
-// ---------------------------------------------------------------------------
-
-#[component]
-fn MemoryPanel() -> Element {
-    let ws = use_context::<Sender>();
-    let memory = use_context::<Signal<MemoryState>>();
-    let memory_ui = use_context::<Signal<MemoryUi>>();
-    let mut query = use_signal(String::new);
-    let mut semantic = use_signal(|| false);
-    // Active scope label: "recent" | "topic:<t>" | "search:<q>".
-    let mut scope = use_signal(|| "recent".to_string());
-    // MG — List ⇄ Graph view toggle (local; the graph data loads alongside).
-    let mut graph_view = use_signal(|| false);
-
-    // Load topics + the recent-across-all default + the graph each time the
-    // view opens.
-    use_future(move || async move {
-        ws.send(mem_topics_query());
-        ws.send(mem_search_query(String::new(), false));
-        ws.send(mem_graph_query());
-        ws.send(mem_conflicts_query());
-    });
-
-    let m = memory();
-    // Only the Learning digest — not the whole Dashboard — so the rest of
-    // the dashboard's refreshes don't re-render this view.
-    let dashboard = use_context::<Signal<Dashboard>>();
-    let learning = use_memo(move || dashboard.read().learning.clone());
-    rsx! {
-        div { class: "mem",
-            aside { class: "mem-rail",
-                LearningSection { learning: learning() }
-                div { class: "panel-head", h3 { "Topics" } span { class: "label-tech", "{m.topics.len()}" } }
-                button {
-                    class: if scope() == "recent" { "mem-topic active" } else { "mem-topic" },
-                    onclick: move |_| {
-                        scope.set("recent".to_string());
-                        ws.send(mem_search_query(String::new(), semantic()));
-                    },
-                    "Recent · all"
-                }
-                for t in m.topics.iter() {
-                    {
-                        let topic = t.clone();
-                        let label = t.clone();
-                        let sel = scope() == format!("topic:{t}");
-                        let conflicted = m.conflicts.iter().any(|c| c.a.topic == topic || c.b.topic == topic);
-                        rsx! {
-                            button {
-                                class: if sel { "mem-topic active" } else { "mem-topic" },
-                                onclick: move |_| {
-                                    scope.set(format!("topic:{topic}"));
-                                    ws.send(mem_topic_query(topic.clone()));
-                                },
-                                if conflicted {
-                                    span { class: "chip warning mem-topic-flag", title: "contradictory entries", "⚠" }
-                                }
-                                span { "{label}" }
-                            }
-                        }
-                    }
-                }
-            }
-            div { class: "mem-main",
-                div { class: "mem-search",
-                    input {
-                        class: "input",
-                        "aria-label": "Search memory",
-                        placeholder: "search memory…",
-                        value: "{query}",
-                        oninput: move |e| query.set(e.value()),
-                        onkeydown: move |e| {
-                            if e.key() == Key::Enter {
-                                let q = query();
-                                scope.set(format!("search:{q}"));
-                                ws.send(mem_search_query(q, semantic()));
-                            }
-                        },
-                    }
-                    button {
-                        class: if semantic() { "btn btn-glass on" } else { "btn btn-glass" },
-                        title: "Toggle keyword / semantic search",
-                        onclick: move |_| semantic.toggle(),
-                        if semantic() { "semantic" } else { "keyword" }
-                    }
-                    button {
-                        class: "btn btn-primary",
-                        onclick: move |_| {
-                            let q = query();
-                            scope.set(format!("search:{q}"));
-                            ws.send(mem_search_query(q, semantic()));
-                        },
-                        "Search"
-                    }
-                }
-                div { class: "panel-head",
-                    h3 { "{scope_label(&scope())}" }
-                    if m.fell_back {
-                        span { class: "chip warning", "keyword fallback" }
-                    }
-                    div { class: "mem-viewtoggle",
-                        button {
-                            class: if graph_view() { "btn btn-glass btn-xs" } else { "btn btn-primary btn-xs" },
-                            onclick: move |_| graph_view.set(false),
-                            "List"
-                        }
-                        button {
-                            class: if graph_view() { "btn btn-primary btn-xs" } else { "btn btn-glass btn-xs" },
-                            onclick: move |_| graph_view.set(true),
-                            "Graph"
-                        }
-                    }
-                }
-                if graph_view() {
-                    if m.graph_nodes.is_empty() {
-                        div { class: "glass-card empty",
-                            p { class: "help", "No topics to graph yet." }
-                        }
-                    } else {
-                        MemoryGraph {
-                            nodes: m.graph_nodes.clone(),
-                            edges: m.graph_edges.clone(),
-                            on_select: move |topic: String| {
-                                graph_view.set(false);
-                                scope.set(format!("topic:{topic}"));
-                                ws.send(mem_topic_query(topic));
-                            },
-                        }
-                    }
-                } else if !m.loaded {
-                    SkeletonList { rows: 4 }
-                } else if m.entries.is_empty() {
-                    div { class: "glass-card empty",
-                        p { class: "help", "No memory here yet — the agent writes memories as it learns what matters to you." }
-                    }
-                } else {
-                    div { class: "mem-entries",
-                        for e in m.entries.iter() {
-                            MemoryEntry { entry: e.clone() }
-                        }
-                    }
-                }
-                if let Some(current_topic) = scope().strip_prefix("topic:").map(|s| s.to_string()) {
-                    ConflictsPanel { topic: current_topic, conflicts: m.conflicts.clone() }
-                }
-                if let Some((ok, msg)) = memory_ui().notice.clone() {
-                    div { class: if ok { "notice ok" } else { "notice err" }, "{msg}" }
-                }
-            }
-        }
-    }
-}
-
-/// The self-learning digest (`GetLearningInsights`, polled as `mc-learning`)
-/// (the Learning panel).
-#[component]
-fn LearningSection(learning: Option<aivyx_ipc::insights::LearningDigest>) -> Element {
-    rsx! {
-        section { class: "panel",
-            div { class: "panel-head", h3 { "Learning" } }
-            match &learning {
-                None => rsx! {
-                    div { class: "glass-card empty",
-                        p { class: "help", "Loading…" }
-                    }
-                },
-                Some(d) if d.recalls_total == 0 => rsx! {
-                    div { class: "glass-card empty",
-                        p { class: "help", "Nothing learned yet — no recalls in the lookback window." }
-                    }
-                },
-                Some(d) => rsx! {
-                    div { class: "glass-card",
-                        p { class: "help", "{d.recalls_scored}/{d.recalls_total} recalls scored · {d.promoted} promoted · {d.proposals_in_window} proposals this window" }
-                        if !d.top_helpful.is_empty() {
-                            p { class: "help", style: "margin-top:6px;",
-                                "Most helpful: "
-                                for (topic, score) in d.top_helpful.iter().take(3) {
-                                    span { style: "margin-right:8px;", "{topic} ({score:.2})" }
-                                }
-                            }
-                        }
-                    }
-                },
-            }
-        }
-    }
-}
-
-/// POLISH_WAVES.md sub-project 5, item E — the currently-selected topic's
-/// open conflicts (if any), with resolve/dismiss actions matching the
-/// CLI's own `aivyx-pa memory conflicts` semantics exactly: "keep this one"
-/// deletes the OTHER side (`ResolveMemoryConflict` names the loser's own
-/// `topic`/`seq` as `archive_seq`); "not a conflict" dismisses the pair as
-/// a false positive without deleting anything.
-#[component]
-fn ConflictsPanel(topic: String, conflicts: Vec<aivyx_ipc::conflict::MemoryConflict>) -> Element {
-    let ws = use_context::<Sender>();
-    let relevant: Vec<_> = conflicts
-        .into_iter()
-        .filter(|c| c.a.topic == topic || c.b.topic == topic)
-        .collect();
-    if relevant.is_empty() {
-        return rsx! { Fragment {} };
-    }
-    rsx! {
-        div { class: "conflicts",
-            for c in relevant.iter() {
-                {
-                    let conflict_id = c.id.clone();
-                    let a = c.a.clone();
-                    let b = c.b.clone();
-                    let (keep_a_topic, keep_a_seq) = (b.topic.clone(), b.seq);
-                    let (keep_b_topic, keep_b_seq) = (a.topic.clone(), a.seq);
-                    let dismiss_id = conflict_id.clone();
-                    rsx! {
-                        div { class: "glass-card conflict", key: "{conflict_id}",
-                            p { class: "notice err", "{c.reason}" }
-                            div { class: "conflict-side", span { class: "label-tech ident", "{a.topic} #{a.seq}" } p { "{a.body}" } }
-                            div { class: "conflict-side", span { class: "label-tech ident", "{b.topic} #{b.seq}" } p { "{b.body}" } }
-                            div { class: "conflict-actions",
-                                button {
-                                    class: "btn btn-success btn-xs",
-                                    onclick: move |_| ws.send(resolve_memory_conflict_query(keep_a_topic.clone(), keep_a_seq)),
-                                    "Keep \"{a.topic} #{a.seq}\""
-                                }
-                                button {
-                                    class: "btn btn-success btn-xs",
-                                    onclick: move |_| ws.send(resolve_memory_conflict_query(keep_b_topic.clone(), keep_b_seq)),
-                                    "Keep \"{b.topic} #{b.seq}\""
-                                }
-                                button {
-                                    class: "btn btn-ghost btn-xs",
-                                    onclick: move |_| ws.send(dismiss_memory_conflict_query(dismiss_id.clone())),
-                                    "Not a conflict"
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn resolve_memory_conflict_query(topic: String, archive_seq: u64) -> FrontendMessage {
-    FrontendMessage::ResolveMemoryConflict {
-        id: "mc-mem-conflict-resolve".to_string(),
-        topic,
-        archive_seq,
-    }
-}
-
-fn dismiss_memory_conflict_query(conflict_id: String) -> FrontendMessage {
-    FrontendMessage::DismissMemoryConflict {
-        id: "mc-mem-conflict-dismiss".to_string(),
-        conflict_id,
-    }
-}
-
-#[component]
-fn MemoryEntry(entry: MemoryEntrySummary) -> Element {
-    rsx! {
-        div { class: "glass-card mem-entry",
-            div { class: "mem-entry-head",
-                span { class: "chip", "{entry.topic}" }
-                span { class: "when label-tech", "{rel_time_secs(entry.created_at_secs)}" }
-                span { class: "seq label-tech", "#{entry.seq}" }
-            }
-            p { class: "mem-body", "{entry.body}" }
-        }
-    }
-}
-
-fn mem_topics_query() -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-mem-topics".to_string(),
-        payload: QueryPayload::ListMemoryTopics,
-    }
-}
-
-fn mem_topic_query(topic: String) -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-mem-topic".to_string(),
-        payload: QueryPayload::GetMemoryTopicEntries { topic, limit: MEMORY_LIMIT },
-    }
-}
-
-fn mem_search_query(query: String, semantic: bool) -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-mem-search".to_string(),
-        payload: QueryPayload::SearchMemory { query, limit: MEMORY_LIMIT, semantic },
-    }
-}
-
-fn mem_graph_query() -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-mem-graph".to_string(),
-        payload: QueryPayload::GetMemoryGraph { limit: 60 },
-    }
-}
-
-fn mem_conflicts_query() -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-mem-conflicts".to_string(),
-        payload: QueryPayload::GetMemoryConflicts,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Wiki view — Chapter Codex (CX.5). The synthesized per-topic knowledge
-// pages: an index rail → a page (summary + co-occurrence backlinks +
-// source-entry refs). Read-only; pages are derived from memory.
-// ---------------------------------------------------------------------------
-
-/// Whether the memory profile is known to be Smart (which builds the wiki
-/// and the graph). Unknown (still loading) counts as not Smart.
-fn memory_is_smart(settings: &SettingsState) -> bool {
-    settings.memory_profile.as_ref().is_some_and(|m| m.profile == "smart")
-}
-
-/// The steps to switch on the wiki and graph (shared by both screens).
-#[component]
-fn MemoryProfileSteps() -> Element {
-    rsx! {
-        p { class: "help",
-            "To turn it on, set "
-            strong { "Memory profile" }
-            " to "
-            strong { "Smart" }
-            " in Settings (Smart also needs the embedding model set just below it), then restart the daemon. In the config file that is:"
-        }
-        pre { class: "setup-code", code { "[memory]\nprofile = \"smart\"" } }
-    }
-}
-
-#[component]
-fn WikiPanel() -> Element {
-    let ws = use_context::<Sender>();
-    let wiki = use_context::<Signal<WikiState>>();
-    let settings = use_context::<Signal<SettingsState>>();
-
-    // Load the page index (and whether memory is Smart) each time the view opens.
-    use_future(move || async move {
-        ws.send(wiki_list_query());
-        ws.send(memory_profile_config_query());
-    });
-
-    let w = wiki();
-    let smart_memory = memory_is_smart(&settings());
-    let selected_topic = w.selected.as_ref().map(|p| p.topic.clone());
-    rsx! {
-        div { class: "mem",
-            aside { class: "mem-rail",
-                div { class: "panel-head", h3 { "Pages" } span { class: "label-tech", "{w.pages.len()}" } }
-                if w.pages.is_empty() {
-                    p { class: "help", style: "padding:8px", "No pages yet." }
-                }
-                for p in w.pages.iter() {
-                    {
-                        let topic = p.topic.clone();
-                        let sel = selected_topic.as_deref() == Some(p.topic.as_str());
-                        rsx! {
-                            button {
-                                class: if sel { "mem-topic active" } else { "mem-topic" },
-                                onclick: move |_| ws.send(wiki_page_query(topic.clone())),
-                                "{p.topic}"
-                                span { class: "label-tech", style: "float:right", "{p.entry_count}" }
-                            }
-                        }
-                    }
-                }
-            }
-            div { class: "mem-main",
-                match w.selected.clone() {
-                    Some(page) => rsx! { WikiPageView { page } },
-                    None if w.pages.is_empty() && !smart_memory => rsx! {
-                        SetupHint {
-                            title: "The wiki is off",
-                            what: "Wiki pages sum up what your assistant knows about each topic, written from its memories in the background.",
-                            action: Some(("Open Settings", View::Settings)),
-                            guide_id: "memory",
-                            MemoryProfileSteps {}
-                        }
-                    },
-                    None if w.pages.is_empty() => rsx! {
-                        div { class: "glass-card empty",
-                            p { class: "help",
-                                "No pages yet. Your assistant writes a page for a topic once it has a few memories about it."
-                            }
-                        }
-                    },
-                    None => rsx! {
-                        div { class: "glass-card empty",
-                            p { class: "help",
-                                "Select a page. Each is the agent's consolidated summary of one memory topic — what it knows, not just what it logged."
-                            }
-                        }
-                    },
-                }
-            }
-        }
-    }
-}
-
-#[component]
-fn WikiPageView(page: WikiPage) -> Element {
-    let ws = use_context::<Sender>();
-    rsx! {
-        div { class: "glass-card",
-            div { class: "mem-entry-head",
-                h3 { "{page.topic}" }
-                span { class: "chip", "{page.entry_count} entries" }
-                span { class: "when label-tech", "updated {rel_time_secs(page.updated_at)}" }
-            }
-            p { class: "mem-body", style: "white-space:pre-wrap", "{page.summary}" }
-            if !page.backlinks.is_empty() {
-                div { class: "panel-head", h3 { class: "label-tech", "Related" } }
-                div { class: "wiki-backlinks",
-                    for b in page.backlinks.iter() {
-                        {
-                            let topic = b.topic.clone();
-                            rsx! {
-                                button {
-                                    class: "chip",
-                                    title: "affinity {b.affinity:.2} · {b.hops} hop(s)",
-                                    onclick: move |_| ws.send(wiki_page_query(topic.clone())),
-                                    "{b.topic}"
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            div { class: "help", style: "margin-top:8px",
-                "consolidated from {page.source_seqs.len()} memory entr",
-                if page.source_seqs.len() == 1 { "y" } else { "ies" }
-            }
-        }
-    }
-}
-
-fn wiki_list_query() -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-wiki-list".to_string(),
-        payload: QueryPayload::ListWikiPages,
-    }
-}
-
-fn wiki_page_query(topic: String) -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-wiki-page".to_string(),
-        payload: QueryPayload::GetWikiPage { topic },
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Skills view — Chapter Repertoire (RP.2). The agent's whole repertoire of
 // skills (operator-taught, agent-authored, agent-refined) with their WH.2
 // effectiveness + provenance/lineage. Read-only; governance (approve/edit/
@@ -4748,525 +4241,6 @@ fn ToolCard(entry: ToolCatalogEntry) -> Element {
                 }
             }
         }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Lattice view — Chapter Lattice (LT.5). The typed knowledge graph:
-// entity nodes (sized by degree) + DIRECTED, labeled relation edges,
-// force-laid-out in-WASM. Read-only; distinct from the MG co-occurrence
-// view (undirected, topics).
-// ---------------------------------------------------------------------------
-
-#[component]
-fn LatticePanel() -> Element {
-    let ws = use_context::<Sender>();
-    let lattice = use_context::<Signal<GraphKnowledgeState>>();
-
-    let settings = use_context::<Signal<SettingsState>>();
-
-    use_future(move || async move {
-        ws.send(knowledge_graph_query());
-        ws.send(memory_profile_config_query());
-    });
-
-    let g = lattice();
-    let smart_memory = memory_is_smart(&settings());
-    rsx! {
-        div { class: "lattice",
-            div { class: "panel-head",
-                h3 { "Knowledge Graph" }
-                span { class: "label-tech", "{g.entities.len()} entities · {g.edges.len()} relations" }
-            }
-            if g.entities.is_empty() && !smart_memory {
-                SetupHint {
-                    title: "The graph is off",
-                    what: "The graph shows the people, projects and things your assistant knows about, and how they connect.",
-                    action: Some(("Open Settings", View::Settings)),
-                    guide_id: "memory",
-                    MemoryProfileSteps {}
-                }
-            } else if g.entities.is_empty() {
-                div { class: "glass-card empty",
-                    p { class: "help",
-                        "No graph yet. Your assistant adds people, projects and how they connect as it learns them from your conversations."
-                    }
-                }
-            } else {
-                LatticeGraph { entities: g.entities.clone(), edges: g.edges.clone() }
-            }
-        }
-    }
-}
-
-/// The typed knowledge graph as a directed, labeled SVG. Reuses the
-/// force-directed `compute_layout` (entities → nodes, triples → edges by
-/// connectivity), then draws each edge as an arrowed line with its
-/// predicate label at the midpoint.
-#[component]
-fn LatticeGraph(entities: Vec<GraphEntity>, edges: Vec<GraphTriple>) -> Element {
-    // Map to the layout types (the FR layout cares only about
-    // connectivity, not direction).
-    let nodes: Vec<MemoryGraphNode> = entities
-        .iter()
-        .map(|e| MemoryGraphNode { topic: e.name.clone(), entry_count: e.degree })
-        .collect();
-    let layout_edges: Vec<PairScore> = edges
-        .iter()
-        .map(|t| PairScore {
-            a: t.subject.clone(),
-            b: t.object.clone(),
-            score: t.mentions.max(1) as f32,
-            samples: t.mentions,
-        })
-        .collect();
-    // Memoized on `nodes`/`layout_edges` content (not on the `zoom`/`pan`/
-    // `dragging`/`hovered` signals read further down in this same
-    // component) — otherwise every pan-drag `onmousemove` or hover
-    // enter/leave re-renders this component and would re-run the O(n²)
-    // force-directed layout for no reason, since node positions only
-    // depend on the graph's own nodes/edges, never the viewport or hover
-    // state.
-    let layout = use_memo(use_reactive!(|nodes, layout_edges| {
-        let pos = compute_layout(&nodes, &layout_edges);
-        let sides = label_sides(&nodes, &pos);
-        (pos, sides)
-    }));
-    let (pos, sides) = layout();
-    // POLISH_WAVES.md sub-project 6, item C — same threshold/rationale as
-    // MemoryGraph; also gates the edge-predicate labels below, which are
-    // an even denser source of overlap than the node labels alone.
-    const LABEL_ALWAYS_ON_MAX: usize = 25;
-    let always_on = nodes.len() <= LABEL_ALWAYS_ON_MAX;
-    let mut hovered = use_signal(|| None::<String>);
-    // POLISH_WAVES.md sub-project 6, item C — pan/zoom so a dense graph
-    // can be explored instead of always fit-to-canvas. `zoom` scales the
-    // visible viewBox (>1.0 = zoomed in / a smaller visible area); `pan`
-    // is the viewBox's top-left corner in the same SVG-unit space.
-    let mut zoom = use_signal(|| 1.0_f64);
-    let mut pan = use_signal(|| (0.0_f64, 0.0_f64));
-    let mut dragging = use_signal(|| None::<(f64, f64)>);
-    let (vb_x, vb_y) = pan();
-    let vb_w = GRAPH_W / zoom();
-    let vb_h = GRAPH_H / zoom();
-    let idx: std::collections::HashMap<&str, usize> =
-        nodes.iter().enumerate().map(|(i, nd)| (nd.topic.as_str(), i)).collect();
-
-    rsx! {
-        div { class: "glass-card mem-graph-card",
-            svg {
-                class: "mem-graph",
-                view_box: "{vb_x} {vb_y} {vb_w} {vb_h}",
-                onwheel: move |e| {
-                    e.prevent_default();
-                    let dy = e.delta().strip_units().y;
-                    let factor = if dy > 0.0 { 0.9 } else { 1.1 };
-                    let z = (zoom() * factor).clamp(0.4, 3.0);
-                    zoom.set(z);
-                },
-                onmousedown: move |e| {
-                    let p = e.client_coordinates();
-                    dragging.set(Some((p.x, p.y)));
-                },
-                onmousemove: move |e| {
-                    if let Some((sx, sy)) = dragging() {
-                        let p = e.client_coordinates();
-                        let (dx, dy) = (p.x - sx, p.y - sy);
-                        // Drag right/down should move the *view* left/up
-                        // (the content should follow the cursor), and the
-                        // delta is in screen pixels while pan is in
-                        // viewBox units — scale by the current zoom so a
-                        // drag feels the same speed at any zoom level.
-                        let (px, py) = pan();
-                        pan.set((px - dx / zoom(), py - dy / zoom()));
-                        dragging.set(Some((p.x, p.y)));
-                    }
-                },
-                onmouseup: move |_| dragging.set(None),
-                // A simpler fallback for "the drag ended off-element"
-                // than a window-level listener: releasing outside the
-                // SVG just stops the pan, it doesn't need to resume.
-                onmouseleave: move |_| dragging.set(None),
-                defs {
-                    marker {
-                        id: "lattice-arrow", view_box: "0 0 10 10",
-                        ref_x: "9", ref_y: "5", marker_width: "7", marker_height: "7",
-                        orient: "auto-start-reverse",
-                        path { d: "M 0 0 L 10 5 L 0 10 z", class: "lattice-arrowhead" }
-                    }
-                }
-                // Directed edges (under the nodes), shortened to the target
-                // node's rim so the arrowhead is visible.
-                for t in edges.iter() {
-                    if let (Some(&i), Some(&j)) = (idx.get(t.subject.as_str()), idx.get(t.object.as_str())) {
-                        {
-                            let (x1, y1) = pos[i];
-                            let (x2c, y2c) = pos[j];
-                            let r = node_radius(entities[j].degree) + 4.0;
-                            let dx = x2c - x1; let dy = y2c - y1;
-                            let d = (dx * dx + dy * dy).sqrt().max(0.01);
-                            let (x2, y2) = (x2c - dx / d * r, y2c - dy / d * r);
-                            let (mx, my) = ((x1 + x2) / 2.0, (y1 + y2) / 2.0);
-                            let label = t.predicate.clone();
-                            rsx! {
-                                line {
-                                    x1: "{x1}", y1: "{y1}", x2: "{x2}", y2: "{y2}",
-                                    class: "lattice-edge", marker_end: "url(#lattice-arrow)",
-                                }
-                                if always_on {
-                                    text { x: "{mx}", y: "{my}", class: "lattice-edge-label", text_anchor: "middle", "{label}" }
-                                }
-                            }
-                        }
-                    }
-                }
-                // Entity nodes.
-                for (i, ent) in entities.iter().enumerate() {
-                    {
-                        let (cx, cy) = pos[i];
-                        let r = node_radius(ent.degree);
-                        let side = sides[i];
-                        let ly = cy + side * (r + 11.0);
-                        let name_hover = ent.name.clone();
-                        let name_leave = ent.name.clone();
-                        let show_label = always_on || hovered() == Some(ent.name.clone());
-                        rsx! {
-                            g { class: "mem-node",
-                                onmouseenter: move |_| hovered.set(Some(name_hover.clone())),
-                                onmouseleave: move |_| {
-                                    if hovered() == Some(name_leave.clone()) {
-                                        hovered.set(None);
-                                    }
-                                },
-                                circle { cx: "{cx}", cy: "{cy}", r: "{r}" }
-                                if show_label {
-                                    text { x: "{cx}", y: "{ly}", text_anchor: "middle", "{ent.name}" }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn knowledge_graph_query() -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-knowledge-graph".to_string(),
-        payload: QueryPayload::GetKnowledgeGraph { limit: 80 },
-    }
-}
-
-// ── MG — the knowledge-graph view (force-directed layout, in-WASM). ──
-
-/// The graph canvas size (SVG viewBox units).
-const GRAPH_W: f64 = 760.0;
-const GRAPH_H: f64 = 460.0;
-
-/// A stable, deterministic hash of a topic name — seeds the layout so the graph
-/// doesn't jitter between renders.
-fn stable_hash(s: &str) -> u64 {
-    // FNV-1a.
-    let mut h: u64 = 0xcbf29ce484222325;
-    for b in s.bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
-}
-
-/// Deterministic Fruchterman–Reingold layout: repulsion between all nodes,
-/// attraction along (weighted) edges, cooled over a fixed iteration count.
-/// Returns one `(x, y)` per node, index-aligned with `nodes`.
-fn compute_layout(nodes: &[MemoryGraphNode], edges: &[PairScore]) -> Vec<(f64, f64)> {
-    let n = nodes.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    let k = (GRAPH_W * GRAPH_H / n as f64).sqrt() * 0.55; // ideal edge length
-    // Seed positions on a spiral from a stable per-topic hash.
-    let mut pos: Vec<(f64, f64)> = nodes
-        .iter()
-        .map(|node| {
-            let h = stable_hash(&node.topic);
-            let ang = (h % 628) as f64 / 100.0; // 0..2π
-            let r = 40.0 + (h / 628 % 170) as f64;
-            (GRAPH_W / 2.0 + r * ang.cos(), GRAPH_H / 2.0 + r * ang.sin())
-        })
-        .collect();
-    let idx: std::collections::HashMap<&str, usize> =
-        nodes.iter().enumerate().map(|(i, nd)| (nd.topic.as_str(), i)).collect();
-
-    let mut temp = GRAPH_W / 8.0;
-    for _ in 0..220 {
-        let mut disp = vec![(0.0_f64, 0.0_f64); n];
-        // Repulsion (all pairs).
-        for i in 0..n {
-            for j in (i + 1)..n {
-                let dx = pos[i].0 - pos[j].0;
-                let dy = pos[i].1 - pos[j].1;
-                let d = (dx * dx + dy * dy).sqrt().max(0.01);
-                let f = k * k / d;
-                let (ux, uy) = (dx / d * f, dy / d * f);
-                disp[i].0 += ux;
-                disp[i].1 += uy;
-                disp[j].0 -= ux;
-                disp[j].1 -= uy;
-            }
-        }
-        // Attraction along edges (stronger for higher-affinity pairs).
-        for e in edges {
-            if let (Some(&i), Some(&j)) = (idx.get(e.a.as_str()), idx.get(e.b.as_str())) {
-                let w = (e.score.max(0.1) as f64).min(4.0);
-                let dx = pos[i].0 - pos[j].0;
-                let dy = pos[i].1 - pos[j].1;
-                let d = (dx * dx + dy * dy).sqrt().max(0.01);
-                let f = d * d / k * (0.5 + 0.25 * w);
-                let (ux, uy) = (dx / d * f, dy / d * f);
-                disp[i].0 -= ux;
-                disp[i].1 -= uy;
-                disp[j].0 += ux;
-                disp[j].1 += uy;
-            }
-        }
-        // Apply, capped by temperature, clamped to the canvas.
-        for i in 0..n {
-            let dl = (disp[i].0 * disp[i].0 + disp[i].1 * disp[i].1).sqrt().max(0.01);
-            let mv = dl.min(temp);
-            pos[i].0 = (pos[i].0 + disp[i].0 / dl * mv).clamp(28.0, GRAPH_W - 28.0);
-            pos[i].1 = (pos[i].1 + disp[i].1 / dl * mv).clamp(28.0, GRAPH_H - 28.0);
-        }
-        temp *= 0.965;
-    }
-    pos
-}
-
-/// Node radius from entry count (sqrt-scaled, clamped).
-fn node_radius(entry_count: u32) -> f64 {
-    (6.0 + (entry_count as f64).sqrt() * 3.0).min(24.0)
-}
-
-/// Approximate on-screen width of a label in SVG viewBox units. No real
-/// text-measurement API exists outside the DOM, so this is a fixed
-/// per-character estimate tuned to `.mem-node text`'s font-size — a
-/// heuristic for a collision *check*, not a pixel-perfect layout.
-const LABEL_CHAR_WIDTH: f64 = 6.0;
-const LABEL_HEIGHT: f64 = 12.0;
-
-fn label_width(label: &str) -> f64 {
-    label.chars().count() as f64 * LABEL_CHAR_WIDTH
-}
-
-/// Two labels "collide" when their approximate bounding boxes — centered
-/// on `(ax, ay)`/`(bx, by)`, `label_width` wide, `LABEL_HEIGHT` tall —
-/// overlap.
-fn labels_collide(ax: f64, ay: f64, a_label: &str, bx: f64, by: f64, b_label: &str) -> bool {
-    let (aw, bw) = (label_width(a_label), label_width(b_label));
-    let dx = (ax - bx).abs();
-    let dy = (ay - by).abs();
-    dx < (aw + bw) / 2.0 && dy < LABEL_HEIGHT
-}
-
-/// One label placement side per node, in `nodes`/`pos` order: `1.0` places
-/// the label below the node (today's only behavior), `-1.0` places it
-/// above. A node's label goes above only when placing it below would
-/// collide with an EARLIER node's label at that node's own decided side —
-/// a single greedy left-to-right pass, not a full layout solve, but
-/// enough to break the dense-cluster case that made every label overlap.
-/// Shared by `MemoryGraph` and `LatticeGraph` (the latter already builds
-/// a `Vec<MemoryGraphNode>` locally to reuse `compute_layout`, and reuses
-/// this the same way).
-fn label_sides(nodes: &[MemoryGraphNode], pos: &[(f64, f64)]) -> Vec<f64> {
-    let mut sides: Vec<f64> = Vec::with_capacity(nodes.len());
-    for i in 0..nodes.len() {
-        let (xi, yi) = pos[i];
-        let ri = node_radius(nodes[i].entry_count);
-        let below = yi + ri + 11.0;
-        let collides = (0..i).any(|j| {
-            let (xj, yj) = pos[j];
-            let rj = node_radius(nodes[j].entry_count);
-            let yj_label = yj + sides[j] * (rj + 11.0);
-            labels_collide(xi, below, &nodes[i].topic, xj, yj_label, &nodes[j].topic)
-        });
-        sides.push(if collides { -1.0 } else { 1.0 });
-    }
-    sides
-}
-
-#[cfg(test)]
-mod graph_label_tests {
-    use super::*;
-
-    fn node(topic: &str, entry_count: u32) -> MemoryGraphNode {
-        MemoryGraphNode { topic: topic.to_string(), entry_count }
-    }
-
-    #[test]
-    fn far_apart_labels_both_go_below() {
-        let nodes = vec![node("alpha", 1), node("beta", 1)];
-        let pos = vec![(0.0, 0.0), (500.0, 400.0)];
-        let sides = label_sides(&nodes, &pos);
-        assert_eq!(sides, vec![1.0, 1.0]);
-    }
-
-    #[test]
-    fn close_labels_alternate_to_avoid_collision() {
-        let nodes = vec![node("alpha", 1), node("beta", 1)];
-        // Same y, close x — "below" placement for both would overlap.
-        let pos = vec![(100.0, 100.0), (108.0, 100.0)];
-        let sides = label_sides(&nodes, &pos);
-        assert_eq!(sides[0], 1.0);
-        assert_eq!(sides[1], -1.0);
-    }
-}
-
-/// The memory knowledge graph — a force-directed SVG of topic nodes (sized by
-/// entry count) + weighted co-occurrence edges. Clicking a node selects that
-/// topic. Read-only. The layout is deterministic (no animation loop).
-#[component]
-fn MemoryGraph(
-    nodes: Vec<MemoryGraphNode>,
-    edges: Vec<PairScore>,
-    on_select: EventHandler<String>,
-) -> Element {
-    // Memoized on `nodes`/`edges` content (not on the `zoom`/`pan`/
-    // `dragging`/`hovered` signals read further down in this same
-    // component) — otherwise every pan-drag `onmousemove` or hover
-    // enter/leave re-renders this component and would re-run the O(n²)
-    // force-directed layout for no reason, since node positions only
-    // depend on the graph's own nodes/edges, never the viewport or hover
-    // state.
-    let layout = use_memo(use_reactive!(|nodes, edges| {
-        let pos = compute_layout(&nodes, &edges);
-        let sides = label_sides(&nodes, &pos);
-        (pos, sides)
-    }));
-    let (pos, sides) = layout();
-    // POLISH_WAVES.md sub-project 6, item C — past this many nodes,
-    // always-on labels overlap into an unreadable smear; show a label
-    // only for the hovered node instead.
-    const LABEL_ALWAYS_ON_MAX: usize = 25;
-    let always_on = nodes.len() <= LABEL_ALWAYS_ON_MAX;
-    let mut hovered = use_signal(|| None::<String>);
-    // POLISH_WAVES.md sub-project 6, item C — pan/zoom so a dense graph
-    // can be explored instead of always fit-to-canvas. `zoom` scales the
-    // visible viewBox (>1.0 = zoomed in / a smaller visible area); `pan`
-    // is the viewBox's top-left corner in the same SVG-unit space.
-    let mut zoom = use_signal(|| 1.0_f64);
-    let mut pan = use_signal(|| (0.0_f64, 0.0_f64));
-    let mut dragging = use_signal(|| None::<(f64, f64)>);
-    let (vb_x, vb_y) = pan();
-    let vb_w = GRAPH_W / zoom();
-    let vb_h = GRAPH_H / zoom();
-    let idx: std::collections::HashMap<&str, usize> =
-        nodes.iter().enumerate().map(|(i, nd)| (nd.topic.as_str(), i)).collect();
-    let max_score = edges.iter().map(|e| e.score).fold(0.1_f32, f32::max);
-
-    rsx! {
-        div { class: "glass-card mem-graph-card",
-            if edges.is_empty() {
-                p { class: "help sub", "No co-occurrence links yet — topics appear as a cloud until the agent recalls them together." }
-            }
-            svg {
-                class: "mem-graph",
-                view_box: "{vb_x} {vb_y} {vb_w} {vb_h}",
-                onwheel: move |e| {
-                    e.prevent_default();
-                    let dy = e.delta().strip_units().y;
-                    let factor = if dy > 0.0 { 0.9 } else { 1.1 };
-                    let z = (zoom() * factor).clamp(0.4, 3.0);
-                    zoom.set(z);
-                },
-                onmousedown: move |e| {
-                    let p = e.client_coordinates();
-                    dragging.set(Some((p.x, p.y)));
-                },
-                onmousemove: move |e| {
-                    if let Some((sx, sy)) = dragging() {
-                        let p = e.client_coordinates();
-                        let (dx, dy) = (p.x - sx, p.y - sy);
-                        // Drag right/down should move the *view* left/up
-                        // (the content should follow the cursor), and the
-                        // delta is in screen pixels while pan is in
-                        // viewBox units — scale by the current zoom so a
-                        // drag feels the same speed at any zoom level.
-                        let (px, py) = pan();
-                        pan.set((px - dx / zoom(), py - dy / zoom()));
-                        dragging.set(Some((p.x, p.y)));
-                    }
-                },
-                onmouseup: move |_| dragging.set(None),
-                // A simpler fallback for "the drag ended off-element"
-                // than a window-level listener: releasing outside the
-                // SVG just stops the pan, it doesn't need to resume.
-                onmouseleave: move |_| dragging.set(None),
-                // Edges first (under the nodes).
-                for e in edges.iter() {
-                    if let (Some(&i), Some(&j)) = (idx.get(e.a.as_str()), idx.get(e.b.as_str())) {
-                        {
-                            let (x1, y1) = pos[i];
-                            let (x2, y2) = pos[j];
-                            let frac = (e.score / max_score).clamp(0.1, 1.0) as f64;
-                            let w = 0.6 + frac * 3.4;
-                            let op = 0.08 + frac * 0.4;
-                            rsx! {
-                                line {
-                                    x1: "{x1}", y1: "{y1}", x2: "{x2}", y2: "{y2}",
-                                    class: "mem-edge",
-                                    stroke_width: "{w}", opacity: "{op}",
-                                }
-                            }
-                        }
-                    }
-                }
-                // Nodes.
-                for (i, node) in nodes.iter().enumerate() {
-                    {
-                        let (cx, cy) = pos[i];
-                        let r = node_radius(node.entry_count);
-                        let side = sides[i];
-                        let ly = cy + side * (r + 11.0);
-                        let topic = node.topic.clone();
-                        let topic_hover = node.topic.clone();
-                        let topic_leave = node.topic.clone();
-                        let show_label = always_on || hovered() == Some(node.topic.clone());
-                        rsx! {
-                            g { class: "mem-node",
-                                onclick: move |_| on_select.call(topic.clone()),
-                                onmouseenter: move |_| hovered.set(Some(topic_hover.clone())),
-                                onmouseleave: move |_| {
-                                    if hovered() == Some(topic_leave.clone()) {
-                                        hovered.set(None);
-                                    }
-                                },
-                                circle { cx: "{cx}", cy: "{cy}", r: "{r}" }
-                                if show_label {
-                                    text { x: "{cx}", y: "{ly}", text_anchor: "middle", "{node.topic}" }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Human label for the active memory scope.
-fn scope_label(scope: &str) -> String {
-    if scope == "recent" {
-        "Recent · all topics".to_string()
-    } else if let Some(t) = scope.strip_prefix("topic:") {
-        format!("Topic · {t}")
-    } else if let Some(q) = scope.strip_prefix("search:") {
-        if q.is_empty() {
-            "Recent · all topics".to_string()
-        } else {
-            format!("Search · \"{q}\"")
-        }
-    } else {
-        scope.to_string()
     }
 }
 
@@ -8416,10 +7390,9 @@ async fn ws_task(
     missions: Signal<Vec<TeamMissionView>>,
     running_overlay: Signal<HashMap<String, HashSet<usize>>>,
     dashboard: Signal<Dashboard>,
-    memory: Signal<MemoryState>,
-    memory_ui: Signal<MemoryUi>,
-    wiki: Signal<WikiState>,
-    lattice: Signal<GraphKnowledgeState>,
+    memory: Signal<memory_view::MemoryState>,
+    wiki: Signal<memory_view::WikiState>,
+    lattice: Signal<memory_view::GraphKnowledgeState>,
     settings: Signal<SettingsState>,
     agents: Signal<AgentsState>,
     teams: Signal<TeamsState>,
@@ -8485,7 +7458,7 @@ async fn ws_task(
         playbooks_ui.write().on_reconnect(resending.as_deref());
 
         spawn(read_task(
-            read, missions, running_overlay, dashboard, memory, memory_ui, wiki, lattice, settings, agents,
+            read, missions, running_overlay, dashboard, memory, wiki, lattice, settings, agents,
             teams, documents, voice, skills, skills_ui, mcp, mcp_config_ui, tools, gallery, schedules_ui,
             notifications, loop_ui, reminders_ui, board_ui, secrets_ui, field_notes_ui, playbooks_ui, notify_config_ui, audit_page, sessions_page, connected, session,
             mission_ui, server_info, routing, line, closed,
@@ -8575,10 +7548,9 @@ async fn read_task(
     mut missions: Signal<Vec<TeamMissionView>>,
     mut running_overlay: Signal<HashMap<String, HashSet<usize>>>,
     mut dashboard: Signal<Dashboard>,
-    mut memory: Signal<MemoryState>,
-    mut memory_ui: Signal<MemoryUi>,
-    mut wiki: Signal<WikiState>,
-    mut lattice: Signal<GraphKnowledgeState>,
+    mut memory: Signal<memory_view::MemoryState>,
+    mut wiki: Signal<memory_view::WikiState>,
+    mut lattice: Signal<memory_view::GraphKnowledgeState>,
     mut settings: Signal<SettingsState>,
     mut agents: Signal<AgentsState>,
     mut teams: Signal<TeamsState>,
@@ -8644,6 +7616,7 @@ async fn read_task(
             match env {
                 DaemonEnvelope::SessionStarted { session_id } => {
                     connected.set(true);
+                    memory.write().connected();
                     line.write().session_started(session_id.clone());
                     let first = line.write().look(web_time::Instant::now());
                     for query in first {
@@ -8821,10 +7794,7 @@ async fn read_task(
                     payload: QueryResponsePayload::GetMemoryTopicEntries { entries },
                     ..
                 } => {
-                    let mut m = memory.write();
-                    m.entries = entries;
-                    m.fell_back = false;
-                    m.loaded = true;
+                    memory.write().topic_entries = entries;
                 }
                 DaemonEnvelope::QueryResponse {
                     payload: QueryResponsePayload::SearchMemory { matches, fell_back_to_keyword },
@@ -8839,33 +7809,23 @@ async fn read_task(
                     payload: QueryResponsePayload::MemoryConflicts { conflicts },
                     ..
                 } => {
-                    memory.write().conflicts = conflicts;
+                    memory.write().checked(conflicts);
                 }
                 DaemonEnvelope::MemoryConflictResolved { ok, removed, error, .. } => {
-                    let msg = if ok {
-                        if removed {
-                            "Conflict resolved.".to_string()
-                        } else {
-                            "That entry was already gone.".to_string()
-                        }
-                    } else {
-                        error.unwrap_or_else(|| "Resolve failed.".to_string())
+                    let done = if removed { "Done. The other one is forgotten." } else { "The other one was gone already." };
+                    let asks = {
+                        let mut m = memory.write();
+                        m.decision(if ok { Ok(done) } else { Err(error.unwrap_or_else(|| "That didn't work.".to_string())) });
+                        if ok { m.reload() } else { Vec::new() }
                     };
-                    memory_ui.write().notice = Some((ok, msg));
-                    if ok {
-                        ws.send(mem_conflicts_query());
-                    }
+                    asks.into_iter().for_each(|q| ws.send(q));
                 }
                 DaemonEnvelope::MemoryConflictDismissed { ok, error, .. } => {
-                    let msg = if ok {
-                        "Dismissed — kept both.".to_string()
+                    memory.write().decision(if ok {
+                        Ok("Both are kept.")
                     } else {
-                        error.unwrap_or_else(|| "Dismiss failed.".to_string())
-                    };
-                    memory_ui.write().notice = Some((ok, msg));
-                    if ok {
-                        ws.send(mem_conflicts_query());
-                    }
+                        Err(error.unwrap_or_else(|| "That didn't work.".to_string()))
+                    });
                 }
                 DaemonEnvelope::QueryResponse {
                     payload: QueryResponsePayload::ListWikiPages { pages },
