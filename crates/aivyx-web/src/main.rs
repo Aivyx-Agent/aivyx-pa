@@ -376,6 +376,14 @@ struct DocumentsState {
     loaded: bool,
 }
 
+impl DocumentsState {
+    /// Look at another place. What was listed goes at once: its names would
+    /// be opened, or deleted, in the new place.
+    fn go_to(&mut self, root: &str) {
+        *self = DocumentsState { root: root.to_string(), ..Default::default() };
+    }
+}
+
 /// Read-only snapshots fanned in by `ws_task`.
 #[derive(Clone, Default, PartialEq)]
 struct Dashboard {
@@ -1081,8 +1089,8 @@ fn guide_page_for(v: View) -> usize {
     let id = match v {
         View::Command | View::Chat | View::Missions => "chat-and-missions",
         View::Board => "board",
-        View::Secrets => "access-and-settings",
-        View::FieldNotes => "access-and-settings",
+        View::Secrets => "secret-handles",
+        View::FieldNotes => "field-notes",
         View::Playbooks => "playbooks",
         View::Memory | View::Wiki | View::Lattice => "memory",
         View::Skills | View::Agents => "skills-and-persona",
@@ -1107,6 +1115,8 @@ mod guide_page_tests {
         assert_eq!(guide::PAGES[guide_page_for(View::Board)].id, "board");
         assert_eq!(guide::PAGES[guide_page_for(View::Missions)].id, "chat-and-missions");
         assert_eq!(guide::PAGES[guide_page_for(View::Playbooks)].id, "playbooks");
+        assert_eq!(guide::PAGES[guide_page_for(View::Secrets)].id, "secret-handles");
+        assert_eq!(guide::PAGES[guide_page_for(View::FieldNotes)].id, "field-notes");
     }
 }
 
@@ -1629,12 +1639,7 @@ fn ensure_mermaid_loaded_then_run() {
 /// root's top, and re-list. A free fn so both toolbar buttons can call it
 /// (a shared closure can't be moved into two handlers).
 fn switch_doc_root(mut documents: Signal<DocumentsState>, ws: Sender, to: &'static str) {
-    {
-        let mut st = documents.write();
-        st.root = to.to_string();
-        st.file = None;
-        st.path = String::new();
-    }
+    documents.write().go_to(to);
     ws.send(list_dir_query(to, ""));
 }
 
@@ -2191,8 +2196,8 @@ async fn read_task(
                 DaemonEnvelope::QueryResponse {
                     id,
                     payload: QueryResponsePayload::QueryError { message, .. },
-                } if id == "mc-mem-conflicts" => {
-                    memory.write().check_failed(message);
+                } if id.starts_with("mc-mem-") => {
+                    memory.write().failed(&id, message);
                 }
                 DaemonEnvelope::MemoryConflictResolved { ok, removed, error, .. } => {
                     let done = if removed { "Done. The other one is forgotten." } else { "The other one was gone already." };

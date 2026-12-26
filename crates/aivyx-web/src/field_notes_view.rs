@@ -46,6 +46,9 @@ pub struct FieldNotesUi {
 
 impl FieldNotesUi {
     pub fn on_notes(&mut self, notebook: Notebook) {
+        if notebook != self.notebook {
+            self.exported = None; // it would be saved without the change
+        }
         self.notebook = notebook;
         self.loaded = true;
         self.list_error_shown = false;
@@ -262,8 +265,8 @@ pub fn expiry_op(target: &str, key: &str, days: &str, never: bool, now: u64) -> 
         None
     } else {
         let d: u64 = days.trim().parse().map_err(|_| "Expiry days must be a whole number".to_string())?;
-        if d == 0 {
-            return Err("Expiry days must be at least 1".into());
+        if d == 0 || d > u64::from(MAX_TTL_DAYS) {
+            return Err(format!("Expiry days must be from 1 to {MAX_TTL_DAYS}"));
         }
         Some(now + d * DAY_SECS)
     };
@@ -985,5 +988,23 @@ mod tests {
         ui.on_notes(Notebook::default());
         ui.on_list_error("down".into());
         assert_eq!(ui.error.as_deref(), Some("down"));
+    }
+
+    #[test]
+    fn notes_written_out_before_a_change_are_not_offered_after_it() {
+        let mut ui = FieldNotesUi::default();
+        ui.on_notes(Notebook::default());
+        ui.on_exported("old".into());
+        ui.on_notes(Notebook::default());
+        assert_eq!(ui.exported.as_deref(), Some("old"), "nothing changed");
+        ui.on_notes(Notebook { targets: [("web".to_string(), Target::default())].into(), ..Default::default() });
+        assert_eq!(ui.exported, None);
+    }
+
+    #[test]
+    fn a_fact_can_not_hold_longer_than_is_allowed() {
+        assert!(expiry_op("web", "os", &MAX_TTL_DAYS.to_string(), false, 0).is_ok());
+        assert!(expiry_op("web", "os", &(u64::from(MAX_TTL_DAYS) + 1).to_string(), false, 0).is_err());
+        assert!(expiry_op("web", "os", &u64::MAX.to_string(), false, 0).is_err());
     }
 }

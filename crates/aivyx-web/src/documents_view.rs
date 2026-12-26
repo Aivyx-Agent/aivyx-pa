@@ -25,6 +25,15 @@ fn parent(path: &str) -> &str {
     path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("")
 }
 
+/// What was typed, with the line ends the file has: a text box gives back
+/// `\n` only.
+fn typed_text(file: &DocFile, typed: String) -> String {
+    match &file.content {
+        Some(was) if was.contains("\r\n") => typed.replace("\r\n", "\n").replace('\n', "\r\n"),
+        _ => typed,
+    }
+}
+
 /// What was typed into the open file, if anything was.
 #[derive(Clone, Default, PartialEq)]
 pub struct Draft(Option<String>);
@@ -270,8 +279,8 @@ fn FilePage(file: DocFile, root: String, hold: Signal<bool>) -> Element {
                 textarea {
                     class: "file-text", spellcheck: "false", "aria-label": "Text of {file.path}",
                     rows: "{(text.lines().count() + 1).clamp(4, 28)}",
-                    value: "{text}",
-                    oninput: move |e| draft.set(Draft(Some(e.value()))),
+                    value: text.replace("\r\n", "\n"),
+                    oninput: { let file = file.clone(); move |e: FormEvent| draft.set(Draft(Some(typed_text(&file, e.value())))) },
                 }
             } else if let Some(text) = &file.content {
                 pre { class: "long", tabindex: "0", "{text}" }
@@ -358,5 +367,20 @@ mod tests {
         assert!(changed(&typed("ho"), Some(&file)));
         assert!(!changed(&typed("hi"), None), "a file renamed or deleted holds nothing up");
         assert_eq!((parent("a/b.md"), parent("b.md")), ("a", ""));
+    }
+
+    #[test]
+    fn windows_line_ends_survive_an_edit() {
+        let f = |text: &str| DocFile { path: "a.txt".into(), content: Some(text.into()), ..serde_json::from_value(serde_json::json!({"path":"a.txt","size_bytes":0,"content":null,"binary":false,"truncated":false})).unwrap() };
+        assert_eq!(typed_text(&f("a\r\nb\r\n"), "a\nbc\n".into()), "a\r\nbc\r\n");
+        assert_eq!(typed_text(&f("a\nb\n"), "a\nbc\n".into()), "a\nbc\n");
+    }
+
+    #[test]
+    fn another_place_starts_empty() {
+        let mut d = DocumentsState { root: "workspace".into(), path: "notes".into(), loaded: true, ..Default::default() };
+        d.entries = serde_json::from_value(serde_json::json!([{"name":"plan.md","kind":"file","size_bytes":1}])).unwrap();
+        d.go_to("fs");
+        assert_eq!((d.root.as_str(), d.path.as_str(), d.entries.len(), d.loaded), ("fs", "", 0, false));
     }
 }

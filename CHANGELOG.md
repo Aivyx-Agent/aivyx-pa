@@ -217,6 +217,21 @@ All notable changes to Aivyx are recorded here. This project adheres to
 - The bundled web reader no longer crashes on some Turkish pages, reports an error
   page as an error, and stops downloading at 10 MB.
 - Stopping a chat app with SIGTERM saves its last audit entries.
+- In the Studio:
+  - A routine for several days names them all. One for Monday and Wednesday was
+    shown as "every Monday".
+  - Field notes you wrote out are written out again after a change. "Save as a
+    file" gave you the old ones.
+  - Naming a team member no longer makes it the lead when you type past the
+    lead's name.
+  - Switching between Workspace and Files clears the list at once. A file could be
+    opened, or deleted, in the other place.
+  - A file with Windows line ends keeps them when you edit it.
+  - A failed memory search says so. It showed the earlier results as found.
+  - "What it learned" shows the newest changes when there are more than 500.
+  - Sending a message again without a connection puts it back in the box, and an
+    answer to a suggestion can be given again after the connection was lost.
+  - Help on Secrets and Field notes opens their own chapters.
 
 ### Security
 
@@ -249,6 +264,9 @@ All notable changes to Aivyx are recorded here. This project adheres to
 - When a SerpAPI search failed, the error shown to the model held your API key.
 - Files with secrets become owner-only also when they replace one that others
   could read. Config files are replaced whole, so a crash can't leave half of one.
+- A document opened in the Studio can't load pictures from other servers, also not
+  from a diagram in it. Opening a file your assistant wrote could send what the
+  picture's address held to a stranger. The address is shown instead.
 
 ## [2.6.0] - 2026-12-26
 

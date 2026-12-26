@@ -128,6 +128,8 @@ impl AgentsState {
 
     /// The daemon is new or back: a save it was sent before, it won't answer.
     pub fn connected(&mut self) {
+        // Frees an answer whose reply was lost, and asks for everything again.
+        self.refresh_tick += 1;
         self.saving.clear();
         self.writing_seed = false;
         self.writing_profile = false;
@@ -150,8 +152,12 @@ fn history_length_query() -> FrontendMessage {
     ask(HISTORY_LENGTH, QueryPayload::ListPersonaDeltas { from_seq: 0, limit: 1 })
 }
 
+/// The most changes the daemon gives at once.
+const HISTORY_MOST: u64 = 500;
+
 fn history_query(total: u64, wanted: u64) -> FrontendMessage {
-    let payload = QueryPayload::ListPersonaDeltas { from_seq: total.saturating_sub(wanted), limit: wanted.min(500) as u32 };
+    let wanted = wanted.min(HISTORY_MOST);
+    let payload = QueryPayload::ListPersonaDeltas { from_seq: total.saturating_sub(wanted), limit: wanted as u32 };
     ask("mc-agents-history", payload)
 }
 
@@ -674,7 +680,9 @@ pub fn AgentsPanel() -> Element {
                     }
                 }
             }
-            if more > 0 {
+            if more > 0 && listed as u64 >= HISTORY_MOST {
+                p { class: "place-note", "{more} earlier changes aren't shown here." }
+            } else if more > 0 {
                 ol { class: "strips", "aria-label": "Earlier changes",
                     Slip {
                         kind: "changes", title: "{more} earlier", tone: Tone::Folded,
@@ -895,5 +903,19 @@ mod tests {
         assert_eq!(a.deltas.len(), 1);
         assert!(on_history(&mut a, HISTORY_LENGTH, vec![], 0).is_none());
         assert!(a.deltas.is_empty());
+    }
+
+    #[test]
+    fn a_long_history_still_starts_at_the_newest_change() {
+        let FrontendMessage::Query { payload: QueryPayload::ListPersonaDeltas { from_seq, limit }, .. } = history_query(900, 550) else { panic!() };
+        assert_eq!(from_seq + u64::from(limit), 900);
+    }
+
+    #[test]
+    fn a_new_connection_frees_an_answer_that_got_lost() {
+        let mut a = AgentsState::default();
+        let sent = a.refresh_tick;
+        a.connected();
+        assert_ne!(a.refresh_tick, sent);
     }
 }

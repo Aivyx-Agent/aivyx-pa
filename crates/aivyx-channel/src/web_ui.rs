@@ -903,6 +903,17 @@ fn request_path(request_line: &str) -> String {
         .to_string()
 }
 
+/// The headers of the Studio's page. The page shows text that others wrote;
+/// whatever of it reaches the page as a picture, a style or a frame can't
+/// call another server, which would learn what the address holds.
+fn page_headers(set_cookie: &str) -> String {
+    format!(
+        "{set_cookie}Content-Security-Policy: img-src 'self' data: blob:; media-src 'self'; \
+         font-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-src 'none'; \
+         object-src 'none'; base-uri 'none'; form-action 'self'\r\n"
+    )
+}
+
 /// Serve a static asset over plain HTTP (Chapter M.5).
 ///
 /// `/` → the bundle's `index.html` when built, else the small no-bundle
@@ -916,14 +927,16 @@ async fn serve_static(
     let extra = set_cookie.unwrap_or("");
     if path == "/" || path == "/index.html" {
         return match bundle_index() {
-            Some((bytes, mime)) => serve_bytes_ext(stream, "200 OK", mime, extra, bytes).await,
+            Some((bytes, mime)) => {
+                serve_bytes_ext(stream, "200 OK", mime, &page_headers(extra), bytes).await
+            }
             // No bundle built → the small fallback notice is the whole page.
             None => {
                 serve_bytes_ext(
                     stream,
                     "200 OK",
                     "text/html; charset=utf-8",
-                    extra,
+                    &page_headers(extra),
                     HTML.as_bytes(),
                 )
                 .await
@@ -2132,5 +2145,13 @@ mod tests {
 
         shutdown.cancel();
         let _ = handle.await;
+    }
+
+    #[test]
+    fn the_studio_page_loads_pictures_from_itself_only() {
+        let headers = page_headers("Set-Cookie: a=b\r\n");
+        assert!(headers.starts_with("Set-Cookie: a=b\r\n") && headers.ends_with("\r\n"), "{headers}");
+        let policy = headers.lines().find_map(|l| l.strip_prefix("Content-Security-Policy: ")).unwrap_or_default();
+        assert!(policy.split("; ").any(|p| p == "img-src 'self' data: blob:"), "{policy}");
     }
 }

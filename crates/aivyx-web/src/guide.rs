@@ -199,19 +199,21 @@ pub fn render(markdown: &str) -> String {
 /// Render markdown that may contain content the operator didn't author
 /// themselves — an agent's `fs.write`, or arbitrary content under the
 /// Documents screen's "Files" filesystem root. Unlike [`render`], this
-/// closes two injection paths `render`'s own doc comment says it depends
+/// closes three injection paths `render`'s own doc comment says it depends
 /// on trusted input to avoid:
 ///
 /// 1. Raw HTML: `Event::Html`/`Event::InlineHtml` are re-emitted as
 ///    escaped visible text instead of executable markup.
-/// 2. Unsafe link/image destination schemes: `pulldown_cmark::html::push_html`
-///    percent-encodes a link/image `dest_url` but never validates its
+/// 2. Unsafe link destination schemes: `pulldown_cmark::html::push_html`
+///    percent-encodes a link's `dest_url` but never validates its
 ///    *scheme* — `[x](javascript:...)`/`[x](data:...)` pass straight
-///    through as a live, clickable `href`/`src` otherwise. Every
-///    `Tag::Link`/`Tag::Image`'s `dest_url` is checked against an
+///    through as a live, clickable `href` otherwise. Every
+///    `Tag::Link`'s `dest_url` is checked against an
 ///    allowlist (`http`, `https`, `mailto`, or no scheme at all —
 ///    relative paths and `#anchor`s) and rewritten to `#` when it isn't
 ///    one of those, before the event stream ever reaches `push_html`.
+/// 3. Pictures: loading one tells its server whatever its address holds, so
+///    it is shown as its address and description ([`picture_at`]).
 ///
 /// A fenced ` ```mermaid ` code block is special-cased to
 /// `<pre class="mermaid">` — the markup mermaid.js's browser build
@@ -253,14 +255,9 @@ pub fn render_untrusted_markdown(markdown: &str) -> String {
                     id,
                 }));
             }
-            Event::Start(Tag::Image { link_type, dest_url, title, id }) => {
-                events.push(Event::Start(Tag::Image {
-                    link_type,
-                    dest_url: safe_dest_url(&dest_url),
-                    title,
-                    id,
-                }));
-            }
+            // Loading it would tell its server what the address holds.
+            Event::Start(Tag::Image { dest_url, .. }) => events.push(picture_at(&dest_url)),
+            Event::End(TagEnd::Image) => events.push(Event::InlineHtml(CowStr::from("</span>"))),
             Event::Html(raw) | Event::InlineHtml(raw) => {
                 // Reduce each tag to its bare "<name>"/"</name>" skeleton —
                 // dropping attributes — then re-emit as an ordinary Text
@@ -293,7 +290,6 @@ pub fn render_reply(markdown: &str) -> String {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_STRIKETHROUGH);
-    let attr = |t: &str| escape_html(&aivyx_line::visible(t)).replace('"', "&quot;");
     let events = Parser::new_ext(markdown, options).map(|event| match event {
         Event::Text(t) => {
             let shown: Vec<_> = t.split('\n').map(aivyx_line::visible).collect();
@@ -313,15 +309,22 @@ pub fn render_reply(markdown: &str) -> String {
                 false => format!(r#"<a href="{to}" title="{to}" target="_blank" rel="noopener noreferrer">"#),
             }))
         }
-        Event::Start(Tag::Image { dest_url, .. }) => {
-            Event::InlineHtml(CowStr::from(format!(r#"<span class="picture">Picture at {}: "#, attr(&dest_url))))
-        }
+        Event::Start(Tag::Image { dest_url, .. }) => picture_at(&dest_url),
         Event::End(TagEnd::Image) => Event::InlineHtml(CowStr::from("</span>")),
         other => other,
     });
     let mut out = String::new();
     html::push_html(&mut out, events);
     out
+}
+
+fn attr(text: &str) -> String {
+    escape_html(&aivyx_line::visible(text)).replace('"', "&quot;")
+}
+
+/// Stands for a picture: its address and description, not the picture.
+fn picture_at(dest_url: &str) -> Event<'static> {
+    Event::InlineHtml(CowStr::from(format!(r#"<span class="picture">Picture at {}: "#, attr(dest_url))))
 }
 
 /// Neutralize a markdown link/image destination whose URL scheme isn't on
@@ -641,5 +644,12 @@ mod tests {
         assert!(html.contains("a&lt;202E&gt;b") || html.contains("a&lt;202E>b"), "{html}");
         let html = render_reply("| a | b |\n|---|---|\n| 1 | 2 |\n\n```\nx <b>\n```");
         assert!(html.contains("<table>") && html.contains("x &lt;b&gt;"), "{html}");
+    }
+
+    #[test]
+    fn a_document_loads_no_pictures_from_elsewhere() {
+        let out = render_untrusted_markdown("![a chart](https://x.example/?q=secret)");
+        assert!(!out.contains("<img"), "{out}");
+        assert!(out.contains("a chart") && out.contains("https://x.example/?q=secret"), "{out}");
     }
 }

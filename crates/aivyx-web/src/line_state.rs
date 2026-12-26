@@ -310,6 +310,12 @@ impl LineUi {
     }
 
     pub fn send_again(&mut self) -> Vec<FrontendMessage> {
+        if !self.ready() {
+            if self.draft.trim().is_empty() {
+                self.draft = self.last_sent.clone();
+            }
+            return Vec::new();
+        }
         self.say(self.last_sent.clone())
     }
 
@@ -634,5 +640,16 @@ mod tests {
         reply(&mut l, &ids(&sent)[0], refused);
         assert!(l.desk.board.notice.as_deref().unwrap().contains("no team"));
         assert_eq!(l.draft, "Compare two taps", "it can be sent again");
+    }
+
+    #[test]
+    fn a_message_sent_again_without_a_connection_goes_back_in_the_box() {
+        let mut l = line();
+        type_and_send(&mut l, "book it");
+        l.message(DaemonEnvelope::TurnComplete { session_id: "s-1".into(), outcome: "completed: ok".into() }, Instant::now());
+        l.lost();
+        assert!(l.send_again().is_empty());
+        assert_eq!(l.draft, "book it");
+        assert!(l.desk.owed.is_empty(), "nothing waits for an answer that can't come");
     }
 }

@@ -27,8 +27,7 @@ pub fn day_name(s: &str) -> Option<&'static str> {
         };
     }
     let up = s.to_ascii_uppercase();
-    let key = up.get(..3)?;
-    DAYS.iter().find(|(k, _)| *k == key).map(|(_, n)| *n)
+    DAYS.iter().find(|(k, n)| *k == up || n.eq_ignore_ascii_case(s)).map(|(_, n)| *n)
 }
 
 fn num(s: &str, max: u32) -> Option<u32> {
@@ -86,7 +85,12 @@ pub fn describe_cron(cron: &str) -> Option<String> {
             if up == "SAT,SUN" || up == "SAT-SUN" {
                 return Some(format!("weekends at {at}"));
             }
-            Some(format!("every {} at {at}", day_name(d)?))
+            let days = d.split(',').map(day_name).collect::<Option<Vec<_>>>()?;
+            let (last, rest) = days.split_last()?;
+            Some(match rest {
+                [] => format!("every {last} at {at}"),
+                _ => format!("every {} and {last} at {at}", rest.join(", ")),
+            })
         }
         (d, "*") => Some(format!("on day {} of each month at {at}", num(d, 31)?)),
         _ => None,
@@ -138,5 +142,13 @@ mod tests {
         ] {
             assert_eq!(describe_cron(c), None, "{c}");
         }
+    }
+
+    #[test]
+    fn several_days_are_all_named() {
+        assert_eq!(describe_cron("0 0 9 * * MON,WED").as_deref(), Some("every Monday and Wednesday at 09:00"));
+        assert_eq!(describe_cron("0 0 9 * * Mon,Wed,Fri").as_deref(), Some("every Monday, Wednesday and Friday at 09:00"));
+        assert_eq!(describe_cron("0 0 9 * * MON-WED"), None);
+        assert_eq!(describe_cron("0 0 9 * * MONDAY").as_deref(), Some("every Monday at 09:00"));
     }
 }

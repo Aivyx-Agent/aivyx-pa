@@ -85,7 +85,17 @@ impl MemoryState {
     }
 
     /// The model couldn't look. What it found before still stands.
-    pub fn check_failed(&mut self, why: String) {
+    pub fn failed(&mut self, id: &str, why: String) {
+        match id {
+            "mc-mem-conflicts" => return self.check_failed(why),
+            // What is there answers another search.
+            "mc-mem-search" => self.entries.clear(),
+            _ => {}
+        }
+        self.notice = Some((false, why));
+    }
+
+    fn check_failed(&mut self, why: String) {
         self.checking = false;
         self.notice = Some((false, why));
     }
@@ -673,5 +683,14 @@ mod tests {
             learned(&d),
             "In the last 7 days it looked something up 9 times, and could tell once whether that helped. 1 memory proved useful and will be kept longer. Most useful: travel."
         );
+    }
+
+    #[test]
+    fn a_failed_search_does_not_show_what_was_there_before() {
+        let entry = MemoryEntrySummary { topic: "t".into(), body: "x".into(), seq: 1, created_at_secs: 0, last_read_at_secs: 0 };
+        let mut m = MemoryState { entries: vec![entry], search: Some(("tea".into(), false)), ..Default::default() };
+        m.failed("mc-mem-search", "the store can't be read".into());
+        assert!(m.entries.is_empty());
+        assert_eq!(m.notice, Some((false, "the store can't be read".into())));
     }
 }

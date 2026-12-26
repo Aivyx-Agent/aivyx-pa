@@ -94,7 +94,9 @@ impl TeamsState {
 
 /// The lead stays the lead under another name.
 fn rename(team: &mut TeamConfig, i: usize, name: String) {
-    if team.members[i].name == team.lead {
+    // Not when another member has that name: this one is only passing it.
+    let others = team.members.iter().enumerate().any(|(j, m)| j != i && m.name == team.lead);
+    if team.members[i].name == team.lead && !others {
         team.lead = name.clone();
     }
     team.members[i].name = name;
@@ -428,5 +430,13 @@ mod tests {
         assert_eq!(out_of_reach(&t.members[1], &t), ["net.fetch"]);
         assert!(out_of_reach(&t.members[0], &t).is_empty());
         assert_eq!(words_of(" fs.read,\n net.fetch\n"), ["fs.read", "net.fetch"]);
+    }
+
+    #[test]
+    fn typing_past_the_name_of_the_lead_does_not_take_the_lead() {
+        let mut s = state();
+        s.change(|t| rename(t, 1, "boss".into()));
+        s.change(|t| rename(t, 1, "boss-2".into()));
+        assert_eq!(s.team().map(|t| t.lead.as_str()), Some("boss"));
     }
 }

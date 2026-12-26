@@ -39,6 +39,13 @@ at all). Changes made in the Studio stay until the same field changes in the
 file. For a record from an older version nobody can tell where a difference came
 from, so it stays and the log says so.
 
+## Pictures in documents
+
+The Studio's page is served with a Content-Security-Policy that lets pictures,
+fonts, styles and media come from the Studio only, and allows no frames. A
+picture in a document is shown as its address and description, as in replies.
+Until now the browser fetched it, which carried data past the egress rules.
+
 ## Failed output
 
 The error text of a tool whose output is untrusted is scanned (Picket) and
