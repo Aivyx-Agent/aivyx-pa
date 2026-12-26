@@ -262,6 +262,8 @@ pub async fn run_web_ui_server_notify(
                     Ok(conn) => conn,
                     Err(e) => {
                         eprintln!("aivyx-pa web ui: accept error: {e}");
+                        // Out of file handles, say: it won't clear at once.
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                         continue;
                     }
                 }
@@ -421,6 +423,7 @@ fn should_log_rejection<K: std::hash::Hash + Eq>(
         None => true,
     };
     if should_log {
+        guard.retain(|_, last| now.duration_since(*last) < REJECTED_TOKEN_LOG_COOLDOWN);
         guard.insert(key, now);
     }
     should_log
@@ -480,6 +483,42 @@ fn named_instance() -> Option<String> {
         .map(|n| n.as_str().to_string())
 }
 
+/// How long a client may take to send its request head.
+const HEAD_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+const MAX_HEAD: usize = 32 * 1024;
+
+enum Head {
+    Whole(String),
+    TooLong,
+    /// The client left, or didn't finish in [`HEAD_LIMIT`].
+    Never,
+}
+
+/// The whole request head, left unread for the WebSocket handshake. Nothing
+/// may be decided on part of one: a page could push its `Origin` out of sight
+/// behind a long address.
+async fn peek_head(stream: &tokio::net::TcpStream) -> Result<Head, DaemonError> {
+    let deadline = tokio::time::Instant::now() + HEAD_LIMIT;
+    let mut buf = vec![0u8; MAX_HEAD];
+    loop {
+        let n = match tokio::time::timeout_at(deadline, stream.peek(&mut buf)).await {
+            Ok(n) => n?,
+            Err(_) => return Ok(Head::Never),
+        };
+        if let Some(end) = buf[..n].windows(4).position(|w| w == b"\r\n\r\n") {
+            return Ok(Head::Whole(String::from_utf8_lossy(&buf[..end + 4]).into_owned()));
+        }
+        if n == MAX_HEAD {
+            return Ok(Head::TooLong);
+        }
+        if n == 0 || tokio::time::Instant::now() >= deadline {
+            return Ok(Head::Never);
+        }
+        // `peek` answers at once while anything is unread.
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
 /// Handle a single TCP connection. Peek at the first bytes to
 /// determine the HTTP path, then either serve HTML or upgrade to
 /// WebSocket.
@@ -499,14 +538,21 @@ async fn handle_connection(
     comfyui_base_url: Option<&str>,
     web_ui_broadcaster: Option<Arc<WebUiBroadcaster>>,
 ) -> Result<(), DaemonError> {
-    // Peek at the request head to determine the path *and* read the
-    // `Origin` header for the WebSocket origin check. 4 KiB comfortably
-    // covers a standard handshake's request line + headers.
-    let mut peek_buf = [0u8; 4096];
-    let n = stream.peek(&mut peek_buf).await?;
-    let request_head = String::from_utf8_lossy(&peek_buf[..n]);
+    let request_head = match peek_head(&stream).await? {
+        Head::Whole(head) => head,
+        Head::TooLong => {
+            return serve_bytes(
+                stream,
+                "431 Request Header Fields Too Large",
+                "text/plain; charset=utf-8",
+                b"request headers too large",
+            )
+            .await;
+        }
+        Head::Never => return Ok(()),
+    };
 
-    if request_head.starts_with("GET /ws") {
+    if request_head.starts_with("GET ") && request_path(&request_head) == "/ws" {
         // Chapter Postern — the /ws upgrade IS the control plane (agent turns,
         // config writes, memory reads all flow over it). When a token is set it
         // is REQUIRED here, before the origin check even matters. A browser
@@ -548,8 +594,9 @@ async fn handle_connection(
 
         // WebSocket upgrade — let tokio-tungstenite handle the
         // HTTP 101 handshake and the WebSocket framing.
-        let ws_stream = tokio_tungstenite::accept_async(stream)
+        let ws_stream = tokio::time::timeout(HEAD_LIMIT, tokio_tungstenite::accept_async(stream))
             .await
+            .map_err(|_| DaemonError::WebSocket("ws handshake timed out".into()))?
             .map_err(|e| DaemonError::WebSocket(format!("ws handshake: {e}")))?;
 
         handle_websocket(ws_stream, socket_path, boot_id, web_ui_broadcaster).await
@@ -783,7 +830,12 @@ async fn serve_comfy_asset(
         .unwrap_or("application/octet-stream")
         .to_string();
     match resp.bytes().await {
-        Ok(body) => serve_bytes(stream, "200 OK", &content_type, &body).await,
+        Ok(body) => {
+            // An image, never a page of the Studio's own, whatever type
+            // ComfyUI gives it.
+            let headers = "X-Content-Type-Options: nosniff\r\nContent-Security-Policy: sandbox\r\n";
+            serve_bytes_ext(stream, "200 OK", &content_type, headers, &body).await
+        }
         Err(_) => {
             serve_bytes(
                 stream,
@@ -942,6 +994,28 @@ async fn serve_bytes_ext(
 // WebSocket ↔ daemon IPC bridge
 // ---------------------------------------------------------------------------
 
+/// The daemon's next message; what follows it stays in `buf`.
+async fn next_envelope(
+    reader: &mut tokio::net::unix::OwnedReadHalf,
+    buf: &mut Vec<u8>,
+) -> Result<DaemonEnvelope, DaemonError> {
+    loop {
+        match decode_frame::<DaemonEnvelope>(buf) {
+            Ok((envelope, consumed)) => {
+                buf.drain(..consumed);
+                return Ok(envelope);
+            }
+            Err(FrameError::IncompleteBuf) => {}
+            Err(e) => return Err(e.into()),
+        }
+        if reader.read_buf(buf).await? == 0 {
+            return Err(DaemonError::Protocol(
+                "daemon disconnected during the handshake".into(),
+            ));
+        }
+    }
+}
+
 /// Bridge a single WebSocket connection to the daemon's Unix socket.
 /// Runs two concurrent loops:
 /// 1. WS→IPC: reads JSON from WebSocket, encodes as IPC frames,
@@ -959,27 +1033,10 @@ async fn handle_websocket(
 
     // Read DaemonReady from the daemon.
     let mut ipc_buf = Vec::with_capacity(4096);
-    loop {
-        let mut tmp = [0u8; 4096];
-        let n = unix_reader.read(&mut tmp).await?;
-        if n == 0 {
-            return Err(DaemonError::Protocol(
-                "daemon disconnected before DaemonReady".into(),
-            ));
-        }
-        ipc_buf.extend_from_slice(&tmp[..n]);
-        match decode_frame::<DaemonEnvelope>(&ipc_buf) {
-            Ok((DaemonEnvelope::DaemonReady { .. }, consumed)) => {
-                ipc_buf.drain(..consumed);
-                break;
-            }
-            Err(FrameError::IncompleteBuf) => continue,
-            Ok((other, _)) => {
-                return Err(DaemonError::Protocol(format!(
-                    "expected DaemonReady, got {other:?}"
-                )));
-            }
-            Err(e) => return Err(e.into()),
+    match next_envelope(&mut unix_reader, &mut ipc_buf).await? {
+        DaemonEnvelope::DaemonReady { .. } => {}
+        other => {
+            return Err(DaemonError::Protocol(format!("expected DaemonReady, got {other:?}")));
         }
     }
 
@@ -997,44 +1054,18 @@ async fn handle_websocket(
 
     // Read SessionStarted — forward it to the WebSocket as JSON.
     let session_id: String = loop {
-        let mut tmp = [0u8; 4096];
-        let n = unix_reader.read(&mut tmp).await?;
-        if n == 0 {
-            return Err(DaemonError::Protocol(
-                "daemon disconnected before SessionStarted".into(),
-            ));
-        }
-        ipc_buf.extend_from_slice(&tmp[..n]);
-        match decode_frame::<DaemonEnvelope>(&ipc_buf) {
-            Ok((DaemonEnvelope::SessionStarted { session_id }, consumed)) => {
-                ipc_buf.drain(..consumed);
-                break session_id;
-            }
-            // The daemon delivers a take-once `RecoveryNotice` between
-            // `DaemonReady` and `SessionStarted` to the first frontend
-            // that connects after an unclean shutdown (a prior instance
-            // crashed / was killed rather than stopped cleanly). It is
-            // informational — skip past it and keep waiting for
-            // `SessionStarted`. Without this arm the first browser to
-            // connect after an unclean shutdown fails the handshake with
-            // "expected SessionStarted, got RecoveryNotice" (mirrors the
-            // same tolerance the REPL/TUI client already has).
-            Ok((DaemonEnvelope::RecoveryNotice { .. }, consumed)) => {
-                ipc_buf.drain(..consumed);
-                continue;
-            }
+        match next_envelope(&mut unix_reader, &mut ipc_buf).await? {
+            DaemonEnvelope::SessionStarted { session_id } => break session_id,
+            // Sent once, to the first frontend after an unclean shutdown.
+            DaemonEnvelope::RecoveryNotice { .. } => {}
             // A18 — a locked daemon answers the session request with
             // `Locked`; surface its message, not a protocol error.
-            Ok((DaemonEnvelope::Locked { message }, _)) => {
-                return Err(DaemonError::Locked(message));
-            }
-            Err(FrameError::IncompleteBuf) => continue,
-            Ok((other, _)) => {
+            DaemonEnvelope::Locked { message } => return Err(DaemonError::Locked(message)),
+            other => {
                 return Err(DaemonError::Protocol(format!(
                     "expected SessionStarted, got {other:?}"
                 )));
             }
-            Err(e) => return Err(e.into()),
         }
     };
 
@@ -1981,6 +2012,91 @@ mod tests {
         let _ = server.await;
         daemon.abort();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    async fn open_studio(
+        sock: PathBuf,
+        token: Option<&str>,
+    ) -> (u16, CancellationToken, tokio::task::JoinHandle<()>) {
+        let (port, shutdown) = (free_port().await, CancellationToken::new());
+        let (stop, token) = (shutdown.clone(), token.map(str::to_string));
+        let server = tokio::spawn(async move {
+            let _ = run_web_ui_server(sock, None, port, Vec::new(), token, None, stop, None).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        (port, shutdown, server)
+    }
+
+    #[tokio::test]
+    async fn a_long_address_does_not_hide_where_the_page_came_from() {
+        let sock = PathBuf::from("/nonexistent/aivyx-long-head-test.sock");
+        let (port, shutdown, server) = open_studio(sock, None).await;
+        let upgrade = |path: &str| {
+            format!(
+                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\n\
+                 Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Version: 13\r\nOrigin: https://evil.example\r\n\r\n"
+            )
+        };
+        let long = http_roundtrip(port, &upgrade(&format!("/ws?{}", "a".repeat(5000)))).await;
+        assert!(long.starts_with("HTTP/1.1 403"), "{long}");
+        let huge = http_roundtrip(port, &upgrade(&format!("/ws?{}", "a".repeat(40_000)))).await;
+        assert!(!huge.contains(" 101 "), "{huge}");
+        shutdown.cancel();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn a_request_that_arrives_in_pieces_is_read_whole() {
+        let sock = PathBuf::from("/nonexistent/aivyx-split-head-test.sock");
+        let (port, shutdown, server) = open_studio(sock, Some("tok")).await;
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        s.write_all(b"Authorization: Bearer tok\r\n\r\n").await.unwrap();
+        let mut head = [0u8; 15];
+        s.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"HTTP/1.1 200 OK");
+        shutdown.cancel();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn a_recovery_notice_in_the_same_read_does_not_hang_the_studio() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("d.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let daemon = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut all = Vec::new();
+            for sent in [
+                DaemonEnvelope::DaemonReady { version: "1".into() },
+                DaemonEnvelope::RecoveryNotice {
+                    lost_sessions: vec!["old".into()],
+                    lost_turns: Vec::new(),
+                    stale_since: 0,
+                },
+                DaemonEnvelope::SessionStarted { session_id: "s1".into() },
+            ] {
+                all.extend(encode_frame(&sent).unwrap());
+            }
+            s.write_all(&all).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let (port, shutdown, server) = open_studio(sock, None).await;
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (mut ws, _) = tokio_tungstenite::client_async(format!("ws://127.0.0.1:{port}/ws"), tcp)
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+            .await
+            .expect("the session starts")
+            .unwrap()
+            .unwrap();
+        assert!(first.to_string().contains("SessionStarted"));
+        shutdown.cancel();
+        let _ = server.await;
+        daemon.abort();
     }
 
     #[tokio::test]

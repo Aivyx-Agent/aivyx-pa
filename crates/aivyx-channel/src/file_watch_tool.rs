@@ -161,6 +161,23 @@ impl Tool for FileWatchCreateTool {
             });
         }
 
+        // A path that can never fire is an answer now, not a silent watch.
+        let path = match path.strip_prefix("~/").zip(std::env::var_os("HOME")) {
+            Some((rest, home)) => std::path::Path::new(&home).join(rest),
+            None => std::path::PathBuf::from(&path),
+        };
+        let reachable = path.exists() || path.parent().is_some_and(|dir| dir.is_dir());
+        if !path.is_absolute() || !reachable {
+            return ToolOutcome::Failed(AivyxError::Tool {
+                tool: self.id,
+                detail: format!(
+                    "file_watch.create needs the full path of a file or folder in a folder \
+                     that exists; got {path:?}"
+                ),
+            });
+        }
+        let path = path.to_string_lossy().into_owned();
+
         let watch_id = format!("fw-{}", uuid::Uuid::new_v4().as_simple());
         let mut record = FileWatchRecord::new(watch_id.clone(), path, role, prompt);
 
@@ -477,7 +494,7 @@ mod tests {
     /// turns outside the peer's ceiling, so a peer's request can't make one.
     #[tokio::test]
     async fn file_watch_create_refuses_a_peer_request() {
-        let detail = refused_create_detail(aivyx_core::MessageOrigin::Peer).await;
+        let detail = refused_create_detail(aivyx_core::MessageOrigin::Peer, None).await;
         assert!(detail.contains("federation peer"), "{detail}");
     }
 
@@ -485,13 +502,25 @@ mod tests {
     /// automation.
     #[tokio::test]
     async fn file_watch_create_refuses_a_system_run() {
-        let detail = refused_create_detail(aivyx_core::MessageOrigin::System).await;
+        let detail = refused_create_detail(aivyx_core::MessageOrigin::System, None).await;
         assert!(detail.contains("triggered or scheduled run"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn file_watch_create_refuses_a_path_that_can_never_fire() {
+        for path in ["notes", "/no/such/folder/file.txt", "~/no-such-folder/file.txt"] {
+            let operator = aivyx_core::MessageOrigin::Operator;
+            let detail = refused_create_detail(operator, Some(path)).await;
+            assert!(detail.contains("full path"), "{detail}");
+        }
     }
 
     /// Calls `file_watch.create` from `origin`, asserts it was refused and
     /// stored nothing, and returns the refusal text.
-    async fn refused_create_detail(origin: aivyx_core::MessageOrigin) -> String {
+    async fn refused_create_detail(
+        origin: aivyx_core::MessageOrigin,
+        path: Option<&str>,
+    ) -> String {
         use aivyx_core::{
             AgentId, CancellationToken, ChannelContext, ChannelError, ChannelPlatform, SessionId,
             StreamEvent, TurnId, TurnOutcome,
@@ -556,8 +585,9 @@ mod tests {
             cancellation: &ch.token,
             message_origin: origin,
         };
+        let path = path.map_or(dir.to_string_lossy(), Into::into);
         let outcome = tool
-            .execute(json!({ "path": dir.to_string_lossy(), "prompt": "summarise it" }), &ctx)
+            .execute(json!({ "path": path, "prompt": "summarise it" }), &ctx)
             .await;
         let ToolOutcome::Failed(AivyxError::Tool { detail, .. }) = outcome else {
             panic!("expected a refusal, got {outcome:?}");

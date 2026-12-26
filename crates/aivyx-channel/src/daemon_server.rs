@@ -496,6 +496,8 @@ pub struct DaemonConfig {
     /// in `supervised` areas, and answers the `GetParkedSteps` /
     /// `ResolveParkedStep` queries. `None` when no area is supervised.
     pub step_parker: Option<Arc<crate::parked_steps::StepParker>>,
+    /// The agents for triggers that name another role than the active one.
+    pub role_agents: Option<crate::trigger::RoleAgents>,
     /// A20 — the work board. `Some` in daemon mode with storage; its role
     /// runs share the trigger dispatch's turn lock. `None` means no board.
     pub board: Option<Arc<crate::board::service::BoardService>>,
@@ -876,6 +878,7 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
         loop_config,
         team_missions,
         step_parker,
+        role_agents,
         board,
         board_heartbeat,
         user_secrets,
@@ -1036,6 +1039,9 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
     // (to check `unattended`) as well as the agent.
     if let Some(ref lib) = playbooks {
         trigger_dispatch = trigger_dispatch.with_playbooks(Arc::clone(lib));
+    }
+    if let Some(agents) = role_agents {
+        trigger_dispatch = trigger_dispatch.with_role_agents(agents);
     }
     // A playbook schedule's run stops between steps when the daemon stops.
     trigger_dispatch = trigger_dispatch.with_shutdown(shutdown.clone());
@@ -4867,6 +4873,7 @@ pub(crate) fn minimal_daemon_config(
         loop_config: None,
         team_missions: None,
         step_parker: None,
+        role_agents: None,
         board: None,
         board_heartbeat: None,
         user_secrets: None,

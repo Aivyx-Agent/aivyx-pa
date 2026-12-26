@@ -5014,7 +5014,7 @@ outcome:
 | Value | Behavior |
 |---|---|
 | `"always"` (default) | Dispatch on every fire. Empty responses still get the Phase 63 `SkippedEmptyResponse` audit treatment. |
-| `"on_failed"` | Dispatch only when the turn outcome is `Failed` or `TimedOut`. Useful for "ping me when my morning job breaks." |
+| `"on_failed"` | Dispatch only when the run didn't finish: it failed, timed out, hit its step limit, repeated itself, or needed an approval nobody was there to give. Useful for "ping me when my morning job breaks." |
 | `"on_completed_non_empty"` | Dispatch only when the turn completed AND the rendered body is non-whitespace. The common shape for "stop pinging me on every cron fire — only when there's something to say." |
 
 A condition-gated skip records

@@ -59,6 +59,11 @@ pub const CANCELLED_RESULT: &str = "the waiting run was cancelled";
 pub const WAITING_APPROVED_RESULT: &str = "approved; the waiting run carries it out";
 /// A waiting step's result when the daemon restarted under it.
 pub const ORPHANED_RESULT: &str = "lapsed: the daemon restarted while this request waited";
+/// What a step says while its approved call runs.
+pub const RUNNING_RESULT: &str = "running now";
+/// Stored before an approved call runs, and replaced by its result.
+pub const CUT_OFF_RESULT: &str =
+    "Aivyx PA stopped while this ran, so it may be half done. It won't run again by itself.";
 /// How often a waiting turn re-reads its step. The in-process wake-up
 /// ([`StepParker::resolve`] signals it) is the fast path; this poll catches
 /// a decision written to the store by another `StepParker`.
@@ -139,12 +144,33 @@ pub struct StepParker {
     notify: Option<(Arc<NotifyDispatcher>, String)>,
     /// Where relative paths in a preview resolve (the agent's `fs_root`).
     preview_root: Option<PathBuf>,
-    /// Held for a whole resolve (and while lapsing), so two decisions on
-    /// the same step can't both run it.
+    /// Held while the queue is read and changed, never while a step runs:
+    /// the call may park steps of its own.
     lock: tokio::sync::Mutex<()>,
+    /// The approved steps whose call is running.
+    running: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Signalled whenever a step is resolved or lapses, waking any turn in
     /// [`StepParker::await_decision`].
     changed: tokio::sync::Notify,
+}
+
+/// Marks a step as running until dropped, however its run ends.
+struct Running<'a> {
+    parker: &'a StepParker,
+    id: String,
+}
+
+impl<'a> Running<'a> {
+    fn new(parker: &'a StepParker, id: &str) -> Self {
+        parker.running_ids().insert(id.to_string());
+        Running { parker, id: id.to_string() }
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.parker.running_ids().remove(&self.id);
+    }
 }
 
 /// What a waiting turn is told for a step in `state`; `None` while pending.
@@ -169,6 +195,7 @@ impl StepParker {
             notify: None,
             preview_root: None,
             lock: tokio::sync::Mutex::new(()),
+            running: Default::default(),
             changed: tokio::sync::Notify::new(),
         }
     }
@@ -200,6 +227,10 @@ impl StepParker {
         {
             eprintln!("aivyx-pa: failed to audit a parked step: {e}");
         }
+    }
+
+    fn running_ids(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
+        self.running.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     async fn read_all(&self) -> Result<Vec<ParkedStep>, ParkError> {
@@ -502,15 +533,21 @@ impl StepParker {
             steps.iter().filter(|s| s.state != ParkedState::Pending).collect();
         if resolved.len() > KEEP_RESOLVED {
             resolved.sort_by_key(|s| std::cmp::Reverse(s.resolved_at.unwrap_or(s.parked_at)));
-            let drop: Vec<String> = resolved[KEEP_RESOLVED..].iter().map(|s| s.id.clone()).collect();
-            for id in &drop {
+            let old: Vec<String> = resolved[KEEP_RESOLVED..].iter().map(|s| s.id.clone()).collect();
+            for id in &old {
                 self.storage
                     .delete(id.as_bytes())
                     .await
                     .map_err(|e| ParkError::Storage(e.to_string()))?;
             }
-            steps.retain(|s| !drop.contains(&s.id));
+            steps.retain(|s| !old.contains(&s.id));
         }
+        let running = self.running_ids();
+        for step in steps.iter_mut().filter(|s| running.contains(&s.id)) {
+            step.state = ParkedState::Approved;
+            step.result = Some(RUNNING_RESULT.to_string());
+        }
+        drop(running);
         Ok(steps)
     }
 
@@ -549,7 +586,7 @@ impl StepParker {
         F: FnOnce(ParkedStep) -> Fut,
         Fut: Future<Output = Result<String, String>>,
     {
-        let _guard = self.lock.lock().await;
+        let mut guard = self.lock.lock().await;
         let steps = self.tidy(now_unix()).await?;
         let mut step = steps
             .into_iter()
@@ -565,7 +602,19 @@ impl StepParker {
                 (ParkedState::Denied, None)
             }
         } else if approve {
-            match run(step.clone()).await {
+            // Stored first: whatever happens to the run, or to PA during it,
+            // the step can't run a second time.
+            let mut started = step.clone();
+            started.state = ParkedState::Failed;
+            started.resolved_at = Some(now_unix());
+            started.result = Some(CUT_OFF_RESULT.to_string());
+            self.write(&started).await?;
+            let running = Running::new(self, id);
+            drop(guard);
+            let ran = run(step.clone()).await;
+            guard = self.lock.lock().await;
+            drop(running);
+            match ran {
                 Ok(out) => (ParkedState::Approved, Some(out)),
                 Err(why) => (ParkedState::Failed, Some(why)),
             }
@@ -583,6 +632,7 @@ impl StepParker {
         });
         self.changed.notify_waiters();
         self.tidy(now_unix()).await?;
+        drop(guard);
         Ok(step)
     }
 }
@@ -921,6 +971,45 @@ mod tests {
             .unwrap_err();
         assert!(matches!(again, ParkError::NotPending { state: "approved", .. }), "{again:?}");
         assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn the_queue_stays_open_while_an_approved_step_runs() {
+        let s = Scratch::new();
+        let (p, _store) = parker(&s).await;
+        let id = park_id(&p, &req("fs.delete", "fs.delete", "a.txt")).await;
+        // What an approved call can do itself: park another, list the queue,
+        // and meet a second "approve" for the same step.
+        let run = |_| async {
+            let other = park_id(&p, &req("fs.delete", "fs.delete", "b.txt")).await;
+            let steps = p.list().await.unwrap();
+            assert_eq!(steps.len(), 2);
+            let this = steps.iter().find(|s| s.id == id).unwrap();
+            assert_eq!(this.result.as_deref(), Some(RUNNING_RESULT));
+            let again = p.resolve(&id, true, |_| async { panic!("must not run twice") }).await;
+            assert!(matches!(again, Err(ParkError::NotPending { state: "approved", .. })));
+            Ok(other)
+        };
+        let done = tokio::time::timeout(Duration::from_secs(5), p.resolve(&id, true, run))
+            .await
+            .expect("the queue isn't locked by the run")
+            .unwrap();
+        assert_eq!(done.state, ParkedState::Approved);
+        assert_eq!(stored(&p, &id).await.result, done.result);
+    }
+
+    #[tokio::test]
+    async fn a_step_cut_off_while_running_cannot_run_again() {
+        let s = Scratch::new();
+        let (p, _store) = parker(&s).await;
+        let id = park_id(&p, &req("fs.delete", "fs.delete", "a.txt")).await;
+        let cut = p.resolve(&id, true, |_| std::future::pending());
+        assert!(tokio::time::timeout(Duration::from_millis(200), cut).await.is_err());
+        let after = p.list().await.unwrap().remove(0);
+        assert_eq!(after.state, ParkedState::Failed);
+        assert_eq!(after.result.as_deref(), Some(CUT_OFF_RESULT));
+        let again = p.resolve(&id, true, |_| async { panic!("must not run twice") }).await;
+        assert!(again.is_err());
     }
 
     #[tokio::test]

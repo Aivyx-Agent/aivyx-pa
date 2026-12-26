@@ -2,19 +2,20 @@
 //!
 //! A background task that watches filesystem paths using the `notify`
 //! crate and fires agent turns through `TriggerDispatch` when changes
-//! are detected. Includes debounce logic to prevent rapid re-fires
-//! from editor save storms.
+//! are detected, once they have settled.
 //!
 //! The watcher reloads the watch list from storage every 60 seconds to
 //! pick up dynamically created watches (via `file_watch.create`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 use aivyx_core::CancellationToken;
 use aivyx_storage::DomainHandle;
@@ -23,6 +24,9 @@ use crate::file_watch::{self, FileWatchRecord};
 use crate::trigger::{TriggerDispatch, TriggerSource};
 
 const RELOAD_INTERVAL: Duration = Duration::from_secs(60);
+/// A file that never stops changing (a log) still fires this often.
+const MAX_WAIT: Duration = Duration::from_secs(60);
+const SETTLE: Duration = Duration::from_millis(500);
 
 /// Merge TOML `[[file_watch]]` entries into the file-watch store.
 /// Entries whose `watch_id` already exists in storage are skipped
@@ -74,224 +78,243 @@ pub fn config_to_records(
         .collect()
 }
 
-/// Run the file-watcher loop. This future never returns normally — it
-/// runs until `shutdown` is cancelled.
-///
-/// On startup and every `RELOAD_INTERVAL`, the watcher:
-/// 1. Loads all enabled file watches from `store`.
-/// 2. Starts/stops `notify` watchers to match the current set.
-/// 3. Fires triggers through `dispatch` when events arrive, subject
-///    to per-watch debounce.
+/// Run the file-watcher loop until `shutdown` is cancelled. A watch fires
+/// once its files have been left alone for the watch's debounce time, so a
+/// run never starts on a half-written file.
 pub async fn run_file_watcher(
     dispatch: TriggerDispatch,
     store: DomainHandle,
     shutdown: CancellationToken,
 ) {
-    let (tx, mut rx) = mpsc::channel::<(String, Event)>(256);
+    let fire_store = store.clone();
+    let fire = move |record: FileWatchRecord| {
+        let (dispatch, store) = (dispatch.clone(), fire_store.clone());
+        async move {
+            dispatch
+                .fire_as(
+                    &record.role_name,
+                    TriggerSource::FileWatch,
+                    &record.watch_id,
+                    &record.prompt,
+                    record.wrap_mission,
+                    &record.notify_targets,
+                    record.notify_when,
+                )
+                .await;
+            update_last_fired(&store, &record.watch_id).await;
+        }
+    };
+    watch_loop(store, shutdown, fire).await;
+}
 
-    // Shared state: watch_id → (path, last_fired_at, debounce_ms)
-    let mut active_watches: HashMap<String, WatchState> = HashMap::new();
-    let mut watcher: Option<RecommendedWatcher> = None;
+async fn watch_loop<F, Fut>(store: DomainHandle, shutdown: CancellationToken, fire: F)
+where
+    F: Fn(FileWatchRecord) -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let changes = Arc::new(Changes::default());
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<String>();
+    let mut active: HashMap<String, Watched> = HashMap::new();
+    let mut watcher = Watching::default();
+    let mut reload = Instant::now();
 
     loop {
-        // Reload watches from storage.
-        match file_watch::list_file_watches(&store).await {
-            Ok(records) => {
-                let enabled: Vec<_> = records.into_iter().filter(|r| r.enabled).collect();
-                reconcile_watches(&mut watcher, &mut active_watches, &enabled, &tx);
+        let now = Instant::now();
+        if now >= reload {
+            match file_watch::list_file_watches(&store).await {
+                Ok(records) => {
+                    let mut kept = HashMap::new();
+                    for record in records.into_iter().filter(|r| r.enabled) {
+                        let state = active.remove(&record.watch_id).map(|w| w.state);
+                        let state = state.unwrap_or_default();
+                        kept.insert(record.watch_id.clone(), Watched { record, state });
+                    }
+                    active = kept;
+                    watcher.follow(active.values().map(|w| &w.record), &changes);
+                }
+                Err(e) => eprintln!("aivyx-pa file-watcher: failed to load watches: {e}"),
             }
-            Err(e) => {
-                eprintln!("aivyx-pa file-watcher: failed to load watches: {e}");
+            reload = now + RELOAD_INTERVAL;
+        }
+        let mut wake = reload;
+        for watch in active.values_mut() {
+            let Some(due) = watch.state.due(watch.record.debounce_ms) else { continue };
+            if due > now {
+                wake = wake.min(due);
+                continue;
             }
+            watch.state.started();
+            let run = tokio::spawn(fire(watch.record.clone()));
+            let (done, id) = (done_tx.clone(), watch.record.watch_id.clone());
+            tokio::spawn(async move {
+                let _ = run.await;
+                // The run's own last changes are still being reported.
+                tokio::time::sleep(SETTLE).await;
+                let _ = done.send(id);
+            });
         }
 
-        // Process events until the next reload interval.
-        let reload_deadline = tokio::time::Instant::now() + RELOAD_INTERVAL;
-
-        loop {
-            tokio::select! {
-                _ = shutdown.cancelled() => return,
-                _ = tokio::time::sleep_until(reload_deadline) => break,
-                Some((watch_id, _event)) = rx.recv() => {
-                    if let Some(state) = active_watches.get_mut(&watch_id) {
-                        if state.should_fire() {
-                            state.mark_fired();
-                            let dispatch = dispatch.clone();
-                            let id = watch_id.clone();
-                            let prompt = state.prompt.clone();
-                            let wrap = state.wrap_mission;
-                            let notify_targets = state.notify_targets.clone();
-                            let notify_when = state.notify_when;
-                            let store = store.clone();
-                            tokio::spawn(async move {
-                                dispatch
-                                    .fire(
-                                        TriggerSource::FileWatch,
-                                        &id,
-                                        &prompt,
-                                        wrap,
-                                        &notify_targets,
-                                        notify_when,
-                                    )
-                                    .await;
-                                // Update last_fired_at in storage.
-                                update_last_fired(&store, &id).await;
-                            });
-                        }
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = tokio::time::sleep_until(wake) => {}
+            _ = changes.added.notified() => {
+                for id in changes.take() {
+                    if let Some(watch) = active.get_mut(&id) {
+                        watch.state.changed(Instant::now());
                     }
+                }
+            }
+            Some(id) = done_rx.recv() => {
+                if let Some(watch) = active.get_mut(&id) {
+                    watch.state.finished(Instant::now());
                 }
             }
         }
     }
 }
 
-struct WatchState {
-    path: PathBuf,
-    prompt: String,
-    debounce_ms: u64,
-    wrap_mission: bool,
-    last_fired_ms: Option<u64>,
-    /// Phase 72 — copied from `FileWatchRecord::notify_targets`
-    /// at reconcile time; passed to `TriggerDispatch::fire` when
-    /// the watcher fires. Empty = no notify.
-    notify_targets: Vec<String>,
-    /// Phase 72 — conditional dispatch gate copied from the
-    /// record at reconcile time.
-    notify_when: aivyx_config::NotifyWhen,
+struct Watched {
+    record: FileWatchRecord,
+    state: RunState,
 }
 
-impl WatchState {
-    fn should_fire(&self) -> bool {
-        match self.last_fired_ms {
-            Some(last) => {
-                let now = now_millis();
-                now.saturating_sub(last) >= self.debounce_ms
-            }
-            None => true,
+/// When a watch runs next. One run at a time. What changes during a run gets
+/// one more run, since it may be new work; what changes during that one
+/// doesn't, or a run that writes into the folder it watches would never stop.
+#[derive(Default)]
+struct RunState {
+    /// The first and the latest change not yet acted on.
+    pending: Option<(Instant, Instant)>,
+    running: bool,
+    changed_during_run: bool,
+    is_extra: bool,
+}
+
+impl RunState {
+    fn due(&self, debounce_ms: u64) -> Option<Instant> {
+        let debounce = Duration::from_millis(debounce_ms);
+        let (first, last) = self.pending.filter(|_| !self.running)?;
+        Some((last + debounce).min(first + MAX_WAIT.max(debounce)))
+    }
+
+    fn changed(&mut self, now: Instant) {
+        if self.running {
+            self.changed_during_run = true;
+        } else {
+            self.is_extra &= self.pending.is_some();
+            self.pending = Some((self.pending.map_or(now, |(first, _)| first), now));
         }
     }
 
-    fn mark_fired(&mut self) {
-        self.last_fired_ms = Some(now_millis());
+    fn started(&mut self) {
+        self.pending = None;
+        self.running = true;
+    }
+
+    fn finished(&mut self, now: Instant) {
+        self.running = false;
+        let again = std::mem::take(&mut self.changed_during_run) && !self.is_extra;
+        self.is_extra = again;
+        self.pending = again.then_some((now, now));
     }
 }
 
-/// Reconcile the set of active `notify` watchers with the current
-/// enabled file-watch records. Rebuilds the watcher if the watch set
-/// has changed.
-fn reconcile_watches(
-    watcher: &mut Option<RecommendedWatcher>,
-    active: &mut HashMap<String, WatchState>,
-    records: &[FileWatchRecord],
-    tx: &mpsc::Sender<(String, Event)>,
-) {
-    // Build desired state.
-    let mut desired: HashMap<String, &FileWatchRecord> = HashMap::new();
-    for r in records {
-        desired.insert(r.watch_id.clone(), r);
+/// The watches something changed for, filled by `notify`'s own thread.
+#[derive(Default)]
+struct Changes {
+    ids: std::sync::Mutex<HashSet<String>>,
+    added: tokio::sync::Notify,
+}
+
+impl Changes {
+    fn take(&self) -> HashSet<String> {
+        std::mem::take(&mut *self.ids.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
-    // Check if reconciliation is needed.
-    let current_ids: std::collections::HashSet<_> = active.keys().cloned().collect();
-    let desired_ids: std::collections::HashSet<_> = desired.keys().cloned().collect();
-
-    let paths_changed = active.iter().any(|(id, state)| {
-        desired.get(id).is_some_and(|r| Path::new(&r.path) != state.path)
-    });
-
-    if current_ids == desired_ids && !paths_changed {
-        return; // No change needed.
+    fn add(&self, id: &str) {
+        self.ids.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string());
+        self.added.notify_one();
     }
+}
 
-    // Rebuild the watcher from scratch. This is simpler than incremental
-    // add/remove and happens at most once per RELOAD_INTERVAL.
-    let tx = tx.clone();
-
-    // Build a path → watch_id lookup for the event handler.
-    let mut path_to_id: HashMap<PathBuf, String> = HashMap::new();
-    for r in records {
-        let p = PathBuf::from(&r.path);
-        // Canonicalize if possible, fall back to the raw path.
-        let canonical = std::fs::canonicalize(&p).unwrap_or(p);
-        path_to_id.insert(canonical, r.watch_id.clone());
+/// The real path of a watch, and whether it is a folder. A path that doesn't
+/// exist yet counts as a file in its (existing) folder.
+fn resolve(path: &str) -> (PathBuf, bool) {
+    let path = Path::new(path);
+    if let Ok(real) = std::fs::canonicalize(path) {
+        let is_dir = real.is_dir();
+        return (real, is_dir);
     }
-    let path_to_id = Arc::new(path_to_id);
+    let real = match (path.parent(), path.file_name()) {
+        (Some(dir), Some(name)) => std::fs::canonicalize(dir).map(|d| d.join(name)).ok(),
+        _ => None,
+    };
+    (real.unwrap_or_else(|| path.to_path_buf()), false)
+}
 
-    let lookup = Arc::clone(&path_to_id);
-    let new_watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
-        match res {
-            Ok(event) => {
-                for path in &event.paths {
-                    // Try exact match first, then check parent directories.
-                    let canonical = std::fs::canonicalize(path)
-                        .unwrap_or_else(|_| path.clone());
+/// What `notify` is watching.
+#[derive(Default)]
+struct Watching {
+    watcher: Option<RecommendedWatcher>,
+    targets: HashMap<String, (PathBuf, bool)>,
+    failed: HashMap<PathBuf, RecursiveMode>,
+}
 
-                    let watch_id = lookup.get(&canonical)
-                        .or_else(|| {
-                            // Check if any watched directory is an ancestor.
-                            lookup.iter().find_map(|(watched, id)| {
-                                if canonical.starts_with(watched) {
-                                    Some(id)
-                                } else {
-                                    None
-                                }
-                            })
-                        });
-
-                    if let Some(id) = watch_id {
-                        let _ = tx.try_send((id.clone(), event.clone()));
-                        break; // One event per fire, not per path.
-                    }
+impl Watching {
+    fn follow<'a>(
+        &mut self,
+        records: impl Iterator<Item = &'a FileWatchRecord>,
+        changes: &Arc<Changes>,
+    ) {
+        let targets: HashMap<_, _> =
+            records.map(|r| (r.watch_id.clone(), resolve(&r.path))).collect();
+        if targets == self.targets && self.watcher.is_some() {
+            // A folder that couldn't be watched may have appeared since.
+            if let Some(watcher) = &mut self.watcher {
+                self.failed.retain(|path, mode| watcher.watch(path, *mode).is_err());
+            }
+            return;
+        }
+        let (lookup, changes) = (targets.clone(), Arc::clone(changes));
+        let watcher = notify::recommended_watcher(move |event: Result<Event, notify::Error>| {
+            let event = match event {
+                Ok(event) => event,
+                Err(e) => return eprintln!("aivyx-pa file-watcher: notify error: {e}"),
+            };
+            // Reading a file isn't a change: a run reads what it watches.
+            if event.kind.is_access() {
+                return;
+            }
+            for (id, (target, is_dir)) in &lookup {
+                if event.paths.iter().any(|p| p == target || (*is_dir && p.starts_with(target))) {
+                    changes.add(id);
                 }
             }
-            Err(e) => {
-                eprintln!("aivyx-pa file-watcher: notify error: {e}");
+        });
+        let mut watcher = match watcher {
+            Ok(watcher) => watcher,
+            Err(e) => return eprintln!("aivyx-pa file-watcher: failed to create watcher: {e}"),
+        };
+        // A file is watched through its folder: most editors save by putting
+        // a new file in its place, which ends a watch on the file itself.
+        let mut folders: HashMap<&Path, RecursiveMode> = HashMap::new();
+        for (target, is_dir) in targets.values() {
+            if *is_dir {
+                folders.insert(target, RecursiveMode::Recursive);
+            } else {
+                let folder = target.parent().unwrap_or(target);
+                folders.entry(folder).or_insert(RecursiveMode::NonRecursive);
             }
         }
-    });
-
-    match new_watcher {
-        Ok(mut w) => {
-            // Set up watches.
-            let mut new_active = HashMap::new();
-            for r in records {
-                let p = PathBuf::from(&r.path);
-                let mode = if p.is_dir() {
-                    RecursiveMode::Recursive
-                } else {
-                    RecursiveMode::NonRecursive
-                };
-                match w.watch(&p, mode) {
-                    Ok(()) => {
-                        new_active.insert(r.watch_id.clone(), WatchState {
-                            path: p,
-                            prompt: r.prompt.clone(),
-                            debounce_ms: r.debounce_ms,
-                            wrap_mission: r.wrap_mission,
-                            last_fired_ms: r.last_fired_at,
-                            notify_targets: r.notify_targets.clone(),
-                            notify_when: r.notify_when,
-                        });
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "aivyx-pa file-watcher: failed to watch {:?} for {:?}: {e}",
-                            r.path, r.watch_id,
-                        );
-                    }
-                }
+        self.failed.clear();
+        for (folder, mode) in folders {
+            if let Err(e) = watcher.watch(folder, mode) {
+                eprintln!("aivyx-pa file-watcher: failed to watch {folder:?}: {e}");
+                self.failed.insert(folder.to_path_buf(), mode);
             }
-
-            if let Err(e) = w.configure(Config::default()) {
-                eprintln!("aivyx-pa file-watcher: configure error: {e}");
-            }
-
-            *active = new_active;
-            *watcher = Some(w);
         }
-        Err(e) => {
-            eprintln!("aivyx-pa file-watcher: failed to create watcher: {e}");
-        }
+        self.watcher = Some(watcher);
+        self.targets = targets;
     }
 }
 
@@ -326,6 +349,86 @@ fn now_millis() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs the loop over one watch, with `run` as what a fire does.
+    async fn watching(
+        path: &Path,
+        debounce_ms: u64,
+        run: impl Fn(usize) + Clone + Send + Sync + 'static,
+    ) -> (tempfile::TempDir, Arc<std::sync::atomic::AtomicUsize>, CancellationToken) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = aivyx_storage::RedbStorage::open(
+            aivyx_storage::StorageConfig::new(dir.path().join("s.redb")),
+            aivyx_crypto::MasterKey::from_raw([1u8; 32]),
+        )
+        .await
+        .unwrap();
+        let store = storage.domain(aivyx_storage::KeyDomain::FileWatches);
+        let path = path.to_string_lossy().into_owned();
+        let mut record = FileWatchRecord::new("w".into(), path, "default".into(), "p".into());
+        record.debounce_ms = debounce_ms;
+        file_watch::create_file_watch(&store, &record).await.unwrap();
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (count, stop) = (Arc::clone(&runs), CancellationToken::new());
+        tokio::spawn(watch_loop(store, stop.clone(), move |_| {
+            let (count, run) = (Arc::clone(&count), run.clone());
+            async move { run(count.fetch_add(1, std::sync::atomic::Ordering::SeqCst)) }
+        }));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        (dir, runs, stop)
+    }
+
+    fn count(runs: &std::sync::atomic::AtomicUsize) -> usize {
+        runs.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn a_run_that_reads_what_it_watches_runs_once() {
+        let files = tempfile::tempdir().unwrap();
+        let file = files.path().join("in.txt");
+        let read = file.clone();
+        let (_dir, runs, stop) = watching(files.path(), 100, move |_| {
+            std::fs::read(&read).unwrap();
+        })
+        .await;
+        std::fs::write(&file, "x").unwrap();
+        tokio::time::sleep(Duration::from_millis(1800)).await;
+        assert_eq!(count(&runs), 1);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_run_that_writes_where_it_watches_stops() {
+        let files = tempfile::tempdir().unwrap();
+        let out = files.path().join("summary.txt");
+        let (_dir, runs, stop) = watching(files.path(), 100, move |n| {
+            std::fs::write(&out, n.to_string()).unwrap();
+        })
+        .await;
+        std::fs::write(files.path().join("in.txt"), "x").unwrap();
+        tokio::time::sleep(Duration::from_millis(3000)).await;
+        assert_eq!(count(&runs), 2);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_file_replaced_on_every_save_keeps_firing_when_it_has_settled() {
+        let files = tempfile::tempdir().unwrap();
+        let (file, new) = (files.path().join("notes.md"), files.path().join("notes.md~"));
+        std::fs::write(&file, "0").unwrap();
+        let (_dir, runs, stop) = watching(&file, 300, |_| {}).await;
+        for save in 1..=2 {
+            for part in 0..4 {
+                std::fs::write(&new, format!("{save}{part}")).unwrap();
+                std::fs::rename(&new, &file).unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(count(&runs), save - 1, "not while it is being saved");
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            assert_eq!(count(&runs), save);
+        }
+        stop.cancel();
+    }
 
     #[test]
     fn config_to_records_converts_correctly() {

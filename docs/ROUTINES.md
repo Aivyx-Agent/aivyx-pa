@@ -64,7 +64,9 @@ notify_when = "on_completed_non_empty"   # always | on_failed | on_completed_non
 - **`cron`** — 6 fields, seconds first (`cron` crate syntax). `0 0 7 * * *` is
   7am daily; `0 0 */6 * * *` is every six hours; `0 0 8 * * Mon` is Monday 8am.
   Prefer day names: numbered days count from Sunday = 1, so `1` is *Sunday*.
-- **`role`** — which role the routine runs as (its tools/scopes).
+- **`role`** — which role the routine runs as: its prompt, tools, scopes and
+  memory. Without one it runs as the active role. If the role isn't in the
+  config, the routine doesn't run and its notify targets are told.
 - **`notify_when`** — `always`, `on_failed`, or `on_completed_non_empty`.
 
 ### Scheduling a team mission instead of a single-agent turn

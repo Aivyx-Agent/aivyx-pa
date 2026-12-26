@@ -81,6 +81,22 @@ All notable changes to Aivyx are recorded here. This project adheres to
 - Settings in a section PA created can be cleared again: going from access
   level `workspace` to `home` kept the old folder. Servers, targets, schedules
   and peers written as an inline list (`mcp_server = [{ … }]`) are kept.
+- A file watch ran again and again when its run read or wrote the watched files,
+  stopped after the first save in editors that replace the file, and could start
+  on a half-written file. It now runs once the files have settled, never twice at
+  the same time, and picks up a changed prompt within a minute.
+- Changing, pausing or deleting a routine or webhook while it runs is no longer
+  undone when the run ends.
+- A reminder that couldn't be delivered is tried again for a day instead of
+  being dropped.
+- `notify_when = "on_failed"` also reports runs that hit the step limit, repeated
+  themselves or needed an approval nobody could give.
+- Approving a parked step no longer blocks the review list and other runs until
+  it ends, and a step cut off by a restart can't be run a second time.
+- The first Studio opened after a crash no longer hangs. A request that arrives
+  in pieces is read whole.
+- `webhook.create` and `webhook.list` give the address with your `webhook_port`.
+- `file_watch.create` refuses a path that could never fire.
 
 ### Security
 
@@ -98,6 +114,12 @@ All notable changes to Aivyx are recorded here. This project adheres to
 - An MCP server can't have your API key sent to another address (`sse`), and no
   MCP server or tool process can offer a tool under the name of a built-in one.
 - A web permission for part of a site can't be left with `..` in the address.
+- Routines, webhooks and file watches run as the `role` they name. It was
+  ignored: they ran as the active role, with its tools and permissions. **Check
+  your triggers**: one that names a narrower role now has only that role's
+  tools. One the agent set up can only name a role the agent may switch to.
+- With `[studio] insecure_no_auth`, a web page could open the Studio's connection
+  from another site by using a very long address.
 
 ## [2.6.0] - 2026-12-26
 

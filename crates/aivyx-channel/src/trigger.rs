@@ -122,6 +122,63 @@ pub fn outcome_from_notify_error(e: &NotifyError) -> AutoNotifyOutcomeSummary {
 // Shared turn-dispatch context.
 // ---------------------------------------------------------------------------
 
+/// The agents for triggers that name a role other than the active one.
+#[derive(Clone)]
+pub struct RoleAgents {
+    active: String,
+    known: std::collections::BTreeSet<String>,
+    build: Arc<RoleAgentBuilder>,
+}
+
+pub type RoleAgentBuilder = dyn Fn(&str) -> Result<Arc<dyn Agent>, String> + Send + Sync;
+
+impl RoleAgents {
+    /// `known` are the roles in the config; `build` makes the agent for one.
+    pub fn new(
+        active: String,
+        known: impl IntoIterator<Item = String>,
+        build: Arc<RoleAgentBuilder>,
+    ) -> Self {
+        RoleAgents { active, known: known.into_iter().collect(), build }
+    }
+
+    /// The agent for a trigger's `role`; `None` for the daemon's own agent.
+    ///
+    /// Only the operator writes `cfg-` triggers. The others may come from the
+    /// agent, which must not reach a role this way that it couldn't enter with
+    /// `role.switch`. Those also say `default` when no role was picked.
+    fn agent_for(
+        &self,
+        trigger_id: &str,
+        role: &str,
+        own: &aivyx_capability::CapabilitySet,
+    ) -> Result<Option<Arc<dyn Agent>>, String> {
+        let from_config = trigger_id.starts_with("cfg-");
+        if role.is_empty() || role == self.active || (!from_config && role == "default") {
+            return Ok(None);
+        }
+        if !self.known.contains(role) {
+            if from_config {
+                return Err(format!("the role `{role}` isn't in the config"));
+            }
+            eprintln!(
+                "aivyx-pa trigger: {trigger_id:?} names the unknown role {role:?}; \
+                 running it as `{}`",
+                self.active
+            );
+            return Ok(None);
+        }
+        let may_enter = aivyx_capability::Scope::parse(&format!("role.switch:{role}"))
+            .is_some_and(|scope| own.grants(&scope));
+        if !from_config && !may_enter {
+            return Err(format!(
+                "it was set up by the agent, which may not switch to the role `{role}`"
+            ));
+        }
+        (self.build)(role).map(Some)
+    }
+}
+
 /// Shared state for trigger dispatch. Created once at daemon startup
 /// and cloned into each trigger subsystem (scheduler, webhook listener,
 /// file watcher).
@@ -185,6 +242,8 @@ pub struct TriggerDispatch {
     /// Playbooks (A28) — the library a playbook schedule's `unattended` is
     /// read from. `None` ⇒ every playbook schedule is refused.
     playbooks: Option<Arc<crate::playbooks::PlaybookLibrary>>,
+    /// `None` ⇒ every trigger runs as the daemon's own agent.
+    role_agents: Option<RoleAgents>,
     /// Cancelled when the daemon shuts down: a playbook schedule's run
     /// stops between steps. A fresh token (never cancelled) by default.
     shutdown: aivyx_core::CancellationToken,
@@ -307,6 +366,7 @@ impl TriggerDispatch {
             arming: None,
             step_parker: None,
             playbooks: None,
+            role_agents: None,
             shutdown: aivyx_core::CancellationToken::new(),
         }
     }
@@ -315,6 +375,11 @@ impl TriggerDispatch {
     /// child of it, so shutting down stops the run between steps.
     pub fn with_shutdown(mut self, shutdown: aivyx_core::CancellationToken) -> Self {
         self.shutdown = shutdown;
+        self
+    }
+
+    pub fn with_role_agents(mut self, agents: RoleAgents) -> Self {
+        self.role_agents = Some(agents);
         self
     }
 
@@ -546,6 +611,53 @@ impl TriggerDispatch {
             None,
         )
         .await
+    }
+
+    /// [`Self::fire`] as `role`. A trigger whose role can't be used doesn't
+    /// run at all, and its notify targets are told why.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fire_as(
+        &self,
+        role: &str,
+        source: TriggerSource,
+        trigger_id: &str,
+        prompt: &str,
+        wrap_mission: bool,
+        notify_targets: &[String],
+        notify_when: aivyx_config::NotifyWhen,
+    ) {
+        let agent = match &self.role_agents {
+            Some(roles) => roles.agent_for(trigger_id, role, self.agent.capabilities()),
+            None => Ok(None),
+        };
+        match agent {
+            Ok(agent) => {
+                let mut dispatch = self.clone();
+                if let Some(agent) = agent {
+                    dispatch.agent = agent;
+                }
+                dispatch
+                    .fire(source, trigger_id, prompt, wrap_mission, notify_targets, notify_when)
+                    .await;
+            }
+            Err(why) => {
+                let body = format!("The {} didn't run: {why}.", origin_label(source, trigger_id));
+                eprintln!("aivyx-pa trigger: {body}");
+                use aivyx_config::NotifyWhen::{Always, OnFailed};
+                let gate = matches!(notify_when, Always | OnFailed);
+                let session = SessionId::new();
+                self.notify_body(
+                    session,
+                    source,
+                    trigger_id,
+                    body,
+                    gate,
+                    notify_targets,
+                    notify_when,
+                )
+                .await;
+            }
+        }
     }
 
     /// [`Self::fire`], optionally arming the turn for `on_failure` cloud
@@ -1094,7 +1206,8 @@ pub fn is_transient_failure(e: &NotifyError) -> bool {
 /// turn outcome. Public for testing.
 ///
 /// - `Always` → always passes.
-/// - `OnFailed` → passes only for `Failed | TimedOut`.
+/// - `OnFailed` → passes for every run that ended without completing,
+///   unless it was cancelled.
 /// - `OnCompletedNonEmpty` → passes only when the turn
 ///   completed AND the rendered body is non-whitespace.
 pub fn condition_gate_passes(
@@ -1105,10 +1218,9 @@ pub fn condition_gate_passes(
     use aivyx_config::NotifyWhen;
     match notify_when {
         NotifyWhen::Always => true,
-        NotifyWhen::OnFailed => matches!(
-            outcome,
-            TurnOutcome::Failed(_) | TurnOutcome::TimedOut { .. }
-        ),
+        NotifyWhen::OnFailed => {
+            !matches!(outcome, TurnOutcome::Completed { .. } | TurnOutcome::Cancelled { .. })
+        }
         NotifyWhen::OnCompletedNonEmpty => {
             matches!(outcome, TurnOutcome::Completed { .. })
                 && !rendered_body.trim().is_empty()
@@ -1593,6 +1705,47 @@ mod tests {
             let dispatch = tier_test_dispatch(Arc::new(StdMutex::new(None)))
                 .with_turn_lock(Arc::clone(&lock));
             assert!(Arc::ptr_eq(&dispatch.turn_lock(), &lock));
+        }
+
+        #[tokio::test]
+        async fn a_trigger_runs_as_the_role_it_names() {
+            // What ran: the daemon's agent, or the one built for the role.
+            async fn ran(id: &str, role: &str, may_switch: bool) -> (bool, bool) {
+                let (own, other) = (Arc::default(), Arc::<StdMutex<Option<TrustTier>>>::default());
+                let mut dispatch = tier_test_dispatch(Arc::clone(&own));
+                let scope = aivyx_capability::Scope::parse("role.switch:ops").unwrap();
+                dispatch.agent = Arc::new(TierCapturingAgent {
+                    id: AgentId::new(),
+                    caps: CapabilitySet::from_scopes(may_switch.then_some(scope)),
+                    captured_tier: Arc::clone(&own),
+                });
+                let captured = Arc::clone(&other);
+                let roles = ["main", "ops", "default"].map(String::from);
+                let build: Arc<RoleAgentBuilder> = Arc::new(move |_| {
+                    Ok(Arc::new(TierCapturingAgent {
+                        id: AgentId::new(),
+                        caps: CapabilitySet::empty(),
+                        captured_tier: Arc::clone(&captured),
+                    }) as Arc<dyn Agent>)
+                });
+                let when = aivyx_config::NotifyWhen::Always;
+                dispatch
+                    .with_role_agents(RoleAgents::new("main".into(), roles, build))
+                    .fire_as(role, TriggerSource::Cron, id, "do it", false, &[], when)
+                    .await;
+                let ran = |by: &StdMutex<Option<TrustTier>>| by.lock().unwrap().is_some();
+                (ran(&own), ran(&other))
+            }
+            let (own, role, neither) = ((true, false), (false, true), (false, false));
+            assert_eq!(ran("cfg-a", "ops", false).await, role);
+            assert_eq!(ran("cfg-a", "default", false).await, role);
+            assert_eq!(ran("cfg-a", "main", false).await, own);
+            assert_eq!(ran("cfg-a", "gone", false).await, neither);
+            // Not from the config, so perhaps the agent's own.
+            assert_eq!(ran("wh-a", "ops", false).await, neither);
+            assert_eq!(ran("wh-a", "ops", true).await, role);
+            assert_eq!(ran("wh-a", "default", false).await, own);
+            assert_eq!(ran("wh-a", "made-up", false).await, own);
         }
 
         #[tokio::test]
@@ -2098,7 +2251,21 @@ mod tests {
     }
 
     #[test]
-    fn condition_on_failed_only_passes_for_failed_and_timed_out() {
+    fn condition_on_failed_passes_for_every_run_that_did_not_finish() {
+        assert!(condition_gate_passes(
+            NotifyWhen::OnFailed,
+            &TurnOutcome::MaxStepsExceeded {
+                max_steps: 32,
+                tool_calls_made: 32,
+                duration: Duration::from_secs(1),
+            },
+            "Turn aborted",
+        ));
+        assert!(!condition_gate_passes(
+            NotifyWhen::OnFailed,
+            &TurnOutcome::Cancelled { tool_calls_made: 0 },
+            "Turn cancelled",
+        ));
         assert!(condition_gate_passes(
             NotifyWhen::OnFailed,
             &failed_outcome(),

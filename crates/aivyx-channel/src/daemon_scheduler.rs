@@ -268,10 +268,14 @@ async fn tick(
     let mut model_ready: Option<bool> = None;
     let mut held = false;
 
-    for sched in &schedules {
-        if !sched.enabled {
+    for listed in &schedules {
+        // A run before this one can take minutes; see what it is now.
+        let current = schedule::get_schedule(store, &listed.schedule_id)
+            .await
+            .map_err(|e| format!("read schedule: {e}"))?;
+        let Some(sched) = current.as_ref().filter(|s| s.enabled) else {
             continue;
-        }
+        };
 
         let Some(next_fire) = sched.next_fire_time_after(
             last_fired_or_epoch(sched),
@@ -511,7 +515,8 @@ async fn fire_schedule(
     }
 
     dispatch
-        .fire(
+        .fire_as(
+            &sched.role_name,
             TriggerSource::Cron,
             &sched.schedule_id,
             &sched.prompt,
@@ -570,9 +575,17 @@ async fn update_last_fired(store: &DomainHandle, sched: &ScheduleRecord) {
         .unwrap_or_default()
         .as_millis() as u64;
 
-    let mut updated = sched.clone();
-    updated.last_fired_at = Some(now_ms);
-    if let Err(e) = schedule::update_schedule(store, &updated).await {
+    // Read again: the operator may have changed, paused or deleted it while
+    // it ran.
+    let saved = match schedule::get_schedule(store, &sched.schedule_id).await {
+        Ok(Some(mut current)) => {
+            current.last_fired_at = Some(now_ms);
+            schedule::update_schedule(store, &current).await
+        }
+        Ok(None) => Ok(()),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = saved {
         eprintln!(
             "aivyx-pa scheduler: failed to update last_fired_at for {:?}: {e}",
             sched.schedule_id,
@@ -1006,6 +1019,14 @@ mod tests {
         .expect("open storage");
         let store = storage.domain(aivyx_storage::KeyDomain::Schedules);
         fire_schedule(&dispatch, &store, &records[0], None, None).await;
+        // It isn't stored (deleted while it ran), and stays that way.
+        assert!(schedule::list_schedules(&store).await.unwrap().is_empty());
+        let mut paused = records[0].clone();
+        paused.enabled = false;
+        schedule::create_schedule(&store, &paused).await.unwrap();
+        update_last_fired(&store, &records[0]).await;
+        let after = schedule::list_schedules(&store).await.unwrap().remove(0);
+        assert!(!after.enabled && after.last_fired_at.is_some());
         assert_eq!(
             agent.calls.lock().unwrap().clone(),
             vec![("probe".to_string(), records[0].playbook.as_ref().unwrap().params.clone())]

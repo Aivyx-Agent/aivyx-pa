@@ -54,6 +54,8 @@ pub async fn run_webhook_listener(
                     Ok(conn) => conn,
                     Err(e) => {
                         eprintln!("aivyx-pa webhook: accept error: {e}");
+                        // Out of file handles, say: it won't clear at once.
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                         continue;
                     }
                 }
@@ -227,7 +229,8 @@ async fn fire_webhook_record(
     tokio::spawn(async move {
         let _running = running;
         dispatch
-            .fire(
+            .fire_as(
+                &record.role_name,
                 TriggerSource::Webhook,
                 &id,
                 &prompt,
@@ -242,10 +245,17 @@ async fn fire_webhook_record(
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        let mut updated = record;
-        updated.last_fired_at = Some(now_ms);
-        if let Err(e) = webhook::update_webhook(&store_clone, &updated).await {
-            eprintln!("aivyx-pa webhook: failed to update last_fired_at for {}: {e}", updated.webhook_id);
+        // Read again: it may have been changed or deleted while it ran.
+        let saved = match webhook::get_webhook(&store_clone, &id).await {
+            Ok(Some(mut current)) => {
+                current.last_fired_at = Some(now_ms);
+                webhook::update_webhook(&store_clone, &current).await
+            }
+            Ok(None) => Ok(()),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = saved {
+            eprintln!("aivyx-pa webhook: failed to update last_fired_at for {id}: {e}");
         }
     });
 
@@ -618,6 +628,8 @@ mod tests {
         let second = handle_request(post(), &dispatch, &store, &in_flight).await.unwrap();
         assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
 
+        // Deleted while it runs: it stays deleted.
+        webhook::delete_webhook(&store, "wh1").await.unwrap();
         // Once the running turn ends, the webhook can fire again.
         release.notify_one();
         for _ in 0..200 {
@@ -626,6 +638,8 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        assert!(webhook::get_webhook(&store, "wh1").await.unwrap().is_none());
+        webhook::create_webhook_for_test(&store, "wh1", "do the thing", secret.clone()).await;
         let third = handle_request(post(), &dispatch, &store, &in_flight).await.unwrap();
         assert_eq!(third.status(), StatusCode::ACCEPTED);
         release.notify_one();

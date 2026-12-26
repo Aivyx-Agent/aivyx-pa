@@ -232,6 +232,7 @@ async fn operator_actions_are_stamped_over_ipc_but_looking_is_not() {
         loop_config: None,
         team_missions: None,
         step_parker: None,
+        role_agents: None,
         board: None,
         board_heartbeat: None,
         user_secrets: None,

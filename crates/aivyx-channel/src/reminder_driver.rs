@@ -19,6 +19,9 @@ use crate::reminder_store::ReminderStore;
 /// 30s keeps reminders punctual without busy-polling.
 pub const DEFAULT_CHECK_INTERVAL_SECS: u64 = 30;
 
+/// How long an undeliverable reminder is retried.
+const GIVE_UP_AFTER_SECS: i64 = 24 * 60 * 60;
+
 fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -82,7 +85,14 @@ pub async fn fire_due(
     notifier: &dyn ReminderNotifier,
     now: i64,
 ) -> usize {
-    let due = store.due(now).await.unwrap_or_default();
+    let due = match store.due(now).await {
+        Ok(due) => due,
+        Err(e) => {
+            eprintln!("aivyx-pa reminder: reading reminders failed: {e}");
+            return 0;
+        }
+    };
+    let mut fired = 0;
     let defaults = notifier.default_targets();
     for r in &due {
         let targets: Vec<String> = if r.notify_targets.is_empty() {
@@ -90,20 +100,28 @@ pub async fn fire_due(
         } else {
             r.notify_targets.clone()
         };
+        let mut delivered = 0;
         for t in &targets {
             if let Err(e) = notifier.notify(t, &r.message).await {
                 eprintln!(
                     "aivyx-pa reminder: deliver to {t:?} failed: {e}"
                 );
+            } else {
+                delivered += 1;
             }
         }
+        // Nobody got it (the network is down, say): try again next tick.
+        if delivered == 0 && !targets.is_empty() && now - r.due_unix < GIVE_UP_AFTER_SECS {
+            continue;
+        }
+        fired += delivered.min(1);
         // Clear the fired reminder (best-effort; a failed cancel
         // means it re-fires next tick — at-least-once, never lost).
         if let Err(e) = store.cancel(&r.id).await {
             eprintln!("aivyx-pa reminder: clear {:?} failed: {e}", r.id);
         }
     }
-    due.len()
+    fired
 }
 
 /// The re-arming driver loop. Runs until the task is dropped (a
@@ -217,6 +235,27 @@ mod tests {
         assert_eq!(sent.len(), 2);
         assert!(sent.iter().any(|(t, _)| t == "email"));
         assert!(sent.iter().any(|(t, _)| t == "telegram"));
+    }
+
+    struct Offline;
+    #[async_trait]
+    impl ReminderNotifier for Offline {
+        async fn notify(&self, _: &str, _: &str) -> Result<(), String> {
+            Err("network down".into())
+        }
+        fn default_targets(&self) -> Vec<String> {
+            vec!["phone".into()]
+        }
+    }
+
+    #[tokio::test]
+    async fn an_undelivered_reminder_is_kept_for_a_day() {
+        let store = store().await;
+        store.set(&reminder("r", 100, "hi", &[])).await.unwrap();
+        assert_eq!(fire_due(&store, &Offline, 500).await, 0);
+        assert_eq!(store.list().await.unwrap().len(), 1);
+        assert_eq!(fire_due(&store, &Offline, 100 + GIVE_UP_AFTER_SECS).await, 0);
+        assert!(store.list().await.unwrap().is_empty());
     }
 
     #[tokio::test]

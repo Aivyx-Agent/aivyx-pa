@@ -10075,9 +10075,11 @@ async fn run_async(
     let schedule_update_tool: Arc<ScheduleUpdateTool> = Arc::new(ScheduleUpdateTool::new());
     tool_list.push(Arc::clone(&schedule_update_tool) as Arc<dyn Tool>);
 
-    let webhook_create_tool: Arc<WebhookCreateTool> = Arc::new(WebhookCreateTool::new());
+    let webhook_create_tool: Arc<WebhookCreateTool> =
+        Arc::new(WebhookCreateTool::new().with_port(config_webhook_port));
     tool_list.push(Arc::clone(&webhook_create_tool) as Arc<dyn Tool>);
-    let webhook_list_tool: Arc<WebhookListTool> = Arc::new(WebhookListTool::new());
+    let webhook_list_tool: Arc<WebhookListTool> =
+        Arc::new(WebhookListTool::new().with_port(config_webhook_port));
     tool_list.push(Arc::clone(&webhook_list_tool) as Arc<dyn Tool>);
     let webhook_delete_tool: Arc<WebhookDeleteTool> = Arc::new(WebhookDeleteTool::new());
     tool_list.push(Arc::clone(&webhook_delete_tool) as Arc<dyn Tool>);
@@ -11168,7 +11170,7 @@ async fn run_async(
     let child_confirm_all_areas = confirm_all_areas.clone();
     let context_window_for_factory = planner_context_window.clone();
     let rate_gate_for_factory = rate_gate.clone();
-    let child_factory: Arc<ChildAgentFactory> = Arc::new(move |target: &str| {
+    let role_agent = Arc::new(move |target: &str| -> Result<ConcreteAgent, String> {
         // Resolve the target role. `roles` is the same validated
         // map the parent was built against, so a missing key is a
         // planner bug (or an operator config change mid-session,
@@ -11400,7 +11402,11 @@ async fn run_async(
         .with_confirm_all_areas(child_confirm_all_areas.clone())
         .apply(child_agent);
 
-        Ok(Box::new(child_agent) as Box<dyn Agent>)
+        Ok(child_agent)
+    });
+    let role_agent_for_child = Arc::clone(&role_agent);
+    let child_factory: Arc<ChildAgentFactory> = Arc::new(move |target: &str| {
+        role_agent_for_child(target).map(|agent| Box::new(agent) as Box<dyn Agent>)
     });
 
     // Install the factory into the tool. `set_child_factory`
@@ -11940,6 +11946,7 @@ async fn run_async(
         // (`cycle_detection`). These were previously applied only in
         // `build_agent_stack` (REPL/voice), so the daemon always ran the 120s
         // default and no cycle breaker — closed here.
+        let role_budget_gate = daemon_budget_gate.clone();
         let daemon_agent =
             ConcreteAgent::new(AgentId::new(), capabilities, tools, audit, planner_factory)
                 .with_secrets(Some(Arc::clone(&user_secrets)))
@@ -12519,6 +12526,17 @@ async fn run_async(
             // A19 — `Some` when `[federation] listen` is set.
             federation: federation_serve,
             file_watch_store: Some(file_watch_domain),
+            role_agents: Some(aivyx_channel::trigger::RoleAgents::new(
+                active_role_name.clone(),
+                roles.keys().cloned(),
+                Arc::new(move |role: &str| {
+                    // A run of its own, unlike a role.switch child: the
+                    // budget applies to it directly.
+                    role_agent(role).map(|agent| {
+                        Arc::new(agent.with_budget_gate(role_budget_gate.clone())) as Arc<dyn Agent>
+                    })
+                }),
+            )),
             webhook_port: config_webhook_port,
             web_ui_port: studio_port,
             web_ui_host: config_web_ui_host,

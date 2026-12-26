@@ -218,6 +218,7 @@ async fn start_with(
         loop_config: None,
         team_missions: None,
         step_parker: None,
+        role_agents: None,
         board: None,
         board_heartbeat: None,
         user_secrets: None,

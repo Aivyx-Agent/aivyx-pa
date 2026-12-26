@@ -26,6 +26,7 @@ pub struct WebhookCreateTool {
     id: ToolId,
     schema: Value,
     store: OnceLock<DomainHandle>,
+    port: u16,
 }
 
 impl std::fmt::Debug for WebhookCreateTool {
@@ -61,7 +62,14 @@ impl WebhookCreateTool {
                 "required": ["prompt"]
             }),
             store: OnceLock::new(),
+            port: DEFAULT_WEBHOOK_PORT,
         }
+    }
+
+    /// `[daemon] webhook_port`, for the address the tool gives out.
+    pub fn with_port(mut self, port: Option<u16>) -> Self {
+        self.port = port.unwrap_or(DEFAULT_WEBHOOK_PORT);
+        self
     }
 
     pub fn set_webhook_store(&self, handle: DomainHandle) -> Result<(), DomainHandle> {
@@ -155,7 +163,7 @@ impl Tool for WebhookCreateTool {
 
         let trigger_url = format!(
             "http://127.0.0.1:{}/trigger/{}",
-            DEFAULT_WEBHOOK_PORT, webhook_id
+            self.port, webhook_id
         );
 
         // Task 1 fix-round-1 (2026-09-16 review) — `webhook.create` is an
@@ -205,6 +213,7 @@ pub struct WebhookListTool {
     id: ToolId,
     schema: Value,
     store: OnceLock<DomainHandle>,
+    port: u16,
 }
 
 impl std::fmt::Debug for WebhookListTool {
@@ -231,7 +240,14 @@ impl WebhookListTool {
                 "required": []
             }),
             store: OnceLock::new(),
+            port: DEFAULT_WEBHOOK_PORT,
         }
+    }
+
+    /// `[daemon] webhook_port`, for the address the tool gives out.
+    pub fn with_port(mut self, port: Option<u16>) -> Self {
+        self.port = port.unwrap_or(DEFAULT_WEBHOOK_PORT);
+        self
     }
 
     pub fn set_webhook_store(&self, handle: DomainHandle) -> Result<(), DomainHandle> {
@@ -278,7 +294,7 @@ impl Tool for WebhookListTool {
                     .map(|w| {
                         let trigger_url = format!(
                             "http://127.0.0.1:{}/trigger/{}",
-                            DEFAULT_WEBHOOK_PORT, w.webhook_id
+                            self.port, w.webhook_id
                         );
                         json!({
                             "webhook_id": w.webhook_id,
@@ -570,7 +586,7 @@ mod tests {
     #[tokio::test]
     async fn webhook_create_output_never_contains_the_raw_secret() {
         let handle = test_store().await;
-        let tool = WebhookCreateTool::new();
+        let tool = WebhookCreateTool::new().with_port(Some(7000));
         tool.set_webhook_store(handle.clone()).unwrap();
         let (ch, audit) = ctx_parts();
         let ctx = make_ctx(&ch, &audit);
@@ -582,6 +598,8 @@ mod tests {
             ToolOutcome::Completed { output, .. } => output,
             other => panic!("expected Completed, got {other:?}"),
         };
+        let url = output["trigger_url"].as_str().unwrap();
+        assert!(url.starts_with("http://127.0.0.1:7000/"), "{url}");
 
         let webhook_id = output["webhook_id"].as_str().unwrap().to_string();
         let record = webhook::get_webhook(&handle, &webhook_id)

@@ -328,7 +328,8 @@ emit a passing tool call for these scopes from a SemiTrusted turn.
 
 **Mitigation:** Trigger-launched turns inherit the OS user's
 identity and run under a configured role's envelope, not under
-`Kernel`. Webhook triggers bind to `127.0.0.1` only
+`Kernel`. A trigger the agent set up itself can name another role only
+if the agent holds `role.switch` for it. Webhook triggers bind to `127.0.0.1` only
 (`aivyx-channel/src/webhook_listener.rs`). The webhook source is
 classified as a channel and given a tier — `Untrusted` by default.
 Triggered missions can opt into `wrap_mission = true` so every
