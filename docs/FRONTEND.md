@@ -86,6 +86,12 @@ later; it is not built here.
 - `form.rs`: the rows, choices and Save bar those pages share. What was typed
   stays in the page's state until the daemon has accepted it. A choice that
   widens what the assistant may do asks once more (`SaveFoot`'s `sure`).
+- `missions_view.rs`, `board_view.rs`, `schedules_view.rs`,
+  `reminders_view.rs`, `loop_view.rs`: the Line's other pages. What is typed
+  there is in `Forms` (`form.rs`); a message sent with `send_form` is answered
+  in one place, `form::answer`, on the strip that sent it.
+- `steps_view.rs`: a mission's steps as a drawing. `when.rs`: a cron pattern
+  as a few choices, and back.
 - `map_view.rs`: the map of dots and lines that Memory and Graph draw.
 - `crates/aivyx-desk`: turns stream events and the briefing into strips; shared
   with `aivyx-tui`. It must compile for wasm32.
@@ -100,9 +106,9 @@ An answer button takes a click only once the whole step has been shown and
 | Group | Nav item | Maps to | State |
 |---|---|---|---|
 | Line | **Today** | the briefing, the conversation, missions and approvals as strips | ✅ Live (the landing view; replaced Command and Chat) |
-| Workspace | **Missions** | `team.run` goal→plan→gated execution (Nonagon, Ch. L) | ✅ Live, reskinned |
-| Workspace | **Mission Control** | one active mission's live LEAD/specialist graph, click-to-drill-in (current step, capability scopes, NT-02 hint), and abort/pause/resume controls | ✅ Live (Ch. Mission Control) |
-| Workspace | **Schedules** | cron routines: config/operator/agent-created schedules, with create/toggle/delete + the agent-proposal approval flow | ✅ Live (Ch. Chime) |
+| Line | **Missions** | `team.run` goal→plan→gated execution (Nonagon, Ch. L), a strip per mission that opens to its steps, a drawing of what waits for what, and pause/go on/stop; a gate is answered on the Line. `#mission-control` opens it too | ✅ Live |
+| Line | **Board** | the work board (A20): tasks as strips by state, agents and workspaces — see `BOARD.md` | ✅ Live |
+| Line | **Schedules** | routines from the config, the operator and the assistant: change, pause, remove, and let a suggested one run; times to look back (`[[reflection_schedule]]`) | ✅ Live (Ch. Chime) |
 | Knowledge | **Memory** | topics and the newest entries as strips, search, contradicting memories to decide on, and a map of topics — see §13 | ✅ Live (Ch. T + MG) |
 | Knowledge | **Wiki** | synthesized per-topic pages, each a strip (LLM summary + co-occurrence backlinks + source-entry count) over read-only IPC | ✅ Live (Ch. Codex) |
 | Knowledge | **Graph** | typed knowledge-graph view, with every entity as a strip under it: entity nodes + directed, predicate-labeled relation edges (force-laid-out) over read-only IPC; distinct from the Memory co-occurrence graph | ✅ Live (Ch. Lattice) |
@@ -115,8 +121,8 @@ An answer button takes a click only once the whole step has been shown and
 | System | **Sessions** | every active daemon session (channel, trust tier, created/last-active), replacing `/classic`'s own sessions pane | ✅ Live (`/classic` retirement) |
 | System | **Gallery** | recent images generated via the configured `comfyui` `[[mcp_server]]`, read from ComfyUI's own `/history` API | ✅ Live (Studio Gallery) |
 | System | **Notifications** | notify targets and channel accounts (editable) + dispatch history, for missions/schedules that notify outside the Studio | ✅ Live (Ch. Herald) |
-| System | **Loop** | the daemon's autonomous loop control: start/stop/status/log/skip, backlog add/list — full read+write IPC (`QueryPayload::Loop*`) | ✅ Live |
-| System | **Reminders** | pending reminders list, soonest-first — read-only `GetReminders` IPC, shared with the TUI Dashboard | ✅ Live |
+| Line | **Loop** | the autonomous loop: start and stop it, its list of tasks (`LoopList`, `LoopAdd`, `LoopSkip`), and its notes (`LoopLog`) | ✅ Live |
+| Line | **Reminders** | pending reminders by day: done, or put off (`CompleteReminder`, `SnoozeReminder`); a new one is asked for in the conversation | ✅ Live |
 | System | **MCP** | each configured MCP server's last-start health (connected + tool count, or failed + reason), a strip each; add, try, change and remove them | ✅ Live (Ch. Lantern) |
 | System | **Tools** | a read-only, searchable catalog of every registered tool (name, capability base, minimum trust tier, description), folded by family | ✅ Live (Ch. Almanac) |
 | System | **Voice** | `[voice]` config editor + readiness check + launch command (audio runs host-side) — see §12 | ✅ Live (Ch. Voice) |

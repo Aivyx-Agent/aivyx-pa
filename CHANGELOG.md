@@ -33,6 +33,13 @@ All notable changes to Aivyx are recorded here. This project adheres to
   is set now, and opens to be changed. What you typed stays until it is saved,
   and a refused save says why where you made it. Models, MCP, Tools, Secrets,
   Voice, the Guide and Create look and work the same way.
+- The **Line's other screens** use strips too. Missions opens to its steps and
+  a drawing of what waits for what, and takes the place of Mission Control. The
+  Board shows tasks by how they are, with your agents and workspaces below. A
+  routine can be changed in the Studio, not only paused, and one your assistant
+  suggests is yellow until you let it run. Reminders can be ticked off or put
+  off. Loop shows its list, where you can add a task or take one off, and what
+  the assistant wrote down on the way. The Gallery works without a mouse.
 - Documents keeps text you haven't saved: when you open something else it asks
   first, and it is still there after a look at another page.
 - A mission started from the Studio that can't be planned puts your words back
@@ -51,6 +58,9 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ### Fixed
 
+- A mission that works on a task from the board is called what the task is
+  called, on the Line, in the terminal UI and in the briefing. It was called
+  "Work this task from the operator's board."
 - Opening Memory asks the model which memories contradict each other. While it
   read them, the same Studio tab got no answer to anything else, an approval
   included. The daemon now does the check on the side. The same goes for the

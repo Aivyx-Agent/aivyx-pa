@@ -8,7 +8,7 @@ screen by name, and **Help** opens the guide page about the one you're on.
 
 | Place | Its screens |
 |---|---|
-| **Line** | Today, Missions, Mission Control, Board, Schedules, Reminders, Loop |
+| **Line** | Today, Missions, Board, Schedules, Reminders, Loop |
 | **Memory** | Memory, Wiki, Graph, Field notes |
 | **Team** | Agents, Teams, Skills, Playbooks |
 | **Record** | Audit, Sessions, Notifications, Documents, Gallery |
@@ -24,12 +24,12 @@ Some of these have their own page in this guide; this is the map.
 |---|---|
 | **Create** | The guided setup that gives your assistant its identity (see [Create your agent](03-create-your-agent.md)). |
 | **Today** | The Line itself: your conversation, what waits for you, what was done and what comes next (see below). |
-| **Missions** | Hand off larger multi-step jobs and watch them run; approve gates (see [Chat & missions](04-chat-and-missions.md)). |
-| **Mission Control** | A live view of one running mission: its lead and specialists, drill-in, and controls to approve, reject, pause, resume or abort. |
-| **Schedules** | Routines that run on a timer — yours, your config's, and ones the assistant proposes for your approval. |
+| **Missions** | Give the team a larger job and follow it. A mission opens to its steps, who does each, and what waits for what (see [Chat & missions](04-chat-and-missions.md)). |
+| **Board** | Work that goes on for longer: goals, projects and tasks, who does them, and what waits for you to look at (see [Board](20-board.md)). |
+| **Schedules** | Routines that run at set times: yours, your config's, and ones the assistant suggests (see [Autonomy & routines](15-autonomy-and-routines.md)). |
 | **Notifications** | Where your assistant can reach you outside the Studio, and what it has sent. |
-| **Loop** | The autonomous backlog: stories the assistant works through on its own, and each run's progress. |
-| **Reminders** | Reminders you or the assistant have set. |
+| **Loop** | A list of tasks your assistant works through on its own. Add one, take one off, start and stop it, and read what it wrote down on the way. |
+| **Reminders** | What it will remind you of, by day. Tick one off, or put it off for an hour or a day. |
 | **Memory** | Everything your assistant has learned, by topic and by day, with search, a map, and the memories that don't agree with each other (see [Memory](05-memory.md)). |
 | **Field notes** | Facts about your machines and services: the ones suggested to you and the ones you approved (see [Field notes](21-field-notes.md)). |
 | **Wiki** | Your assistant's knowledge as readable per-topic pages (needs the smart memory profile). |
@@ -45,7 +45,6 @@ Some of these have their own page in this guide; this is the map.
 | **Sessions** | What is connected to your assistant right now — each Studio tab, terminal chat and chat app, with its trust level and when it last sent a message. A session leaves the list when its tab or app closes; ones quiet for 30 minutes fold into one strip. |
 | **Gallery** | Browse images your assistant has generated through a connected ComfyUI server. |
 | **Models** | Which models routing can choose from, what's loaded, and which one this conversation uses, which you can change (see [Models & routing](12-models-and-routing.md)). |
-| **Board** | Goals, projects and tasks for your assistant (see [Board](20-board.md)). |
 | **Playbooks** | Fixed sequences of steps that run without the model (see [Playbooks](23-playbooks.md)). |
 | **Secrets** | Passwords and keys your assistant can use without seeing them (see [Secrets](22-secret-handles.md)). |
 | **Voice** | Set up talking to your assistant out loud. |

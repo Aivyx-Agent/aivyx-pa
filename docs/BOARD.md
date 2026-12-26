@@ -452,26 +452,27 @@ prints the thread; a run entry reads
 
 ## The Studio
 
-**Board** sits under Missions in the sidebar, with a badge counting the
-tasks in Review. The view has four columns (To do, Running, Review, Done),
-filters by goal and project, and forms to add a goal, a project and a task.
-Clicking a task opens its panel: the brief, the owner (type the role's
-name), the thread with each run's answer and mission id, a comment box, and
-the buttons that apply in its state: Start, Approve, Send back (asks for a
-note) and Cancel. The owner picker lists your agents next to the roles and
-the team. The view refreshes every 5 seconds while it's open.
+**Board** is one of the Line's screens, with a number for the tasks in
+Review. Every task is a strip under how it is: Waits for you (Review, yellow),
+Under way, To do and Ended (done and cancelled). With more than one project,
+the board can be narrowed to a goal or a project. **Add a task**, **Add a
+project** and **Add a goal** open to their forms.
 
-A **Tasks | Agents** switch at the top of the view shows the agents
-instead: the org chart as a tree, each agent with its works-as, heartbeat,
-a paused badge and its open tasks, and **Pause**/**Resume**, **Wake now**
-and **Edit** buttons, with a form to add or edit an agent below. There is
-no Remove button in the Studio: use `aivyx-pa board agent remove`.
+A task's strip opens to its brief, its goal and project, its thread with each
+run's answer, who does it, and a note, with what can be done in its state:
+Start, Approve, Send it back (the note says what has to change) and Cancel.
+**Add the note** puts the note in the thread. The choice of who does it lists
+your agents next to the team, the roles and "The coder in <workspace>".
 
-The Agents tab also lists your **workspaces** (name, path, busy or idle,
-open tasks), read-only: you add and remove them with `aivyx-pa board
-workspace`. The owner picker and the agent form offer "coder <workspace>"
-for each one, and a coder run's thread entry shows coder's notice, the
-changed-file and checkpoint counts and the mission id.
+Below the tasks are the **agents**, a boss before the ones that report to it.
+An agent's strip has its open tasks and when it wakes, and opens to change it,
+to **Pause** it and to **Wake it now**. There is no way to remove one in the
+Studio: use `aivyx-pa board agent remove`.
+
+Last come your **workspaces** (name, path, working or free, open tasks). You
+add and remove them with `aivyx-pa board workspace`. What you typed in any of
+these forms stays until it is saved. The page looks again every 5 seconds
+while it's open.
 
 ## Coming later
 

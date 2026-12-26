@@ -100,10 +100,13 @@ look at what's changed, a nightly reflection that tidies memory, a health
 check every six hours, and a Monday digest. If you decline routines in setup
 they're written to your config but left off.
 
-Manage routines on the **Schedules** screen: create one, switch it on or
-off, delete it. The assistant can also propose routines itself ("shall I
-check the build every morning?"); below *autonomous*, those wait for your
-approval on that screen.
+Your routines are on the **Schedules** screen. Add one with a name, what it
+does and when; open one to change it, pause it or remove it. A routine that is
+written in the config file can be paused there, and changed only in the file.
+The assistant can also suggest routines itself ("shall I check the build every
+morning?"); below *autonomous*, those are yellow on that screen until you press
+**Let it run**. Under **Looking back** you choose how often it reads over what
+it did and suggests what to remember.
 
 In the config file a routine looks like this:
 
@@ -166,8 +169,9 @@ sent; `aivyx-pa notify history` shows the same in the terminal.
 
 Ask in plain words — "remind me to call the plumber at 4pm" — and the
 assistant sets a one-off reminder. When it's due, it arrives through your
-notify targets and is a strip on the Line. Reminders you or it set are
-on the **Reminders** screen. A reminder that fell due while the assistant
+notify targets and is a strip on the Line. All of them are on the
+**Reminders** screen, where you can tick one off or put it off for an hour or a
+day. A reminder that fell due while the assistant
 was off arrives as soon as it's back.
 
 ## Reaching out first
@@ -185,10 +189,12 @@ longer jobs you can describe up front.
 
 1. Turn it on: add a `[loop]` section with its limits (below), and either
    set autonomy to *supervised* or above or put `enabled = true` in it.
-2. Add stories: `aivyx-pa loop add "Write tests for the parser"`.
-3. Start it: `aivyx-pa loop start`, or **Start** on the **Loop** screen.
-   Watch with `aivyx-pa loop status`, `aivyx-pa loop log` or the Loop
-   screen; stop with `aivyx-pa loop stop` or **Stop**.
+2. Add stories with **Add a task** on the **Loop** screen, or
+   `aivyx-pa loop add "Write tests for the parser"`.
+3. Press **Start** there, or run `aivyx-pa loop start`. The screen shows what is
+   to do, what ended and what it wrote down; so do `aivyx-pa loop status` and
+   `aivyx-pa loop log`. Stop with **Stop after this turn** or
+   `aivyx-pa loop stop`.
 
 ```toml
 [loop]

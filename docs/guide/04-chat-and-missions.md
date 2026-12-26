@@ -51,8 +51,9 @@ Enter to get back to the chat.
 A **mission** is a larger goal you hand off — something that takes several steps,
 or several specialists working together. Write the goal in the box on the Line
 and press **Give to the team**. The mission is a strip on the Line, where you
-can pause or stop it and answer it when it waits; the Missions screen shows each mission's
-plan, progress, and any points where it's waiting on you.
+can pause or stop it and answer it when it waits; the **Missions**
+screen has all of them, each with its steps, who does them and what they wait for.
+You can start one there too, with **Give the team a job**.
 
 How a mission works:
 
