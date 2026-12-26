@@ -75,8 +75,24 @@ fn brief_body(task: &Task, project: &Project, goal: &Goal) -> String {
             out.push_str(&format!("- {n}\n"));
         }
     }
+    // A task that was sent back runs again: "make it shorter" needs what
+    // "it" was.
+    let last_answer = task.thread.iter().rev().find_map(|e| match &e.entry {
+        EntryKind::Run { outcome: RunOutcome::Succeeded, answer, .. } => Some(answer.trim()),
+        _ => None,
+    });
+    if let Some(answer) = last_answer.filter(|a| !a.is_empty()) {
+        let shown: String = answer.chars().take(MAX_PREVIOUS_RESULT).collect();
+        let cut = if shown.len() < answer.len() { " (its start)" } else { "" };
+        out.push_str(&format!(
+            "\nThe last run's result{cut}, written by an agent:\n<<<\n{shown}\n>>>\n"
+        ));
+    }
     out
 }
+
+/// Characters of the last run's result a new run is shown.
+const MAX_PREVIOUS_RESULT: usize = 4000;
 
 /// The role's scopes plus `board.write`: the run's capability ceiling.
 pub fn role_ceiling(role_scopes: &CapabilitySet) -> CapabilitySet {
@@ -269,6 +285,40 @@ mod tests {
             created_at: 1,
             updated_at: 1,
         }
+    }
+
+    #[test]
+    fn a_task_that_runs_again_is_shown_the_last_result() {
+        let mut t = plain_task();
+        assert!(!brief(&t, &project(), &goal(), None).contains("last run"));
+        let long = "é".repeat(MAX_PREVIOUS_RESULT + 5);
+        for (outcome, answer) in [
+            (RunOutcome::Succeeded, "the first draft"),
+            (RunOutcome::Succeeded, "the second draft"),
+            (RunOutcome::Interrupted, ""),
+        ] {
+            t.thread.push(ThreadEntry {
+                at: 1,
+                author: Author::Agent { mission_id: "m".into() },
+                entry: EntryKind::Run {
+                    mission_id: "m".into(),
+                    outcome,
+                    answer: answer.into(),
+                    tokens: 0,
+                    cost_usd: None,
+                },
+            });
+        }
+        for b in [brief(&t, &project(), &goal(), None), coder_brief(&t, &project(), &goal())] {
+            assert!(b.contains("last run's result, written by an agent:\n<<<\nthe second draft"), "{b}");
+            assert!(!b.contains("first draft"), "{b}");
+        }
+        if let EntryKind::Run { answer, .. } = &mut t.thread[1].entry {
+            *answer = long;
+        }
+        let b = brief(&t, &project(), &goal(), None);
+        assert!(b.contains("result (its start)"), "{b}");
+        assert_eq!(b.matches('é').count(), MAX_PREVIOUS_RESULT);
     }
 
     fn allow(tools: &[&str]) -> std::collections::BTreeSet<String> {

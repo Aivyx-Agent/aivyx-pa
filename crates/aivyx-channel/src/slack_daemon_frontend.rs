@@ -30,7 +30,6 @@
 //! and `i64` respectively. The routing `HashMap` is keyed
 //! on `String` here; the shape is otherwise identical.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -42,7 +41,8 @@ use aivyx_slack::transport::{
     IncomingMessage, OutgoingMessage, SlackMorphismTransport, SlackTransport,
 };
 
-use crate::daemon_client::{self, DaemonSession};
+use crate::chat_session::{run_chat_task, Chat, ChatSession, Routes};
+use crate::daemon_client;
 use crate::daemon_ipc::{FrontendType, StreamEventPayload};
 use crate::daemon_server::DaemonError;
 use crate::gate_command;
@@ -149,11 +149,6 @@ impl ChannelContext for SlackDaemonChannel {
 // Multi-channel pump
 // ---------------------------------------------------------------------------
 
-struct PartitionRoute {
-    sender: tokio::sync::mpsc::Sender<IncomingMessage>,
-    handle: tokio::task::JoinHandle<Result<(), DaemonError>>,
-}
-
 /// Routing-level drop-filter: `true` iff `channel_id` may be routed to
 /// a session. `filter: None` (no `[slack] channel_id` configured)
 /// accepts every channel. Mirrors
@@ -210,7 +205,7 @@ pub async fn run_slack_daemon_multi_session(
     team_trigger_rate_limit: Option<u32>,
     team_command_allowed_senders: Vec<String>,
 ) -> Result<(), DaemonError> {
-    let mut routes: HashMap<String, PartitionRoute> = HashMap::new();
+    let mut routes = Routes::new();
 
     loop {
         if shutdown.is_cancelled() {
@@ -241,51 +236,26 @@ pub async fn run_slack_daemon_multi_session(
             continue;
         }
 
-        let partition = msg.partition_key();
-
-        let route = routes.entry(partition.clone()).or_insert_with(|| {
-            let (tx, rx) = tokio::sync::mpsc::channel(32);
-            let transport_clone = Arc::clone(&transport);
-            let sp = socket_path.clone();
-            let role_clone = role.clone();
-            let shutdown_clone = shutdown.clone();
-            let partition_for_task = partition.clone();
-            let team_command_allowed_senders = team_command_allowed_senders.clone();
-            let handle = tokio::spawn(async move {
-                run_slack_daemon_partition_task(
-                    transport_clone,
-                    partition_for_task,
-                    sp,
-                    role_clone,
-                    rx,
-                    shutdown_clone,
-                    team_run_channel,
-                    team_trigger_rate_limit,
-                    team_command_allowed_senders,
-                )
-                .await
-            });
-            PartitionRoute { sender: tx, handle }
-        });
-
-        if let Err(e) = route.sender.send(msg).await {
-            eprintln!(
-                "aivyx-slack(daemon): partition {partition} mailbox send failed ({e}); dropping route"
-            );
-            routes.remove(&partition);
-        }
+        let channel_id = msg.channel_id.clone();
+        let start = |mailbox| {
+            let chat = SlackChat {
+                transport: Arc::clone(&transport),
+                channel_id: channel_id.clone(),
+                socket_path: socket_path.clone(),
+                pending_trigger: None,
+                trigger_history: Vec::new(),
+                team_run_channel,
+                team_trigger_rate_limit,
+                team_command_allowed_senders: team_command_allowed_senders.clone(),
+            };
+            let session =
+                ChatSession::new(socket_path.clone(), role.clone(), FrontendType::Slack);
+            tokio::spawn(run_chat_task(chat, session, mailbox, shutdown.clone()))
+        };
+        routes.deliver(msg.partition_key(), msg, start).await;
     }
 
-    let drained: Vec<(String, PartitionRoute)> = routes.drain().collect();
-    for (_partition, PartitionRoute { sender, handle }) in drained {
-        drop(sender);
-        match handle.await {
-            Ok(Err(e)) => eprintln!("aivyx-slack(daemon): inner task error: {e}"),
-            Err(e) => eprintln!("aivyx-slack(daemon): inner task join failed: {e}"),
-            Ok(Ok(())) => {}
-        }
-    }
-
+    routes.finish().await;
     Ok(())
 }
 
@@ -304,7 +274,7 @@ enum SlackChatOutcome {
     NotHandled,
 }
 
-/// Extracted from `run_slack_daemon_partition_task` specifically so the
+/// Extracted from the per-chat loop specifically so the
 /// ordering invariant (the pending-confirm check and `/team run`
 /// recognition MUST be checked before the generic `team_command`
 /// dispatch, or `/team run` becomes permanently unreachable dead code —
@@ -508,144 +478,56 @@ async fn handle_slack_incoming_command(
     SlackIncomingOutcome::ForwardToChatTurn
 }
 
-/// Per-partition inner task. Mirrors
-/// `run_discord_daemon_channel_task` (Phase 111 Task 3) and
-/// `run_telegram_daemon_chat_task` (Phase 19) — the only
-/// per-adapter difference is the channel-id type used to
-/// route outbound `OutgoingMessage`s.
-#[allow(clippy::too_many_arguments)]
-async fn run_slack_daemon_partition_task(
+/// One Slack channel, for [`run_chat_task`].
+struct SlackChat {
     transport: Arc<SlackMorphismTransport>,
-    partition: String,
+    channel_id: String,
     socket_path: PathBuf,
-    role: Option<String>,
-    mut mailbox: tokio::sync::mpsc::Receiver<IncomingMessage>,
-    shutdown: CancellationToken,
+    pending_trigger: Option<PendingTrigger<String>>,
+    trigger_history: Vec<Instant>,
     team_run_channel: bool,
     team_trigger_rate_limit: Option<u32>,
     team_command_allowed_senders: Vec<String>,
-) -> Result<(), DaemonError> {
-    let mut session = DaemonSession::connect(
-        &socket_path,
-        role,
-        Some(FrontendType::Slack),
-    )
-    .await?;
+}
 
-    let mut pending_trigger: Option<PendingTrigger<String>> = None;
-    let mut trigger_history: Vec<Instant> = Vec::new();
+#[async_trait::async_trait]
+impl Chat for SlackChat {
+    type Message = IncomingMessage;
 
-    loop {
-        let msg = tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => break,
-            maybe_msg = mailbox.recv() => match maybe_msg {
-                Some(m) => m,
-                None => break,
-            }
-        };
+    fn name(&self) -> String {
+        format!("Slack channel {}", self.channel_id)
+    }
 
-        if msg.text.trim() == "/cancel" {
-            let _ = session.cancel_turn().await;
-            continue;
-        }
+    fn text<'a>(&self, message: &'a IncomingMessage) -> &'a str {
+        &message.text
+    }
 
-        // Piece C — the full `/team run` vs. generic `/team ...` precedence
-        // chain lives in `handle_slack_incoming_command`, extracted
-        // specifically so this ordering (both MUST run in the right order,
-        // or `/team run` becomes permanently unreachable dead code) is
-        // itself directly testable, not just each piece's own internal
-        // correctness. See that function's own doc comment.
+    async fn command(&mut self, message: &IncomingMessage) -> Option<String> {
         match handle_slack_incoming_command(
-            msg.text.trim(),
-            &socket_path,
-            &mut pending_trigger,
-            &mut trigger_history,
-            team_run_channel,
-            team_trigger_rate_limit,
-            msg.user_id.clone(),
-            &team_command_allowed_senders,
+            message.text.trim(),
+            &self.socket_path,
+            &mut self.pending_trigger,
+            &mut self.trigger_history,
+            self.team_run_channel,
+            self.team_trigger_rate_limit,
+            message.user_id.clone(),
+            &self.team_command_allowed_senders,
         )
         .await
         {
-            SlackIncomingOutcome::Reply(text) => {
-                transport
-                    .send_message(OutgoingMessage {
-                        channel_id: msg.channel_id.clone(),
-                        text,
-                    })
-                    .await
-                    .map_err(|e| {
-                        DaemonError::Internal(format!(
-                            "send_message to partition {partition}: {e}"
-                        ))
-                    })?;
-                continue;
-            }
-            SlackIncomingOutcome::ForwardToChatTurn => {}
+            SlackIncomingOutcome::Reply(text) => Some(text),
+            SlackIncomingOutcome::ForwardToChatTurn => None,
         }
-
-        if let Some(gate_cmd) = gate_command::parse(msg.text.trim()) {
-            let result = session
-                .resolve_gate(gate_cmd.mission_id, gate_cmd.gate_id, gate_cmd.approved)
-                .await;
-            let reply = match result {
-                Ok(()) => {
-                    let status = if gate_cmd.approved { "approved" } else { "rejected" };
-                    format!("✓ Gate {status}.")
-                }
-                Err(e) => format!("✗ Gate resolve failed: {e}"),
-            };
-            transport
-                .send_message(OutgoingMessage {
-                    channel_id: msg.channel_id.clone(),
-                    text: reply,
-                })
-                .await
-                .map_err(|e| {
-                    DaemonError::Internal(format!(
-                        "send_message to partition {partition}: {e}"
-                    ))
-                })?;
-            if let Some((events, outcome)) = session.resumed_turn().await? {
-                transport
-                    .send_message(OutgoingMessage {
-                        channel_id: msg.channel_id.clone(),
-                        text: build_slack_reply(&events, &outcome),
-                    })
-                    .await
-                    .map_err(|e| {
-                        DaemonError::Internal(format!(
-                            "send_message to partition {partition}: {e}"
-                        ))
-                    })?;
-            }
-            continue;
-        }
-
-        // Note: the generic `/team ...` dispatch is now folded into
-        // `handle_slack_incoming_command` above (it must run after
-        // `/team run` recognition within that single function for the
-        // ordering invariant to be testable) — nothing else to do here.
-
-        let (events, outcome) = session.submit_input(msg.text).await?;
-        let buf = build_slack_reply(&events, &outcome);
-
-        transport
-            .send_message(OutgoingMessage {
-                channel_id: msg.channel_id.clone(),
-                text: buf,
-            })
-            .await
-            .map_err(|e| {
-                DaemonError::Internal(format!(
-                    "send_message to partition {partition}: {e}"
-                ))
-            })?;
     }
 
-    let _ = session.disconnect().await;
-    Ok(())
+    fn render(&self, events: &[StreamEventPayload], outcome: &str) -> String {
+        build_slack_reply(events, outcome)
+    }
+
+    async fn send(&self, text: String) -> Result<(), String> {
+        let message = OutgoingMessage { channel_id: self.channel_id.clone(), text };
+        self.transport.send_message(message).await.map_err(|e| e.to_string())
+    }
 }
 
 /// Render accumulated `StreamEventPayload` events into a

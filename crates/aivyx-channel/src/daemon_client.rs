@@ -425,6 +425,25 @@ impl DaemonSession {
         (LiveSession { writer: self.writer, session_id: self.session_id }, rx)
     }
 
+    /// Whether the daemon still serves this session, as far as it has said:
+    /// `false` once it closed the connection or announced that it stops.
+    /// Only between requests, when nothing else is due.
+    pub fn is_open(&mut self) -> bool {
+        let mut tmp = [0u8; 4096];
+        loop {
+            match self.reader.try_read(&mut tmp) {
+                Ok(0) => return false,
+                Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => return false,
+            }
+        }
+        !matches!(
+            decode_frame::<DaemonEnvelope>(&self.buf),
+            Ok((DaemonEnvelope::ShuttingDown { .. }, _))
+        )
+    }
+
     /// Return a cloneable cancel handle for use from a signal handler.
     pub fn cancel_handle(&self) -> DaemonCancelHandle {
         DaemonCancelHandle {

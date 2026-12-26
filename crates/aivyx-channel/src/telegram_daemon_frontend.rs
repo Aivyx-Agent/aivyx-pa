@@ -9,7 +9,6 @@
 //! Extracted from the binary in Task 4 to keep `aivyx.rs` under
 //! the 2400-line threshold.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -19,8 +18,9 @@ use aivyx_core::{
 };
 use aivyx_telegram::transport::{IncomingMessage, OutgoingMessage, ReqwestTransport, TelegramTransport};
 
-use crate::daemon_client::{self, DaemonSession};
-use crate::daemon_ipc::{FrontendType, StreamEventPayload};
+use crate::chat_session::{run_chat_task, Chat, ChatSession, Routes};
+use crate::daemon_client;
+use crate::daemon_ipc::{FrontendType, IpcAttachment, StreamEventPayload};
 use crate::daemon_server::DaemonError;
 use crate::gate_command;
 use crate::team_command::{self, sender_allowed, TeamCommand};
@@ -143,11 +143,6 @@ impl ChannelContext for TelegramDaemonChannel {
 // Multi-chat pump
 // ---------------------------------------------------------------------------
 
-struct ChatRoute {
-    sender: tokio::sync::mpsc::Sender<IncomingMessage>,
-    handle: tokio::task::JoinHandle<Result<(), DaemonError>>,
-}
-
 /// Routing-level drop-filter: `true` iff `chat_id` may be routed to a
 /// session. `filter: None` (no `[telegram] chat_filter` configured)
 /// accepts every chat — the pre-existing "Phase 8 compatibility knob"
@@ -176,7 +171,7 @@ pub async fn run_telegram_daemon_multi_session(
     team_trigger_rate_limit: Option<u32>,
     team_command_allowed_senders: Vec<i64>,
 ) -> Result<(), DaemonError> {
-    let mut routes: HashMap<i64, ChatRoute> = HashMap::new();
+    let mut routes = Routes::new();
     let mut offset: i64 = 0;
 
     loop {
@@ -209,50 +204,26 @@ pub async fn run_telegram_daemon_multi_session(
             }
 
             let chat_id = msg.chat_id;
-
-            let route = routes.entry(chat_id).or_insert_with(|| {
-                let (tx, rx) = tokio::sync::mpsc::channel(32);
-                let transport_clone = Arc::clone(&transport);
-                let sp = socket_path.clone();
-                let role_clone = role.clone();
-                let shutdown_clone = shutdown.clone();
-                let team_command_allowed_senders = team_command_allowed_senders.clone();
-                let handle = tokio::spawn(async move {
-                    run_telegram_daemon_chat_task(
-                        transport_clone,
-                        chat_id,
-                        sp,
-                        role_clone,
-                        rx,
-                        shutdown_clone,
-                        team_run_channel,
-                        team_trigger_rate_limit,
-                        team_command_allowed_senders,
-                    )
-                    .await
-                });
-                ChatRoute { sender: tx, handle }
-            });
-
-            if let Err(e) = route.sender.send(msg).await {
-                eprintln!(
-                    "aivyx-telegram(daemon): chat {chat_id} mailbox send failed ({e}); dropping route"
-                );
-                routes.remove(&chat_id);
-            }
+            let start = |mailbox| {
+                let chat = TelegramChat {
+                    transport: Arc::clone(&transport),
+                    chat_id,
+                    socket_path: socket_path.clone(),
+                    pending_trigger: None,
+                    trigger_history: Vec::new(),
+                    team_run_channel,
+                    team_trigger_rate_limit,
+                    team_command_allowed_senders: team_command_allowed_senders.clone(),
+                };
+                let session =
+                    ChatSession::new(socket_path.clone(), role.clone(), FrontendType::Telegram);
+                tokio::spawn(run_chat_task(chat, session, mailbox, shutdown.clone()))
+            };
+            routes.deliver(chat_id, msg, start).await;
         }
     }
 
-    let drained: Vec<(i64, ChatRoute)> = routes.drain().collect();
-    for (_chat_id, ChatRoute { sender, handle }) in drained {
-        drop(sender);
-        match handle.await {
-            Ok(Err(e)) => eprintln!("aivyx-telegram(daemon): inner task error: {e}"),
-            Err(e) => eprintln!("aivyx-telegram(daemon): inner task join failed: {e}"),
-            Ok(Ok(())) => {}
-        }
-    }
-
+    routes.finish().await;
     Ok(())
 }
 
@@ -273,7 +244,7 @@ enum TelegramChatOutcome {
     NotHandled,
 }
 
-/// Extracted from `run_telegram_daemon_chat_task` specifically so the
+/// Extracted from the per-chat loop specifically so the
 /// ordering invariant (the pending-confirm check and `/team run`
 /// recognition MUST be checked before the generic `team_command`
 /// dispatch, or `/team run` becomes permanently unreachable dead code —
@@ -492,140 +463,68 @@ async fn handle_telegram_incoming_command(
     TelegramIncomingOutcome::ForwardToChatTurn
 }
 
-/// Per-chat inner task: connect a `DaemonSession`, submit turns,
-/// accumulate streamed events, send one Telegram message per turn.
-#[allow(clippy::too_many_arguments)]
-async fn run_telegram_daemon_chat_task(
+/// One Telegram chat, for [`run_chat_task`].
+struct TelegramChat {
     transport: Arc<ReqwestTransport>,
     chat_id: i64,
     socket_path: PathBuf,
-    role: Option<String>,
-    mut mailbox: tokio::sync::mpsc::Receiver<IncomingMessage>,
-    shutdown: CancellationToken,
+    pending_trigger: Option<PendingTrigger<i64>>,
+    trigger_history: Vec<Instant>,
     team_run_channel: bool,
     team_trigger_rate_limit: Option<u32>,
     team_command_allowed_senders: Vec<i64>,
-) -> Result<(), DaemonError> {
-    let mut session = DaemonSession::connect(
-        &socket_path,
-        role,
-        Some(FrontendType::Telegram),
-    )
-    .await?;
+}
 
-    let mut pending_trigger: Option<PendingTrigger<i64>> = None;
-    let mut trigger_history: Vec<Instant> = Vec::new();
+#[async_trait::async_trait]
+impl Chat for TelegramChat {
+    type Message = IncomingMessage;
 
-    loop {
-        let msg = tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => break,
-            maybe_msg = mailbox.recv() => match maybe_msg {
-                Some(m) => m,
-                None => break,
-            }
+    fn name(&self) -> String {
+        format!("Telegram chat {}", self.chat_id)
+    }
+
+    fn text<'a>(&self, message: &'a IncomingMessage) -> &'a str {
+        &message.text
+    }
+
+    /// Phase 45 — an image goes to the daemon with the message.
+    fn attachments(&self, message: &IncomingMessage) -> Vec<IpcAttachment> {
+        use base64::Engine;
+        let encoder = base64::engine::general_purpose::STANDARD;
+        let encode = |img: &aivyx_telegram::transport::ImagePayload| IpcAttachment {
+            media_type: img.media_type.clone(),
+            data_base64: encoder.encode(&img.data),
+            filename: None,
         };
+        message.image.iter().map(encode).collect()
+    }
 
-        if msg.text.trim() == "/cancel" {
-            let _ = session.cancel_turn().await;
-            continue;
-        }
-
-        // Piece C — the full `/team run` vs. generic `/team ...` precedence
-        // chain lives in `handle_telegram_incoming_command`, extracted
-        // specifically so this ordering (both MUST run in the right order,
-        // or `/team run` becomes permanently unreachable dead code) is
-        // itself directly testable, not just each piece's own internal
-        // correctness. See that function's own doc comment.
+    async fn command(&mut self, message: &IncomingMessage) -> Option<String> {
         match handle_telegram_incoming_command(
-            msg.text.trim(),
-            &socket_path,
-            &mut pending_trigger,
-            &mut trigger_history,
-            team_run_channel,
-            team_trigger_rate_limit,
-            msg.user_id,
-            &team_command_allowed_senders,
+            message.text.trim(),
+            &self.socket_path,
+            &mut self.pending_trigger,
+            &mut self.trigger_history,
+            self.team_run_channel,
+            self.team_trigger_rate_limit,
+            message.user_id,
+            &self.team_command_allowed_senders,
         )
         .await
         {
-            TelegramIncomingOutcome::Reply(text) => {
-                transport
-                    .send_message(OutgoingMessage { chat_id, text })
-                    .await
-                    .map_err(|e| {
-                        DaemonError::Internal(format!("send_message to chat {chat_id}: {e}"))
-                    })?;
-                continue;
-            }
-            TelegramIncomingOutcome::ForwardToChatTurn => {}
+            TelegramIncomingOutcome::Reply(text) => Some(text),
+            TelegramIncomingOutcome::ForwardToChatTurn => None,
         }
-
-        if let Some(gate_cmd) = gate_command::parse(msg.text.trim()) {
-            let result = session
-                .resolve_gate(gate_cmd.mission_id, gate_cmd.gate_id, gate_cmd.approved)
-                .await;
-            let reply = match result {
-                Ok(()) => {
-                    let status = if gate_cmd.approved { "approved" } else { "rejected" };
-                    format!("✓ Gate {status}.")
-                }
-                Err(e) => format!("✗ Gate resolve failed: {e}"),
-            };
-            transport
-                .send_message(OutgoingMessage { chat_id, text: reply })
-                .await
-                .map_err(|e| DaemonError::Internal(format!(
-                    "send_message to chat {chat_id}: {e}"
-                )))?;
-            if let Some((events, outcome)) = session.resumed_turn().await? {
-                let text = build_telegram_reply(&events, &outcome);
-                transport
-                    .send_message(OutgoingMessage { chat_id, text })
-                    .await
-                    .map_err(|e| DaemonError::Internal(format!(
-                        "send_message to chat {chat_id}: {e}"
-                    )))?;
-            }
-            continue;
-        }
-
-        // Note: the generic `/team ...` dispatch is now folded into
-        // `handle_telegram_incoming_command` above (it must run after
-        // `/team run` recognition within that single function for the
-        // ordering invariant to be testable) — nothing else to do here.
-
-        // Phase 45 — forward image data through IPC when present.
-        let (events, outcome) = if let Some(ref img) = msg.image {
-            use base64::Engine;
-            let encoder = base64::engine::general_purpose::STANDARD;
-            let att = crate::daemon_ipc::IpcAttachment {
-                media_type: img.media_type.clone(),
-                data_base64: encoder.encode(&img.data),
-                filename: None,
-            };
-            session
-                .submit_input_with_attachments(msg.text, vec![att])
-                .await?
-        } else {
-            session.submit_input(msg.text).await?
-        };
-
-        let buf = build_telegram_reply(&events, &outcome);
-
-        transport
-            .send_message(OutgoingMessage {
-                chat_id,
-                text: buf,
-            })
-            .await
-            .map_err(|e| DaemonError::Internal(format!(
-                "send_message to chat {chat_id}: {e}"
-            )))?;
     }
 
-    let _ = session.disconnect().await;
-    Ok(())
+    fn render(&self, events: &[StreamEventPayload], outcome: &str) -> String {
+        build_telegram_reply(events, outcome)
+    }
+
+    async fn send(&self, text: String) -> Result<(), String> {
+        let message = OutgoingMessage { chat_id: self.chat_id, text };
+        self.transport.send_message(message).await.map_err(|e| e.to_string())
+    }
 }
 
 /// Render accumulated `StreamEventPayload` events into a single
@@ -1065,7 +964,7 @@ mod tests {
     // call-site order relative to `team_command::parse`. Proven
     // empirically: in a throwaway worktree, moving
     // `handle_telegram_team_run_message`'s call site in
-    // `run_telegram_daemon_chat_task` to AFTER the generic
+    // the per-chat loop to AFTER the generic
     // `team_command::parse` dispatch (reintroducing the original bug)
     // left all 1270 tests passing. This test calls
     // `handle_telegram_incoming_command` — the function that now owns

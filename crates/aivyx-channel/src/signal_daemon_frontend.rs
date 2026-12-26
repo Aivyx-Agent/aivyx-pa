@@ -16,10 +16,11 @@ use aivyx_signal::policy::{OncePerSender, SignalPolicy};
 use aivyx_signal::session::{route, send_reply, turn_text, Routed};
 use aivyx_signal::transport::{SignalTransport, TransportError};
 
-use crate::daemon_client::DaemonSession;
+use crate::chat_session::{ChatSession, answer_text};
 use crate::daemon_ipc::FrontendType;
 use crate::daemon_server::DaemonError;
 use crate::gate_command;
+use crate::team_command::sender_allowed;
 use crate::team_trigger_state::PendingTrigger;
 
 /// The daemon-side channel for `FrontendType::Signal` connections.
@@ -82,11 +83,11 @@ const MAX_SENDER_SESSIONS: usize = 8;
 struct Sessions {
     socket_path: PathBuf,
     role: Option<String>,
-    open: VecDeque<(String, DaemonSession)>,
+    open: VecDeque<(String, ChatSession)>,
 }
 
 impl Sessions {
-    async fn for_sender(&mut self, sender: &str) -> Result<&mut DaemonSession, DaemonError> {
+    async fn for_sender(&mut self, sender: &str) -> &mut ChatSession {
         if let Some(i) = self.open.iter().position(|(s, _)| s == sender) {
             let entry = self.open.remove(i).expect("index from position");
             self.open.push_back(entry);
@@ -94,18 +95,18 @@ impl Sessions {
             if self.open.len() >= MAX_SENDER_SESSIONS
                 && let Some((_, old)) = self.open.pop_front()
             {
-                let _ = old.disconnect().await;
+                old.close().await;
             }
-            let s = DaemonSession::connect(&self.socket_path, self.role.clone(), Some(FrontendType::Signal))
-                .await?;
+            let s =
+                ChatSession::new(self.socket_path.clone(), self.role.clone(), FrontendType::Signal);
             self.open.push_back((sender.to_string(), s));
         }
-        Ok(&mut self.open.back_mut().expect("just pushed").1)
+        &mut self.open.back_mut().expect("just pushed").1
     }
 
     async fn close_all(&mut self) {
         for (_, s) in self.open.drain(..) {
-            let _ = s.disconnect().await;
+            s.close().await;
         }
     }
 }
@@ -124,9 +125,9 @@ fn settle(what: &str, r: Result<(), TransportError>) -> Result<(), DaemonError> 
 
 /// Runs the Signal channel against a running daemon. `state_dir` is the
 /// instance's `signal_dir()` (it holds the lock). An unregistered account
-/// or a second running channel is `DaemonError::ChannelFatal` (no
-/// in-process fallback can help); a daemon failure is another error, so
-/// the binary falls back.
+/// or a second running channel is `DaemonError::ChannelFatal`; a daemon
+/// that is gone for a while is told to the sender, and the next message
+/// tries again.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_signal_daemon_session<T: SignalTransport + ?Sized>(
     transport: &T,
@@ -229,40 +230,31 @@ async fn pump<T: SignalTransport + ?Sized>(
             settle("send", send_reply(transport, &sender, &reply, &[]).await)?;
             continue;
         }
-        if let Some(gate) = gate_command::parse(first_line) {
-            let session = sessions.for_sender(&sender).await?;
-            let reply = match session
-                .resolve_gate(gate.mission_id, gate.gate_id, gate.approved)
-                .await
-            {
-                Ok(()) => format!(
-                    "✓ Gate {}.",
-                    if gate.approved { "approved" } else { "rejected" }
-                ),
-                Err(e) => format!("✗ Gate resolve failed: {e}"),
-            };
+        // Any allowed sender may talk to the assistant; approving someone's
+        // mission takes the list that guards `/team`, as in the other apps.
+        let gate = gate_command::parse(first_line);
+        if gate.is_some() && !sender_allowed(team_command_allowed_senders, &sender) {
+            let reply = "✗ you are not authorized to approve or reject mission gates \
+                         (list your number in `team_command_allowed_senders`).";
+            settle("send", send_reply(transport, &sender, reply, &[]).await)?;
+            continue;
+        }
+        if let Some(gate) = gate {
+            let session = sessions.for_sender(&sender).await;
+            let reply = session.resolve_gate(gate).await;
             settle("send", send_reply(transport, &sender, &reply, &[]).await)?;
-            if let Some((events, outcome)) = session.resumed_turn().await? {
-                let reply = crate::daemon_ipc::chat_reply(
-                    crate::discord_daemon_frontend::render_events_for_discord(&events),
-                    &events,
-                    &outcome,
-                );
+            if let Some(answer) = session.resumed_turn().await {
+                let reply = answer_text(answer);
                 settle("send", send_reply(transport, &sender, &reply, &[]).await)?;
             }
             continue;
         }
         let (text, notes) = turn_text(&m);
-        let session = sessions.for_sender(&sender).await?;
+        let session = sessions.for_sender(&sender).await;
         settle("typing", transport.typing(&sender, false).await)?;
-        let submitted = session.submit_input(text).await;
+        let answer = session.turn(text, Vec::new()).await;
         settle("typing", transport.typing(&sender, true).await)?;
-        let (events, outcome) = submitted?;
-        let reply = crate::daemon_ipc::chat_reply(
-            crate::discord_daemon_frontend::render_events_for_discord(&events),
-            &events,
-            &outcome,
-        );
+        let reply = answer_text(answer);
         settle("send", send_reply(transport, &sender, &reply, &notes).await)?;
     }
 }
@@ -313,32 +305,58 @@ mod tests {
         assert!(e.to_string().contains("connect signal"), "{e}");
     }
 
-    #[tokio::test]
-    async fn a_missing_daemon_is_not_channel_fatal_so_the_binary_falls_back() {
-        let dir = tempfile::tempdir().unwrap();
-        let t = ScriptedTransport::new(vec![Inbound::Text(TextMessage {
+    fn text(text: &str) -> Inbound {
+        Inbound::Text(TextMessage {
             sender_number: Some(ME.into()),
             sender_uuid: None,
             timestamp: 1,
-            text: "hello".into(),
+            text: text.into(),
             attachments: 0,
-        })])
-        .with_identity(ME, TrustLevel::TrustedVerified, "1");
-        let r = run_signal_daemon_session(
+        })
+    }
+
+    /// What the sender got back for `message` with no daemon to reach.
+    async fn replies_without_a_daemon(message: &str, team: Vec<String>) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let t = ScriptedTransport::new(vec![text(message)])
+            .with_identity(ME, TrustLevel::TrustedVerified, "1");
+        let shutdown = CancellationToken::new();
+        let s2 = shutdown.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            s2.cancel();
+        });
+        run_signal_daemon_session(
             &t,
             &policy(),
             dir.path(),
             PathBuf::from("/nonexistent.sock"),
             None,
-            CancellationToken::new(),
+            shutdown,
             false,
             None,
-            vec![],
+            team,
         )
-        .await;
-        assert!(matches!(r, Err(ref e) if !matches!(e, DaemonError::ChannelFatal(_))), "{r:?}");
+        .await
+        .expect("the channel goes on");
         // No typing indicator is left running.
         assert!(t.typing_events().await.last().is_none_or(|(_, stop)| *stop));
+        t.sent().await.into_iter().map(|m| m.1).collect()
+    }
+
+    #[tokio::test]
+    async fn a_daemon_that_is_gone_is_told_to_the_sender_and_the_channel_goes_on() {
+        let sent = replies_without_a_daemon("hello", vec![]).await;
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].contains("can't reach"), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn only_listed_senders_resolve_gates() {
+        let sent = replies_without_a_daemon("/approve m1 g1", vec![]).await;
+        assert!(sent[0].contains("not authorized to approve"), "{sent:?}");
+        let sent = replies_without_a_daemon("/approve m1 g1", vec![ME.into()]).await;
+        assert!(sent[0].contains("can't reach"), "it was tried: {sent:?}");
     }
 
     #[tokio::test]

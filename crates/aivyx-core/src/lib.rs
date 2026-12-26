@@ -43,6 +43,7 @@ pub mod schema;
 pub mod secret_guard;
 pub mod sensitive_paths;
 pub mod skill_proposer;
+pub mod split_message;
 pub mod textual_tool_call;
 pub mod tools;
 
@@ -93,6 +94,7 @@ use aivyx_capability::{CapabilitySet, Scope};
 
 // Re-export the cancellation token so downstream crates don't need to
 // pick up `tokio-util` just to reference the type in function signatures.
+pub use split_message::split_message;
 pub use tokio_util::sync::CancellationToken;
 
 // Re-export the shared Landlock+seccomp process confiner so aivyx-cli

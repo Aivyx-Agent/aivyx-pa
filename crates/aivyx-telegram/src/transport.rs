@@ -193,6 +193,9 @@ impl ReqwestTransport {
     }
 }
 
+/// Telegram refuses a longer message; a longer reply is sent in parts.
+const MAX_MESSAGE: usize = 4096;
+
 #[async_trait]
 impl TelegramTransport for ReqwestTransport {
     async fn get_updates(
@@ -281,15 +284,17 @@ impl TelegramTransport for ReqwestTransport {
         use frankenstein::AsyncTelegramApi;
         use frankenstein::methods::SendMessageParams;
 
-        let params = SendMessageParams::builder()
-            .chat_id(msg.chat_id)
-            .text(msg.text)
-            .build();
+        for part in aivyx_core::split_message(&msg.text, MAX_MESSAGE) {
+            let params = SendMessageParams::builder()
+                .chat_id(msg.chat_id)
+                .text(part)
+                .build();
 
-        self.bot
-            .send_message(&params)
-            .await
-            .map_err(|e| TransportError::Platform(format!("send_message: {e}")))?;
+            self.bot
+                .send_message(&params)
+                .await
+                .map_err(|e| TransportError::Platform(format!("send_message: {e}")))?;
+        }
         Ok(())
     }
 }

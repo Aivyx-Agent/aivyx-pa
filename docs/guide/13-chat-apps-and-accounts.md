@@ -22,8 +22,13 @@ Setting one up has three parts:
    messages from anywhere else are treated as strangers and can do almost
    nothing. Leave it unset only if the bot is truly private.
 3. **Start the bot:** `aivyx-pa --channel telegram` (or `discord`, `slack`).
-   The bot runs for as long as that command does — it connects to your
-   running daemon, so keep it open (or run it as its own service).
+   The bot runs for as long as that command does, so keep it open (or run it
+   as its own service). Start the daemon first: the bot then passes messages
+   to it, and connects again if the daemon restarts. Without a daemon the
+   command answers by itself, and a daemon can't start until you stop it.
+
+`/cancel` stops the answer the assistant is working on. Anything else you send
+meanwhile waits its turn.
 
 Saving a token in the Studio (**Notifications → Channel adapters**) stores it,
 but doesn't start the bot by itself — step 3 does.
@@ -126,7 +131,7 @@ Good to know:
   The daemon can stay up.
 - **`/cancel` with the daemon.** When `--channel matrix` runs through the
   daemon, `/cancel` is read between turns, so it can't stop a turn already
-  running (same as Discord). Run without the daemon, it cancels the
+  running. Run without the daemon, it cancels the
   current turn. `/team` and gate commands work only through the daemon.
 - **If the device is logged out** (say, from your Matrix app), the channel
   stops and tells you to run `aivyx-pa connect matrix` again. It doesn't
@@ -288,7 +293,8 @@ Good to know:
   assistant's replies.
 - **`/cancel`** stops the current turn when the channel runs without the
   daemon; through the daemon it's read between turns. `/team` and gate
-  commands work only through the daemon.
+  commands work only through the daemon, and only for the numbers you list in
+  `team_command_allowed_senders`.
 - **`signal.send`** only messages numbers in `send_to`, needs the trusted
   terminal or Studio (it's not available inside a Signal turn), and asks you
   to approve every send (unless you turned off confirmations with `[access]

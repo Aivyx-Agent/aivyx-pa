@@ -156,6 +156,19 @@ All notable changes to Aivyx are recorded here. This project adheres to
   keeps the facts from an answer that was cut off.
 - PA can't get around its 15-minute limit for its own schedules with two times
   close together.
+- Chat apps work with a running daemon. `aivyx-pa --channel telegram` (and the
+  other apps) refused to start next to one, and without one Telegram, Discord
+  and Slack started but never answered. The bot now passes messages to the
+  daemon, without your passphrase (Matrix still needs it), and answers by itself
+  when none is running.
+- A long answer reaches Telegram and Discord, as several messages. It was refused
+  by the app, and the chat stopped answering.
+- A chat goes on after a message couldn't be sent or the daemon restarted, and
+  says so when the daemon can't be reached. The next message was lost.
+- `/cancel` stops a running answer in Telegram, Discord and Slack.
+- A board task you send back is shown its last result, so "make it shorter" works.
+- `remind.set` refuses a time that has passed or is in milliseconds.
+- A locked PA keeps running when a connection or an unlock attempt fails.
 
 ### Security
 
@@ -165,7 +178,7 @@ All notable changes to Aivyx are recorded here. This project adheres to
   tokens of the GitHub CLI, Cargo, PyPI, Vault and rclone, and shell histories.
 - A bot without an allowlist answers anyone who finds it. Such a chat no longer
   gets your memories, profile, secret names or field notes, and can't add to
-  your memory or change the persona. Set `chat_filter` (Telegram) or
+  your memory or change the persona. Set `chat_id` (Telegram) or
   `channel_id` (Discord, Slack) to use your own bot fully.
 - MCP servers no longer inherit Aivyx PA's environment, which can hold your store
   passphrase and bot tokens. They get `PATH`, `HOME`, the locale and the like. If
@@ -179,6 +192,9 @@ All notable changes to Aivyx are recorded here. This project adheres to
   tools. One the agent set up can only name a role the agent may switch to.
 - With `[studio] insecure_no_auth`, a web page could open the Studio's connection
   from another site by using a very long address.
+- On Signal, only senders in `team_command_allowed_senders` can approve or reject
+  a mission's gates, as in the other apps. **Add your number** if you do this
+  from Signal.
 
 ## [2.6.0] - 2026-12-26
 

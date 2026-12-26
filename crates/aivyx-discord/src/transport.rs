@@ -173,6 +173,9 @@ impl TwilightTransport {
     }
 }
 
+/// Discord refuses a longer message; a longer reply is sent in parts.
+const MAX_MESSAGE: usize = 2000;
+
 #[async_trait]
 impl DiscordTransport for TwilightTransport {
     async fn next_message(&self) -> Result<IncomingMessage, TransportError> {
@@ -224,11 +227,13 @@ impl DiscordTransport for TwilightTransport {
         use twilight_model::id::{Id, marker::ChannelMarker};
 
         let channel_id: Id<ChannelMarker> = Id::new(msg.channel_id);
-        self.http
-            .create_message(channel_id)
-            .content(&msg.text)
-            .await
-            .map_err(|e| TransportError::Platform(format!("create_message: {e}")))?;
+        for part in aivyx_core::split_message(&msg.text, MAX_MESSAGE) {
+            self.http
+                .create_message(channel_id)
+                .content(&part)
+                .await
+                .map_err(|e| TransportError::Platform(format!("create_message: {e}")))?;
+        }
         Ok(())
     }
 }

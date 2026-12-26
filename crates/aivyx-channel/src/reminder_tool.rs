@@ -56,6 +56,23 @@ pub fn parse_at(value: &Value) -> Result<i64, String> {
         .to_string())
 }
 
+/// Refuses a time that is over (it would fire at once, and a wrong year or
+/// time zone is the usual reason) or that was given in milliseconds.
+fn check_ahead(due_unix: i64, now: i64) -> Result<(), String> {
+    // Year 5138 in seconds; in milliseconds, 1973.
+    if due_unix >= 100_000_000_000 {
+        return Err("`at` looks like milliseconds; give unix seconds".to_string());
+    }
+    if due_unix < now - 60 {
+        let shown = chrono::DateTime::from_timestamp(now, 0).map(|t| t.to_rfc3339());
+        return Err(format!(
+            "`at` is in the past: it is now {} ({now})",
+            shown.unwrap_or_default()
+        ));
+    }
+    Ok(())
+}
+
 fn missing_store(id: ToolId) -> ToolOutcome {
     ToolOutcome::Failed(AivyxError::Tool {
         tool: id,
@@ -161,6 +178,9 @@ impl Tool for RemindSetTool {
             Some(Err(e)) => return fail(self.id, &e),
             None => return fail(self.id, "`at` is required"),
         };
+        if let Err(e) = check_ahead(due_unix, now_unix()) {
+            return fail(self.id, &e);
+        }
         let message = match input.get("message").and_then(|v| v.as_str()) {
             Some(m) if !m.trim().is_empty() => m.trim().to_string(),
             _ => return fail(self.id, "`message` must be a non-empty string"),
@@ -461,6 +481,16 @@ mod tests {
         assert!(parse_at(&json!(true)).is_err());
     }
 
+    #[test]
+    fn a_time_that_is_over_or_in_milliseconds_is_refused() {
+        let now = 1_800_000_000;
+        assert!(check_ahead(now + 60, now).is_ok());
+        assert!(check_ahead(now - 30, now).is_ok(), "just now still fires");
+        let e = check_ahead(now - 86_400, now).unwrap_err();
+        assert!(e.contains("in the past") && e.contains("2027-01-15"), "{e}");
+        assert!(check_ahead(now * 1000, now).unwrap_err().contains("milliseconds"));
+    }
+
     fn scopes_correct() {
         assert_eq!(
             RemindSetTool::new().required_scope(&json!({})).base(),
@@ -509,13 +539,13 @@ mod tests {
         // set
         let out = set
             .execute(
-                json!({ "at": 1_700_000_000_i64, "message": "call mom" }),
+                json!({ "at": 4_000_000_000_i64, "message": "call mom" }),
                 &ctx,
             )
             .await;
         let id = match out {
             ToolOutcome::Completed { output, .. } => {
-                assert_eq!(output["due_unix"], 1_700_000_000_i64);
+                assert_eq!(output["due_unix"], 4_000_000_000_i64);
                 output["id"].as_str().unwrap().to_string()
             }
             other => panic!("expected Completed, got {other:?}"),

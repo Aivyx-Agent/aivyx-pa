@@ -2,7 +2,7 @@
 //! applies `aivyx_matrix::policy`; only policy-approved turns are
 //! submitted to the daemon over IPC. Mirrors `discord_daemon_frontend`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use aivyx_core::{
@@ -14,7 +14,7 @@ use aivyx_matrix::policy::{
 };
 use aivyx_matrix::transport::{MatrixTransport, OutgoingMessage, TransportError};
 
-use crate::daemon_client::DaemonSession;
+use crate::chat_session::{ChatSession, answer_text};
 use crate::daemon_ipc::FrontendType;
 use crate::daemon_server::DaemonError;
 use crate::gate_command;
@@ -73,27 +73,22 @@ impl ChannelContext for MatrixDaemonChannel {
     }
 }
 
-/// Apply the failure rule to a Matrix call: Unauthorized ends the session
-/// (`DaemonError::ChannelFatal`, so the binary doesn't fall back
-/// in-process); anything else is logged and the turn's outcome stands.
-async fn settle(
-    session: DaemonSession,
-    what: &str,
-    result: Result<(), TransportError>,
-) -> Result<DaemonSession, DaemonError> {
+/// A Matrix call's error: Unauthorized ends the channel, anything else is
+/// logged and the turn's outcome stands.
+fn settle(what: &str, result: Result<(), TransportError>) -> Result<(), DaemonError> {
     match result {
-        Ok(()) => Ok(session),
-        Err(e) if e.is_fatal() => {
-            let _ = session.disconnect().await;
-            Err(DaemonError::ChannelFatal(e.to_string()))
-        }
+        Ok(()) => Ok(()),
+        Err(e) if e.is_fatal() => Err(DaemonError::ChannelFatal(e.to_string())),
         Err(e) => {
             eprintln!("aivyx-matrix(daemon): {what} failed: {e}");
-            Ok(session)
+            Ok(())
         }
     }
 }
 
+/// Runs the Matrix channel against a running daemon. Only something that
+/// can't be retried ends it; a daemon that is gone for a while is told to
+/// the room, and the next message tries again.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_matrix_daemon_session<T: MatrixTransport + 'static>(
     transport: Arc<T>,
@@ -115,8 +110,33 @@ pub async fn run_matrix_daemon_session<T: MatrixTransport + 'static>(
             policy.room_filter
         )));
     }
-    let mut session =
-        DaemonSession::connect(&socket_path, role, Some(FrontendType::Matrix)).await?;
+    let mut session = ChatSession::new(socket_path.clone(), role, FrontendType::Matrix);
+    let result = pump(
+        transport,
+        policy,
+        &socket_path,
+        &mut session,
+        shutdown,
+        team_run_channel,
+        team_trigger_rate_limit,
+        &team_command_allowed_senders,
+    )
+    .await;
+    session.close().await;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pump<T: MatrixTransport + 'static>(
+    transport: Arc<T>,
+    policy: MatrixPolicy,
+    socket_path: &Path,
+    session: &mut ChatSession,
+    shutdown: CancellationToken,
+    team_run_channel: bool,
+    team_trigger_rate_limit: Option<u32>,
+    team_command_allowed_senders: &[String],
+) -> Result<(), DaemonError> {
     let (mut asked, mut told) = (OncePerRoom::new(), OncePerRoom::new());
     let mut pending: Option<PendingTrigger<String>> = None;
     let mut history = Vec::new();
@@ -129,21 +149,18 @@ pub async fn run_matrix_daemon_session<T: MatrixTransport + 'static>(
     loop {
         let inbound = tokio::select! {
             biased;
-            _ = shutdown.cancelled() => break,
+            _ = shutdown.cancelled() => return Ok(()),
             res = transport.next_inbound() => match res {
                 Ok(i) => {
                     backoff = std::time::Duration::from_secs(1);
                     i
                 }
                 // Logged out, or the sync died: no retry can help.
-                Err(e) if e.is_fatal() => {
-                    let _ = session.disconnect().await;
-                    return Err(DaemonError::ChannelFatal(e.to_string()));
-                }
+                Err(e) if e.is_fatal() => return Err(DaemonError::ChannelFatal(e.to_string())),
                 Err(e) => {
                     eprintln!("aivyx-matrix(daemon): {e}; retrying in {}s", backoff.as_secs());
                     tokio::select! {
-                        _ = shutdown.cancelled() => break,
+                        _ = shutdown.cancelled() => return Ok(()),
                         _ = tokio::time::sleep(backoff) => {}
                     }
                     backoff = (backoff * 2).min(std::time::Duration::from_secs(60));
@@ -156,90 +173,65 @@ pub async fn run_matrix_daemon_session<T: MatrixTransport + 'static>(
             Action::AskToVerify { room_id } => {
                 if asked.first(&room_id) {
                     let r = send(room_id, ASK_TO_VERIFY.into()).await;
-                    session = settle(session, "send", r).await?;
+                    settle("send", r)?;
                 }
                 continue;
             }
             Action::CantDecrypt { room_id } => {
                 if told.first(&room_id) {
                     let r = send(room_id, CANT_DECRYPT.into()).await;
-                    session = settle(session, "send", r).await?;
+                    settle("send", r)?;
                 }
                 continue;
             }
             Action::Join { room_id } => {
                 let r = transport.join_room(&room_id).await;
-                session = settle(session, "join", r).await?;
+                settle("join", r)?;
                 continue;
             }
             Action::Decline { room_id } => {
                 let r = transport.decline_invite(&room_id).await;
-                session = settle(session, "decline", r).await?;
+                settle("decline", r)?;
                 continue;
             }
             Action::Ignore => continue,
         };
         let text = m.text.trim().to_string();
+        // Read between turns, so it can't stop one already running.
         if text == "/cancel" {
-            let _ = session.cancel_turn().await;
             continue;
         }
         if let Some(reply) = crate::channel_team_chain::handle_team_command(
             FrontendType::Matrix,
             &text,
-            &socket_path,
+            socket_path,
             &mut pending,
             &mut history,
             team_run_channel,
             team_trigger_rate_limit,
             m.sender.clone(),
-            &team_command_allowed_senders,
+            team_command_allowed_senders,
         )
         .await
         {
             let r = send(m.room_id.clone(), reply).await;
-            session = settle(session, "send", r).await?;
+            settle("send", r)?;
             continue;
         }
         if let Some(gate) = gate_command::parse(&text) {
-            let reply = match session
-                .resolve_gate(gate.mission_id, gate.gate_id, gate.approved)
-                .await
-            {
-                Ok(()) => format!(
-                    "✓ Gate {}.",
-                    if gate.approved {
-                        "approved"
-                    } else {
-                        "rejected"
-                    }
-                ),
-                Err(e) => format!("✗ Gate resolve failed: {e}"),
-            };
+            let reply = session.resolve_gate(gate).await;
             let r = send(m.room_id.clone(), reply).await;
-            session = settle(session, "send", r).await?;
-            if let Some((events, outcome)) = session.resumed_turn().await? {
-                let reply = crate::daemon_ipc::chat_reply(
-                    crate::discord_daemon_frontend::render_events_for_discord(&events),
-                    &events,
-                    &outcome,
-                );
-                let r = send(m.room_id.clone(), reply).await;
-                session = settle(session, "send", r).await?;
+            settle("send", r)?;
+            if let Some(answer) = session.resumed_turn().await {
+                let r = send(m.room_id.clone(), answer_text(answer)).await;
+                settle("send", r)?;
             }
             continue;
         }
-        let (events, outcome) = session.submit_input(m.text).await?;
-        let reply = crate::daemon_ipc::chat_reply(
-            crate::discord_daemon_frontend::render_events_for_discord(&events),
-            &events,
-            &outcome,
-        );
-        let r = send(m.room_id, reply).await;
-        session = settle(session, "send", r).await?;
+        let answer = session.turn(m.text, Vec::new()).await;
+        let r = send(m.room_id, answer_text(answer)).await;
+        settle("send", r)?;
     }
-    let _ = session.disconnect().await;
-    Ok(())
 }
 
 #[cfg(test)]

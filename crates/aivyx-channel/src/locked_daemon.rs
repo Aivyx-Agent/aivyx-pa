@@ -191,7 +191,16 @@ pub async fn run_locked(cfg: LockedConfig) -> Result<LockedOutcome, String> {
         until: None,
     };
     loop {
-        let (stream, _) = listener.accept().await.map_err(|e| e.to_string())?;
+        // One failed connection must not end the daemon: nothing else can
+        // unlock the store.
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(e) => {
+                eprintln!("aivyx-pa: accepting a connection while locked failed: {e}");
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                continue;
+            }
+        };
         let (mut r, mut w) = stream.into_split();
         send(
             &mut w,
@@ -237,8 +246,14 @@ pub async fn run_locked(cfg: LockedConfig) -> Result<LockedOutcome, String> {
                         Err(CardUnlockError::EntryDoesNotOpen { serial })
                     }
                 })
-                .await
-                .map_err(|e| e.to_string())?;
+                .await;
+                let res = match res {
+                    Ok(res) => res,
+                    Err(e) => {
+                        send(&mut w, &failed("other", format!("the unlock stopped: {e}"), None)).await;
+                        continue;
+                    }
+                };
                 match res {
                     Ok((key, serial)) => {
                         send(
@@ -268,7 +283,7 @@ pub async fn run_locked(cfg: LockedConfig) -> Result<LockedOutcome, String> {
                     derive(&passphrase).map(|k| Some(k).filter(|k| verify(k)))
                 })
                 .await
-                .map_err(|e| e.to_string())?;
+                .unwrap_or_else(|e| Err(e.to_string()));
                 match key {
                     // Not a wrong guess (the salt file, Argon2): log the
                     // reason (never the input) and don't count it.

@@ -16,7 +16,6 @@
 //! confirming the daemon-frontend shape is reusable across
 //! SemiTrusted adapters.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -28,7 +27,8 @@ use aivyx_discord::transport::{
     DiscordTransport, IncomingMessage, OutgoingMessage, TwilightTransport,
 };
 
-use crate::daemon_client::{self, DaemonSession};
+use crate::chat_session::{run_chat_task, Chat, ChatSession, Routes};
+use crate::daemon_client;
 use crate::daemon_ipc::{FrontendType, StreamEventPayload};
 use crate::daemon_server::DaemonError;
 use crate::gate_command;
@@ -137,11 +137,6 @@ impl ChannelContext for DiscordDaemonChannel {
 // Multi-channel pump
 // ---------------------------------------------------------------------------
 
-struct ChannelRoute {
-    sender: tokio::sync::mpsc::Sender<IncomingMessage>,
-    handle: tokio::task::JoinHandle<Result<(), DaemonError>>,
-}
-
 /// Routing-level drop-filter: `true` iff `channel_id` may be routed to
 /// a session. `filter: None` (no `[discord] channel_id`
 /// configured) accepts every channel. Mirrors
@@ -171,7 +166,7 @@ pub async fn run_discord_daemon_multi_session(
     team_trigger_rate_limit: Option<u32>,
     team_command_allowed_senders: Vec<u64>,
 ) -> Result<(), DaemonError> {
-    let mut routes: HashMap<u64, ChannelRoute> = HashMap::new();
+    let mut routes = Routes::new();
 
     loop {
         if shutdown.is_cancelled() {
@@ -198,49 +193,25 @@ pub async fn run_discord_daemon_multi_session(
         }
 
         let channel_id = msg.channel_id;
-
-        let route = routes.entry(channel_id).or_insert_with(|| {
-            let (tx, rx) = tokio::sync::mpsc::channel(32);
-            let transport_clone = Arc::clone(&transport);
-            let sp = socket_path.clone();
-            let role_clone = role.clone();
-            let shutdown_clone = shutdown.clone();
-            let team_command_allowed_senders = team_command_allowed_senders.clone();
-            let handle = tokio::spawn(async move {
-                run_discord_daemon_channel_task(
-                    transport_clone,
-                    channel_id,
-                    sp,
-                    role_clone,
-                    rx,
-                    shutdown_clone,
-                    team_run_channel,
-                    team_trigger_rate_limit,
-                    team_command_allowed_senders,
-                )
-                .await
-            });
-            ChannelRoute { sender: tx, handle }
-        });
-
-        if let Err(e) = route.sender.send(msg).await {
-            eprintln!(
-                "aivyx-discord(daemon): channel {channel_id} mailbox send failed ({e}); dropping route"
-            );
-            routes.remove(&channel_id);
-        }
+        let start = |mailbox| {
+            let chat = DiscordChat {
+                transport: Arc::clone(&transport),
+                channel_id,
+                socket_path: socket_path.clone(),
+                pending_trigger: None,
+                trigger_history: Vec::new(),
+                team_run_channel,
+                team_trigger_rate_limit,
+                team_command_allowed_senders: team_command_allowed_senders.clone(),
+            };
+            let session =
+                ChatSession::new(socket_path.clone(), role.clone(), FrontendType::Discord);
+            tokio::spawn(run_chat_task(chat, session, mailbox, shutdown.clone()))
+        };
+        routes.deliver(channel_id, msg, start).await;
     }
 
-    let drained: Vec<(u64, ChannelRoute)> = routes.drain().collect();
-    for (_channel_id, ChannelRoute { sender, handle }) in drained {
-        drop(sender);
-        match handle.await {
-            Ok(Err(e)) => eprintln!("aivyx-discord(daemon): inner task error: {e}"),
-            Err(e) => eprintln!("aivyx-discord(daemon): inner task join failed: {e}"),
-            Ok(Ok(())) => {}
-        }
-    }
-
+    routes.finish().await;
     Ok(())
 }
 
@@ -258,7 +229,7 @@ enum DiscordChatOutcome {
     NotHandled,
 }
 
-/// Extracted from `run_discord_daemon_channel_task` specifically so the
+/// Extracted from the per-chat loop specifically so the
 /// ordering invariant (the pending-confirm check and `/team run`
 /// recognition MUST be checked before the generic `team_command`
 /// dispatch, or `/team run` becomes permanently unreachable dead code —
@@ -460,135 +431,56 @@ async fn handle_discord_incoming_command(
     DiscordIncomingOutcome::ForwardToChatTurn
 }
 
-/// Per-channel inner task: connect a `DaemonSession`, submit
-/// turns, accumulate streamed events, send one Discord message
-/// per turn. Mirrors `run_telegram_daemon_chat_task` from Phase
-/// 19.
-#[allow(clippy::too_many_arguments)]
-async fn run_discord_daemon_channel_task(
+/// One Discord channel, for [`run_chat_task`].
+struct DiscordChat {
     transport: Arc<TwilightTransport>,
     channel_id: u64,
     socket_path: PathBuf,
-    role: Option<String>,
-    mut mailbox: tokio::sync::mpsc::Receiver<IncomingMessage>,
-    shutdown: CancellationToken,
+    pending_trigger: Option<PendingTrigger<u64>>,
+    trigger_history: Vec<Instant>,
     team_run_channel: bool,
     team_trigger_rate_limit: Option<u32>,
     team_command_allowed_senders: Vec<u64>,
-) -> Result<(), DaemonError> {
-    let mut session = DaemonSession::connect(
-        &socket_path,
-        role,
-        Some(FrontendType::Discord),
-    )
-    .await?;
+}
 
-    let mut pending_trigger: Option<PendingTrigger<u64>> = None;
-    let mut trigger_history: Vec<Instant> = Vec::new();
+#[async_trait::async_trait]
+impl Chat for DiscordChat {
+    type Message = IncomingMessage;
 
-    loop {
-        let msg = tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => break,
-            maybe_msg = mailbox.recv() => match maybe_msg {
-                Some(m) => m,
-                None => break,
-            }
-        };
+    fn name(&self) -> String {
+        format!("Discord channel {}", self.channel_id)
+    }
 
-        if msg.text.trim() == "/cancel" {
-            let _ = session.cancel_turn().await;
-            continue;
-        }
+    fn text<'a>(&self, message: &'a IncomingMessage) -> &'a str {
+        &message.text
+    }
 
-        // Piece C — the full `/team run` vs. generic `/team ...` precedence
-        // chain lives in `handle_discord_incoming_command`, extracted
-        // specifically so this ordering (both MUST run in the right order,
-        // or `/team run` becomes permanently unreachable dead code) is
-        // itself directly testable, not just each piece's own internal
-        // correctness. See that function's own doc comment.
+    async fn command(&mut self, message: &IncomingMessage) -> Option<String> {
         match handle_discord_incoming_command(
-            msg.text.trim(),
-            &socket_path,
-            &mut pending_trigger,
-            &mut trigger_history,
-            team_run_channel,
-            team_trigger_rate_limit,
-            msg.author_id,
-            &team_command_allowed_senders,
+            message.text.trim(),
+            &self.socket_path,
+            &mut self.pending_trigger,
+            &mut self.trigger_history,
+            self.team_run_channel,
+            self.team_trigger_rate_limit,
+            message.author_id,
+            &self.team_command_allowed_senders,
         )
         .await
         {
-            DiscordIncomingOutcome::Reply(text) => {
-                transport
-                    .send_message(OutgoingMessage { channel_id, text })
-                    .await
-                    .map_err(|e| {
-                        DaemonError::Internal(format!(
-                            "send_message to channel {channel_id}: {e}"
-                        ))
-                    })?;
-                continue;
-            }
-            DiscordIncomingOutcome::ForwardToChatTurn => {}
+            DiscordIncomingOutcome::Reply(text) => Some(text),
+            DiscordIncomingOutcome::ForwardToChatTurn => None,
         }
-
-        if let Some(gate_cmd) = gate_command::parse(msg.text.trim()) {
-            let result = session
-                .resolve_gate(gate_cmd.mission_id, gate_cmd.gate_id, gate_cmd.approved)
-                .await;
-            let reply = match result {
-                Ok(()) => {
-                    let status = if gate_cmd.approved { "approved" } else { "rejected" };
-                    format!("✓ Gate {status}.")
-                }
-                Err(e) => format!("✗ Gate resolve failed: {e}"),
-            };
-            transport
-                .send_message(OutgoingMessage { channel_id, text: reply })
-                .await
-                .map_err(|e| {
-                    DaemonError::Internal(format!(
-                        "send_message to channel {channel_id}: {e}"
-                    ))
-                })?;
-            if let Some((events, outcome)) = session.resumed_turn().await? {
-                let text = build_discord_reply(&events, &outcome);
-                transport
-                    .send_message(OutgoingMessage { channel_id, text })
-                    .await
-                    .map_err(|e| {
-                        DaemonError::Internal(format!(
-                            "send_message to channel {channel_id}: {e}"
-                        ))
-                    })?;
-            }
-            continue;
-        }
-
-        // Note: the generic `/team ...` dispatch is now folded into
-        // `handle_discord_incoming_command` above (it must run after
-        // `/team run` recognition within that single function for the
-        // ordering invariant to be testable) — nothing else to do here.
-
-        let (events, outcome) = session.submit_input(msg.text).await?;
-        let buf = build_discord_reply(&events, &outcome);
-
-        transport
-            .send_message(OutgoingMessage {
-                channel_id,
-                text: buf,
-            })
-            .await
-            .map_err(|e| {
-                DaemonError::Internal(format!(
-                    "send_message to channel {channel_id}: {e}"
-                ))
-            })?;
     }
 
-    let _ = session.disconnect().await;
-    Ok(())
+    fn render(&self, events: &[StreamEventPayload], outcome: &str) -> String {
+        build_discord_reply(events, outcome)
+    }
+
+    async fn send(&self, text: String) -> Result<(), String> {
+        let message = OutgoingMessage { channel_id: self.channel_id, text };
+        self.transport.send_message(message).await.map_err(|e| e.to_string())
+    }
 }
 
 /// Render accumulated `StreamEventPayload` events into a single

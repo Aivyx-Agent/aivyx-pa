@@ -92,29 +92,9 @@ pub fn turn_text(m: &TextMessage) -> (String, Vec<String>) {
     (text, notes)
 }
 
-/// `text` in parts of at most [`MAX_PART`] characters, cut at a line break
-/// (else a space) where one is close to the limit.
+/// `text` in parts of at most [`MAX_PART`] characters.
 pub fn split_reply(text: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut rest = text.trim();
-    while rest.chars().count() > MAX_PART {
-        let limit = rest
-            .char_indices()
-            .nth(MAX_PART)
-            .map_or(rest.len(), |(i, _)| i);
-        let window = &rest[..limit];
-        let cut = window
-            .rfind('\n')
-            .filter(|&i| i > limit / 2)
-            .or_else(|| window.rfind(' ').filter(|&i| i > limit / 2))
-            .unwrap_or(limit);
-        parts.push(rest[..cut].trim_end().to_string());
-        rest = rest[cut..].trim_start();
-    }
-    if !rest.is_empty() {
-        parts.push(rest.to_string());
-    }
-    parts
+    aivyx_core::split_message(text, MAX_PART)
 }
 
 /// Sends `answer` (plus `notes`) to `to`, in parts.

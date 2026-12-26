@@ -105,6 +105,8 @@ mod audit_export;
 mod autonomy;
 #[path = "aivyx_modules/connect.rs"]
 mod connect;
+#[path = "aivyx_modules/chat_daemon.rs"]
+mod chat_daemon;
 #[path = "aivyx_modules/connect_kitchen.rs"]
 mod connect_kitchen;
 #[path = "aivyx_modules/matrix_cli.rs"]
@@ -235,7 +237,7 @@ use aivyx_channel::schedule_tool::{
     ScheduleCreateTool, ScheduleDeleteTool, ScheduleListTool, ScheduleUpdateTool,
 };
 use aivyx_channel::telegram_daemon_frontend::{
-    TelegramDaemonChannel, run_telegram_daemon_multi_session,
+    TelegramDaemonChannel,
 };
 use aivyx_channel::turn_history_tool::TurnHistoryTool;
 use aivyx_channel::webhook_tool::{WebhookCreateTool, WebhookDeleteTool, WebhookListTool};
@@ -262,7 +264,6 @@ use aivyx_memory::{
     Memory, MemoryForgetTool, MemoryReadTool, MemorySearchTool, MemoryWriteTool, RedbMemory,
 };
 use aivyx_storage::{KeyDomain, RedbStorage, Storage, StorageConfig};
-use aivyx_telegram::transport::ReqwestTransport;
 use aivyx_telegram::{TelegramSessionConfig, run_telegram_multi_session};
 
 const PROMPT: &str = "> ";
@@ -1590,6 +1591,38 @@ fn run() -> Result<(), String> {
     }
     let salt_path = salt_path_for(&storage_path);
 
+    // ---- A chat app with a daemon running ------------------------------
+    // The daemon holds the store's lock, so this process must not open it:
+    // it passes messages on and needs no passphrase (Matrix's own store does,
+    // so that one starts once the key is derived, below).
+    let chat_socket = if matches!(mode, CliMode::Session) && !no_daemon {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
+        rt.block_on(chat_daemon::socket(channel_kind))
+    } else {
+        None
+    };
+    let run_chat = |socket: &std::path::Path, keys: Option<&aivyx_matrix::credentials::MatrixKeys>| {
+        if cli_provider.is_some() || !cli_mcp_servers.is_empty() || !cli_mcp_sse_servers.is_empty() {
+            eprintln!(
+                "aivyx-pa: a daemon is running and answers with its own settings; \
+                 `--provider` and the MCP flags don't apply."
+            );
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
+        rt.block_on(chat_daemon::run(channel_kind, &config, keys, socket))
+    };
+    if let Some(socket) = &chat_socket
+        && channel_kind != ChannelKind::Matrix
+    {
+        return run_chat(socket, None);
+    }
+
     // ---- Master key ---------------------------------------------------
     // Argon2id over a passphrase, using the sidecar salt file
     // (generated on first run, persisted plaintext — salts are not
@@ -1790,6 +1823,11 @@ fn run() -> Result<(), String> {
                 matrix_cli::run_connect(&config, &keys, &dir).await
             }
         });
+    }
+
+    if let Some(socket) = &chat_socket {
+        let keys = aivyx_matrix::credentials::MatrixKeys::derive(&master_key)?;
+        return run_chat(socket, Some(&keys));
     }
 
     // Derive the audit chain key *before* `RedbStorage::open` consumes
@@ -12921,9 +12959,6 @@ async fn run_async(
                 .expect("telegram.token validated non-None before run_async")
                 .value;
             let chat_filter: Option<i64> = tg.chat_filter.map(|c| c.value);
-            let team_run_channel = tg.team_run_channel;
-            let team_trigger_rate_limit = tg.team_trigger_rate_limit;
-            let team_command_allowed_senders = tg.team_command_allowed_senders.clone();
 
             let shutdown = CancellationToken::new();
             let shutdown_for_signal = shutdown.clone();
@@ -12943,51 +12978,7 @@ async fn run_async(
             use secrecy::ExposeSecret;
             let token_str = token_secret.expose_secret();
 
-            // Phase 19 Task 3: daemon-first, in-process fallback —
-            // same pattern as the Local branch.
-            // Phase 20 Task 4: `--no-daemon` skips daemon dispatch entirely.
-            if !no_daemon && let Ok(sp) = default_socket_path() {
-                let transport = Arc::new(ReqwestTransport::new(token_str));
-
-                eprintln!(
-                    "aivyx-pa {} (daemon) — telegram bot live\n\
-                     {}\n\
-                     daemon: {}\n\
-                     fs sandbox: {}\n\
-                     memory: live (recall persists across restarts)\n\
-                     audit: persistent ({} events verified from disk)",
-                    env!("CARGO_PKG_VERSION"),
-                    chat_scope_label,
-                    sp.display(),
-                    canonical_root.display(),
-                    verified_event_count,
-                );
-
-                match run_telegram_daemon_multi_session(
-                    transport,
-                    chat_filter,
-                    sp.clone(),
-                    Some(active_role_name.clone()),
-                    shutdown.clone(),
-                    team_run_channel,
-                    team_trigger_rate_limit,
-                    team_command_allowed_senders,
-                )
-                .await
-                {
-                    Ok(()) => return Ok(()),
-                    Err(e) => {
-                        eprintln!(
-                            "aivyx-pa: daemon telegram session failed ({e}), \
-                             falling back to in-process."
-                        );
-                    }
-                }
-            } else {
-                eprintln!("aivyx-pa: no socket path available, using in-process mode.");
-            }
-
-            // In-process fallback (original Phase 8 path).
+            // With a daemon running, `chat_daemon` answered before this.
             eprintln!(
                 "aivyx-pa {} — telegram bot live (in-process)\n\
                  {}\n\
@@ -13054,9 +13045,6 @@ async fn run_async(
                 .token
                 .expect("discord.token validated non-None before run_async")
                 .value;
-            let team_run_channel = dc.team_run_channel;
-            let team_trigger_rate_limit = dc.team_trigger_rate_limit;
-            let team_command_allowed_senders = dc.team_command_allowed_senders.clone();
             // Security-audit fix (Task 10, 2026-09-16) — see
             // `DiscordConfig::channel_filter`.
             let channel_filter: Option<u64> = dc.channel_filter.map(|c| c.value);
@@ -13074,58 +13062,6 @@ async fn run_async(
             use secrecy::ExposeSecret;
             let token_str = token_secret.expose_secret();
 
-            // Phase 111 — daemon-first, in-process fallback —
-            // same pattern as Telegram's Phase 19 wiring. The
-            // Phase 107 Task 5 carve-out is now closed; the
-            // daemon-mode path goes through
-            // run_discord_daemon_multi_session.
-            if !no_daemon && let Ok(sp) = default_socket_path() {
-                let transport = std::sync::Arc::new(
-                    aivyx_discord::transport::TwilightTransport::new(token_str),
-                );
-
-                eprintln!(
-                    "aivyx-pa {} (daemon) — discord bot live\n\
-                     daemon: {}\n\
-                     fs sandbox: {}\n\
-                     memory: live (recall persists across restarts)\n\
-                     audit: persistent ({} events verified from disk)",
-                    env!("CARGO_PKG_VERSION"),
-                    sp.display(),
-                    canonical_root.display(),
-                    verified_event_count,
-                );
-
-                match aivyx_channel::discord_daemon_frontend::run_discord_daemon_multi_session(
-                    transport,
-                    // Security-audit fix (Task 10 fix round 2, 2026-09-16) —
-                    // the daemon-routed path had no routing-level filter of
-                    // any kind before this; without it, every Discord
-                    // channel the bot could see reached a session
-                    // regardless of `[discord] channel_id`.
-                    channel_filter,
-                    sp.clone(),
-                    Some(active_role_name.clone()),
-                    shutdown.clone(),
-                    team_run_channel,
-                    team_trigger_rate_limit,
-                    team_command_allowed_senders,
-                )
-                .await
-                {
-                    Ok(()) => return Ok(()),
-                    Err(e) => {
-                        eprintln!(
-                            "aivyx-pa: daemon discord session failed ({e}), \
-                             falling back to in-process."
-                        );
-                    }
-                }
-            } else {
-                eprintln!("aivyx-pa: no socket path available, using in-process mode.");
-            }
-
-            // In-process fallback (Phase 107 path).
             eprintln!(
                 "aivyx-pa {} — discord bot live (in-process)\n\
                  fs sandbox: {}\n\
@@ -13179,18 +13115,8 @@ async fn run_async(
         }
 
         ChannelKind::Matrix => {
-            let mc = matrix.ok_or("`--channel matrix` needs a [matrix] section in your config")?;
-            let dir = aivyx_instance::InstancePaths::current()
-                .map_err(|e| e.to_string())?
-                .matrix_dir()
-                .ok_or("can't resolve the instance's data folder")?;
-            let session = aivyx_matrix::credentials::load(&matrix_keys, &dir)?
-                .ok_or("not connected to Matrix yet — run `aivyx-pa connect matrix` first")?;
-            let passphrase = matrix_keys.store_passphrase();
-            let policy = aivyx_matrix::policy::MatrixPolicy {
-                room_filter: mc.room_filter.clone(),
-                allowed_senders: mc.allowed_senders.clone(),
-            };
+            let mc = matrix.ok_or(chat_daemon::NO_MATRIX)?;
+            let (transport, policy, _) = chat_daemon::matrix_parts(&mc, &matrix_keys).await?;
             let shutdown = CancellationToken::new();
             let shutdown_for_signal = shutdown.clone();
             tokio::spawn(async move {
@@ -13200,41 +13126,6 @@ async fn run_async(
                 eprintln!("\naivyx: shutting down the Matrix channel.");
                 shutdown_for_signal.cancel();
             });
-            // One transport per run, handed to whichever loop runs: its
-            // initial sync queues the pending invite and offline messages,
-            // and a second client would resume after them (and share the
-            // crypto store). Probe for the daemon first to pick the mode.
-            let transport = aivyx_matrix::sdk::SdkTransport::connect(&session, &dir, &passphrase).await?;
-            let daemon_socket = match default_socket_path() {
-                Ok(sp) if !no_daemon && aivyx_channel::daemon_client::daemon_is_running(&sp).await => Some(sp),
-                _ => None,
-            };
-            if let Some(sp) = daemon_socket {
-                eprintln!(
-                    "aivyx-pa {} (daemon) — Matrix live in {} as {}",
-                    env!("CARGO_PKG_VERSION"),
-                    mc.room_filter,
-                    session.user_id
-                );
-                match aivyx_channel::matrix_daemon_frontend::run_matrix_daemon_session(
-                    Arc::clone(&transport),
-                    policy.clone(),
-                    sp.clone(),
-                    Some(active_role_name.clone()),
-                    shutdown.clone(),
-                    mc.team_run_channel,
-                    mc.team_trigger_rate_limit,
-                    mc.team_command_allowed_senders.clone(),
-                )
-                .await
-                {
-                    Ok(()) => return Ok(()),
-                    // A logged-out device or an unencrypted room would fail
-                    // the same way in-process.
-                    Err(e @ aivyx_channel::daemon_server::DaemonError::ChannelFatal(_)) => return Err(e.to_string()),
-                    Err(e) => eprintln!("aivyx-pa: daemon Matrix session failed ({e}), falling back to in-process."),
-                }
-            }
             eprintln!(
                 "aivyx-pa {} — Matrix live in {} (in-process)",
                 env!("CARGO_PKG_VERSION"),
@@ -13271,7 +13162,7 @@ async fn run_async(
         }
 
         ChannelKind::Signal => {
-            let sc = signal.ok_or("`--channel signal` needs a [signal] section in your config")?;
+            let sc = signal.ok_or(chat_daemon::NO_SIGNAL)?;
             let instance = aivyx_instance::InstancePaths::current().map_err(|e| e.to_string())?;
             let state_dir = instance
                 .signal_dir()
@@ -13289,36 +13180,6 @@ async fn run_async(
                 eprintln!("\naivyx: shutting down the Signal channel.");
                 shutdown_for_signal.cancel();
             });
-            let daemon_socket = match default_socket_path() {
-                Ok(sp) if !no_daemon && aivyx_channel::daemon_client::daemon_is_running(&sp).await => Some(sp),
-                _ => None,
-            };
-            if let Some(sp) = daemon_socket {
-                eprintln!(
-                    "aivyx-pa {} (daemon) — answering Signal messages to {}",
-                    env!("CARGO_PKG_VERSION"),
-                    sc.account
-                );
-                match aivyx_channel::signal_daemon_frontend::run_signal_daemon_session(
-                    &transport,
-                    &policy,
-                    &state_dir,
-                    sp.clone(),
-                    Some(active_role_name.clone()),
-                    shutdown.clone(),
-                    sc.team_run_channel,
-                    sc.team_trigger_rate_limit,
-                    sc.team_command_allowed_senders.clone(),
-                )
-                .await
-                {
-                    Ok(()) => return Ok(()),
-                    // An unregistered account or a second channel would
-                    // fail the same way in-process.
-                    Err(e @ aivyx_channel::daemon_server::DaemonError::ChannelFatal(_)) => return Err(e.to_string()),
-                    Err(e) => eprintln!("aivyx-pa: daemon Signal session failed ({e}), falling back to in-process."),
-                }
-            }
             eprintln!(
                 "aivyx-pa {} — answering Signal messages to {} (in-process)",
                 env!("CARGO_PKG_VERSION"),
@@ -13355,28 +13216,8 @@ async fn run_async(
         }
 
         ChannelKind::Proton => {
-            let pc = proton.ok_or("`--channel proton` needs a [proton] section in your config")?;
-            let channel_address = pc.channel_address.clone().ok_or(
-                "`--channel proton` needs `channel_address` in [proton] — the address the assistant answers on",
-            )?;
-            let instance = aivyx_instance::InstancePaths::current().map_err(|e| e.to_string())?;
-            let state_dir = instance
-                .proton_dir()
-                .ok_or("can't resolve the instance's data folder")?;
-            let creds_path = aivyx_proton::credentials::path_for(&instance)
-                .ok_or("can't resolve the instance's folders (is HOME set?)")?;
-            let creds = aivyx_proton::credentials::load(&creds_path)?.ok_or(
-                "not connected to Proton Mail Bridge yet — run `aivyx-pa connect proton` first",
-            )?;
-            if creds.imap_addr != pc.imap_addr || creds.smtp_addr != pc.smtp_addr {
-                return Err("[proton] imap_addr / smtp_addr changed since `aivyx-pa connect proton` — run it again".into());
-            }
-            let transport = creds.transport(&pc.folder)?;
-            let policy = aivyx_proton::policy::ProtonPolicy::new(
-                &channel_address,
-                &pc.own_addresses,
-                &pc.allowed_external_senders,
-            );
+            let pc = proton.ok_or(chat_daemon::NO_PROTON)?;
+            let (transport, policy, state_dir, channel_address) = chat_daemon::proton_parts(&pc)?;
             let shutdown = CancellationToken::new();
             let shutdown_for_signal = shutdown.clone();
             tokio::spawn(async move {
@@ -13386,35 +13227,6 @@ async fn run_async(
                 eprintln!("\naivyx: shutting down the Proton Mail channel.");
                 shutdown_for_signal.cancel();
             });
-            let daemon_socket = match default_socket_path() {
-                Ok(sp) if !no_daemon && aivyx_channel::daemon_client::daemon_is_running(&sp).await => Some(sp),
-                _ => None,
-            };
-            if let Some(sp) = daemon_socket {
-                eprintln!(
-                    "aivyx-pa {} (daemon) — answering email to {channel_address}",
-                    env!("CARGO_PKG_VERSION")
-                );
-                match aivyx_channel::proton_daemon_frontend::run_proton_daemon_session(
-                    &transport,
-                    &policy,
-                    &state_dir,
-                    sp.clone(),
-                    Some(active_role_name.clone()),
-                    shutdown.clone(),
-                    pc.team_run_channel,
-                    pc.team_trigger_rate_limit,
-                    pc.team_command_allowed_senders.clone(),
-                )
-                .await
-                {
-                    Ok(()) => return Ok(()),
-                    // A rejected login, a changed certificate or a second
-                    // channel would fail the same way in-process.
-                    Err(e @ aivyx_channel::daemon_server::DaemonError::ChannelFatal(_)) => return Err(e.to_string()),
-                    Err(e) => eprintln!("aivyx-pa: daemon Proton session failed ({e}), falling back to in-process."),
-                }
-            }
             eprintln!(
                 "aivyx-pa {} — answering email to {channel_address} (in-process)",
                 env!("CARGO_PKG_VERSION")
@@ -13476,9 +13288,6 @@ async fn run_async(
                 .app_token
                 .expect("slack.app_token validated non-None before run_async")
                 .value;
-            let team_run_channel = sc.team_run_channel;
-            let team_trigger_rate_limit = sc.team_trigger_rate_limit;
-            let team_command_allowed_senders = sc.team_command_allowed_senders.clone();
             // Security-audit fix (Task 10, 2026-09-16) — see
             // `SlackConfig::team_id` / `SlackConfig::channel_filter`.
             let team_filter: Option<String> = sc.team_id.clone().map(|t| t.value);
@@ -13498,78 +13307,6 @@ async fn run_async(
             let bot_token_str = bot_token_secret.expose_secret();
             let app_token_str = app_token_secret.expose_secret();
 
-            // Phase 111 — daemon-first, in-process fallback —
-            // same pattern as Telegram + Discord. The Phase 108
-            // Task 3 SlackMorphismTransport carve-out is now
-            // closed too; the live Socket Mode wiring lands
-            // through Task 4 of Phase 111.
-            if !no_daemon && let Ok(sp) = default_socket_path() {
-                let transport_result = aivyx_slack::transport::SlackMorphismTransport::connect(
-                    bot_token_str,
-                    app_token_str,
-                )
-                .await;
-                match transport_result {
-                    Ok(transport) => {
-                        let transport = std::sync::Arc::new(transport);
-                        eprintln!(
-                            "aivyx-pa {} (daemon) — slack bot live\n\
-                             daemon: {}\n\
-                             fs sandbox: {}\n\
-                             memory: live (recall persists across restarts)\n\
-                             audit: persistent ({} events verified from disk)",
-                            env!("CARGO_PKG_VERSION"),
-                            sp.display(),
-                            canonical_root.display(),
-                            verified_event_count,
-                        );
-                        match aivyx_channel::slack_daemon_frontend::run_slack_daemon_multi_session(
-                            transport,
-                            // Security-audit fix (Task 10 fix round 2, 2026-09-16) —
-                            // the daemon-routed path had no routing-level filter of
-                            // any kind before this; without it, every Slack channel
-                            // the bot could see reached a session regardless of
-                            // `[slack] channel_id`. Cloned: `channel_filter`
-                            // (a `String`, not `Copy`) is still needed below by the
-                            // in-process fallback if the daemon path fails.
-                            channel_filter.clone(),
-                            // Task 10 fix round 3 (2026-09-16) — the routing
-                            // filter ignored `[slack] team_id` entirely,
-                            // leaving a gap for a channel-id collision across
-                            // two workspaces. Cloned for the same reason as
-                            // `channel_filter` above: `team_filter` is still
-                            // needed below by the in-process fallback.
-                            team_filter.clone(),
-                            sp.clone(),
-                            Some(active_role_name.clone()),
-                            shutdown.clone(),
-                            team_run_channel,
-                            team_trigger_rate_limit,
-                            team_command_allowed_senders,
-                        )
-                        .await
-                        {
-                            Ok(()) => return Ok(()),
-                            Err(e) => {
-                                eprintln!(
-                                    "aivyx-pa: daemon slack session failed ({e}), \
-                                     falling back to in-process."
-                                );
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "aivyx-pa: slack socket-mode connect failed ({e}), \
-                             falling back to in-process."
-                        );
-                    }
-                }
-            } else {
-                eprintln!("aivyx-pa: no socket path available, using in-process mode.");
-            }
-
-            // In-process fallback (Phase 108 path).
             eprintln!(
                 "aivyx-pa {} — slack bot live (in-process)\n\
                  fs sandbox: {}\n\
