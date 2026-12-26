@@ -651,7 +651,25 @@ pub async fn seed_persona_chain_if_empty(
     if !log.entries().is_empty() {
         return Ok(0);
     }
+    append_persona_seed(log, shared, audit, seed).await
+}
 
+/// Whether the chain holds anything beyond skills. A new agent starts with the
+/// default skills already on its chain, so a chain that isn't empty doesn't
+/// mean that the agent has a character.
+pub fn has_character(entries: &[SignedPersonaEntry]) -> bool {
+    entries.iter().any(|e| e.delta.category != PersonaDeltaCategory::LearnedSkill)
+}
+
+/// Appends `seed` to the chain, whatever is on it already. Callers decide
+/// first if that is allowed ([`seed_persona_chain_if_empty`] at boot,
+/// [`has_character`] when the operator gives a first character).
+pub async fn append_persona_seed(
+    log: &PersistentPersonaLog,
+    shared: &SharedEffectivePersona,
+    audit: Option<&aivyx_audit::PersistentAuditLog>,
+    seed: &aivyx_config::PersonaSeed,
+) -> Result<u64, PersonaChainError> {
     // Build the (category, op) seed list in a stable order.
     let mut ops: Vec<(PersonaDeltaCategory, PersonaDeltaOp)> = Vec::new();
 

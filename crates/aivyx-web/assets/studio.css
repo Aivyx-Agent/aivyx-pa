@@ -393,6 +393,28 @@ pre { font-size: 16px; }
 }
 
 .place-head .input { flex: 1 1 260px; }
+.name-form .grow { flex: 1; }
+.form .field-row:has(p, textarea) { align-items: start; }
+.form .field-row:has(p, textarea) label { padding-top: 9px; }
+.form .field-row p { margin: 4px 0 0; }
+.form select.input { appearance: auto; }
+/* Otherwise the font makes one long dash of two, which reads wrong in an argument. */
+.input, pre, code { font-variant-ligatures: none; }
+.page-main > * + .form { margin-top: 14px; }
+.form .check { display: flex; align-items: center; gap: 12px; min-height: 44px; font-size: 16px; }
+.form .check input { width: 22px; height: 22px; margin: 0; accent-color: var(--ink); }
+.choices { margin: 14px 0; padding: 0; border: 0; min-width: 0; }
+.choices > label { display: flex; align-items: flex-start; gap: 14px; padding: 10px 0; border-top: 1px solid var(--done); cursor: pointer; }
+.choices > label:last-of-type { border-bottom: 1px solid var(--done); }
+.choices input { flex: none; width: 22px; height: 22px; margin: 2px 0 0; accent-color: var(--ink); }
+.choices strong, .choices strong + span { display: block; }
+.choices strong + span { color: #3d5a60; font-size: 16px; }
+.said-back { margin-top: 14px; font-weight: 700; }
+.foot + .foot { padding-top: 0; }
+.foot .trouble { color: var(--cut); }
+.chapter { max-width: 860px; }
+/* The strip has the chapter's name already. */
+.chapter > h1:first-child { display: none; }
 .place-head .input + .btn { margin-top: 0; }
 .place-head .place-day { margin: 0; flex: 1; }
 .kept + .kept { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--done); }
@@ -434,7 +456,7 @@ pre { font-size: 16px; }
   color: var(--color-text-primary);
 }
 pre.setup-code code { background: none; padding: 0; font-size: inherit; }
-.setup-hint p code, .view-stack .help code {
+.setup-hint p code {
   font-family: var(--font-mono); font-size: 0.92em; padding: 1px 5px;
   background: var(--color-bg-code); color: var(--color-text-primary);
 }
@@ -467,45 +489,13 @@ pre.setup-code code { background: none; padding: 0; font-size: inherit; }
 
 /* ── Memory view ───────────────────────────────────────────────────────────── */
 
-/* Chapter Repertoire — the Skills library. */
-.skills { display: flex; flex-direction: column; gap: 12px; }
 .btn-danger { cursor: pointer; border: 1px solid var(--color-error); background: var(--color-bg-raised);
   color: var(--color-error); padding: 4px 10px; font-size: 16px; }
 
-/* Chapter Lantern — MCP screen. Mirrors the skills grid + cards. */
+/* Cards side by side (Reminders, Gallery while it loads). */
 .mcp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
-.mcp-card { display: flex; flex-direction: column; gap: 8px; }
-.mcp-card-head { display: flex; align-items: center; justify-content: flex-start; gap: 8px; }
-.mcp-name { font-weight: 600; font-size: 16px; }
-.mcp-error { margin: 0; color: var(--color-error); font-size: 16px; line-height: 1.5; }
-.mcp-stderr { font-size: 16px; }
-.mcp-stderr summary { cursor: pointer; }
-.mcp-stderr pre { margin: 6px 0 0; padding: 8px;
-  background: var(--color-bg-raised); overflow-x: auto; white-space: pre-wrap;
-  font-size: 16px; line-height: 1.4; }
 
-/* Chapter Almanac — Tools screen. Read-only catalog, grouped by domain. */
-.tools { display: flex; flex-direction: column; gap: 12px; }
-.tools-search { display: flex; gap: 10px; }
-.tools-search .input { flex: 1; }
-.tools-group { display: flex; flex-direction: column; gap: 8px; }
-.tools-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; }
-.tool-card { display: flex; flex-direction: column; gap: 6px; }
-.tool-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.tool-name { font-weight: 600; font-size: 16px; font-family: var(--font-mono); }
-.tool-desc { margin: 0; color: var(--color-text-primary); font-size: 16px; line-height: 1.5; }
-/* The full model-facing description, folded away (UX audit S6). */
-.tool-details { margin-top: auto; }
-.tool-details > summary {
-  cursor: pointer; font-size: 16px; color: var(--color-text-secondary); width: fit-content;
-}
-.tool-details > summary:hover { color: var(--color-text-primary); }
-.tool-desc-full {
-  margin: 6px 0 0; font-size: 16px; line-height: 1.5; color: var(--color-text-secondary);
-  overflow-wrap: anywhere;
-}
-
-/* Studio Gallery — ComfyUI generations. Mirrors the MCP/Tools grids. */
+/* Studio Gallery — ComfyUI generations. */
 .gallery { display: flex; flex-direction: column; gap: 12px; }
 .gallery-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
 .gallery-card { display: flex; flex-direction: column; gap: 6px; padding: 8px; cursor: pointer; }
@@ -517,29 +507,14 @@ pre.setup-code code { background: none; padding: 0; font-size: inherit; }
 .gallery-full { max-width: 100%; max-height: 75vh; display: block; margin: 0 auto; }
 .gallery-lightbox .actions { display: flex; justify-content: flex-end; gap: 10px; }
 
-/* ── Settings view  ───────────────────── */
+/* ── A column of cards (Board, Schedules) ──────────────────────────────────── */
 .settings { display: flex; flex-direction: column; gap: 16px; max-width: 640px; }
-.settings-section { display: flex; flex-direction: column; gap: 12px; }
-.settings-section p { margin: 0; }
-.settings-section .help.sub { word-break: break-word; }
 .field-row { display: grid; grid-template-columns: 120px 1fr; align-items: center; gap: 12px; }
 .field-row label { color: var(--color-text-secondary); }
 .field-row .input { width: 100%; }
-.toggle-line { display: flex; align-items: center; gap: 12px; }
 select.input { appearance: none; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.settings-section .actions { display: flex; justify-content: flex-end; gap: 10px; padding-top: 2px; }
-.kv-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 18px; }
-.kv-grid > div { display: flex; flex-direction: column; gap: 2px; }
-.kv-grid > div > div { color: var(--color-text-primary); font-family: var(--font-mono); font-size: 16px; }
 
-/* The honest, defining element: config is load-time, so a write needs a restart. */
-.restart-banner {
-  border-left: 4px solid var(--color-primary);
-  background: var(--color-bg-raised);
-  display: flex; flex-direction: column; gap: 4px;
-}
-.restart-banner strong { color: var(--color-primary); }
-.restart-banner code, .settings code {
+.settings code {
   font-family: var(--font-mono); font-size: 16px;
   background: var(--color-bg-void); padding: 1px 6px;
   color: var(--color-text-primary);
@@ -561,75 +536,11 @@ select.input { appearance: none; cursor: pointer; overflow: hidden; text-overflo
 .modal .actions { display: flex; justify-content: flex-end; gap: 10px; }
 
 textarea.input { width: 100%; resize: vertical; line-height: 1.5; font-family: inherit; }
-.chip.muted { background: var(--color-border-subtle); color: var(--color-text-secondary); }
 
-/* The add/remove list editor (primary use cases, preferences, constraints). */
-.list-editor { display: flex; flex-direction: column; gap: 8px; }
-.chip-removable {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  padding: 8px 12px;
-  background: var(--color-bg-raised); border: 1px solid var(--color-border-ghost);
-}
-.chip-removable span { font-size: 16px; color: var(--color-text-primary); word-break: break-word; }
-.chip-x {
-  flex: none; cursor: pointer; border: 0; background: transparent;
-  color: var(--color-text-disabled); font-size: 18px; line-height: 1;
-  padding: 0 4px;
-}
-.chip-x:hover { color: var(--color-error); }
-.add-row { display: flex; gap: 8px; }
-.add-row .input { flex: 1; }
-
-/* Save action pinned to the bottom of the Agents column. */
-.sticky-save { justify-content: flex-end; padding-top: 4px; }
-
-/* X.3 — the onboarding "Seed your assistant" card: a sage left accent so a
-   fresh agent's first action reads as a welcome, not a warning. */
-.seed-card { border-left: 4px solid var(--color-success); }
-.seed-card h4 { font-size: 16px; font-family: var(--font-mono); color: var(--color-text-secondary); }
-
-/* ── Persona governance (V.4) — proposals, effective viewer, change history. ── */
-
-.reason { margin: 0; color: var(--color-text-secondary); }
-.btn-glass.danger { color: var(--color-error); }
-
-/* Effective-persona folded viewer. */
-.facet { display: flex; flex-direction: column; gap: 6px; }
-
-/* Change-history delta rows. */
-
-/* ── Teams — the Nonagon roster . ── */
-.teams { display: flex; flex-direction: column; gap: 16px; max-width: 860px; }
-/* One member per row: scopes, tools and soul get the full card width
-   instead of two-line boxes in a narrow grid column. */
-.chip.muted { background: var(--color-border-subtle); color: var(--color-text-secondary); }
 .btn-xs { align-self: flex-start; padding: 3px 8px; font-size: 16px; }
 @media (max-width: 860px) {
   .btn-xs { min-height: 40px; display: inline-flex; align-items: center; }
 }
-.tool-chips { display: flex; flex-wrap: wrap; gap: 4px; }
-.soul {
-  margin: 0; padding: 10px 12px;
-  background: var(--color-bg-code); border: 1px solid var(--color-border-ghost);
-  font-family: var(--font-mono); font-size: 16px; line-height: 1.5;
-  color: var(--color-text-secondary); white-space: pre-wrap; word-break: break-word;
-  max-height: 240px; overflow-y: auto;
-}
-
-/* ── Documents — the read-only file browser . ── */
-.documents { display: flex; flex-direction: column; gap: 12px; max-width: 860px; }
-
-/* ── Voice — the launch-command block . Reuses .settings. ── */
-.voice { max-width: 640px; }
-.launch-cmd {
-  margin: 0; padding: 10px 14px;
-  background: var(--color-bg-code); border: 1px solid var(--color-border-ghost);
-  font-family: var(--font-mono); font-size: 16px; color: var(--color-primary);
-  user-select: all; white-space: pre-wrap; word-break: break-word;
-}
-.voice .kv-grid > div { flex-direction: row; align-items: center; justify-content: space-between; gap: 12px; }
-
-/* ── Memory knowledge graph . ── */
 /* ── Mission Control  — LEAD-centric graph. ── */
 .mission-control { display: flex; flex-direction: column; gap: 14px; }
 .mission-control .row1 { display: flex; gap: 12px; align-items: baseline; }
@@ -674,60 +585,12 @@ textarea.input { width: 100%; resize: vertical; line-height: 1.5; font-family: i
 .scopes { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .inert-hint, .roster-hint { color: var(--color-warning); }
 
-/* ── Chapter Genesis — onboarding flow (GE.3) ── */
-.view-stack { display: flex; flex-direction: column; gap: 16px; }
 .field-label {
   font-size: 16px; color: var(--color-text-secondary);
   margin-top: 4px; font-weight: 500;
 }
-.divider { border: none; border-top: 1px solid var(--color-secondary-dim); margin: 4px 0; }
-.wizard-nav { display: flex; justify-content: flex-end; gap: 10px; padding-top: 6px; }
-.step-rail { display: flex; align-items: center; gap: 10px; padding-top: 4px; }
-.step-dot {
-  display: flex; align-items: center; gap: 6px;
-  padding: 4px 10px;
-  background: var(--color-bg-surface); border: 1px solid var(--color-border-subtle);
-  color: var(--color-text-secondary); font-size: 16px;
-}
-.step-dot.active { border-color: var(--color-primary); color: var(--color-primary); }
-.step-dot.done { border-color: var(--color-success); color: var(--color-success); }
-.step-num {
-  display: inline-flex; align-items: center; justify-content: center;
-  width: 18px; height: 18px;
-  background: var(--color-bg-elevated); font-size: 16px; font-weight: 600;
-}
-.step-label { font-weight: 500; }
 
-/* ── Guide screen (in-app end-user docs) ──────────────────────────────────
-   A two-column layout: a sticky page list on the left, the rendered markdown
-   (injected via dangerous_inner_html) on the right. Markdown typography is
-   styled here against the palette so the bundled docs/guide/*.md match
-   the rest of the Studio. */
-.guide {
-  display: grid;
-  grid-template-columns: 220px minmax(0, 1fr);
-  gap: 20px;
-  align-items: start;
-}
-.guide-nav {
-  position: sticky; top: 0;
-  display: flex; flex-direction: column; gap: 2px;
-}
-.guide-nav-head { margin: 4px 8px 8px; }
-.guide-link {
-  text-align: left; width: 100%;
-  padding: 8px 12px;
-  background: transparent; border: 1px solid transparent;
-  color: var(--color-text-secondary); font-family: var(--font-body);
-  font-size: 16px; cursor: pointer;
-}
-.guide-link:hover { background: var(--color-bg-surface); color: var(--color-text-primary); }
-.guide-link.active {
-  background: var(--color-bg-raised); border-color: var(--color-border-active);
-  color: var(--color-primary);
-}
-
-/* Rendered markdown body */
+/* A Markdown file in Documents. */
 .guide-content { padding: 28px 32px; max-width: 820px; line-height: 1.65; }
 .guide-content > :first-child { margin-top: 0; }
 .guide-content h1 {
@@ -777,21 +640,12 @@ textarea.input { width: 100%; resize: vertical; line-height: 1.5; font-family: i
 .guide-content td { color: var(--color-text-secondary); }
 .guide-content hr { border: none; border-top: 1px solid var(--color-secondary-dim); margin: 28px 0; }
 
-/* Documents preview reuses .guide-content's typography (POLISH_WAVES.md
-   sub-project 6, item D) but not its Guide-specific max-width. */
-
-@media (max-width: 720px) {
-  .guide { grid-template-columns: 1fr; }
-  .guide-nav { position: static; flex-direction: row; flex-wrap: wrap; }
-}
-
 /* ── Responsive content grids (stack the fixed two-column layouts) ───────── */
 @media (max-width: 600px) {
   .view { padding: 16px; }
   .field-row {
     grid-template-columns: 1fr; align-items: start; gap: 6px;
   }
-  .kv-grid { grid-template-columns: 1fr; }
   .newbar { flex-wrap: wrap; }
 }
 
@@ -816,21 +670,9 @@ textarea.input { width: 100%; resize: vertical; line-height: 1.5; font-family: i
 .routine-row .row2 { display: flex; gap: 18px; }
 .routine-row .row2 .v { color: var(--color-text-primary); }
 
-.settings.models { max-width: 1040px; }
-.models-table-wrap { overflow-x: auto; }
-.models-table { width: 100%; border-collapse: collapse; font-size: 16px; }
-.models-table th, .models-table td {
-  text-align: left; padding: 8px 10px; vertical-align: middle;
-  border-bottom: 1px solid var(--color-secondary-dim);
-}
-.models-table th { color: var(--color-text-secondary); font-weight: 600; white-space: nowrap; }
-.models-table td { color: var(--color-text-primary); }
-.models-table td.mono { font-family: var(--font-mono); font-size: 16px; white-space: nowrap; }
-.cap-unknown { color: var(--color-text-disabled); }
-
 /* ── Shared by the other places ────────────────────────────────────────────── */
 .label-tech { font-size: 16px; font-weight: 600; color: var(--color-text-secondary); }
-.help, p.muted { font-size: 16px; line-height: 1.5; color: var(--color-text-secondary); margin: 0; }
+.help { font-size: 16px; line-height: 1.5; color: var(--color-text-secondary); margin: 0; }
 
 .glass-card, .card { padding: 18px 20px; background: var(--page); color: var(--ink); }
 button.glass-card { border: 0; text-align: left; cursor: pointer; }
@@ -847,7 +689,7 @@ button.glass-card { border: 0; text-align: left; cursor: pointer; }
 textarea.input { font-family: inherit; }
 .glass-card > .input { margin-top: 8px; }
 .input + .btn { margin-top: 10px; }
-.add-row .input + .btn, .newbar .input + .btn, .tools-search .btn { margin-top: 0; }
+.newbar .input + .btn { margin-top: 0; }
 
 .chip {
   display: inline-flex; align-items: center; gap: 6px; padding: 1px 8px;
@@ -855,13 +697,6 @@ textarea.input { font-family: inherit; }
 }
 .chip.error { color: var(--color-error); font-weight: 700; }
 .chip.warning { font-weight: 700; }
-.chip.muted { background: var(--color-bg-raised); color: var(--color-text-secondary); }
-/* A state is told in words; the dial beside it only repeats that. */
-.dial-glyph {
-  display: inline-block; width: 9px; height: 9px; margin-right: 6px; vertical-align: middle;
-  border: 2px solid currentColor;
-}
-
 .notice { padding: 10px 14px; background: var(--page); color: var(--ink); font-size: 16px; }
 .notice.err { color: var(--cut); font-weight: 700; }
 .glass-card .notice { padding-left: 0; }

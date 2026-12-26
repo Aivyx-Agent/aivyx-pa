@@ -25,7 +25,7 @@ pub struct TeamsState {
     version: u32,
     pub notice: Option<(bool, String)>,
     /// A new team was saved, and is used once the daemon restarts.
-    restart_required: bool,
+    pub restart_required: bool,
     /// The model is writing a team.
     drafting: bool,
     saving: bool,

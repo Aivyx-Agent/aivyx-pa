@@ -11,15 +11,11 @@
 //! belong to four more places (`places`). See `docs/FRONTEND.md`.
 
 use aivyx_ipc::protocol::{
-    DaemonEnvelope, DiscordConfigView, DocEntry, DocFile,
-    EmailConfigView, EmbeddingConfigView, FrontendMessage,
-    GalleryImage, McpServerCallStats, McpServerConfigView, McpServerStatusView,
-    MemoryProfileConfigView,
-    NotificationHistoryEntry, NotifyTargetConfigView, NotifyTargetView,
-    PersonaSeedWire, ProactiveConfigView, QueryPayload,
-    QueryResponsePayload, ReflectionScheduleConfigView, ReminderView, RoutingStatusView, ScheduleView, SeedSkillWire, SessionSummary, SettingsSnapshot,
-    SlackConfigView, StreamEventPayload, TelegramConfigView,
-    ToolCatalogEntry, VoiceSettingsSnapshot,
+    DaemonEnvelope, DiscordConfigView, DocEntry, DocFile, EmailConfigView, FrontendMessage,
+    GalleryImage, NotificationHistoryEntry, NotifyTargetConfigView, NotifyTargetView,
+    QueryPayload, QueryResponsePayload, ReflectionScheduleConfigView, ReminderView,
+    RoutingStatusView, ScheduleView, SessionSummary, SlackConfigView, StreamEventPayload,
+    TelegramConfigView,
 };
 use aivyx_ipc::{
     LoopRunState, TeamConfig, TeamMissionPhase, TeamMissionView,
@@ -27,32 +23,44 @@ use aivyx_ipc::{
 };
 use std::collections::{HashMap, HashSet};
 use character_view::AgentsState;
+use mcp_view::McpState;
+use settings_view::SettingsState;
 use skills_view::SkillsState;
+use tools_view::ToolsState;
+use voice_view::VoiceState;
 use teams_view::TeamsState;
 
 mod board_view;
 mod character_view;
 mod documents_view;
 mod field_notes_view;
+mod form;
 mod playbooks_view;
 mod record_view;
 mod secrets_view;
 mod cron_text;
 /// End-user guide content + markdown rendering for the Guide screen.
 mod guide;
+mod guide_view;
 mod line_state;
 mod line_view;
 mod map_view;
+mod mcp_view;
 mod memory_view;
+mod models_view;
 mod places;
 /// Pure helpers for the Models screen, the model's name in Record and
 /// Settings, and the shared-consent card.
 mod routing;
 mod sessions;
+mod settings_view;
+mod setup_view;
 mod skills_view;
 mod slip;
 mod teams_view;
 mod tool_text;
+mod tools_view;
+mod voice_view;
 
 /// Chapter Herald — how many recent notification-history entries the
 /// poll keeps in view (mirrors the audit feed's self-correcting window).
@@ -275,23 +283,6 @@ impl View {
     }
 }
 
-/// Chapter Lantern — MCP screen state: each configured server's last-start
-/// health + the snapshot's capture time. Read-only snapshot fanned in by
-/// `ws_task`. `loaded` flips on the first `GetMcpStatus` response so the
-/// panel can tell "still loading" from "genuinely no servers".
-#[derive(Clone, Default, PartialEq)]
-struct McpState {
-    servers: Vec<McpServerStatusView>,
-    captured_unix: u64,
-    loaded: bool,
-    configs: Vec<McpServerConfigView>,
-    /// POLISH_WAVES.md sub-project 8 item C — per-server call stats
-    /// from `GetMcpServerCallStats`, distinct from `servers` above
-    /// (`GetMcpStatus`'s boot-time snapshot). Joined against `servers`
-    /// by `server_name == name` when rendering `McpServerCard`.
-    call_stats: Vec<McpServerCallStats>,
-}
-
 /// Routing visibility B4 — the model router as the Studio sees it: the
 /// latest `GetRoutingStatus` answer (the Models screen + whether the header
 /// says "routing off"), the latest `ModelRouted` for the Studio's own
@@ -420,17 +411,6 @@ fn loop_button_state(armed: bool, active: bool) -> (bool, bool) {
     (start_disabled, stop_disabled)
 }
 
-/// Chapter Almanac — Tools screen state: the daemon's registered tool
-/// catalog (name, description, capability base, minimum trust tier).
-/// Read-only snapshot fanned in by `ws_task`. `loaded` distinguishes
-/// "still loading" from "the daemon reports zero tools" (should never
-/// happen, but the same defensive convention as `SkillsState`/`McpState`).
-#[derive(Clone, Default, PartialEq)]
-struct ToolsState {
-    tools: Vec<ToolCatalogEntry>,
-    loaded: bool,
-}
-
 /// Studio Gallery state — recent images generated via the `comfyui`
 /// `[[mcp_server]]`, read from ComfyUI's own `/history` API (not the MCP
 /// tool surface). Read-only snapshot fanned in by `ws_task`. `available`
@@ -441,25 +421,6 @@ struct GalleryState {
     available: bool,
     images: Vec<GalleryImage>,
     loaded: bool,
-}
-
-/// Settings screen state — the on-disk config snapshot + the last write outcome.
-/// Chapter U: the first **write** surface, so it also carries a notice banner
-/// and the "restart to apply" flag (config is load-time).
-#[derive(Clone, Default, PartialEq)]
-struct SettingsState {
-    snapshot: Option<SettingsSnapshot>,
-    /// Last write outcome: `(ok, message)`. `None` until the first write.
-    notice: Option<(bool, String)>,
-    /// True after a successful write — a write updates aivyx-pa.toml but the
-    /// running daemon won't pick it up until it restarts.
-    restart_required: bool,
-    /// POLISH_WAVES.md sub-project 7 plan 3 — `[memory] profile`.
-    memory_profile: Option<MemoryProfileConfigView>,
-    /// `[embedding]`'s primary fields.
-    embedding: Option<EmbeddingConfigView>,
-    /// `[proactive]`'s primary fields.
-    proactive: Option<ProactiveConfigView>,
 }
 
 /// Chapter Mission Control — the abort/pause/resume control surface's own
@@ -473,15 +434,6 @@ struct MissionControlUi {
     /// Last abort/pause/resume outcome: `(ok, message)`. `None` until the
     /// first control click fails or succeeds.
     notice: Option<(bool, String)>,
-}
-
-/// Voice config screen state — Chapter Voice. The on-disk `[voice]` snapshot
-/// (+ readiness) plus the last write outcome + the load-time restart flag.
-#[derive(Clone, Default, PartialEq)]
-struct VoiceState {
-    snapshot: Option<VoiceSettingsSnapshot>,
-    notice: Option<(bool, String)>,
-    restart_required: bool,
 }
 
 /// Documents browser state — Chapter Z. The active root + path + the current
@@ -567,17 +519,6 @@ struct SchedulesUi {
     notice: Option<(bool, String)>,
     /// Two-step delete: the schedule_id awaiting its confirm click.
     confirm_delete: Option<String>,
-}
-
-/// POLISH_WAVES.md sub-project 7, item B — MCP config-write UI state
-/// (save/delete outcome feedback), mirroring `MemoryUi`'s own minimal shape.
-#[derive(Clone, Default, PartialEq)]
-struct McpConfigUi {
-    notice: Option<(bool, String)>,
-    /// Chapter Lantern follow-up — the most recent
-    /// `TestMcpServerConnection` result (`ok`, display text), rendered
-    /// inline in `McpServerForm`.
-    test_result: Option<(bool, String)>,
 }
 
 /// POLISH_WAVES.md sub-project 7 plan 2 — notify-target/channel-adapter
@@ -778,7 +719,6 @@ fn App() -> Element {
     let connected = use_signal(|| false);
     let light = use_signal(places::chose_light);
     // The Guide's current page — App-owned so Help can open the page for a screen.
-    let guide_page = use_signal(|| 0usize);
     let missions = use_signal(Vec::<TeamMissionView>::new);
     // Chapter Mission Control — see `apply_running_overlay`'s own doc
     // comment: the poll's `to_view()` projection can never produce
@@ -800,7 +740,6 @@ fn App() -> Element {
     let skills = use_signal(SkillsState::default);
     let server_info = use_signal(ServerInfoUi::default);
     let mcp = use_signal(McpState::default);
-    let mcp_config_ui = use_signal(McpConfigUi::default);
     let tools = use_signal(ToolsState::default);
     let gallery = use_signal(GalleryState::default);
     let schedules_ui = use_signal(SchedulesUi::default);
@@ -840,7 +779,7 @@ fn App() -> Element {
     let ws: Sender = use_coroutine(move |rx| {
         ws_task(
             rx, missions, running_overlay, dashboard, memory, wiki, lattice, settings, agents,
-            teams, documents, voice, skills, mcp, mcp_config_ui, tools, gallery, schedules_ui,
+            teams, documents, voice, skills, mcp, tools, gallery, schedules_ui,
             notifications, loop_ui, reminders_ui, board_ui, secrets_ui, field_notes_ui, playbooks_ui, notify_config_ui, audit_page, sessions_page, connected, session,
             mission_ui, server_info, routing, line,
         )
@@ -859,7 +798,6 @@ fn App() -> Element {
     use_context_provider(|| voice);
     use_context_provider(|| skills);
     use_context_provider(|| mcp);
-    use_context_provider(|| mcp_config_ui);
     use_context_provider(|| tools);
     use_context_provider(|| gallery);
     use_context_provider(|| schedules_ui);
@@ -892,7 +830,6 @@ fn App() -> Element {
     use_context_provider(|| routing);
     // The Guide's page, so an empty screen can link straight to its page
     // (`SetupHint`). The only `Signal<usize>` context.
-    use_context_provider(|| guide_page);
 
     // Reflect the theme signal onto `<html data-theme>`.
     use_effect(move || apply_theme(light()));
@@ -1069,8 +1006,8 @@ fn App() -> Element {
             }
             places::Header { view, light, today: today(), waiting, facts,
                 help: move |_| {
-                    let (mut view, mut guide_page) = (view, guide_page);
-                    guide_page.set(guide_page_for(view()));
+                    let mut view = view;
+                    *guide_view::CHAPTER.write() = Some(guide_page_for(view()));
                     view.set(View::Guide);
                 },
                 search: move |_| {
@@ -1148,17 +1085,17 @@ fn App() -> Element {
                         View::Secrets => rsx! { secrets_view::SecretsPanel {} },
                         View::FieldNotes => rsx! { field_notes_view::FieldNotesPanel {} },
                         View::Playbooks => rsx! { playbooks_view::PlaybooksPanel {} },
-                        View::Settings => rsx! { SettingsPanel {} },
+                        View::Settings => rsx! { settings_view::SettingsPanel {} },
                         View::Agents => rsx! { character_view::AgentsPanel {} },
                         View::Teams => rsx! { teams_view::TeamsPanel {} },
                         View::Documents => rsx! { documents_view::DocumentsPanel {} },
                         View::Gallery => rsx! { GalleryPanel {} },
-                        View::Mcp => rsx! { McpPanel {} },
-                        View::Tools => rsx! { ToolsPanel {} },
-                        View::Models => rsx! { ModelsPanel {} },
-                        View::Voice => rsx! { VoicePanel {} },
-                        View::Guide => rsx! { GuidePanel { page: guide_page } },
-                        View::Onboarding => rsx! { OnboardingPanel { view } },
+                        View::Mcp => rsx! { mcp_view::McpPanel {} },
+                        View::Tools => rsx! { tools_view::ToolsPanel {} },
+                        View::Models => rsx! { models_view::ModelsPanel {} },
+                        View::Voice => rsx! { voice_view::VoicePanel {} },
+                        View::Guide => rsx! { guide_view::GuidePanel {} },
+                        View::Onboarding => rsx! { setup_view::SetupPanel {} },
                         View::Audit => rsx! { record_view::AuditPanel {} },
                         View::Sessions => rsx! { record_view::SessionsPanel {} },
                     }
@@ -1254,66 +1191,6 @@ fn today() -> String {
     format!("{day} {} {}", now.get_date(), MONTHS[now.get_month() as usize % 12])
 }
 
-/// The Guide screen — a page list plus the rendered markdown body. Pure static
-/// content (bundled `docs/guide/*.md`), no daemon IPC. `selected` is the index
-/// into [`guide::PAGES`]; the HTML is memoized so switching an unrelated signal
-/// never re-parses the markdown.
-///
-/// Cross-page links inside the rendered markdown are real `.md` anchors (so they
-/// also work on GitHub). In-app they aren't Dioxus-managed elements — they live
-/// inside `dangerous_inner_html` — so we delegate: catch clicks on the content
-/// container, walk up to the clicked `<a>`, and if its `href` names a guide page
-/// ([`guide::index_for_href`]) switch to it instead of letting the browser
-/// navigate away. External links (`http(s)://`, …) don't match and behave
-/// normally.
-#[component]
-fn GuidePanel(page: Signal<usize>) -> Element {
-    use dioxus::web::WebEventExt;
-    use wasm_bindgen::JsCast;
-
-    // The current page is shared (App-owned) so Help can
-    // open the Guide directly to the page relevant to the screen you were on.
-    let mut selected = page;
-    let body_html = use_memo(move || {
-        let idx = selected().min(guide::PAGES.len().saturating_sub(1));
-        guide::render(guide::PAGES[idx].body)
-    });
-
-    let on_content_click = move |evt: Event<MouseData>| {
-        let Some(web_evt) = evt.try_as_web_event() else { return };
-        let Some(target) = web_evt.target() else { return };
-        let Some(el) = target.dyn_ref::<web_sys::Element>() else { return };
-        // Nearest enclosing anchor (the click may land on text inside the <a>).
-        let Ok(Some(anchor)) = el.closest("a") else { return };
-        let Some(href) = anchor.get_attribute("href") else { return };
-        if let Some(idx) = guide::index_for_href(&href) {
-            evt.prevent_default();
-            selected.set(idx);
-        }
-    };
-
-    rsx! {
-        div { class: "guide",
-            nav { class: "guide-nav",
-                div { class: "guide-nav-head label-tech", "User guide" }
-                for (i, page) in guide::PAGES.iter().enumerate() {
-                    button {
-                        key: "{page.id}",
-                        class: if selected() == i { "guide-link active" } else { "guide-link" },
-                        onclick: move |_| selected.set(i),
-                        "{page.title}"
-                    }
-                }
-            }
-            article {
-                class: "guide-content glass-card",
-                onclick: on_content_click,
-                dangerous_inner_html: body_html(),
-            }
-        }
-    }
-}
-
 /// Map a screen to the most relevant end-user guide page (index into
 /// [`guide::PAGES`]) for Help.
 fn guide_page_for(v: View) -> usize {
@@ -1388,7 +1265,6 @@ fn SetupHint(
     children: Element,
 ) -> Element {
     let mut view = use_context::<Signal<View>>();
-    let mut guide_page = use_context::<Signal<usize>>();
     let guide_title = guide::PAGES[guide_index(guide_id)].title;
     rsx! {
         div { class: "glass-card empty setup-hint",
@@ -1402,7 +1278,7 @@ fn SetupHint(
                 button {
                     class: "btn btn-xs",
                     onclick: move |_| {
-                        guide_page.set(guide_index(guide_id));
+                        guide_view::go_to(guide_id);
                         view.set(View::Guide);
                     },
                     "Guide: {guide_title}"
@@ -2025,212 +1901,6 @@ fn ReflectionScheduleForm(
     }
 }
 
-/// POLISH_WAVES.md sub-project 7 plan 3 — `[memory] profile` picker.
-/// Keyed on the seed data by its caller (like `EmailAdapterCard`), so a
-/// changed on-disk value re-seeds the form instead of leaving stale
-/// local state.
-#[component]
-fn MemoryProfileCard(config: MemoryProfileConfigView) -> Element {
-    let ws = use_context::<Sender>();
-    let mut profile = use_signal(|| config.profile.clone());
-
-    rsx! {
-        div { class: "glass-card settings-section",
-            div { class: "panel-head", h3 { "Memory profile" } span { class: "chip", "{config.profile}" } }
-            p { class: "help",
-                "How your assistant recalls what it knows. Off: no automatic recall. Lite: \
-                 finds related memories by their words — no extra model needed. Smart: also \
-                 by meaning, and builds knowledge pages and a graph (needs an embedding model \
-                 below). Takes effect on the next daemon restart."
-            }
-            div { class: "field-row",
-                label { "Profile" }
-                select {
-                    class: "input",
-                    value: "{profile}",
-                    onchange: move |e| profile.set(e.value()),
-                    option { value: "off", "off" }
-                    option { value: "lite", "lite" }
-                    option { value: "smart", "smart" }
-                }
-            }
-            button {
-                class: "btn btn-primary btn-xs",
-                onclick: move |_| ws.send(set_memory_profile_query(profile())),
-                "Save"
-            }
-        }
-    }
-}
-
-/// POLISH_WAVES.md sub-project 7 plan 3 — `[embedding]`'s primary
-/// fields. `api_key`'s masked "configured"/"not set" + blank-input UX
-/// mirrors `EmailAdapterCard`'s password field exactly.
-#[component]
-fn EmbeddingConfigCard(config: EmbeddingConfigView) -> Element {
-    let ws = use_context::<Sender>();
-    let mut base_url = use_signal(|| config.base_url.clone().unwrap_or_default());
-    let mut model = use_signal(|| config.model.clone().unwrap_or_default());
-    let mut api_key = use_signal(String::new);
-    let mut dimensions = use_signal(|| config.dimensions.map(|d| d.to_string()).unwrap_or_default());
-
-    rsx! {
-        div { class: "glass-card settings-section",
-            div { class: "panel-head", h3 { "Embedding" } }
-            p { class: "help",
-                "Configures the OpenAI-compatible embedding backend that powers semantic memory \
-                 search. Point base_url at a local server to keep memory content on this box. \
-                 Takes effect on the next daemon restart."
-            }
-            div { class: "field-row",
-                label { "Base URL" }
-                input { class: "input", placeholder: "http://127.0.0.1:11434", value: "{base_url}", oninput: move |e| base_url.set(e.value()) }
-            }
-            div { class: "field-row",
-                label { "Model" }
-                input { class: "input", placeholder: "nomic-embed-text", value: "{model}", oninput: move |e| model.set(e.value()) }
-            }
-            div { class: "field-row",
-                label { "Dimensions" }
-                input { class: "input", r#type: "number", min: "1", placeholder: "768", value: "{dimensions}", oninput: move |e| dimensions.set(e.value()) }
-            }
-            p { class: "help", "the model's vector size (e.g. 768 for nomic-embed-text)" }
-            p { class: "help",
-                {if config.api_key.configured { "API key: configured" } else { "API key: not set" }}
-            }
-            input { class: "input", placeholder: "New API key (leave blank to keep current)",
-                r#type: "password", value: "{api_key}",
-                oninput: move |e| api_key.set(e.value()) }
-            button {
-                class: "btn btn-primary btn-xs",
-                onclick: move |_| {
-                    let b = base_url();
-                    let m = model();
-                    let k = api_key();
-                    ws.send(set_embedding_config_query(
-                        if b.trim().is_empty() { None } else { Some(b.trim().to_string()) },
-                        if m.trim().is_empty() { None } else { Some(m.trim().to_string()) },
-                        if k.trim().is_empty() { None } else { Some(k.trim().to_string()) },
-                        dimensions().trim().parse::<u32>().ok(),
-                    ));
-                    api_key.set(String::new());
-                },
-                "Save"
-            }
-        }
-    }
-}
-
-/// POLISH_WAVES.md sub-project 7 plan 3 — `[proactive]`'s primary
-/// fields. `targets` is the live `[[notify_target]]` list (plan 2),
-/// rendered as a `<select>` so an invalid target is unreachable through
-/// this form — the write path (`write_proactive_section`) still checks
-/// independently, per this sub-project's defense-in-depth precedent.
-/// The picker also filters out disabled targets (falling back to showing
-/// the currently-saved one, greyed, if it happens to be disabled) so a
-/// target that would be rejected at write time can't be picked here.
-///
-/// Known limitation: `targets` only reflects target state as of page
-/// load / last refresh. If a `[[notify_target]]` is disabled or deleted
-/// through the Notifications screen in another tab/session, this card
-/// does not retroactively invalidate an already-saved `[proactive].target`
-/// — that only gets caught the next time the operator revisits and
-/// re-saves this card (see `write_proactive_section`'s own doc comment
-/// for the matching server-side deferral).
-#[component]
-fn ProactiveConfigCard(config: ProactiveConfigView, targets: Vec<NotifyTargetConfigView>) -> Element {
-    let ws = use_context::<Sender>();
-    let mut settings = use_context::<Signal<SettingsState>>();
-    let mut enabled = use_signal(|| config.enabled);
-    let mut target = use_signal(|| config.target.clone().unwrap_or_default());
-    let mut max_per_window = use_signal(|| config.max_per_window.to_string());
-    let mut window_secs = use_signal(|| config.window_secs.to_string());
-
-    rsx! {
-        div { class: "glass-card settings-section",
-            div { class: "panel-head", h3 { "Proactive surfacing" } span { class: "chip", if config.enabled { "on" } else { "off" } } }
-            p { class: "help",
-                "The assistant reaching out unprompted (e.g. a due reminder). Off unless enabled \
-                 and a target is picked. Hard-capped by max sends per window. Takes effect on \
-                 the next daemon restart."
-            }
-            div { class: "field-row",
-                label { "Enabled" }
-                input { r#type: "checkbox", checked: enabled(), onchange: move |e| enabled.set(e.checked()) }
-            }
-            div { class: "field-row",
-                label { "Target" }
-                select {
-                    class: "input",
-                    value: select_value(&target()),
-                    onchange: move |e| target.set(stored_value(e.value())),
-                    option { value: UNSET_OPTION, "— choose a notify target —" }
-                    for t in targets.iter().filter(|t| t.enabled || t.name == target()) {
-                        option {
-                            value: "{t.name}",
-                            disabled: !t.enabled,
-                            if t.enabled { "{t.name}" } else { "{t.name} (disabled)" }
-                        }
-                    }
-                }
-            }
-            div { class: "field-row",
-                label { "Max sends per window" }
-                input { class: "input", value: "{max_per_window}", oninput: move |e| max_per_window.set(e.value()) }
-            }
-            div { class: "field-row",
-                label { "Window (seconds)" }
-                input { class: "input", value: "{window_secs}", oninput: move |e| window_secs.set(e.value()) }
-            }
-            button {
-                class: "btn btn-primary btn-xs",
-                onclick: move |_| {
-                    let t = target();
-                    let mpw_raw = max_per_window().trim().to_string();
-                    let secs_raw = window_secs().trim().to_string();
-                    // Mirrors EmailAdapterCard's port-parsing guard
-                    // (plan 2 final-review finding #4): a non-empty
-                    // field that fails to parse must block Save, not be
-                    // silently treated as "leave unchanged."
-                    let mpw = if mpw_raw.is_empty() {
-                        None
-                    } else {
-                        match mpw_raw.parse::<u32>() {
-                            Ok(n) => Some(n),
-                            Err(_) => {
-                                settings.write().notice =
-                                    Some((false, format!("{mpw_raw:?} is not a valid whole number — Save was not sent.")));
-                                return;
-                            }
-                        }
-                    };
-                    let ws_secs = if secs_raw.is_empty() {
-                        None
-                    } else {
-                        match secs_raw.parse::<u64>() {
-                            Ok(n) => Some(n),
-                            Err(_) => {
-                                settings.write().notice = Some((
-                                    false,
-                                    format!("{secs_raw:?} is not a valid whole number of seconds — Save was not sent."),
-                                ));
-                                return;
-                            }
-                        }
-                    };
-                    ws.send(set_proactive_config_query(
-                        Some(enabled()),
-                        if t.trim().is_empty() { None } else { Some(t.trim().to_string()) },
-                        mpw,
-                        ws_secs,
-                    ));
-                },
-                "Save"
-            }
-        }
-    }
-}
-
 /// Relative time from a unix-ms timestamp, using the browser clock.
 fn rel_time(ms: u64) -> String {
     let now = js_sys::Date::now() as u64;
@@ -2829,172 +2499,6 @@ fn loop_stop_query() -> FrontendMessage {
     }
 }
 
-fn mcp_query() -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-mcp-status".to_string(),
-        payload: QueryPayload::GetMcpStatus,
-    }
-}
-
-/// POLISH_WAVES.md sub-project 8 item C — the rolling per-server
-/// health query, fixed to a 24h window (matching `[proactive]`'s own
-/// `DEFAULT_PROACTIVE_WINDOW_SECS` — no operator-configurable picker,
-/// YAGNI). Shares the `"mc-mcp-status"` id with `mcp_query()` — both
-/// are read-only status fetches for the same panel, and neither is
-/// expected to error under normal operation (only `GetMcpServerCall
-/// Stats`'s "no_audit_log" case would, which is as rare as `GetMcpStatus`
-/// itself failing).
-fn mcp_server_call_stats_query() -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-mcp-status".to_string(),
-        payload: QueryPayload::GetMcpServerCallStats { window_secs: Some(86_400) },
-    }
-}
-
-fn mcp_server_configs_query() -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-mcp-configs".to_string(),
-        payload: QueryPayload::GetMcpServerConfigs,
-    }
-}
-
-fn set_mcp_server_query(entry: McpServerConfigView) -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-mcp-set".to_string(),
-        payload: QueryPayload::SetMcpServer {
-            name: entry.name,
-            transport: entry.transport,
-            command: entry.command,
-            args: entry.args,
-            env: entry.env,
-            headers: entry.headers,
-            url: entry.url,
-            enabled: entry.enabled,
-        },
-    }
-}
-
-fn delete_mcp_server_query(name: String) -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-mcp-delete".to_string(),
-        payload: QueryPayload::DeleteMcpServer { name },
-    }
-}
-
-#[component]
-fn McpPanel() -> Element {
-    let ws = use_context::<Sender>();
-    let mcp = use_context::<Signal<McpState>>();
-    let mcp_config_ui = use_context::<Signal<McpConfigUi>>();
-    let mut editing = use_signal(|| None::<McpServerConfigView>);
-    let mut adding = use_signal(|| false);
-
-    // Load the snapshot each time the view opens (it only changes on a
-    // daemon restart, so on-open + a manual refresh is enough — no poll).
-    use_future(move || async move {
-        ws.send(mcp_query());
-        ws.send(mcp_server_configs_query());
-        ws.send(mcp_server_call_stats_query());
-    });
-
-    let m = mcp();
-    let connected = m.servers.iter().filter(|s| s.connected).count();
-    rsx! {
-        div { class: "mcp",
-            div { class: "panel-head",
-                h3 { "MCP Servers" }
-                if m.loaded && !m.servers.is_empty() {
-                    span { class: "label-tech", "{connected}/{m.servers.len()} connected" }
-                }
-                button {
-                    class: "btn-ghost",
-                    onclick: move |_| {
-                        ws.send(mcp_query());
-                        ws.send(mcp_server_configs_query());
-                        ws.send(mcp_server_call_stats_query());
-                    },
-                    "Refresh"
-                }
-            }
-            if !m.loaded {
-                SkeletonCards { cards: 3 }
-            } else if m.servers.is_empty() {
-                div { class: "glass-card empty",
-                    p { class: "help",
-                        "No MCP servers reported at the last daemon start. Add one below, then restart the daemon."
-                    }
-                }
-            } else {
-                div { class: "mcp-grid",
-                    for sv in m.servers.iter() {
-                        {
-                            let stats = m.call_stats.iter().find(|s| s.server_name == sv.name).cloned();
-                            rsx! { McpServerCard { key: "{sv.name}", view: sv.clone(), call_stats: stats } }
-                        }
-                    }
-                }
-            }
-
-            div { class: "panel-head", style: "margin-top:22px;",
-                h3 { "Configured servers" }
-                button { class: "btn btn-primary btn-xs", onclick: move |_| { editing.set(None); adding.set(true); }, "Add server" }
-            }
-            if let Some((ok, text)) = mcp_config_ui().notice {
-                div { class: if ok { "notice ok" } else { "notice err" }, "{text}" }
-            }
-            if adding() || editing().is_some() {
-                McpServerForm {
-                    // Final-review fix #3 — `key` forces Dioxus to remount a
-                    // fresh `McpServerForm` instance (rather than diffing
-                    // props onto the live one) whenever which server is
-                    // being edited changes, including the "editing X" →
-                    // "adding new" transition. Without this, the form's
-                    // `use_signal` seed initializers (which only run on
-                    // first mount) would keep showing the previous server's
-                    // stale field values with Save now creating/overwriting
-                    // the wrong entry.
-                    key: "{editing().map(|e| e.name.clone()).unwrap_or_else(|| \"new\".to_string())}",
-                    initial: editing(),
-                    on_cancel: move |_| { adding.set(false); editing.set(None); },
-                    on_save: move |entry: McpServerConfigView| {
-                        ws.send(set_mcp_server_query(entry));
-                        adding.set(false);
-                        editing.set(None);
-                    },
-                }
-            } else if m.configs.is_empty() {
-                div { class: "glass-card empty",
-                    p { class: "help",
-                        "No servers set up yet. MCP servers give your assistant more tools; Add server connects one, such as ComfyUI for the Gallery."
-                    }
-                }
-            } else {
-                div { class: "mcp-grid",
-                    for cfg in m.configs.iter() {
-                        {
-                            let cfg2 = cfg.clone();
-                            let name = cfg.name.clone();
-                            rsx! {
-                                div { key: "{cfg.name}", class: "glass-card mcp-card",
-                                    div { class: "mcp-card-head",
-                                        span { class: "mcp-name", "{cfg.name}" }
-                                        span { class: "label-tech", "{cfg.transport}" }
-                                        span { class: if cfg.enabled { "chip success" } else { "chip" }, if cfg.enabled { "enabled" } else { "disabled" } }
-                                    }
-                                    div { style: "display:flex; gap:8px; margin-top:8px;",
-                                        button { class: "btn btn-glass btn-xs", onclick: move |_| { adding.set(false); editing.set(Some(cfg2.clone())); }, "Edit" }
-                                        button { class: "btn btn-glass btn-xs", onclick: move |_| ws.send(delete_mcp_server_query(name.clone())), "Delete" }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 #[component]
 fn LoopPanel() -> Element {
     let ws = use_context::<Sender>();
@@ -3136,84 +2640,9 @@ fn RemindersPanel() -> Element {
     }
 }
 
-/// POLISH_WAVES.md sub-project 8 item C — the health-chip class + label
-/// for one server's rolling call stats. A pure function (no `Element`,
-/// no context) so it's directly unit-testable, mirroring this file's
-/// existing `phase_class`/`eff_class`-style small helpers.
-///
-/// `stats: None` means no `mcp.call` audit entries for this server in
-/// the window — a configured-but-unused server is not itself unhealthy,
-/// so this renders neutral, not amber/red. `"failed"` and `"denied"`
-/// outcomes both count toward the unhealthy tally: a denial is still a
-/// call that didn't do what the operator configured it to do.
-fn mcp_health_chip(stats: Option<&McpServerCallStats>) -> (&'static str, String) {
-    let Some(s) = stats else {
-        return ("chip", "no recent activity".to_string());
-    };
-    let bad = s.outcomes.get("failed").copied().unwrap_or(0)
-        + s.outcomes.get("denied").copied().unwrap_or(0);
-    let ok = s.calls.saturating_sub(bad);
-    if bad == 0 {
-        ("chip success", format!("{ok} ok"))
-    } else if bad.saturating_mul(2) > s.calls {
-        ("chip error", format!("{ok} ok / {bad} failed"))
-    } else {
-        ("chip warning", format!("{ok} ok / {bad} failed"))
-    }
-}
-
-#[component]
-fn McpServerCard(view: McpServerStatusView, call_stats: Option<McpServerCallStats>) -> Element {
-    let (pill_class, pill_label) = if view.connected {
-        ("chip success", "connected")
-    } else {
-        ("chip error", "failed")
-    };
-    // POLISH_WAVES.md sub-project 8 item C — additive to the boot-time
-    // pill above, not a replacement: a server can be `connected` (it
-    // answered the startup handshake) while this chip is red (its
-    // tools have been failing since) -- that combination is the exact
-    // finding this item exists to surface.
-    let (health_class, health_label) = mcp_health_chip(call_stats.as_ref());
-    rsx! {
-        div { class: "glass-card mcp-card",
-            div { class: "mcp-card-head",
-                span { class: "mcp-name", "{view.name}" }
-                span { class: "label-tech", "{view.transport}" }
-                span { class: pill_class, "{pill_label}" }
-                span { class: health_class, title: "last 24h", "{health_label}" }
-            }
-            if view.connected {
-                p { class: "help", "{view.tool_count} tool(s) registered" }
-            } else {
-                if let Some(err) = view.error.as_ref() {
-                    p { class: "mcp-error", "{err}" }
-                }
-                if !view.stderr_tail.is_empty() {
-                    details { class: "mcp-stderr",
-                        summary { class: "label-tech", "captured stderr ({view.stderr_tail.len()} line(s))" }
-                        pre {
-                            for line in view.stderr_tail.iter() {
-                                "{line}\n"
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
-mod mcp_health_chip_tests {
+mod loop_and_reminder_tests {
     use super::*;
-
-    #[test]
-    fn mcp_health_chip_no_stats_is_neutral() {
-        let (class, label) = mcp_health_chip(None);
-        assert_eq!(class, "chip");
-        assert_eq!(label, "no recent activity");
-    }
 
     #[test]
     fn loop_button_state_both_enabled_when_armed_and_idle() {
@@ -3272,195 +2701,6 @@ mod mcp_health_chip_tests {
         assert_eq!(format_due_offset(60, 60), "in 0s");
     }
 
-    #[test]
-    fn mcp_health_chip_all_ok_is_success() {
-        let mut outcomes = std::collections::BTreeMap::new();
-        outcomes.insert("completed".to_string(), 5u64);
-        let stats = McpServerCallStats {
-            server_name: "comfyui".to_string(),
-            calls: 5,
-            outcomes,
-            total_duration_ms: 500,
-        };
-        let (class, label) = mcp_health_chip(Some(&stats));
-        assert_eq!(class, "chip success");
-        assert_eq!(label, "5 ok");
-    }
-
-    #[test]
-    fn mcp_health_chip_minority_failures_is_warning() {
-        let mut outcomes = std::collections::BTreeMap::new();
-        outcomes.insert("completed".to_string(), 8u64);
-        outcomes.insert("failed".to_string(), 2u64);
-        let stats = McpServerCallStats {
-            server_name: "duckduckgo-search".to_string(),
-            calls: 10,
-            outcomes,
-            total_duration_ms: 1000,
-        };
-        let (class, label) = mcp_health_chip(Some(&stats));
-        assert_eq!(class, "chip warning");
-        assert_eq!(label, "8 ok / 2 failed");
-    }
-
-    #[test]
-    fn mcp_health_chip_majority_failures_is_error() {
-        let mut outcomes = std::collections::BTreeMap::new();
-        outcomes.insert("completed".to_string(), 2u64);
-        outcomes.insert("failed".to_string(), 8u64);
-        let stats = McpServerCallStats {
-            server_name: "duckduckgo-search".to_string(),
-            calls: 10,
-            outcomes,
-            total_duration_ms: 1000,
-        };
-        let (class, label) = mcp_health_chip(Some(&stats));
-        assert_eq!(class, "chip error");
-        assert_eq!(label, "2 ok / 8 failed");
-    }
-
-    #[test]
-    fn mcp_health_chip_counts_denied_as_unhealthy_too() {
-        let mut outcomes = std::collections::BTreeMap::new();
-        outcomes.insert("completed".to_string(), 3u64);
-        outcomes.insert("denied".to_string(), 1u64);
-        let stats = McpServerCallStats {
-            server_name: "comfyui".to_string(),
-            calls: 4,
-            outcomes,
-            total_duration_ms: 400,
-        };
-        let (class, label) = mcp_health_chip(Some(&stats));
-        assert_eq!(class, "chip warning");
-        assert_eq!(label, "3 ok / 1 failed");
-    }
-}
-
-#[component]
-fn McpServerForm(
-    initial: Option<McpServerConfigView>,
-    on_cancel: EventHandler<()>,
-    on_save: EventHandler<McpServerConfigView>,
-) -> Element {
-    let ws = use_context::<Sender>();
-    let mcp_config_ui = use_context::<Signal<McpConfigUi>>();
-    let seed = initial.clone().unwrap_or(McpServerConfigView {
-        name: String::new(),
-        transport: "stdio".to_string(),
-        command: None,
-        args: Vec::new(),
-        env: Vec::new(),
-        headers: Vec::new(),
-        url: None,
-        enabled: true,
-    });
-    let editing_existing = initial.is_some();
-    let mut name = use_signal(|| seed.name.clone());
-    let mut transport = use_signal(|| seed.transport.clone());
-    let mut command = use_signal(|| seed.command.clone().unwrap_or_default());
-    let mut args_raw = use_signal(|| seed.args.join(" "));
-    let mut url = use_signal(|| seed.url.clone().unwrap_or_default());
-    let mut env_raw = use_signal(|| {
-        seed.env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n")
-    });
-    let mut headers_raw = use_signal(|| {
-        seed.headers.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n")
-    });
-    let mut enabled = use_signal(|| seed.enabled);
-    let is_stdio = transport() == "stdio";
-
-    let parse_pairs = |raw: &str| -> Vec<(String, String)> {
-        raw.lines()
-            .filter_map(|line| line.split_once('='))
-            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
-            .filter(|(k, _)| !k.is_empty())
-            .collect()
-    };
-
-    rsx! {
-        div { class: "glass-card",
-            div { class: "field-row",
-                label { "Name" }
-                input { class: "input", value: "{name}", disabled: editing_existing, oninput: move |e| name.set(e.value()) }
-            }
-            div { class: "field-row",
-                label { "Transport" }
-                select { class: "input", value: "{transport}", onchange: move |e| transport.set(e.value()),
-                    option { value: "stdio", "stdio" }
-                    option { value: "sse", "sse" }
-                    option { value: "http", "http" }
-                }
-            }
-            if is_stdio {
-                div { class: "field-row",
-                    label { "Command" }
-                    input { class: "input", value: "{command}", oninput: move |e| command.set(e.value()) }
-                }
-                div { class: "field-row",
-                    label { "Args (space-separated)" }
-                    input { class: "input", value: "{args_raw}", oninput: move |e| args_raw.set(e.value()) }
-                }
-                div { class: "field-row",
-                    label { "Env (one KEY=value per line)" }
-                    textarea { class: "doc-edit", value: "{env_raw}", oninput: move |e| env_raw.set(e.value()) }
-                }
-            } else {
-                div { class: "field-row",
-                    label { "URL" }
-                    input { class: "input", value: "{url}", oninput: move |e| url.set(e.value()) }
-                }
-                div { class: "field-row",
-                    label { "Headers (one Name=value per line)" }
-                    textarea { class: "doc-edit", value: "{headers_raw}", oninput: move |e| headers_raw.set(e.value()) }
-                }
-            }
-            div { class: "field-row",
-                label { "Enabled" }
-                input { r#type: "checkbox", checked: enabled(), onchange: move |e| enabled.set(e.checked()) }
-            }
-            div { style: "display:flex; gap:8px; margin-top:12px;",
-                button {
-                    class: "btn btn-primary btn-xs",
-                    onclick: move |_| {
-                        let entry = McpServerConfigView {
-                            name: name().trim().to_string(),
-                            transport: transport(),
-                            command: if is_stdio && !command().trim().is_empty() { Some(command().trim().to_string()) } else { None },
-                            args: if is_stdio { args_raw().split_whitespace().map(str::to_string).collect() } else { Vec::new() },
-                            env: if is_stdio { parse_pairs(&env_raw()) } else { Vec::new() },
-                            headers: if is_stdio { Vec::new() } else { parse_pairs(&headers_raw()) },
-                            url: if is_stdio || url().trim().is_empty() { None } else { Some(url().trim().to_string()) },
-                            enabled: enabled(),
-                        };
-                        on_save.call(entry);
-                    },
-                    "Save"
-                }
-                button {
-                    class: "btn btn-glass btn-xs",
-                    onclick: move |_| {
-                        let msg = FrontendMessage::Query {
-                            id: "mc-mcp-test".to_string(),
-                            payload: QueryPayload::TestMcpServerConnection {
-                                transport: transport(),
-                                command: if is_stdio && !command().trim().is_empty() { Some(command().trim().to_string()) } else { None },
-                                args: if is_stdio { args_raw().split_whitespace().map(str::to_string).collect() } else { Vec::new() },
-                                env: if is_stdio { parse_pairs(&env_raw()) } else { Vec::new() },
-                                headers: if is_stdio { Vec::new() } else { parse_pairs(&headers_raw()) },
-                                url: if is_stdio || url().trim().is_empty() { None } else { Some(url().trim().to_string()) },
-                            },
-                        };
-                        ws.send(msg);
-                    },
-                    "Test connection"
-                }
-                button { class: "btn btn-glass btn-xs", onclick: move |_| on_cancel.call(()), "Cancel" }
-            }
-            if let Some((ok, text)) = mcp_config_ui().test_result {
-                div { class: if ok { "notice ok" } else { "notice err" }, "{text}" }
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3600,321 +2840,6 @@ fn GalleryPanel() -> Element {
 // Models — the model router's state (routing visibility B4)
 // ---------------------------------------------------------------------------
 
-/// Routing visibility B4 — the Models screen: whether routing is on (and
-/// how to turn it on), the candidates with plain-word capabilities and
-/// residency, VRAM, the escalation mode and classifier, and this
-/// conversation's model, why, and a pin selector (`SetRoutingPin`). Polls
-/// `GetRoutingStatus` like the Loop screen polls its status.
-#[component]
-fn ModelsPanel() -> Element {
-    let ws = use_context::<Sender>();
-    let session = use_context::<Signal<Option<String>>>();
-    let routing = use_context::<Signal<RoutingUi>>();
-
-    use_future(move || async move {
-        loop {
-            ws.send(routing_status_query(session.peek().clone()));
-            TimeoutFuture::new(POLL_INTERVAL_MS).await;
-        }
-    });
-
-    let r = routing();
-    let Some(st) = r.status.clone() else {
-        return rsx! {
-            div { class: "settings models",
-                SkeletonCards { cards: 2 }
-            }
-        };
-    };
-
-    if !st.enabled {
-        return rsx! {
-            div { class: "settings models",
-                SetupHint {
-                    title: "Model routing is off",
-                    what: "Every request uses your one configured model. With routing on, your assistant picks a model for each request: a small, fast one for quick replies, a bigger one for hard questions.",
-                    action: None,
-                    guide_id: "models-and-routing",
-                    p { class: "help",
-                        "To turn it on, add this to aivyx-pa.toml with one "
-                        code { "[[routing.models]]" }
-                        " entry per model, then restart the daemon:"
-                    }
-                    pre { class: "setup-code", code { "[routing]\nenabled = true" } }
-                }
-            }
-        };
-    }
-
-    let pin_opts = routing::pin_options(&st);
-    let selected = routing::pin_selected(&st);
-    let conv = st.session.clone();
-    let has_session = session().is_some();
-    let default_model = st.default_model.clone().unwrap_or_else(|| "—".to_string());
-    let vram = routing::vram_label(st.vram_total_bytes, st.vram_available_bytes);
-    let escalation = routing::escalation_label(&st.escalation_mode);
-    let classifier = if st.classifier_enabled { "on" } else { "off" };
-
-    rsx! {
-        div { class: "settings models",
-            div { class: "glass-card settings-section",
-                h3 { "Routing" }
-                div { class: "kv-grid",
-                    div { span { class: "label-tech", "Default model" } div { "{default_model}" } }
-                    div { span { class: "label-tech", "VRAM" } div { "{vram}" } }
-                    div { span { class: "label-tech", "Escalation to a less-trusted endpoint" } div { "{escalation}" } }
-                    div { span { class: "label-tech", "Task classifier" } div { "{classifier}" } }
-                }
-            }
-            div { class: "glass-card settings-section",
-                h3 { "Candidates" }
-                if st.candidates.is_empty() {
-                    p { class: "help", "No candidate models." }
-                } else {
-                    div { class: "models-table-wrap",
-                        table { class: "models-table",
-                            thead {
-                                tr {
-                                    th { "Model" }
-                                    th { "Tier" }
-                                    th { "Can do" }
-                                    th { "Context" }
-                                    th { "Availability" }
-                                    th { "Memory" }
-                                }
-                            }
-                            tbody {
-                                for c in st.candidates.iter() {
-                                    tr {
-                                        td { class: "mono", "{c.model}" }
-                                        td { "{c.tier}" }
-                                        td {
-                                            title: "{routing::plain_capabilities(&c.capabilities, &c.unknown_capabilities)}",
-                                            {
-                                                let d = routing::capabilities_display(&c.capabilities, &c.unknown_capabilities);
-                                                rsx! {
-                                                    "{d.known}"
-                                                    if let Some(u) = d.unknown {
-                                                        if !d.known.is_empty() {
-                                                            " · "
-                                                        }
-                                                        span { class: "cap-unknown", "{u}" }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        td { class: "mono", {routing::context_label(c.context_window)} }
-                                        td {
-                                            span { class: routing::availability_chip(&c.availability), "{c.availability}" }
-                                        }
-                                        td {
-                                            span { class: routing::residency_chip(c.residency.as_deref()),
-                                                {routing::residency_label(c.residency.as_deref())}
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            div { class: "glass-card settings-section",
-                h3 { "This conversation" }
-                div { class: "kv-grid",
-                    div {
-                        span { class: "label-tech", "Model" }
-                        div {
-                            {conv.as_ref().and_then(|c| c.current_model.clone()).unwrap_or_else(|| "not fixed — routing picks per call".to_string())}
-                        }
-                    }
-                    div {
-                        span { class: "label-tech", "Last routed" }
-                        div { {conv.as_ref().and_then(|c| c.last_model.clone()).unwrap_or_else(|| "—".to_string())} }
-                    }
-                }
-                if let Some(reason) = conv.as_ref().and_then(|c| c.last_reason.clone()) {
-                    p { span { class: "label-tech", "Why · " } {routing::plain_reason(&reason)} }
-                }
-                if let Some(taint) = conv.as_ref().and_then(|c| c.tainted.clone()) {
-                    p { class: "help sub", "Never escalates to a less-trusted endpoint: {taint}" }
-                } else if conv.as_ref().is_some_and(|c| c.shared_allowed) {
-                    p { class: "help sub",
-                        "Less-trusted endpoint allowed for this conversation until the page reloads or the daemon restarts."
-                    }
-                }
-                div { class: "field-row",
-                    label { "Pin" }
-                    select {
-                        // A failed pin must not leave the native <select>
-                        // showing the choice the operator picked but that
-                        // didn't take — this key forces a fresh element
-                        // bound to the actual pinned value.
-                        key: "{r.pin_key}",
-                        class: "input",
-                        "aria-label": "Pin this conversation to a model",
-                        disabled: !has_session,
-                        value: "{selected}",
-                        onchange: move |e| {
-                            if let Some(sid) = session() {
-                                ws.send(set_routing_pin_query(sid, routing::pin_request(&e.value())));
-                            }
-                        },
-                        for (value, label) in pin_opts {
-                            option { value: "{value}", selected: value == selected, "{label}" }
-                        }
-                    }
-                }
-                if let Some((ok, text)) = r.pin_notice.clone() {
-                    div { class: if ok { "notice ok" } else { "notice err" }, "{text}" }
-                }
-                p { class: "help sub",
-                    "The pin applies to this Studio chat conversation only. Reloading the page, a \
-                     reconnect, or a daemon restart starts a new conversation without it."
-                }
-            }
-        }
-    }
-}
-
-fn tool_catalog_query() -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-tool-catalog".to_string(),
-        payload: QueryPayload::GetToolCatalog,
-    }
-}
-
-fn tool_domain(name: &str) -> &str {
-    name.split('.').next().unwrap_or(name)
-}
-
-fn tier_label(t: TrustTier) -> &'static str {
-    match t {
-        TrustTier::Kernel => "kernel",
-        TrustTier::Trusted => "trusted",
-        TrustTier::SemiTrusted => "semi-trusted",
-        TrustTier::Untrusted => "untrusted",
-    }
-}
-
-fn tier_chip_class(t: TrustTier) -> &'static str {
-    match t {
-        TrustTier::Kernel => "chip error",
-        TrustTier::Trusted => "chip success",
-        TrustTier::SemiTrusted => "chip warning",
-        TrustTier::Untrusted => "chip muted",
-    }
-}
-
-#[component]
-fn ToolsPanel() -> Element {
-    let ws = use_context::<Sender>();
-    let tools = use_context::<Signal<ToolsState>>();
-    let mut query = use_signal(String::new);
-
-    // Load the snapshot each time the view opens (the registry only
-    // changes on a daemon restart or an MCP hot-swap, so on-open + a
-    // manual refresh is enough — no poll, mirrors the MCP screen).
-    use_future(move || async move {
-        ws.send(tool_catalog_query());
-    });
-
-    let t = tools();
-    let q = query().to_lowercase();
-    let mut filtered: Vec<ToolCatalogEntry> = t
-        .tools
-        .iter()
-        .filter(|e| {
-            q.is_empty()
-                || e.name.to_lowercase().contains(&q)
-                || e.description.to_lowercase().contains(&q)
-                || e.scope_base.to_lowercase().contains(&q)
-        })
-        .cloned()
-        .collect();
-    filtered.sort_by(|a, b| a.name.cmp(&b.name));
-
-    let mut groups: Vec<(String, Vec<ToolCatalogEntry>)> = Vec::new();
-    for entry in filtered {
-        let domain = tool_domain(&entry.name).to_string();
-        match groups.iter_mut().find(|(d, _)| *d == domain) {
-            Some((_, rows)) => rows.push(entry),
-            None => groups.push((domain, vec![entry])),
-        }
-    }
-    groups.sort_by(|a, b| a.0.cmp(&b.0));
-
-    rsx! {
-        div { class: "tools",
-            div { class: "panel-head",
-                h3 { "Tools" }
-                if t.loaded {
-                    span { class: "label-tech", "{t.tools.len()}" }
-                }
-                button {
-                    class: "btn-ghost",
-                    onclick: move |_| ws.send(tool_catalog_query()),
-                    "Refresh"
-                }
-            }
-            div { class: "tools-search",
-                input {
-                    class: "input",
-                    "aria-label": "Search tools",
-                    placeholder: "search tools by name, description, or scope…",
-                    value: "{query}",
-                    oninput: move |e| query.set(e.value()),
-                }
-            }
-            if !t.loaded {
-                SkeletonCards { cards: 4 }
-            } else if t.tools.is_empty() {
-                div { class: "glass-card empty",
-                    p { class: "help", "No tools reported by the daemon." }
-                }
-            } else if groups.is_empty() {
-                div { class: "glass-card empty",
-                    p { class: "help", "No tools match \"{query}\"." }
-                }
-            } else {
-                for (domain, rows) in groups.iter() {
-                    div { class: "tools-group", key: "{domain}",
-                        div { class: "panel-head",
-                            h3 { class: "label-tech", "{domain}" }
-                            span { class: "label-tech", "{rows.len()}" }
-                        }
-                        div { class: "tools-grid",
-                            for entry in rows.iter() {
-                                { rsx! { ToolCard { key: "{entry.name}", entry: entry.clone() } } }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[component]
-fn ToolCard(entry: ToolCatalogEntry) -> Element {
-    rsx! {
-        div { class: "glass-card tool-card",
-            div { class: "tool-card-head",
-                span { class: "tool-name", "{entry.name}" }
-                span { class: tier_chip_class(entry.min_tier), "{tier_label(entry.min_tier)}" }
-            }
-            p { class: "help ident", "{entry.scope_base}" }
-            p { class: "tool-desc", {tool_text::tool_summary(&entry.description)} }
-            if tool_text::has_details(&entry.description) {
-                details { class: "tool-details",
-                    summary { "Details" }
-                    p { class: "tool-desc-full", "{entry.description}" }
-                }
-            }
-        }
-    }
-}
-
 /// `rel_time` for a unix-**seconds** timestamp (memory entries store seconds).
 fn rel_time_secs(secs: u64) -> String {
     rel_time(secs.saturating_mul(1000))
@@ -3943,659 +2868,11 @@ fn until_time(ms: u64) -> String {
 // Settings — the first config write surface (Chapter U)
 // ---------------------------------------------------------------------------
 
-#[component]
-fn SettingsPanel() -> Element {
-    let ws = use_context::<Sender>();
-    let settings = use_context::<Signal<SettingsState>>();
-    // POLISH_WAVES.md sub-project 7 plan 3 — the notify-target list
-    // (plan 2) feeds the "Proactive surfacing" target picker below.
-    let notifications = use_context::<Signal<NotificationsState>>();
-
-    // Editable form state, seeded from the on-disk snapshot.
-    let mut level = use_signal(String::new);
-    let mut root = use_signal(String::new);
-    let mut confirm_open = use_signal(|| false);
-    // Chapter Reins — the autonomy dial (level picker + confirm-on-autonomy).
-    let mut auto_level = use_signal(String::new);
-    let mut auto_confirm_open = use_signal(|| false);
-    // The snapshot the form was last seeded from — so a write *error* (snapshot
-    // unchanged) doesn't wipe the operator's in-progress edits.
-    let mut last_seed = use_signal(|| None::<SettingsSnapshot>);
-
-    // Load the current settings when the view opens.
-    use_future(move || async move {
-        ws.send(get_settings_query());
-        ws.send(memory_profile_config_query());
-        ws.send(embedding_config_query());
-        ws.send(proactive_config_query());
-        ws.send(record_view::notify_target_configs_query());
-    });
-
-    // Seed the form whenever the snapshot content changes (first load + after a
-    // successful write), but not on a notice-only change.
-    use_effect(move || {
-        let snap = settings().snapshot.clone();
-        if snap != last_seed() {
-            if let Some(s) = snap.as_ref() {
-                level.set(s.access_level.clone());
-                root.set(
-                    if s.access_level == "workspace" || s.access_level == "custom" {
-                        s.fs_root.clone()
-                    } else {
-                        String::new()
-                    },
-                );
-                auto_level.set(s.autonomy_level.clone());
-            }
-            last_seed.set(snap);
-        }
-    });
-
-    let st = settings();
-    let snap = match st.snapshot.clone() {
-        Some(s) => s,
-        None => {
-            return rsx! {
-                div { class: "settings",
-                    div { class: "glass-card empty",
-                        p { class: "help", "Loading settings…" }
-                    }
-                }
-            }
-        }
-    };
-
-    let needs_root = level() == "workspace" || level() == "custom";
-    let expanded = level() != "sandbox";
-    let sandbox_label = sandbox_option_label(&snap.access_level, &snap.fs_root);
-    let cycle_on = snap.cycle_detection;
-    // Chapter Reins — the autonomy-granting levels confirm first (server-side too).
-    let auto_grants = auto_level() == "autonomous" || auto_level() == "unleashed";
-
-    rsx! {
-        div { class: "settings",
-
-            if st.restart_required {
-                div { class: "glass-card restart-banner",
-                    strong { "Saved — restart the daemon to apply." }
-                    p { class: "help",
-                        "Settings are read once at startup. Run  "
-                        code { "aivyx-pa daemon stop && aivyx-pa daemon run" }
-                    }
-                }
-            }
-
-            if let Some((ok, msg)) = st.notice.clone() {
-                div { class: if ok { "notice ok" } else { "notice err" }, "{msg}" }
-            }
-
-            // ── Access level (editable, confirm-first on expansion) ──
-            div { class: "glass-card settings-section",
-                div { class: "panel-head",
-                    h3 { "Access level" }
-                    span { class: level_chip_class(&snap.access_level), "{snap.access_level}" }
-                }
-                p { class: "help",
-                    "How far the agent can reach on disk. Expanding beyond the sandbox is confirmed first."
-                }
-                div { class: "field-row",
-                    label { class: "label-tech", "Level" }
-                    select {
-                        class: "input",
-                        value: "{level}",
-                        onchange: move |e| level.set(e.value()),
-                        option { value: "sandbox", "{sandbox_label}" }
-                        option { value: "workspace", "workspace — a chosen directory" }
-                        option { value: "home", "home — your home directory" }
-                        option { value: "full", "full — the whole machine" }
-                        option { value: "custom", "custom — a chosen directory" }
-                    }
-                }
-                if needs_root {
-                    div { class: "field-row",
-                        label { class: "label-tech", "Root" }
-                        input {
-                            class: "input",
-                            placeholder: "/path/to/directory",
-                            value: "{root}",
-                            oninput: move |e| root.set(e.value()),
-                        }
-                    }
-                }
-                p { class: "help sub", "Current reach: {snap.fs_root}" }
-                div { class: "actions",
-                    button {
-                        class: "btn btn-primary",
-                        onclick: move |_| {
-                            if expanded {
-                                confirm_open.set(true);
-                            } else {
-                                ws.send(set_access_query(level(), None, false));
-                            }
-                        },
-                        "Apply access level"
-                    }
-                }
-            }
-
-            // ── Autonomy (editable, confirm-first on autonomy-granting levels) ──
-            div { class: "glass-card settings-section",
-                div { class: "panel-head",
-                    h3 { "Autonomy" }
-                    span { class: level_chip_class(&snap.autonomy_level), "{snap.autonomy_level}" }
-                }
-                p { class: "help",
-                    "How autonomous the agent is. One dial that composes the safety \
-                     knobs; supervised and above arm the autonomous loop. Granting \
-                     unattended autonomy is confirmed first."
-                }
-                div { class: "field-row",
-                    label { class: "label-tech", "Level" }
-                    select {
-                        class: "input",
-                        value: "{auto_level}",
-                        onchange: move |e| auto_level.set(e.value()),
-                        option { value: "manual", "manual — asks before every change it makes (not before reading)" }
-                        option { value: "assisted", "assisted — irreversible steps ask you first (default)" }
-                        option { value: "supervised", "supervised — may work its backlog on its own; irreversible steps still ask" }
-                        option { value: "autonomous", "autonomous — works its backlog on its own, within caps; irreversible steps still ask" }
-                        option { value: "unleashed", "unleashed — deletes and overwrites run without asking; emails and other outbound actions still ask (isolated machines only)" }
-                    }
-                }
-                p { class: "help sub",
-                    if snap.autonomy_overrides.is_empty() {
-                        "Per-area overrides: none. "
-                    } else {
-                        "Per-area overrides: "
-                    }
-                    for (area, lvl) in snap.autonomy_overrides.iter() {
-                        code { "{area} → {lvl}" }
-                        " "
-                    }
-                    "Overrides are edited in "
-                    code { "aivyx-pa.toml" }
-                    " ("
-                    code { "[[autonomy.override]]" }
-                    "). Takes effect on the next restart."
-                }
-                div { class: "actions",
-                    button {
-                        class: "btn btn-primary",
-                        onclick: move |_| {
-                            if auto_grants {
-                                auto_confirm_open.set(true);
-                            } else {
-                                ws.send(set_autonomy_query(auto_level(), false));
-                            }
-                        },
-                        "Apply autonomy level"
-                    }
-                }
-            }
-
-            // ── Budget (read-only) ──
-            // aivyx is local-only (2.0): every model runs on your own machine
-            // or network, so there is no spend to cap. The config refuses
-            // `[budget] per_*_usd` caps at load.
-            div { class: "glass-card settings-section",
-                div { class: "panel-head", h3 { "Budget" } }
-                p { class: "help",
-                    "Local models cost nothing, so there are no dollar caps. "
-                    code { "aivyx-pa cost" }
-                    " shows turns and tokens per model."
-                }
-            }
-
-            // ── Agent loop safety (editable) ──
-            div { class: "glass-card settings-section",
-                div { class: "panel-head", h3 { "Agent" } }
-                p { class: "help",
-                    "Loop protection. Stops the agent if it falls into a repeating cycle \
-                     of the same actions (e.g. A→B→A→B) instead of making progress."
-                }
-                div { class: "field-row",
-                    label { class: "label-tech", "Cycle breaker" }
-                    div { class: "toggle-line",
-                        span { class: "chip", {if cycle_on { "on" } else { "off" }} }
-                        button {
-                            class: "btn btn-glass",
-                            onclick: move |_| ws.send(set_cycle_detection_query(!cycle_on)),
-                            {if cycle_on { "Disable" } else { "Enable" }}
-                        }
-                    }
-                }
-                p { class: "help sub",
-                    "On by default; autonomous team agents always have it on, whatever this \
-                     says. Takes effect on the next restart."
-                }
-            }
-
-            // ── Provider / model (read-only — change via `aivyx-pa init`) ──
-            div { class: "glass-card settings-section",
-                div { class: "panel-head", h3 { "Model" } span { class: "chip", "read-only" } }
-                div { class: "kv-grid",
-                    div { span { class: "label-tech", "Provider" } div { "{snap.provider}" } }
-                    div { span { class: "label-tech", "Model" } div { "{snap.model}" } }
-                    div {
-                        span { class: "label-tech", "Context" }
-                        div { {snap.num_ctx.map(|n| n.to_string()).unwrap_or_else(|| "default".to_string())} }
-                    }
-                    div {
-                        span { class: "label-tech", "Embeddings" }
-                        div { {if snap.embeddings_available { "available" } else { "off" }} }
-                    }
-                }
-                p { class: "help sub", "Change the provider, model, or keys with  " code { "aivyx-pa init" } }
-            }
-
-            if let Some(cfg) = settings().memory_profile.clone() {
-                MemoryProfileCard { key: "{cfg:?}", config: cfg.clone() }
-            }
-            if let Some(cfg) = settings().embedding.clone() {
-                EmbeddingConfigCard { key: "{cfg:?}", config: cfg.clone() }
-            }
-            if let Some(cfg) = settings().proactive.clone() {
-                ProactiveConfigCard { key: "{cfg:?}", config: cfg.clone(), targets: notifications().configs.clone() }
-            }
-        }
-
-        // Confirm-first modal for expanded access levels (Chapter N posture).
-        if confirm_open() {
-            div { class: "modal-scrim",
-                div { class: "glass-card modal",
-                    h3 { "Grant '{level()}' access?" }
-                    p { "{confirm_blurb(&level())}" }
-                    div { class: "actions",
-                        button { class: "btn btn-glass", onclick: move |_| confirm_open.set(false), "Cancel" }
-                        button {
-                            class: "btn btn-primary",
-                            onclick: move |_| {
-                                let r = if needs_root { Some(root()) } else { None };
-                                ws.send(set_access_query(level(), r, true));
-                                confirm_open.set(false);
-                            },
-                            "Grant access"
-                        }
-                    }
-                }
-            }
-        }
-
-        // Confirm-first modal for the autonomy-granting levels (Chapter Reins).
-        if auto_confirm_open() {
-            div { class: "modal-scrim",
-                div { class: "glass-card modal",
-                    h3 { "Set autonomy to '{auto_level()}'?" }
-                    p { "{autonomy_confirm_blurb(&auto_level())}" }
-                    div { class: "actions",
-                        button { class: "btn btn-glass", onclick: move |_| auto_confirm_open.set(false), "Cancel" }
-                        button {
-                            class: "btn btn-primary",
-                            onclick: move |_| {
-                                ws.send(set_autonomy_query(auto_level(), true));
-                                auto_confirm_open.set(false);
-                            },
-                            "Set autonomy"
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn get_settings_query() -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-settings-get".to_string(),
-        payload: QueryPayload::GetSettings,
-    }
-}
-
-/// POLISH_WAVES.md sub-project 7 plan 3 — the Settings-coverage query
-/// builders. All 3 sections share the "mc-settings" id prefix, which
-/// the existing `id.starts_with("mc-settings")` `QueryError` routing
-/// arm already catches (same tradeoff `mc-mcp`/`mc-notify` already
-/// make for their own status/poll ids).
-fn memory_profile_config_query() -> FrontendMessage {
-    FrontendMessage::Query { id: "mc-settings-memory".to_string(), payload: QueryPayload::GetMemoryProfileConfig }
-}
-fn set_memory_profile_query(profile: String) -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-settings-memory".to_string(),
-        payload: QueryPayload::SetMemoryProfile { profile },
-    }
-}
-fn embedding_config_query() -> FrontendMessage {
-    FrontendMessage::Query { id: "mc-settings-embedding".to_string(), payload: QueryPayload::GetEmbeddingConfig }
-}
-fn set_embedding_config_query(
-    base_url: Option<String>,
-    model: Option<String>,
-    api_key: Option<String>,
-    dimensions: Option<u32>,
-) -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-settings-embedding".to_string(),
-        payload: QueryPayload::SetEmbeddingConfig { base_url, model, api_key: api_key.map(Into::into), dimensions },
-    }
-}
-fn proactive_config_query() -> FrontendMessage {
-    FrontendMessage::Query { id: "mc-settings-proactive".to_string(), payload: QueryPayload::GetProactiveConfig }
-}
-fn set_proactive_config_query(
-    enabled: Option<bool>,
-    target: Option<String>,
-    max_per_window: Option<u32>,
-    window_secs: Option<u64>,
-) -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-settings-proactive".to_string(),
-        payload: QueryPayload::SetProactiveConfig { enabled, target, max_per_window, window_secs },
-    }
-}
-
-fn set_access_query(level: String, root: Option<String>, confirm: bool) -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-settings-access".to_string(),
-        payload: QueryPayload::SetAccessLevel { level, root, confirm },
-    }
-}
-
-fn set_cycle_detection_query(enabled: bool) -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-settings-cycle".to_string(),
-        payload: QueryPayload::SetCycleDetection { enabled },
-    }
-}
-
-fn set_autonomy_query(level: String, confirm: bool) -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-settings-autonomy".to_string(),
-        payload: QueryPayload::SetAutonomyLevel { level, confirm },
-    }
-}
-
-/// One-line risk blurb for the autonomy confirm modal (Chapter Reins).
-fn autonomy_confirm_blurb(level: &str) -> &'static str {
-    match level {
-        "autonomous" => {
-            "The agent will pursue goals unattended within its caps. Irreversible \
-             actions are still refused without a human."
-        }
-        "unleashed" => {
-            "Runs an armed, self-directing agent with confirm-first OFF. Intended \
-             only for a dedicated, isolated host where the agent's blast radius is \
-             the host."
-        }
-        _ => "This grants the agent unattended autonomy.",
-    }
-}
-
-/// The confirm-modal blurb for an expanded access level.
-fn confirm_blurb(level: &str) -> String {
-    match level {
-        "full" => "This grants access to the ENTIRE filesystem, including system files.".to_string(),
-        "home" => "This grants full read / write / shell across your home directory.".to_string(),
-        "workspace" | "custom" => {
-            "This grants full read / write / shell within the chosen directory.".to_string()
-        }
-        _ => "This reaches beyond the default sandbox.".to_string(),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Voice — the host voice channel, configured (Chapter Voice). A config-write
 // screen for [voice] + a readiness check + the launch command. The audio loop
 // (mic/ASR/TTS) is a host process; this screen never touches audio.
 // ---------------------------------------------------------------------------
-
-#[component]
-fn VoicePanel() -> Element {
-    let ws = use_context::<Sender>();
-    let voice = use_context::<Signal<VoiceState>>();
-
-    let mut asr_engine = use_signal(String::new);
-    let mut tts_engine = use_signal(String::new);
-    let mut asr_model_path = use_signal(String::new);
-    let mut asr_language = use_signal(String::new);
-    let mut asr_beam_size = use_signal(String::new);
-    let mut tts_model_dir = use_signal(String::new);
-    let mut tts_voice_name = use_signal(String::new);
-    let mut tts_speed = use_signal(String::new);
-    let mut input_device = use_signal(String::new);
-    let mut output_device = use_signal(String::new);
-    let mut last_seed = use_signal(|| None::<VoiceSettingsSnapshot>);
-
-    use_future(move || async move {
-        ws.send(get_voice_query());
-    });
-
-    // Re-seed the form from the on-disk snapshot (first load + after a write),
-    // guarded so a write error doesn't wipe in-progress edits.
-    use_effect(move || {
-        let snap = voice().snapshot.clone();
-        if snap != last_seed() {
-            if let Some(s) = snap.as_ref() {
-                asr_engine.set(s.asr_engine.clone().unwrap_or_default());
-                tts_engine.set(s.tts_engine.clone().unwrap_or_default());
-                asr_model_path.set(s.asr_model_path.clone().unwrap_or_default());
-                asr_language.set(s.asr_language.clone().unwrap_or_default());
-                asr_beam_size.set(s.asr_beam_size.map(|n| n.to_string()).unwrap_or_default());
-                tts_model_dir.set(s.tts_model_dir.clone().unwrap_or_default());
-                tts_voice_name.set(s.tts_voice_name.clone().unwrap_or_default());
-                tts_speed.set(s.tts_speed.map(|n| n.to_string()).unwrap_or_default());
-                input_device.set(s.input_device.clone().unwrap_or_default());
-                output_device.set(s.output_device.clone().unwrap_or_default());
-            }
-            last_seed.set(snap);
-        }
-    });
-
-    let st = voice();
-    let snap = match st.snapshot.clone() {
-        Some(s) => s,
-        None => {
-            return rsx! {
-                div { class: "settings voice",
-                    div { class: "glass-card empty", p { class: "help", "Loading voice config…" } }
-                }
-            }
-        }
-    };
-
-    rsx! {
-        div { class: "settings voice",
-
-            if st.restart_required {
-                div { class: "glass-card restart-banner",
-                    strong { "Saved — restart voice to apply." }
-                    p { class: "help",
-                        "[voice] is read when the voice channel starts. Stop and re-run  "
-                        code { "aivyx-pa --channel voice" }
-                    }
-                }
-            }
-            if let Some((ok, msg)) = st.notice.clone() {
-                div { class: if ok { "notice ok" } else { "notice err" }, "{msg}" }
-            }
-
-            // ── Readiness ──
-            div { class: "glass-card settings-section",
-                div { class: "panel-head", h3 { "Readiness" } }
-                p { class: "help",
-                    "Voice runs on the host (microphone + speakers). These files must exist before you launch."
-                }
-                div { class: "kv-grid",
-                    ReadinessRow { label: "Whisper model", status: snap.asr_model_status.clone() }
-                    ReadinessRow { label: "Kokoro model (.onnx)", status: snap.tts_model_status.clone() }
-                    ReadinessRow { label: "Kokoro voices (.bin)", status: snap.tts_voices_status.clone() }
-                }
-            }
-
-            // ── Models & engines ──
-            div { class: "glass-card settings-section",
-                div { class: "panel-head", h3 { "Models & engines" } }
-                div { class: "field-row",
-                    label { class: "label-tech", "ASR engine" }
-                    select { class: "input", value: select_value(&asr_engine()),
-                        onchange: move |e| asr_engine.set(stored_value(e.value())),
-                        option { value: UNSET_OPTION, "default (whisper-rs)" }
-                        option { value: "whisper-rs", "whisper-rs" }
-                        option { value: "whisper-cpp-plus", "whisper-cpp-plus" }
-                    }
-                }
-                div { class: "field-row",
-                    label { class: "label-tech", "Whisper model" }
-                    input { class: "input", placeholder: "/path/to/ggml-model.bin",
-                        value: "{asr_model_path}", oninput: move |e| asr_model_path.set(e.value()) }
-                }
-                div { class: "field-row",
-                    label { class: "label-tech", "TTS engine" }
-                    select { class: "input", value: select_value(&tts_engine()),
-                        onchange: move |e| tts_engine.set(stored_value(e.value())),
-                        option { value: UNSET_OPTION, "default (kokoro)" }
-                        option { value: "kokoro", "kokoro" }
-                    }
-                }
-                div { class: "field-row",
-                    label { class: "label-tech", "Kokoro model dir" }
-                    input { class: "input", placeholder: "/path/to/kokoro (holds the .onnx + voices-*.bin)",
-                        value: "{tts_model_dir}", oninput: move |e| tts_model_dir.set(e.value()) }
-                }
-                div { class: "field-row",
-                    label { class: "label-tech", "Kokoro voice" }
-                    input { class: "input", placeholder: "af_heart",
-                        value: "{tts_voice_name}", oninput: move |e| tts_voice_name.set(e.value()) }
-                }
-                div { class: "field-row",
-                    label { class: "label-tech", "Speaking rate" }
-                    input { class: "input", r#type: "number", placeholder: "1.0",
-                        value: "{tts_speed}", oninput: move |e| tts_speed.set(e.value()) }
-                }
-                div { class: "field-row",
-                    label { class: "label-tech", "ASR language" }
-                    input { class: "input", placeholder: "en (or auto)",
-                        value: "{asr_language}", oninput: move |e| asr_language.set(e.value()) }
-                }
-                div { class: "field-row",
-                    label { class: "label-tech", "Beam size" }
-                    input { class: "input", r#type: "number", placeholder: "5",
-                        value: "{asr_beam_size}", oninput: move |e| asr_beam_size.set(e.value()) }
-                }
-            }
-
-            // ── Audio devices ──
-            div { class: "glass-card settings-section",
-                div { class: "panel-head", h3 { "Audio devices" } span { class: "chip muted", "optional" } }
-                div { class: "field-row",
-                    label { class: "label-tech", "Input" }
-                    input { class: "input", placeholder: "system default",
-                        value: "{input_device}", oninput: move |e| input_device.set(e.value()) }
-                }
-                div { class: "field-row",
-                    label { class: "label-tech", "Output" }
-                    input { class: "input", placeholder: "system default",
-                        value: "{output_device}", oninput: move |e| output_device.set(e.value()) }
-                }
-            }
-
-            // ── Launch ──
-            div { class: "glass-card settings-section",
-                div { class: "panel-head", h3 { "Launch" } }
-                p { class: "help", "Start voice as its own foreground process on this machine:" }
-                pre { class: "launch-cmd", "aivyx-pa --channel voice" }
-                p { class: "help sub", "The audio loop (mic → Whisper → agent → Kokoro → speakers) runs on the host, not in the browser." }
-            }
-
-            div { class: "actions sticky-save",
-                button {
-                    class: "btn btn-primary",
-                    onclick: move |_| ws.send(set_voice_query(
-                        opt_str(&asr_engine()), opt_str(&tts_engine()), opt_str(&asr_model_path()),
-                        opt_str(&asr_language()), parse_opt_u32(&asr_beam_size()), opt_str(&tts_model_dir()),
-                        opt_str(&tts_voice_name()), parse_opt_f32(&tts_speed()),
-                        opt_str(&input_device()), opt_str(&output_device()),
-                    )),
-                    "Save voice config"
-                }
-            }
-        }
-    }
-}
-
-/// One readiness row — a label + a status chip (present = sage, missing = error,
-/// unset = muted). A `.kv-grid` cell.
-#[component]
-fn ReadinessRow(label: String, status: String) -> Element {
-    let (cls, txt) = match status.as_str() {
-        "present" => ("sage", "present"),
-        "missing" => ("error", "missing"),
-        _ => ("muted", "not set"),
-    };
-    rsx! {
-        div {
-            span { class: "label-tech", "{label}" }
-            div { span { class: "chip {cls}", "{txt}" } }
-        }
-    }
-}
-
-fn get_voice_query() -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-voice-get".to_string(),
-        payload: QueryPayload::GetVoiceSettings,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn set_voice_query(
-    asr_engine: Option<String>,
-    tts_engine: Option<String>,
-    asr_model_path: Option<String>,
-    asr_language: Option<String>,
-    asr_beam_size: Option<u32>,
-    tts_model_dir: Option<String>,
-    tts_voice_name: Option<String>,
-    tts_speed: Option<f32>,
-    input_device: Option<String>,
-    output_device: Option<String>,
-) -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-voice-set".to_string(),
-        payload: QueryPayload::SetVoice {
-            asr_engine,
-            tts_engine,
-            asr_model_path,
-            asr_language,
-            asr_beam_size,
-            tts_model_dir,
-            tts_voice_name,
-            tts_speed,
-            input_device,
-            output_device,
-        },
-    }
-}
-
-/// Parse a numeric form field to `Option<u32>` (blank / unparseable ⇒ `None`).
-fn parse_opt_u32(s: &str) -> Option<u32> {
-    let t = s.trim();
-    if t.is_empty() {
-        None
-    } else {
-        t.parse().ok()
-    }
-}
-
-/// Parse a numeric form field to `Option<f32>` (blank / unparseable ⇒ `None`).
-fn parse_opt_f32(s: &str) -> Option<f32> {
-    let t = s.trim();
-    if t.is_empty() {
-        None
-    } else {
-        t.parse().ok()
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Agents — the identity editor (Chapter V)
@@ -4607,453 +2884,6 @@ fn parse_opt_f32(s: &str) -> Option<f32> {
 // screen shows the same "restart to apply" banner the Settings writes do. The
 // agent's self-learned *Persona* governance panel is V.4.
 // ---------------------------------------------------------------------------
-
-/// Chapter Genesis (GE.3) — the guided agent-creation flow. Three sequenced
-/// steps over existing IPC: (1) Profile — the declared identity, optionally
-/// LLM-drafted via `DraftProfile`, persisted via `SetProfile`; (2) Persona seed
-/// — the learned voice, via the X.3 `SeedOnboardingCard`; (3) Access — how far
-/// the agent reaches, via `SetAccessLevel`. The operator authors every field;
-/// the LLM only drafts. Targets a running daemon (the cold-start path is
-/// `aivyx-pa init`); Profile + access are load-time so a restart applies them.
-#[component]
-fn OnboardingPanel(view: Signal<View>) -> Element {
-    let step = use_signal(|| 0u8);
-    let ws = use_context::<Sender>();
-    let settings = use_context::<Signal<SettingsState>>();
-
-    // GE.4 — provider/model is CLI/installer-set (it must precede daemon boot),
-    // so the flow only *shows* it read-only. Fetch the snapshot on mount.
-    use_effect(move || {
-        ws.send(get_settings_query());
-    });
-    let model_line = settings()
-        .snapshot
-        .map(|s| format!("Connected to {} · {}", s.provider, s.model));
-
-    rsx! {
-        div { class: "view-stack",
-            div { class: "glass-card settings-section",
-                div { class: "panel-head",
-                    h3 { "Create your agent" }
-                    span { class: "chip success", "step {step() + 1} of 4" }
-                }
-                p { class: "muted",
-                    "Shape your assistant's identity, voice, and reach. You're the author of "
-                    "record — the model only drafts. Profile and access apply after a daemon restart."
-                }
-                if let Some(line) = model_line {
-                    p { class: "help",
-                        "{line}. Change the provider or model with "
-                        code { "aivyx-pa init" }
-                        " or in your config."
-                    }
-                }
-                div { class: "step-rail",
-                    StepDot { n: 1, label: "Profile", active: step() == 0, done: step() > 0 }
-                    StepDot { n: 2, label: "Persona", active: step() == 1, done: step() > 1 }
-                    StepDot { n: 3, label: "Team", active: step() == 2, done: step() > 2 }
-                    StepDot { n: 4, label: "Access", active: step() == 3, done: false }
-                }
-            }
-            match step() {
-                0 => rsx! { OnboardingProfileStep { step } },
-                1 => rsx! {
-                    div { class: "view-stack",
-                        SeedOnboardingCard {}
-                        div { class: "wizard-nav",
-                            button { class: "btn ghost", onclick: move |_| { let mut s = step; s.set(0); }, "Back" }
-                            button { class: "btn", onclick: move |_| { let mut s = step; s.set(2); }, "Continue →" }
-                        }
-                    }
-                },
-                2 => rsx! { OnboardingTeamStep { step, view } },
-                _ => rsx! { OnboardingAccessStep { step, view } },
-            }
-        }
-    }
-}
-
-/// One dot in the onboarding step rail.
-#[component]
-fn StepDot(n: u8, label: &'static str, active: bool, done: bool) -> Element {
-    let cls = if active { "step-dot active" } else if done { "step-dot done" } else { "step-dot" };
-    rsx! {
-        div { class: "{cls}",
-            span { class: "step-num", if done { "✓" } else { "{n}" } }
-            span { class: "step-label", "{label}" }
-        }
-    }
-}
-
-/// GE.3 step 1 — the declared Profile. Four onboarding answers feed an optional
-/// LLM draft (`DraftProfile`); the six Profile fields below are then editable
-/// and saved via `SetProfile`.
-#[component]
-fn OnboardingProfileStep(step: Signal<u8>) -> Element {
-    let ws = use_context::<Sender>();
-    let agents = use_context::<Signal<AgentsState>>();
-
-    // The four relationship answers (LLM draft inputs).
-    let mut intent = use_signal(String::new);
-    let mut role = use_signal(String::new);
-    let mut tone = use_signal(String::new);
-    let mut never_do = use_signal(String::new);
-
-    // The six declared Profile fields (editable; the draft fills them).
-    let mut assistant_name = use_signal(String::new);
-    let mut operator_profile = use_signal(String::new);
-    let mut communication_style = use_signal(String::new);
-    let mut use_cases = use_signal(String::new);
-    let mut prefs = use_signal(String::new);
-    let mut constraints = use_signal(String::new);
-
-    let mut drafting = use_signal(|| false);
-    let mut last_resp = use_signal(|| 0u64);
-
-    // Fill the six fields when a Profile draft arrives (success or failure).
-    use_effect(move || {
-        let a = agents();
-        if a.profile_draft_resp != last_resp() {
-            last_resp.set(a.profile_draft_resp);
-            drafting.set(false);
-            if let Some(d) = a.profile_draft.as_ref() {
-                assistant_name.set(d.assistant_name.clone().unwrap_or_default());
-                operator_profile.set(d.operator_profile.clone().unwrap_or_default());
-                communication_style.set(d.communication_style.clone().unwrap_or_default());
-                use_cases.set(d.primary_use_cases.join(", "));
-                prefs.set(d.behavioral_preferences.join(", "));
-                constraints.set(d.behavioral_constraints.join(", "));
-            }
-        }
-    });
-
-    let st = agents();
-    let saved = st.restart_required;
-
-    rsx! {
-        div { class: "glass-card settings-section",
-            div { class: "panel-head", h3 { "1 · Profile — who your assistant is" } }
-            p { class: "muted", "Answer in your own words, then let the model draft a starting Profile — or fill the six fields yourself." }
-
-            label { class: "field-label", "What do you want this assistant to be for you?" }
-            textarea { class: "input", rows: "2", value: "{intent}", oninput: move |e| intent.set(e.value()) }
-            label { class: "field-label", "What role should it play?" }
-            input { class: "input", value: "{role}", placeholder: "collaborator / coach / assistant …", oninput: move |e| role.set(e.value()) }
-            label { class: "field-label", "How should it talk?" }
-            input { class: "input", value: "{tone}", placeholder: "warm but concise …", oninput: move |e| tone.set(e.value()) }
-            label { class: "field-label", "What must it never do?" }
-            input { class: "input", value: "{never_do}", placeholder: "never flatter; always confirm destructive actions …", oninput: move |e| never_do.set(e.value()) }
-
-            div { class: "wizard-nav",
-                button {
-                    class: "btn ghost",
-                    disabled: drafting(),
-                    onclick: move |_| {
-                        drafting.set(true);
-                        ws.send(draft_profile_query(intent(), role(), tone(), never_do()));
-                    },
-                    if drafting() { "Drafting…" } else { "✦ Draft with AI" }
-                }
-            }
-
-            hr { class: "divider" }
-            div { class: "panel-head", h4 { "Your Profile" } }
-            label { class: "field-label", "Assistant name" }
-            input { class: "input", value: "{assistant_name}", oninput: move |e| assistant_name.set(e.value()) }
-            label { class: "field-label", "About you (operator profile)" }
-            textarea { class: "input", rows: "2", value: "{operator_profile}", oninput: move |e| operator_profile.set(e.value()) }
-            label { class: "field-label", "Communication style" }
-            input { class: "input", value: "{communication_style}", oninput: move |e| communication_style.set(e.value()) }
-            label { class: "field-label", "Primary use cases (comma-separated)" }
-            input { class: "input", value: "{use_cases}", oninput: move |e| use_cases.set(e.value()) }
-            label { class: "field-label", "Behavioral preferences (comma-separated)" }
-            input { class: "input", value: "{prefs}", oninput: move |e| prefs.set(e.value()) }
-            label { class: "field-label", "Behavioral constraints (comma-separated)" }
-            input { class: "input", value: "{constraints}", oninput: move |e| constraints.set(e.value()) }
-
-            if let Some((ok, msg)) = st.notice.clone() {
-                div { class: if ok { "notice ok" } else { "notice err" }, "{msg}" }
-            }
-            if saved {
-                div { class: "notice ok", "Profile saved — it shapes every turn after the next daemon restart." }
-            }
-
-            div { class: "wizard-nav",
-                button {
-                    class: "btn",
-                    onclick: move |_| {
-                        ws.send(set_profile_query(
-                            opt_str(&assistant_name()),
-                            opt_str(&operator_profile()),
-                            opt_str(&communication_style()),
-                            csv_opt(&use_cases()),
-                            csv_opt(&prefs()),
-                            csv_opt(&constraints()),
-                        ));
-                        let mut s = step; s.set(1);
-                    },
-                    "Save & continue →"
-                }
-                button { class: "btn ghost", onclick: move |_| { let mut s = step; s.set(1); }, "Skip for now" }
-            }
-        }
-    }
-}
-
-/// Chapter Roster (RO.4) — onboarding "Team" step. Shows the active roster (the
-/// default Nonagon on a fresh install, fetched via `GetTeamRoster`) and routes
-/// to the full Teams editor (RO.3). Keeping the default is a no-op; pack presets
-/// are an `aivyx-pa team init` CLI affordance (the team engine isn't wasm, so the
-/// browser can't construct a pack — it edits the loaded one). Read-only here.
-#[component]
-fn OnboardingTeamStep(step: Signal<u8>, view: Signal<View>) -> Element {
-    let ws = use_context::<Sender>();
-    let teams = use_context::<Signal<TeamsState>>();
-    use_effect(move || {
-        ws.send(get_team_roster_query());
-    });
-    let roster = teams().roster;
-
-    rsx! {
-        div { class: "glass-card settings-section",
-            div { class: "panel-head", h3 { "3 · Team — who works for you" } }
-            p { class: "muted",
-                "Your assistant leads a team of specialists. Keep the default team, or shape "
-                "the lead, specialists, and their reach in the Teams editor (you can always change it later)."
-            }
-            {match roster {
-                Some(t) => rsx! {
-                    div { class: "kv-grid",
-                        div { span { class: "label-tech", "Team" } div { "{team_display_name(&t.name)}" } }
-                        div { span { class: "label-tech", "Lead" } div { "{t.lead}" } }
-                        div { span { class: "label-tech", "Members" } div { "{t.members.len()}" } }
-                    }
-                    button { class: "btn btn-glass", onclick: move |_| view.set(View::Teams),
-                        "Customize team →" }
-                },
-                None => rsx! { p { class: "help", "Loading team…" } },
-            }}
-            div { class: "wizard-nav",
-                button { class: "btn ghost", onclick: move |_| { let mut s = step; s.set(1); }, "Back" }
-                button { class: "btn", onclick: move |_| { let mut s = step; s.set(3); }, "Continue →" }
-            }
-        }
-    }
-}
-
-/// GE.3 step 3 — access level, via the existing `SetAccessLevel` (confirm-first
-/// on any expansion beyond the sandbox).
-#[component]
-fn OnboardingAccessStep(step: Signal<u8>, view: Signal<View>) -> Element {
-    let ws = use_context::<Sender>();
-    let agents = use_context::<Signal<AgentsState>>();
-    let mut level = use_signal(|| "sandbox".to_string());
-    let st = agents();
-
-    rsx! {
-        div { class: "glass-card settings-section",
-            div { class: "panel-head", h3 { "4 · Access — how far it reaches" } }
-            p { class: "muted", "Start narrow; you can widen later in Settings. Expanding beyond the sandbox is confirmed first." }
-            select {
-                class: "input",
-                value: "{level}",
-                onchange: move |e| level.set(e.value()),
-                option { value: "sandbox", {sandbox_option_label("", "")} }
-                option { value: "home", "home — your home directory" }
-                option { value: "full", "full — the whole machine" }
-            }
-            if let Some((ok, msg)) = st.notice.clone() {
-                div { class: if ok { "notice ok" } else { "notice err" }, "{msg}" }
-            }
-            div { class: "wizard-nav",
-                button { class: "btn ghost", onclick: move |_| { let mut s = step; s.set(2); }, "Back" }
-                button {
-                    class: "btn",
-                    onclick: move |_| {
-                        // Confirm-first: the daemon gates any expansion beyond sandbox.
-                        ws.send(set_access_query(level(), None, true));
-                        view.set(View::Command);
-                    },
-                    "Finish and go to the Line"
-                }
-            }
-        }
-    }
-}
-
-/// X.3 — the "Seed your assistant" onboarding card, shown for a fresh agent.
-/// Describe the assistant → optionally let the model draft a starting set →
-/// edit → plant. The seed goes onto the signed chain via `SeedPersona` (the
-/// same primitive the boot-seed uses); the operator is always the author.
-#[component]
-fn SeedOnboardingCard() -> Element {
-    let ws = use_context::<Sender>();
-    let agents = use_context::<Signal<AgentsState>>();
-
-    let mut description = use_signal(String::new);
-    let traits = use_signal(Vec::<String>::new);
-    let adaptations = use_signal(Vec::<String>::new);
-    let mut context = use_signal(String::new);
-    let mut skill_name = use_signal(String::new);
-    let mut skill_trigger = use_signal(String::new);
-    let mut skill_procedure = use_signal(String::new);
-    let mut drafting = use_signal(|| false);
-    let mut last_resp = use_signal(|| 0u64);
-
-    // When a draft response arrives (success or failure), clear the spinner and
-    // — on success — fill the form from the drafted seed. The operator edits
-    // from there.
-    let mut traits_s = traits;
-    let mut adaptations_s = adaptations;
-    use_effect(move || {
-        let a = agents();
-        if a.seed_draft_resp != last_resp() {
-            last_resp.set(a.seed_draft_resp);
-            drafting.set(false);
-            if let Some(d) = a.seed_draft.as_ref() {
-                traits_s.set(d.character_traits.clone());
-                adaptations_s.set(d.communication_adaptations.clone());
-                context.set(d.learned_context.first().cloned().unwrap_or_default());
-                if let Some(s) = d.skills.first() {
-                    skill_name.set(s.name.clone());
-                    skill_trigger.set(s.trigger.clone());
-                    skill_procedure.set(s.procedure.clone());
-                }
-            }
-        }
-    });
-
-    let st = agents();
-
-    rsx! {
-        div { class: "glass-card settings-section seed-card",
-            div { class: "panel-head",
-                h3 { "Seed your assistant" }
-                span { class: "chip success", "fresh" }
-            }
-            p { class: "help",
-                "This agent hasn't learned a personality yet. Give it a head start — \
-                 it keeps growing from use. Describe it, optionally let the model draft \
-                 a set, edit, then plant."
-            }
-
-            if let Some((ok, msg)) = st.notice.clone() {
-                div { class: if ok { "notice ok" } else { "notice err" }, "{msg}" }
-            }
-
-            div { class: "field-row",
-                label { class: "label-tech", "Describe it" }
-                textarea {
-                    class: "input", rows: "2",
-                    placeholder: "e.g. a witty, terse pair-programmer who cites sources",
-                    value: "{description}", oninput: move |e| description.set(e.value()),
-                }
-            }
-            div { class: "actions",
-                button {
-                    class: "btn btn-glass",
-                    disabled: drafting(),
-                    onclick: move |_| { drafting.set(true); ws.send(draft_seed_query(description())); },
-                    {if drafting() { "Drafting…" } else { "Draft with AI" }}
-                }
-            }
-
-            ListEditor { title: "Character traits", hint: "Voice properties to start with.", items: traits }
-            ListEditor {
-                title: "Communication adaptations",
-                hint: "Refinements to how it talks (optional).",
-                items: adaptations,
-            }
-            div { class: "field-row",
-                label { class: "label-tech", "Day-one context" }
-                textarea {
-                    class: "input", rows: "2",
-                    placeholder: "Anything it should know about you / your work (optional)",
-                    value: "{context}", oninput: move |e| context.set(e.value()),
-                }
-            }
-
-            div { class: "panel-head", h4 { "Starter skill (optional)" } }
-            div { class: "field-row",
-                label { class: "label-tech", "Name" }
-                input { class: "input", placeholder: "rust-review",
-                    value: "{skill_name}", oninput: move |e| skill_name.set(e.value()) }
-            }
-            div { class: "field-row",
-                label { class: "label-tech", "When" }
-                input { class: "input", placeholder: "when reviewing Rust",
-                    value: "{skill_trigger}", oninput: move |e| skill_trigger.set(e.value()) }
-            }
-            div { class: "field-row",
-                label { class: "label-tech", "Does what" }
-                input { class: "input", placeholder: "check unwraps; cite file:line",
-                    value: "{skill_procedure}", oninput: move |e| skill_procedure.set(e.value()) }
-            }
-
-            div { class: "actions sticky-save",
-                button {
-                    class: "btn btn-primary",
-                    onclick: move |_| ws.send(seed_persona_query(build_seed_wire(
-                        &traits(), &adaptations(), &context(),
-                        &skill_name(), &skill_trigger(), &skill_procedure(),
-                    ))),
-                    "Plant seed"
-                }
-            }
-        }
-    }
-}
-
-/// A small add/remove list editor over a shared `Signal<Vec<String>>`. Owns its
-/// own draft-entry input; mutations flow straight back to the parent's signal
-/// so the Save handler reads the live list. Chapter V.
-#[component]
-fn ListEditor(title: String, hint: String, items: Signal<Vec<String>>) -> Element {
-    let mut items = items;
-    let mut draft = use_signal(String::new);
-    let add = move |_: MouseEvent| {
-        let v = draft().trim().to_string();
-        if !v.is_empty() {
-            items.write().push(v);
-            draft.set(String::new());
-        }
-    };
-    rsx! {
-        div { class: "glass-card settings-section",
-            div { class: "panel-head",
-                h3 { "{title}" }
-                span { class: "chip", "{items().len()}" }
-            }
-            p { class: "help", "{hint}" }
-            if items().is_empty() {
-                p { class: "help sub", "None declared." }
-            } else {
-                div { class: "list-editor",
-                    for (i, entry) in items().into_iter().enumerate() {
-                        div { class: "chip-removable", key: "{i}",
-                            span { "{entry}" }
-                            button {
-                                class: "chip-x",
-                                title: "Remove",
-                                onclick: move |_| { items.write().remove(i); },
-                                "×"
-                            }
-                        }
-                    }
-                }
-            }
-            div { class: "add-row",
-                input {
-                    class: "input",
-                    placeholder: "Add an entry…",
-                    value: "{draft}",
-                    oninput: move |e| draft.set(e.value()),
-                }
-                button { class: "btn btn-glass", onclick: add, "Add" }
-            }
-        }
-    }
-}
 
 fn get_profile_query() -> FrontendMessage {
     FrontendMessage::Query {
@@ -5097,21 +2927,6 @@ fn opt_str(s: &str) -> Option<String> {
     }
 }
 
-/// GE.3 — a comma-separated list field → `Some(cleaned)` of trimmed non-empty
-/// entries, or `None` when the field is blank (clear the key).
-fn csv_opt(s: &str) -> Option<Vec<String>> {
-    let cleaned: Vec<String> = s
-        .split(',')
-        .map(|x| x.trim().to_string())
-        .filter(|x| !x.is_empty())
-        .collect();
-    if cleaned.is_empty() {
-        None
-    } else {
-        Some(cleaned)
-    }
-}
-
 /// A list field → `Some(cleaned)` of trimmed non-empty entries, or `None` when
 /// empty (clear the key — "no declared entries", distinct from `[]`).
 fn opt_list(v: &[String]) -> Option<Vec<String>> {
@@ -5131,76 +2946,7 @@ fn opt_list(v: &[String]) -> Option<Vec<String>> {
 
 // ── GE.3 — Genesis onboarding: LLM-drafted Profile (step 1). ──
 
-fn draft_profile_query(
-    intent: String,
-    role: String,
-    tone: String,
-    never_do: String,
-) -> FrontendMessage {
-    FrontendMessage::DraftProfile {
-        id: "mc-onboard-profile-draft".to_string(),
-        intent,
-        role,
-        tone,
-        never_do,
-    }
-}
-
 // ── X.3 — persona seed onboarding (web authoring + LLM draft). ──
-
-fn draft_seed_query(description: String) -> FrontendMessage {
-    FrontendMessage::DraftPersonaSeed {
-        id: "mc-agents-draft".to_string(),
-        description,
-    }
-}
-
-fn seed_persona_query(seed: PersonaSeedWire) -> FrontendMessage {
-    FrontendMessage::SeedPersona {
-        id: "mc-agents-seed".to_string(),
-        seed,
-    }
-}
-
-/// Build a `PersonaSeedWire` from the onboarding form. Lists are trimmed +
-/// de-blanked; the day-one context becomes a single `learned_context` entry; a
-/// skill is included only when it has a name. (The daemon adds the genesis
-/// milestone and refuses an empty seed.)
-fn build_seed_wire(
-    traits: &[String],
-    adaptations: &[String],
-    context: &str,
-    skill_name: &str,
-    skill_trigger: &str,
-    skill_procedure: &str,
-) -> PersonaSeedWire {
-    let clean = |v: &[String]| -> Vec<String> {
-        v.iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect()
-    };
-    let learned_context = match context.trim() {
-        "" => Vec::new(),
-        c => vec![c.to_string()],
-    };
-    let skills = if skill_name.trim().is_empty() {
-        Vec::new()
-    } else {
-        vec![SeedSkillWire {
-            name: skill_name.trim().to_string(),
-            trigger: skill_trigger.trim().to_string(),
-            procedure: skill_procedure.trim().to_string(),
-        }]
-    };
-    PersonaSeedWire {
-        learned_context,
-        communication_adaptations: clean(adaptations),
-        character_traits: clean(traits),
-        relationship_milestones: Vec::new(),
-        skills,
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Wire helpers + the WebSocket task (unchanged from Chapter M)
@@ -6247,7 +3993,6 @@ async fn ws_task(
     voice: Signal<VoiceState>,
     skills: Signal<SkillsState>,
     mcp: Signal<McpState>,
-    mcp_config_ui: Signal<McpConfigUi>,
     tools: Signal<ToolsState>,
     gallery: Signal<GalleryState>,
     schedules_ui: Signal<SchedulesUi>,
@@ -6305,7 +4050,7 @@ async fn ws_task(
 
         spawn(read_task(
             read, missions, running_overlay, dashboard, memory, wiki, lattice, settings, agents,
-            teams, documents, voice, skills, mcp, mcp_config_ui, tools, gallery, schedules_ui,
+            teams, documents, voice, skills, mcp, tools, gallery, schedules_ui,
             notifications, loop_ui, reminders_ui, board_ui, secrets_ui, field_notes_ui, playbooks_ui, notify_config_ui, audit_page, sessions_page, connected, session,
             mission_ui, server_info, routing, line, closed,
         ));
@@ -6404,7 +4149,6 @@ async fn read_task(
     mut voice: Signal<VoiceState>,
     mut skills: Signal<SkillsState>,
     mut mcp: Signal<McpState>,
-    mut mcp_config_ui: Signal<McpConfigUi>,
     mut tools: Signal<ToolsState>,
     mut gallery: Signal<GalleryState>,
     mut schedules_ui: Signal<SchedulesUi>,
@@ -6465,6 +4209,9 @@ async fn read_task(
                     agents.write().connected();
                     skills.write().connected();
                     teams.write().connected();
+                    settings.write().connected();
+                    mcp.write().connected();
+                    voice.write().connected();
                     line.write().session_started(session_id.clone());
                     let first = line.write().look(web_time::Instant::now());
                     for query in first {
@@ -6687,27 +4434,22 @@ async fn read_task(
                     s.loaded = true;
                 }
                 DaemonEnvelope::QueryResponse {
-                    payload: QueryResponsePayload::GetMcpStatus { captured_unix, servers },
+                    payload: QueryResponsePayload::GetMcpStatus { servers, .. },
                     ..
                 } => {
-                    // Chapter Lantern — the MCP screen's snapshot.
-                    let mut m = mcp.write();
-                    m.servers = servers;
-                    m.captured_unix = captured_unix;
-                    m.loaded = true;
+                    mcp.write().on_status(servers);
                 }
                 DaemonEnvelope::QueryResponse {
                     payload: QueryResponsePayload::McpServerCallStats { servers },
                     ..
                 } => {
-                    // POLISH_WAVES.md sub-project 8 item C.
-                    mcp.write().call_stats = servers;
+                    mcp.write().on_calls(servers);
                 }
                 DaemonEnvelope::QueryResponse {
                     payload: QueryResponsePayload::GetMcpServerConfigs { servers },
                     ..
                 } => {
-                    mcp.write().configs = servers;
+                    mcp.write().on_configs(servers);
                 }
                 DaemonEnvelope::QueryResponse {
                     payload: QueryResponsePayload::LoopStatus {
@@ -6867,19 +4609,13 @@ async fn read_task(
                     payload: QueryResponsePayload::McpServersApplied { servers, .. },
                     ..
                 } => {
-                    mcp.write().configs = servers;
-                    mcp_config_ui.write().notice = Some((true, "Saved — restart the daemon to apply.".to_string()));
+                    mcp.write().saved(servers);
                 }
                 DaemonEnvelope::QueryResponse {
                     payload: QueryResponsePayload::McpServerTestResult { ok, tool_count, error },
                     ..
                 } => {
-                    let text = if ok {
-                        format!("Connected — {tool_count} tool(s) found.")
-                    } else {
-                        error.unwrap_or_else(|| "connection failed".to_string())
-                    };
-                    mcp_config_ui.write().test_result = Some((ok, text));
+                    mcp.write().on_try(ok, tool_count, error);
                 }
                 DaemonEnvelope::QueryResponse {
                     payload: QueryResponsePayload::Gallery { available, images },
@@ -7040,13 +4776,12 @@ async fn read_task(
                     });
                 }
                 DaemonEnvelope::QueryResponse {
-                    payload: QueryResponsePayload::SettingsApplied { settings: snap, restart_required },
-                    ..
+                    id,
+                    payload: QueryResponsePayload::SettingsApplied { settings: snap, .. },
                 } => {
                     let mut s = settings.write();
                     s.snapshot = Some(snap);
-                    s.restart_required = restart_required;
-                    s.notice = Some((true, "Saved to aivyx-pa.toml.".to_string()));
+                    s.saved(&id);
                 }
                 // POLISH_WAVES.md sub-project 7 plan 3 — the 3
                 // Settings-coverage sections. Get* (on screen mount)
@@ -7060,13 +4795,12 @@ async fn read_task(
                     settings.write().memory_profile = Some(config);
                 }
                 DaemonEnvelope::QueryResponse {
+                    id,
                     payload: QueryResponsePayload::MemoryProfileConfigApplied { config, .. },
-                    ..
                 } => {
                     let mut s = settings.write();
                     s.memory_profile = Some(config);
-                    s.restart_required = true;
-                    s.notice = Some((true, "Saved — restart the daemon to apply.".to_string()));
+                    s.saved(&id);
                 }
                 DaemonEnvelope::QueryResponse {
                     payload: QueryResponsePayload::GetEmbeddingConfig { config },
@@ -7075,13 +4809,12 @@ async fn read_task(
                     settings.write().embedding = Some(config);
                 }
                 DaemonEnvelope::QueryResponse {
+                    id,
                     payload: QueryResponsePayload::EmbeddingConfigApplied { config, .. },
-                    ..
                 } => {
                     let mut s = settings.write();
                     s.embedding = Some(config);
-                    s.restart_required = true;
-                    s.notice = Some((true, "Saved — restart the daemon to apply.".to_string()));
+                    s.saved(&id);
                 }
                 DaemonEnvelope::QueryResponse {
                     payload: QueryResponsePayload::GetProactiveConfig { config },
@@ -7090,29 +4823,25 @@ async fn read_task(
                     settings.write().proactive = Some(config);
                 }
                 DaemonEnvelope::QueryResponse {
+                    id,
                     payload: QueryResponsePayload::ProactiveConfigApplied { config, .. },
-                    ..
                 } => {
                     let mut s = settings.write();
                     s.proactive = Some(config);
-                    s.restart_required = true;
-                    s.notice = Some((true, "Saved — restart the daemon to apply.".to_string()));
+                    s.saved(&id);
                 }
                 // Chapter Voice — the [voice] config + readiness.
                 DaemonEnvelope::QueryResponse {
                     payload: QueryResponsePayload::GetVoiceSettings { settings: snap },
                     ..
                 } => {
-                    voice.write().snapshot = Some(snap);
+                    voice.write().on_settings(snap);
                 }
                 DaemonEnvelope::QueryResponse {
-                    payload: QueryResponsePayload::VoiceApplied { settings: snap, restart_required },
+                    payload: QueryResponsePayload::VoiceApplied { settings: snap, .. },
                     ..
                 } => {
-                    let mut v = voice.write();
-                    v.snapshot = Some(snap);
-                    v.restart_required = restart_required;
-                    v.notice = Some((true, "Saved to aivyx-pa.toml.".to_string()));
+                    voice.write().on_saved(snap);
                 }
                 DaemonEnvelope::QueryResponse {
                     payload: QueryResponsePayload::ProfileApplied { profile, restart_required },
@@ -7174,43 +4903,16 @@ async fn read_task(
                     teams.write().written(draft.ok_or_else(|| error.unwrap_or_else(|| "The model couldn't write a team.".into())));
                 }
                 DaemonEnvelope::PersonaSeedDrafted { draft, error, .. } => {
-                    let mut a = agents.write();
-                    a.seed_draft_resp += 1;
-                    let had_draft = draft.is_some();
-                    a.seed_draft = draft;
-                    if !had_draft {
-                        a.notice = Some((
-                            false,
-                            error.unwrap_or_else(|| "couldn't draft a seed".to_string()),
-                        ));
-                    }
+                    agents.write().seed_written(draft.ok_or_else(|| error.unwrap_or_else(|| "The model couldn't write a character.".into())));
                 }
                 // GE.3 — LLM Profile draft arrived (or failed). The onboarding
                 // flow's step 1 watches `profile_draft_resp` to clear its
                 // spinner + fill its six fields from `profile_draft`.
                 DaemonEnvelope::ProfileDrafted { draft, error, .. } => {
-                    let mut a = agents.write();
-                    a.profile_draft_resp += 1;
-                    let had_draft = draft.is_some();
-                    a.profile_draft = draft;
-                    if !had_draft {
-                        a.notice = Some((
-                            false,
-                            error.unwrap_or_else(|| "couldn't draft a profile".to_string()),
-                        ));
-                    }
+                    agents.write().profile_written(draft.ok_or_else(|| error.unwrap_or_else(|| "The model couldn't write a profile.".into())));
                 }
-                // X.3 — live seed planted (or refused). On success bump the
-                // refresh tick so the panel re-queries and the card gives way to
-                // the normal governance view.
-                DaemonEnvelope::PersonaSeedResolved { ok, appended, error, .. } => {
-                    let mut a = agents.write();
-                    a.notice = Some(if ok {
-                        a.refresh_tick += 1;
-                        (true, format!("Seeded {appended} trait(s) — effective next turn."))
-                    } else {
-                        (false, error.unwrap_or_else(|| "seeding failed".to_string()))
-                    });
+                DaemonEnvelope::PersonaSeedResolved { ok, error, .. } => {
+                    agents.write().seeded(if ok { Ok(()) } else { Err(error.unwrap_or_else(|| "It couldn't be given this character.".into())) });
                 }
                 // Route a Settings write/read failure to its panel (the query
                 // ids are prefixed so other QueryErrors don't hijack the banner).
@@ -7218,7 +4920,7 @@ async fn read_task(
                     id,
                     payload: QueryResponsePayload::QueryError { message, .. },
                 } if id.starts_with("mc-settings") => {
-                    settings.write().notice = Some((false, message));
+                    settings.write().failed(&id, message);
                 }
                 // Same routing for a Profile write/read failure on the Agents
                 // screen (ids prefixed `mc-agents`).
@@ -7233,7 +4935,7 @@ async fn read_task(
                     id,
                     payload: QueryResponsePayload::QueryError { message, .. },
                 } if id.starts_with("mc-voice") => {
-                    voice.write().notice = Some((false, message));
+                    voice.write().failed(message);
                 }
                 // Chapter Roster (RO.3) — a team save/read failure (e.g. the
                 // server-side `TeamConfig::validate` rejected the roster). Ids
@@ -7252,7 +4954,7 @@ async fn read_task(
                     id,
                     payload: QueryResponsePayload::QueryError { message, .. },
                 } if id.starts_with("mc-mcp") => {
-                    mcp_config_ui.write().notice = Some((false, message));
+                    mcp.write().failed(&id, message);
                 }
                 // POLISH_WAVES.md sub-project 7 plan 2 — a notify-target
                 // config save/delete failure. Ids are prefixed `mc-notify`
@@ -7379,6 +5081,13 @@ async fn read_task(
                 }
                 DaemonEnvelope::ServerInfo { boot_id, instance } => {
                     let current = server_info();
+                    // It has restarted, so it uses what was saved.
+                    if current.boot_id.as_ref().is_some_and(|b| *b != boot_id) {
+                        agents.write().restart_required = false;
+                        teams.write().restart_required = false;
+                        settings.write().restart_required = false;
+                        mcp.write().restart_required = false;
+                    }
                     server_info.set(apply_server_info(&current, boot_id, instance));
                 }
                 _ => {}
@@ -7419,48 +5128,9 @@ fn stored_value(selected: String) -> String {
     if selected == UNSET_OPTION { String::new() } else { selected }
 }
 
-/// The chip class for an access or autonomy level: plain (neutral) for the
-/// everyday levels, the warning tint for the ones that widen the agent's
-/// reach — `full` access, `autonomous` / `unleashed` autonomy.
-fn level_chip_class(level: &str) -> &'static str {
-    match level {
-        "full" | "autonomous" | "unleashed" => "chip warning",
-        _ => "chip",
-    }
-}
-
-/// The access-level `<select>`'s sandbox label. The folder can be moved
-/// (`[fs] root`, `AIVYX_PA_FS_ROOT`), so name it only when it is known — the
-/// resolved root while sandbox is the current level — never the default path.
-fn sandbox_option_label(access_level: &str, fs_root: &str) -> String {
-    if access_level == "sandbox" && !fs_root.is_empty() {
-        format!("sandbox — {fs_root}")
-    } else {
-        "sandbox — the assistant's own folder".to_string()
-    }
-}
-
 #[cfg(test)]
-mod level_chip_tests {
-    use super::{
-        level_chip_class, sandbox_option_label, select_value, stored_value, UNSET_OPTION,
-    };
-
-    #[test]
-    fn the_sandbox_option_names_the_real_folder_only_when_it_is_known() {
-        // The sandbox folder can be moved (`[fs] root`, `AIVYX_PA_FS_ROOT`), so
-        // the label never claims the default path: it shows the resolved
-        // root while sandbox is the current level, and plain words otherwise.
-        assert_eq!(
-            sandbox_option_label("sandbox", "/srv/agent-box"),
-            "sandbox — /srv/agent-box"
-        );
-        assert_eq!(
-            sandbox_option_label("home", "/home/me"),
-            "sandbox — the assistant's own folder"
-        );
-        assert_eq!(sandbox_option_label("sandbox", ""), "sandbox — the assistant's own folder");
-    }
+mod select_tests {
+    use super::{select_value, stored_value, UNSET_OPTION};
 
     #[test]
     fn an_unset_select_round_trips_through_the_sentinel() {
@@ -7473,13 +5143,4 @@ mod level_chip_tests {
         assert_eq!(stored_value("kokoro".to_string()), "kokoro");
     }
 
-    #[test]
-    fn only_the_high_levels_are_tinted_as_a_warning() {
-        for safe in ["sandbox", "workspace", "home", "manual", "assisted", "supervised"] {
-            assert_eq!(level_chip_class(safe), "chip", "{safe}");
-        }
-        for high in ["full", "autonomous", "unleashed"] {
-            assert_eq!(level_chip_class(high), "chip warning", "{high}");
-        }
-    }
 }

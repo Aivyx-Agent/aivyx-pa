@@ -59,25 +59,6 @@ pub fn residency_label(residency: Option<&str>) -> &'static str {
     }
 }
 
-/// The chip tone for a residency value (a `studio.css` `.chip` modifier).
-pub fn residency_chip(residency: Option<&str>) -> &'static str {
-    match residency {
-        Some("loaded") => "chip success",
-        Some("needs_load") => "chip",
-        Some("wont_fit") => "chip warning",
-        _ => "chip muted",
-    }
-}
-
-/// The chip tone for a candidate's availability.
-pub fn availability_chip(availability: &str) -> &'static str {
-    match availability {
-        "available" => "chip success",
-        "unavailable" => "chip error",
-        _ => "chip muted",
-    }
-}
-
 /// `n` with comma thousands separators (`12578` → `"12,578"`), matching
 /// `aivyx-llm`'s `with_thousands`.
 pub fn with_thousands(n: u64) -> String {
@@ -90,14 +71,6 @@ pub fn with_thousands(n: u64) -> String {
         out.push(c);
     }
     out
-}
-
-/// A context window in tokens, or "unknown".
-pub fn context_label(tokens: Option<u32>) -> String {
-    match tokens {
-        Some(t) => with_thousands(u64::from(t)),
-        None => "unknown".to_string(),
-    }
 }
 
 /// VRAM in plain words: "21.5 GiB free of 24.0 GiB", or that no local
@@ -365,17 +338,6 @@ mod tests {
     }
 
     #[test]
-    fn residency_and_availability_chips_use_existing_tones() {
-        assert_eq!(residency_chip(Some("loaded")), "chip success");
-        assert_eq!(residency_chip(Some("needs_load")), "chip");
-        assert_eq!(residency_chip(Some("wont_fit")), "chip warning");
-        assert_eq!(residency_chip(None), "chip muted");
-        assert_eq!(availability_chip("available"), "chip success");
-        assert_eq!(availability_chip("unverified"), "chip muted");
-        assert_eq!(availability_chip("unavailable"), "chip error");
-    }
-
-    #[test]
     fn thousands_separators() {
         assert_eq!(with_thousands(0), "0");
         assert_eq!(with_thousands(999), "999");
@@ -386,8 +348,6 @@ mod tests {
 
     #[test]
     fn context_windows_use_thousands_or_unknown() {
-        assert_eq!(context_label(Some(32768)), "32,768");
-        assert_eq!(context_label(None), "unknown");
     }
 
     #[test]

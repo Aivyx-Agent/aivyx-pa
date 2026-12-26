@@ -15,8 +15,10 @@ use chrono::Local;
 use dioxus::prelude::*;
 use serde_json::Value;
 
+use crate::form::{SaveFoot, TextRow};
 use crate::slip::{Pairs, Slip, Tone, by_day, clock, in_sentence, sentence, shown};
-use crate::{SeedOnboardingCard, Sender, get_profile_query, opt_list, opt_str, set_profile_query};
+use crate::setup_view::{FirstCharacter, SeedText, Wishes};
+use crate::{Sender, get_profile_query, opt_list, opt_str, set_profile_query};
 
 /// How many changes are asked for at a time.
 const HISTORY_PAGE: u64 = 50;
@@ -42,15 +44,18 @@ pub struct AgentsState {
     /// Goes up when a suggestion or a change was answered, so that everything
     /// here is asked for again.
     pub refresh_tick: u64,
-    /// The model's draft of a first character, and how often it answered.
-    pub seed_draft: Option<PersonaSeedWire>,
-    pub seed_draft_resp: u64,
-    /// The model's draft of a profile, and how often it answered.
-    pub profile_draft: Option<ProfileDraftWire>,
-    pub profile_draft_resp: u64,
+    /// A first character that isn't given yet, and if the model is writing one.
+    pub seed: SeedText,
+    pub writing_seed: bool,
+    /// What the model writes a profile from, and if it is writing one.
+    pub wishes: Wishes,
+    pub writing_profile: bool,
+    /// How often the profile was saved and a character given.
+    pub profile_saves: u32,
+    pub seeds: u32,
     /// What was typed about oneself and isn't saved yet.
     drafts: HashMap<Field, String>,
-    saving: Option<Field>,
+    saving: Vec<Field>,
 }
 
 impl AgentsState {
@@ -58,20 +63,74 @@ impl AgentsState {
         self.profile = Some(profile);
         self.restart_required |= restart_required;
         self.notice = None;
-        if let Some(field) = self.saving.take() {
+        self.profile_saves += 1;
+        for field in self.saving.drain(..) {
             self.drafts.remove(&field);
         }
     }
 
+    /// Whether it can still be given a first character. The skills every new
+    /// assistant starts with are not one.
+    pub fn fresh(&self) -> bool {
+        self.persona.as_ref().is_some_and(|p| learned(p).is_empty()) && self.deltas.iter().all(|d| d.category == "LearnedSkill")
+    }
+
+    /// A profile the model wrote. It is typed text like any other until it is
+    /// saved, and a part the model left out stays as it is.
+    pub fn profile_written(&mut self, result: Result<ProfileDraftWire, String>) {
+        self.writing_profile = false;
+        match result {
+            Ok(d) => {
+                let parts = [
+                    (Field::Name, d.assistant_name.unwrap_or_default()),
+                    (Field::You, d.operator_profile.unwrap_or_default()),
+                    (Field::Style, d.communication_style.unwrap_or_default()),
+                    (Field::Uses, d.primary_use_cases.join("\n")),
+                    (Field::Habits, d.behavioral_preferences.join("\n")),
+                    (Field::Limits, d.behavioral_constraints.join("\n")),
+                ];
+                self.drafts.extend(parts.into_iter().filter(|(_, text)| !text.trim().is_empty()));
+                self.notice = Some((true, "Here is a profile. Read it, change what you like, and save it.".into()));
+            }
+            Err(why) => self.notice = Some((false, why)),
+        }
+    }
+
+    /// A character the model wrote.
+    pub fn seed_written(&mut self, result: Result<PersonaSeedWire, String>) {
+        self.writing_seed = false;
+        match result {
+            Ok(seed) => {
+                self.seed.take(seed);
+                self.notice = Some((true, "Here is a character. Read it, change what you like, and give it to your assistant.".into()));
+            }
+            Err(why) => self.notice = Some((false, why)),
+        }
+    }
+
+    pub fn seeded(&mut self, result: Result<(), String>) {
+        self.notice = Some(match result {
+            Ok(()) => {
+                self.seed = SeedText::default();
+                self.seeds += 1;
+                self.refresh_tick += 1;
+                (true, "It has its character. It holds from the next reply.".into())
+            }
+            Err(why) => (false, why),
+        });
+    }
+
     /// A question or a save on this page was refused. What was typed stays.
     pub fn refused(&mut self, why: String) {
-        self.saving = None;
+        self.saving.clear();
         self.notice = Some((false, why));
     }
 
     /// The daemon is new or back: a save it was sent before, it won't answer.
     pub fn connected(&mut self) {
-        self.saving = None;
+        self.saving.clear();
+        self.writing_seed = false;
+        self.writing_profile = false;
     }
 }
 
@@ -381,10 +440,10 @@ fn field_text(p: &ProfileSummary, field: Field) -> String {
     }
 }
 
-/// Saves one field. The daemon takes the whole profile, so the others go along
-/// as they are in the file.
-fn save_field(p: &ProfileSummary, field: Field, text: &str) -> FrontendMessage {
-    let of = |f: Field| if f == field { text.to_string() } else { field_text(p, f) };
+/// Saves the fields in `typed`. The daemon takes the whole profile, so the
+/// others go along as they are in the file.
+fn save_fields(p: &ProfileSummary, typed: &HashMap<Field, String>) -> FrontendMessage {
+    let of = |f: Field| typed.get(&f).cloned().unwrap_or_else(|| field_text(p, f));
     let list = |f: Field| opt_list(&of(f).lines().map(String::from).collect::<Vec<_>>());
     set_profile_query(opt_str(&of(Field::Name)), opt_str(&of(Field::You)), opt_str(&of(Field::Style)), list(Field::Uses), list(Field::Habits), list(Field::Limits))
 }
@@ -409,7 +468,7 @@ fn FieldStrip(field: Field, profile: ProfileSummary, open: bool, press: EventHan
     let (kind, help, example) = field.words();
     let saved = field_text(&profile, field);
     let draft = agents.read().drafts.get(&field).cloned();
-    let busy = agents.read().saving.is_some();
+    let busy = !agents.read().saving.is_empty();
     let changed = draft.is_some();
     let text = draft.unwrap_or_else(|| saved.clone());
     let lines = if field == Field::Name { 1 } else { (text.lines().count() + 1).clamp(3, 10) };
@@ -432,9 +491,9 @@ fn FieldStrip(field: Field, profile: ProfileSummary, open: bool, press: EventHan
                             class: "answer first", disabled: !changed || busy,
                             onclick: move |_| {
                                 let mut a = agents.write();
-                                if let Some(text) = a.drafts.get(&field) {
-                                    ws.send(save_field(&profile, field, text));
-                                    a.saving = Some(field);
+                                if let Some(text) = a.drafts.get(&field).cloned() {
+                                    ws.send(save_fields(&profile, &[(field, text)].into()));
+                                    a.saving = vec![field];
                                 }
                             },
                             "Save"
@@ -445,6 +504,45 @@ fn FieldStrip(field: Field, profile: ProfileSummary, open: bool, press: EventHan
                     }
                 }
             } }
+        }
+    }
+}
+
+/// All six fields under each other, saved together. For the set-up.
+#[component]
+pub fn ProfileForm(extra: Element) -> Element {
+    let ws = use_context::<Sender>();
+    let mut agents = use_context::<Signal<AgentsState>>();
+    let a = agents.read().clone();
+    let Some(profile) = a.profile.clone() else { return rsx! { p { class: "place-note", "Loading." } } };
+    let (changed, busy) = (!a.drafts.is_empty(), !a.saving.is_empty());
+    let saved = profile.clone();
+    rsx! {
+        div { class: "page", div { class: "page-main", div { class: "form",
+            for field in Field::ALL {
+                TextRow {
+                    key: "{field:?}", id: "setup-{field:?}", label: sentence(field.words().0), help: field.words().1, example: field.words().2,
+                    lines: if field == Field::Name { 1 } else { 2 }, value: a.drafts.get(&field).cloned().unwrap_or_else(|| field_text(&profile, field)),
+                    on: {
+                        let was = field_text(&profile, field);
+                        move |typed: String| {
+                            let mut a = agents.write();
+                            if typed == was { a.drafts.remove(&field); } else { a.drafts.insert(field, typed); }
+                        }
+                    },
+                }
+            }
+        } } }
+        SaveFoot {
+            changed, busy, save: "Save and go on",
+            on_save: move |_| {
+                let mut a = agents.write();
+                a.notice = None;
+                ws.send(save_fields(&saved, &a.drafts));
+                a.saving = a.drafts.keys().copied().collect();
+            },
+            on_back: move |_| agents.write().drafts.clear(),
+            {extra}
         }
     }
 }
@@ -506,7 +604,7 @@ pub fn AgentsPanel() -> Element {
 
     let st = agents.read().clone();
     let facets = st.persona.as_ref().map(learned).unwrap_or_default();
-    let fresh = st.persona.as_ref().is_some_and(|p| !p.is_non_empty) && st.deltas.is_empty() && st.proposals.is_empty();
+    let fresh = st.fresh();
     let listed = if all() { st.deltas.len() } else { CHANGES_SHOWN.min(st.deltas.len()) };
     let more = st.deltas_total as usize - listed.min(st.deltas_total as usize);
     let days = by_day(st.deltas[..listed].iter().map(|d| (d.approved_at_unix_ms, d.clone())), Local::now());
@@ -545,7 +643,7 @@ pub fn AgentsPanel() -> Element {
                 ol { class: "strips", "aria-label": "What it learned",
                     Slip {
                         kind: "new", title: "Give it a character to start with", tone: Tone::Folded, open: is(Opened::First), press: move |_| toggle(Opened::First),
-                        div { class: "page", div { class: "page-main", SeedOnboardingCard {} } }
+                        FirstCharacter {}
                     }
                 }
             } else if facets.is_empty() {
@@ -734,8 +832,34 @@ mod tests {
     }
 
     #[test]
+    fn the_skills_it_starts_with_are_not_a_character() {
+        let mut a = AgentsState::default();
+        assert!(!a.fresh(), "not before it is known");
+        let mut persona: EffectivePersonaSummary = serde_json::from_value(serde_json::json!({
+            "assistant_name": null, "operator_profile": null, "communication_style": null,
+            "primary_use_cases": [], "behavioral_preferences": [], "behavioral_constraints": [], "learned_context": [],
+            "communication_adaptations": [], "character_traits": [], "relationship_milestones": [], "is_non_empty": true,
+        })).unwrap();
+        a.persona = Some(persona.clone());
+        assert!(a.fresh());
+        persona.character_traits.push("Dry".into());
+        a.persona = Some(persona);
+        assert!(!a.fresh());
+    }
+
+    #[test]
+    fn a_profile_the_model_wrote_is_only_typed_and_leaves_out_nothing_of_yours() {
+        let mut a = AgentsState { profile: Some(profile()), writing_profile: true, ..Default::default() };
+        a.profile_written(Ok(ProfileDraftWire { communication_style: Some("Short".into()), ..Default::default() }));
+        assert!(!a.writing_profile);
+        assert_eq!(a.drafts.keys().copied().collect::<Vec<_>>(), [Field::Style], "what it left out isn't cleared");
+        a.profile_written(Err("no model".into()));
+        assert_eq!(a.drafts.len(), 1);
+    }
+
+    #[test]
     fn saving_one_field_leaves_the_others_as_they_are() {
-        let FrontendMessage::Query { payload, .. } = save_field(&profile(), Field::Uses, "Plans\n\n Travel ") else { panic!() };
+        let FrontendMessage::Query { payload, .. } = save_fields(&profile(), &[(Field::Uses, "Plans\n\n Travel ".to_string())].into()) else { panic!() };
         let QueryPayload::SetProfile { assistant_name, operator_profile, primary_use_cases, behavioral_constraints, communication_style, .. } = payload else { panic!() };
         assert_eq!(primary_use_cases, Some(vec!["Plans".into(), "Travel".into()]));
         assert_eq!((assistant_name, communication_style), (None, None), "a default isn't written down as said");
@@ -746,12 +870,12 @@ mod tests {
 
     #[test]
     fn a_refused_save_keeps_what_was_typed() {
-        let mut a = AgentsState { saving: Some(Field::You), ..Default::default() };
+        let mut a = AgentsState { saving: vec![Field::You], ..Default::default() };
         a.drafts.insert(Field::You, "A baker".into());
         a.drafts.insert(Field::Style, "Short".into());
         a.refused("disk full".into());
-        assert_eq!((a.drafts.len(), a.saving), (2, None));
-        a.saving = Some(Field::You);
+        assert_eq!((a.drafts.len(), a.saving.len()), (2, 0));
+        a.saving = vec![Field::You];
         a.profile_saved(profile(), true);
         assert_eq!(a.drafts.keys().copied().collect::<Vec<_>>(), [Field::Style], "only the saved one is done");
         assert!(a.restart_required);

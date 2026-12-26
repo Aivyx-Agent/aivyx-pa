@@ -3829,7 +3829,7 @@ async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
                         }
                         FrontendMessage::SeedPersona { id, seed } => {
                             // Chapter X — live persona seed (web onboarding).
-                            // Plants the seed iff the chain is empty, via the
+                            // Plants the seed iff the chain holds only skills, via the
                             // same signed + audited primitive the boot-seed
                             // uses, then recomputes shared state for next-turn
                             // adoption.
@@ -8690,9 +8690,9 @@ async fn resolve_soul_conflict(
 
 /// Chapter X — daemon-side **live** persona seed (the web onboarding path).
 /// Maps the wire seed to `aivyx_config::PersonaSeed` and plants it via the same
-/// `seed_persona_chain_if_empty` primitive the boot-seed uses — so a grown
-/// persona is never overwritten and the seed is signed + audited. The chain-
-/// empty check is surfaced as a friendly operator error before the primitive.
+/// `append_persona_seed` primitive the boot-seed uses, so the seed is signed +
+/// audited. A grown persona is never added to; skills alone don't make one,
+/// because every new agent starts with the default skills on its chain.
 async fn seed_persona_live(
     persona_log: Option<&crate::persona::PersistentPersonaLog>,
     shared_persona: &crate::persona::SharedEffectivePersona,
@@ -8700,13 +8700,19 @@ async fn seed_persona_live(
     wire: aivyx_ipc::protocol::PersonaSeedWire,
 ) -> Result<u64, String> {
     let log = persona_log.ok_or_else(|| "daemon has no persona log configured".to_string())?;
-    if !log.entries().is_empty() {
+    if crate::persona::has_character(&log.entries()) {
         return Err(
             "the persona already has content; seeding is only available for a fresh agent".into(),
         );
     }
     let seed = wire_to_persona_seed(wire);
-    let appended = crate::persona::seed_persona_chain_if_empty(log, shared_persona, audit, &seed)
+    let skills = crate::skill_tool::current_skills(shared_persona);
+    for s in &seed.skills {
+        if crate::skill_edit::find_skill_by_name(&skills, &s.name).is_some() {
+            return Err(format!("there is a skill named {:?} already", s.name));
+        }
+    }
+    let appended = crate::persona::append_persona_seed(log, shared_persona, audit, &seed)
         .await
         .map_err(|e| format!("persona seed failed: {e}"))?;
     if appended == 0 {
@@ -11333,6 +11339,28 @@ system_prompt = "You are a custom role."
             ..Default::default()
         };
 
+        // A new agent starts with the default skills on its chain. They are
+        // not a character, so they don't stand in the way of one.
+        let starters = aivyx_config::PersonaSeed {
+            skills: aivyx_config::default_starter_skills(),
+            ..Default::default()
+        };
+        let planted = crate::persona::seed_persona_chain_if_empty(&log, &shared, None, &starters)
+            .await
+            .expect("starters") as usize;
+        assert!(planted > 0);
+        let taken = aivyx_ipc::protocol::PersonaSeedWire {
+            skills: vec![aivyx_ipc::protocol::SeedSkillWire {
+                name: starters.skills[0].name.clone(),
+                trigger: "t".into(),
+                procedure: "p".into(),
+            }],
+            ..wire.clone()
+        };
+        let clash = seed_persona_live(Some(&log), &shared, None, taken).await;
+        assert!(clash.unwrap_err().contains("already"), "no second skill of one name");
+        assert_eq!(log.len(), planted, "a refused seed plants nothing");
+
         // Empty seed on a fresh chain → "nothing to seed".
         let empty = seed_persona_live(
             Some(&log),
@@ -11356,10 +11384,10 @@ system_prompt = "You are a custom role."
                 .contains(&"precise".to_string())
         );
 
-        // Second seed on the now-non-empty chain → refused.
+        // A second seed, now that there is a character → refused.
         let again = seed_persona_live(Some(&log), &shared, None, wire).await;
         assert!(again.is_err(), "must refuse seeding a non-empty chain");
-        assert_eq!(log.len(), 2, "chain unchanged after refusal");
+        assert_eq!(log.len(), planted + 2, "chain unchanged after refusal");
     }
 
     /// Chapter Tutor — operator skill authoring: teach / update / forget on a

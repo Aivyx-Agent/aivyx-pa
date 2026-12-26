@@ -2761,9 +2761,9 @@ pub enum FrontendMessage {
     },
     /// Chapter X — operator-initiated **live** persona seed (the web onboarding
     /// path). Plants the `seed` on the persona chain as operator-authored
-    /// approved deltas, **iff the chain is empty** (a fresh agent) — the same
-    /// `seed_persona_chain_if_empty` primitive the boot-seed (Chapter W) uses,
-    /// so a grown persona is never overwritten. Adopted next-turn (the daemon
+    /// approved deltas, **iff the chain holds nothing but skills** (a fresh
+    /// agent starts with the default ones), so a grown persona is never
+    /// overwritten. Adopted next-turn (the daemon
     /// recomputes the shared state). LLM-free.
     ///
     /// Reply: [`DaemonMessage::PersonaSeedResolved`] with the same `id`.

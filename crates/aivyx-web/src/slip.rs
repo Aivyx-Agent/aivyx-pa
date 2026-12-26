@@ -68,14 +68,20 @@ pub fn Slip(
 #[component]
 pub fn Pairs(pairs: Vec<(String, String)>) -> Element {
     rsx! {
-        div { class: "page", div { class: "page-main",
-            for (i, (name, value)) in pairs.into_iter().enumerate() {
-                p { key: "{i}", class: "pair",
-                    span { {sentence(&name)} }
-                    span { {shown(&value)} }
-                }
+        div { class: "page", div { class: "page-main", PairRows { pairs } } }
+    }
+}
+
+/// The same, among other things on a page.
+#[component]
+pub fn PairRows(pairs: Vec<(String, String)>) -> Element {
+    rsx! {
+        for (i, (name, value)) in pairs.into_iter().enumerate() {
+            p { key: "{i}", class: "pair",
+                span { {sentence(&visible(&name))} }
+                span { {shown(&value)} }
             }
-        } }
+        }
     }
 }
 

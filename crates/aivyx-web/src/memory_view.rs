@@ -13,7 +13,8 @@ use dioxus::prelude::*;
 
 use crate::map_view::{Dot, Map, Tie};
 use crate::slip::{Slip, Tone, by_day, clock, day, in_sentence, shown};
-use crate::{Dashboard, Sender, SettingsState, SetupHint, View, guide, memory_profile_config_query, rel_time_secs};
+use crate::settings_view::{SettingsState, memory_profile_config_query};
+use crate::{Dashboard, Sender, SetupHint, View, guide, rel_time_secs};
 
 /// How many entries are asked for at a time.
 const LIMIT: u32 = 50;
