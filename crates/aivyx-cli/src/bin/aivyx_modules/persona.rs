@@ -642,10 +642,8 @@ fn render_role_draft_payload(blob: &str) -> Option<String> {
     for line in rationale.lines() {
         out.push_str(&format!("      {line}\n"));
     }
-    out.push_str("\n  To apply: edit aivyx-pa.toml and add a [roles.<name>]\n");
-    out.push_str("  section using the addendum + tool_allowlist above\n");
-    out.push_str("  on top of any inherited parent role. Phase 118 does NOT\n");
-    out.push_str("  auto-mutate aivyx-pa.toml.\n");
+    out.push_str("\n  To apply, once approved: `aivyx-pa role import <id>` adds it to\n");
+    out.push_str("  aivyx-pa.toml. Approving alone does NOT change the file.\n");
     Some(out)
 }
 
@@ -1077,7 +1075,7 @@ mod phase_113_filter_tests {
         assert!(out.contains("- shell.deploy"));
         assert!(out.contains("rationale"));
         assert!(out.contains("repeats"));
-        assert!(out.contains("[roles.<name>]"));
+        assert!(out.contains("aivyx-pa role import"));
         assert!(out.contains("does NOT"));
     }
 

@@ -128,7 +128,10 @@ pub async fn probe_kitchen_db(
         Err(e) => Err(format!(
             "could not reach KitchenDB ({e}). Check base_url, api_key, and \
              organization_id in {}.",
-            "~/.aivyx-pa/tool-processes/kitchen/config.toml",
+            InstancePaths::current()
+                .ok()
+                .and_then(|p| config_path_for(&p))
+                .map_or_else(|| "the kitchen config".to_string(), |p| p.display().to_string()),
         )),
     }
 }
@@ -228,12 +231,11 @@ fn wire_aivyx_toml(toml_path: &Path, home: &Path, writer: &mut dyn Write) -> Res
         writeln!(writer, "Wired [[tool_process]] kitchen → {KITCHEN_BINARY}.").map_err(werr)?;
     }
     if set_team_config_path_if_absent(&mut doc, PACK_FILENAME) {
-        writeln!(writer, "Set [team] config_path = \"{PACK_FILENAME}\".").map_err(werr)?;
+        writeln!(writer, "Set [team] roster_path = \"{PACK_FILENAME}\".").map_err(werr)?;
     } else {
-        writeln!(writer, "Kept your existing [team] config_path.").map_err(werr)?;
+        writeln!(writer, "Kept your existing [team] roster_path.").map_err(werr)?;
     }
-    std::fs::write(toml_path, doc.to_string())
-        .map_err(|e| format!("write {}: {e}", toml_path.display()))?;
+    aivyx_config::config_write::write_toml_0600(toml_path, &doc.to_string()).map_err(|e| e.to_string())?;
     Ok(())
 }
 

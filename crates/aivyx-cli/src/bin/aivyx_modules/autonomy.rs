@@ -67,9 +67,8 @@ fn run_autonomy_set_at(path: &Path, level: AutonomyLevel, yes: bool) -> Result<(
     eprintln!("Autonomy level set to `{level}` in {}.", path.display());
     eprintln!("  Run `aivyx-pa autonomy show` to see the posture it resolves to.");
     eprintln!(
-        "  Note: the dial's runtime effects are being wired incrementally \
-         (see https://github.com/Aivyx-Agent/aivyx-pa/blob/main/docs/AUTONOMY.md); each dimension takes effect on the next daemon \
-         start as its phase lands."
+        "Restart the daemon for the change to take effect: \
+         `aivyx-pa daemon stop && aivyx-pa daemon run`."
     );
     Ok(())
 }

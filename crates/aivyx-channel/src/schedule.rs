@@ -114,6 +114,19 @@ pub struct ScheduleRecord {
     /// deserializes unchanged.
     #[serde(default)]
     pub playbook: Option<ScheduledPlaybook>,
+    /// What this record's entry in `aivyx-pa.toml` said when it was last synced
+    /// (see [`crate::config_sync`]); `None` when it didn't come from the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_entry: Option<serde_json::Value>,
+}
+
+impl crate::config_sync::ConfigEntry for ScheduleRecord {
+    fn id(&self) -> &str {
+        &self.schedule_id
+    }
+    fn seen(&mut self) -> &mut Option<serde_json::Value> {
+        &mut self.config_entry
+    }
 }
 
 impl ScheduleRecord {
@@ -140,6 +153,7 @@ impl ScheduleRecord {
             created_by: ScheduleProvenance::Config,
             team_mission: None,
             playbook: None,
+            config_entry: None,
         })
     }
 
@@ -174,6 +188,7 @@ impl ScheduleRecord {
             created_by: ScheduleProvenance::Config,
             team_mission: Some(ScheduledTeamMission { goal, pack_config }),
             playbook: None,
+            config_entry: None,
         })
     }
 

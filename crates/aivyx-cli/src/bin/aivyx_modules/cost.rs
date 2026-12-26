@@ -143,10 +143,10 @@ fn fmt_tokens(n: u64) -> String {
 }
 
 fn truncate(s: &str, max: usize) -> String {
-    if s.len() <= max {
+    if s.chars().count() <= max {
         s.to_string()
     } else {
-        format!("{}…", &s[..max.saturating_sub(1)])
+        s.chars().take(max.saturating_sub(1)).chain(['…']).collect()
     }
 }
 
@@ -226,5 +226,11 @@ mod tests {
         assert_eq!(fmt_tokens(512), "512");
         assert_eq!(fmt_tokens(2_400), "2K");
         assert_eq!(fmt_tokens(1_500_000), "1.5M");
+    }
+
+    #[test]
+    fn a_long_name_with_accents_is_cut_between_letters() {
+        assert_eq!(truncate("ééééé", 4), "ééé…");
+        assert_eq!(truncate("éééé", 4), "éééé");
     }
 }

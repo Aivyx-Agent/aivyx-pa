@@ -42,6 +42,19 @@ pub struct WebhookRecord {
     /// Phase 72 — see [`crate::schedule::ScheduleRecord::notify_when`].
     #[serde(default)]
     pub notify_when: aivyx_config::NotifyWhen,
+    /// What this record's entry in `aivyx-pa.toml` said when it was last synced
+    /// (see [`crate::config_sync`]); `None` when it didn't come from the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_entry: Option<serde_json::Value>,
+}
+
+impl crate::config_sync::ConfigEntry for WebhookRecord {
+    fn id(&self) -> &str {
+        &self.webhook_id
+    }
+    fn seen(&mut self) -> &mut Option<serde_json::Value> {
+        &mut self.config_entry
+    }
 }
 
 // Hand-written so a stray `{:?}` never prints the secret (audit P14).
@@ -80,6 +93,7 @@ impl WebhookRecord {
             notify_target: None,
             notify_targets: Vec::new(),
             notify_when: aivyx_config::NotifyWhen::Always,
+            config_entry: None,
             secret: generate_webhook_secret(),
         }
     }

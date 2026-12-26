@@ -105,7 +105,7 @@ edition = "2024"
 # Aivyx workspace OR a public git remote once one exists:
 #
 #   aivyx-tool = { path = "/abs/path/to/aivyx/crates/aivyx-tool" }
-#   aivyx-tool = { git = "https://github.com/AivyxDev/aivyx", package = "aivyx-tool" }
+#   aivyx-tool = { git = "https://github.com/Aivyx-Agent/aivyx-pa", package = "aivyx-tool" }
 #
 # Replace REPLACE_WITH_PATH_TO_AIVYX below with the absolute
 # path to your aivyx clone.

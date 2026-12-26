@@ -199,30 +199,11 @@ pub fn write_oauth_config(
     Ok(path)
 }
 
-/// Create (or truncate) `path` and write `body` to it, at `0600` from the
-/// moment the file exists — never a `write`-then-`chmod` window at a wider
-/// mode (Task 5, 2026-09-16 security audit: the prior `std::fs::write` +
-/// `set_file_0600` two-step here left exactly that window for every
-/// `config.toml` this module writes). Mirrors `aivyx-google-oauth/src/
-/// storage.rs`'s `write_secure` pattern, synchronously (this module has no
-/// async runtime).
-#[cfg(unix)]
+/// Write `body` to `path`, readable by its owner only from the moment it
+/// exists, also when it replaces a file others could read.
 pub(crate) fn write_file_at_0600(path: &Path, body: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(body)?;
-    file.sync_all()
-}
-
-#[cfg(not(unix))]
-pub(crate) fn write_file_at_0600(path: &Path, body: &[u8]) -> std::io::Result<()> {
-    std::fs::write(path, body)
+    let text = std::str::from_utf8(body).map_err(std::io::Error::other)?;
+    aivyx_config::config_write::write_0600(path, text)
 }
 
 // ---------------------------------------------------------------------------
@@ -698,8 +679,7 @@ fn offer_tool_process_wiring(
         return Ok(());
     }
     append_tool_process(&mut doc, svc.key, &binary.to_string_lossy());
-    std::fs::write(&toml_path, doc.to_string())
-        .map_err(|e| format!("write {}: {e}", toml_path.display()))?;
+    aivyx_config::config_write::write_toml_0600(&toml_path, &doc.to_string()).map_err(|e| e.to_string())?;
     writeln!(
         writer,
         "Added `{}` to {}. Restart the daemon to load it.",

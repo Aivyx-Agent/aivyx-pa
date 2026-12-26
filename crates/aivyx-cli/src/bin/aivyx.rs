@@ -597,7 +597,10 @@ fn main() -> ExitCode {
     {
         let has_override = std::env::var_os(aivyx_config::ENV_CONFIG_PATH)
             .is_some_and(|v| !v.is_empty());
-        let local = std::path::Path::new(aivyx_config::CONFIG_FILE_NAME).exists();
+        let local = is_unused_config(
+            std::path::Path::new(aivyx_config::CONFIG_FILE_NAME),
+            &aivyx_config::resolve_config_path(),
+        );
         if let Some(notice) = local_config_notice(has_override, local) {
             eprintln!("{notice}");
         }
@@ -633,7 +636,7 @@ fn relock_reexec() -> ExitCode {
     {
         use std::os::unix::process::CommandExt;
         eprintln!("aivyx-pa: PA is locked; restarting locked");
-        let exe = match std::env::current_exe() {
+        let exe = match aivyx_channel::daemon_client::current_program() {
             Ok(exe) => exe,
             Err(e) => {
                 eprintln!("aivyx-pa: relock: can't find this binary: {e}");
@@ -686,8 +689,10 @@ fn run() -> Result<(), String> {
 
     // A killed aivyx-pa must not leave its commands running (see
     // `exit_signals`). `daemon run` installs its own, graceful handler;
+    // so does a chat app's own process (`exit_signals::stop_gracefully`).
     // `team run` runs tools in-process with no Ctrl-C handler of its own.
-    if mode != CliMode::DaemonRun {
+    let chat_app = mode == CliMode::Session && !matches!(channel_kind, ChannelKind::Local);
+    if mode != CliMode::DaemonRun && !chat_app {
         exit_signals::spawn_exit_on_signal(matches!(
             mode,
             CliMode::Team(TeamSubcommand::Run { .. })
@@ -2821,7 +2826,7 @@ enum CliMode {
     /// `aivyx-pa role <subcommand>`: Phase 119 — operator-side
     /// role-config commands. Currently only `import <id>` —
     /// applies an Approved `RoleDefinitionSuggestion`
-    /// proposal to `aivyx-pa.toml`'s `[roles.<name>]` section
+    /// proposal to `aivyx-pa.toml` as a `[[role]]` entry
     /// via the Task 3 atomic primitive and records the
     /// `AuditEvent::RoleDraftImported` event via daemon IPC.
     Role(RoleSubcommand),
@@ -3374,6 +3379,12 @@ struct CliMcpServer {
 struct CliMcpSse {
     name: String,
     url: String,
+}
+
+/// Whether `here` is a config file other than the one PA uses.
+fn is_unused_config(here: &std::path::Path, used: &std::path::Path) -> bool {
+    std::fs::canonicalize(here)
+        .is_ok_and(|here| std::fs::canonicalize(used).ok().as_ref() != Some(&here))
 }
 
 /// The one-line notice printed when the current directory holds an
@@ -5005,7 +5016,7 @@ fn parse_cli_args_from(args: &[String]) -> Result<CliArgs, String> {
                 }
                 other => {
                     return Err(format!(
-                        "unrecognized argument to `aivyx-pa tool-programs`: \
+                        "unrecognized argument to `aivyx-pa tools`: \
                          `{other}`"
                     ));
                 }
@@ -6653,7 +6664,7 @@ fn run_keyring(sub: KeyringSubcommand) -> Result<(), String> {
     use aivyx_channel::keyring_store;
     match sub {
         KeyringSubcommand::Set => {
-            let pass = rpassword::prompt_password("New master passphrase: ")
+            let pass = rpassword::prompt_password("Your PA's passphrase (saved so you aren't asked): ")
                 .map_err(|e| format!("could not read passphrase: {e}"))?;
             if pass.is_empty() {
                 return Err("passphrase must not be empty".to_string());
@@ -6663,6 +6674,7 @@ fn run_keyring(sub: KeyringSubcommand) -> Result<(), String> {
             if pass != confirm {
                 return Err("passphrases did not match".to_string());
             }
+            card::check_passphrase(&pass)?;
             // Onboarding audit 3 (M2): where there's no keyring, offer the
             // owner-only file `init` uses, so this command works everywhere.
             let message = init::store_passphrase(
@@ -10212,7 +10224,7 @@ async fn run_async(
             aivyx_config::McpTransportKind::Stdio => {
                 // Phase 46: resolve `bundled = true` to current binary path.
                 let resolved_cmd: String = if mcp_cfg.bundled {
-                    std::env::current_exe()
+                    aivyx_channel::daemon_client::current_program()
                         .map(|p| p.to_string_lossy().into_owned())
                         .unwrap_or_else(|_| mcp_cfg.command.clone().unwrap_or_default())
                 } else {
@@ -10229,6 +10241,10 @@ async fn run_async(
                             mcp_env.push((name.to_string(), value));
                         }
                     }
+                    // Its `web_read` keeps to the same addresses as `web.fetch`.
+                    let private = if allow_private_egress.value { "1" } else { "0" };
+                    mcp_env.push((mcp_server::ENV_ALLOW_PRIVATE.into(), private.into()));
+                    mcp_env.push((mcp_server::ENV_ALLOW_HOSTS.into(), allow_egress_hosts.join(",")));
                 }
                 let args_ref: Vec<&str> = mcp_cfg.args.iter().map(|s| s.as_str()).collect();
                 // Phase 55 — translate the operator's
@@ -12125,125 +12141,65 @@ async fn run_async(
         // the bind, claimed success for a bind that could still fail
         // (e.g. a socket path longer than the OS allows).
 
-        // Sync TOML [[schedule]] entries into the schedule store.
+        // Bring the file's [[schedule]], [[webhook]] and [[file_watch]]
+        // entries into the store, also when there are none left.
+        let log_sync = |kind: &str, done: Result<aivyx_channel::config_sync::SyncReport, String>| {
+            match done {
+                Ok(report) => {
+                    for line in report.lines(kind) {
+                        eprintln!("aivyx-pa daemon: {line}");
+                    }
+                }
+                Err(e) => eprintln!("aivyx-pa daemon: can't sync [[{kind}]] entries: {e}"),
+            }
+        };
         let schedule_domain = storage.domain(KeyDomain::Schedules);
-        if !config_schedules.is_empty() {
-            match aivyx_channel::daemon_scheduler::config_to_records(&config_schedules) {
-                Ok(records) => {
-                    match aivyx_channel::daemon_scheduler::sync_config_schedules(
-                        &schedule_domain,
-                        &records,
-                    )
-                    .await
-                    {
-                        Ok(n) if n > 0 => {
-                            eprintln!("aivyx-pa daemon: synced {n} schedule(s) from config");
-                        }
-                        Err(e) => {
-                            eprintln!("aivyx-pa daemon: failed to sync config schedules: {e}");
-                        }
-                        _ => {}
-                    }
-                }
-                Err(e) => {
-                    eprintln!("aivyx-pa daemon: invalid schedule config: {e}");
-                }
-            }
-        }
-
-        // Sync TOML [[webhook]] entries into the webhook store.
         let webhook_domain = storage.domain(KeyDomain::Webhooks);
-        if !config_webhooks.is_empty() {
-            let mut synced = 0usize;
-            for wh_cfg in &config_webhooks {
-                let wh_id = format!("cfg-{}", wh_cfg.name);
-                match aivyx_channel::webhook::get_webhook(&webhook_domain, &wh_id).await {
-                    Ok(None) => {
-                        let mut record = aivyx_channel::webhook::WebhookRecord::new(
-                            wh_id,
-                            wh_cfg.role.clone(),
-                            wh_cfg.prompt.clone(),
-                        );
-                        record.wrap_mission = wh_cfg.wrap_mission;
-                        record.notify_target = wh_cfg.notify_target.clone();
-                        record.notify_targets = wh_cfg.notify_targets.clone();
-                        record.notify_when = wh_cfg.notify_when;
-                        if let Err(e) =
-                            aivyx_channel::webhook::create_webhook(&webhook_domain, &record).await
-                        {
-                            eprintln!(
-                                "aivyx-pa daemon: failed to sync webhook {:?}: {e}",
-                                wh_cfg.name
-                            );
-                        } else {
-                            synced += 1;
-                            // Task 1 (2026-09-16 audit) — shown exactly once,
-                            // at creation time, same as webhook.create's
-                            // tool output. This webhook now requires
-                            // `Authorization: Bearer <secret>` on every
-                            // trigger; losing this means deleting and
-                            // re-adding the `[[webhook]]` config entry.
-                            //
-                            // Fix-round-1 (2026-09-16 review) — note for
-                            // anyone hardening this further: under a
-                            // systemd-under-linger install (a supported
-                            // deployment, see the workspace CLAUDE.md),
-                            // stderr lands in journald, which retains it
-                            // indefinitely by default (subject to the
-                            // journal's own retention/rotation policy) —
-                            // this is not a true one-time reveal in that
-                            // deployment shape. It's still the right call
-                            // for now: there's no established
-                            // sensitive-one-time-value display path
-                            // elsewhere in this codebase to reuse (checked
-                            // the master-passphrase/keyring flows in this
-                            // file — they never print the passphrase
-                            // itself), and building dedicated
-                            // secret-reveal infrastructure is out of scope
-                            // for this task. If this needs tightening
-                            // later, look at restricting journald's
-                            // storage for this unit or routing the secret
-                            // through a one-time, permission-restricted
-                            // file instead of stderr.
-                            eprintln!(
-                                "aivyx-pa daemon: webhook {:?} secret (save this, shown once): {}",
-                                wh_cfg.name, record.secret
-                            );
-                            eprintln!(
-                                "aivyx-pa daemon: include it as: Authorization: Bearer {}",
-                                record.secret
-                            );
-                        }
-                    }
-                    Ok(Some(_)) => {} // already exists in storage
-                    Err(e) => {
-                        eprintln!("aivyx-pa daemon: webhook sync lookup failed: {e}");
-                    }
-                }
-            }
-            if synced > 0 {
-                eprintln!("aivyx-pa daemon: synced {synced} webhook(s) from config");
-            }
-        }
-
-        // Sync TOML [[file_watch]] entries into the file-watch store.
         let file_watch_domain = storage.domain(KeyDomain::FileWatches);
-        if !config_file_watches.is_empty() {
-            let records = aivyx_channel::file_watcher::config_to_records(&config_file_watches);
-            match aivyx_channel::file_watcher::sync_config_file_watches(
-                &file_watch_domain,
-                &records,
-            )
-            .await
-            {
-                Ok(n) if n > 0 => {
-                    eprintln!("aivyx-pa daemon: synced {n} file watch(es) from config");
+        // Without a config file (a wrong AIVYX_PA_CONFIG_PATH) nothing was
+        // taken out of it: leave what's stored.
+        if aivyx_config::resolve_config_path().exists() {
+            log_sync(
+                "schedule",
+                match aivyx_channel::daemon_scheduler::config_to_records(&config_schedules) {
+                    Ok(records) => {
+                        aivyx_channel::daemon_scheduler::sync_config_schedules(
+                            &schedule_domain,
+                            &records,
+                        )
+                        .await
+                    }
+                    Err(e) => Err(e),
+                },
+            );
+
+            let webhooks = aivyx_channel::config_sync::webhook_records(&config_webhooks);
+            let synced = aivyx_channel::config_sync::sync_webhooks(&webhook_domain, &webhooks).await;
+            if let Ok(report) = &synced {
+                // A new webhook's secret is shown this once. Under systemd that is
+                // the journal, which keeps it; there is no better place yet.
+                for name in &report.added {
+                    let id = format!("cfg-{name}");
+                    if let Some(record) = webhooks.iter().find(|r| r.webhook_id == id) {
+                        eprintln!(
+                            "aivyx-pa daemon: webhook {name:?} secret (save this, shown once): {}",
+                            record.secret
+                        );
+                        eprintln!(
+                            "aivyx-pa daemon: include it as: Authorization: Bearer {}",
+                            record.secret
+                        );
+                    }
                 }
-                Err(e) => {
-                    eprintln!("aivyx-pa daemon: file-watch config sync failed: {e}");
-                }
-                _ => {}
             }
+            log_sync("webhook", synced);
+
+            let watches = aivyx_channel::file_watcher::config_to_records(&config_file_watches);
+            log_sync(
+                "file_watch",
+                aivyx_channel::file_watcher::sync_config_file_watches(&file_watch_domain, &watches)
+                    .await,
+            );
         }
 
         // Phase 113 Task 3 — Construct the Skill Auto-Proposer
@@ -12891,14 +12847,7 @@ async fn run_async(
             let chat_filter: Option<i64> = tg.chat_filter.map(|c| c.value);
 
             let shutdown = CancellationToken::new();
-            let shutdown_for_signal = shutdown.clone();
-            tokio::spawn(async move {
-                if tokio::signal::ctrl_c().await.is_err() {
-                    exit_signals::exit(130);
-                }
-                eprintln!("\naivyx: shutting down telegram bot after current poll completes.");
-                shutdown_for_signal.cancel();
-            });
+            tokio::spawn(exit_signals::stop_gracefully(shutdown.clone(), "shutting down telegram bot after current poll completes."));
 
             let chat_scope_label: String = match chat_filter {
                 Some(chat_id) => format!("chat_id: {chat_id} (single-chat mode)"),
@@ -12980,14 +12929,7 @@ async fn run_async(
             let channel_filter: Option<u64> = dc.channel_filter.map(|c| c.value);
 
             let shutdown = CancellationToken::new();
-            let shutdown_for_signal = shutdown.clone();
-            tokio::spawn(async move {
-                if tokio::signal::ctrl_c().await.is_err() {
-                    exit_signals::exit(130);
-                }
-                eprintln!("\naivyx: shutting down discord bot after current event drains.");
-                shutdown_for_signal.cancel();
-            });
+            tokio::spawn(exit_signals::stop_gracefully(shutdown.clone(), "shutting down discord bot after current event drains."));
 
             use secrecy::ExposeSecret;
             let token_str = token_secret.expose_secret();
@@ -13048,14 +12990,7 @@ async fn run_async(
             let mc = matrix.ok_or(chat_daemon::NO_MATRIX)?;
             let (transport, policy, _) = chat_daemon::matrix_parts(&mc, &matrix_keys).await?;
             let shutdown = CancellationToken::new();
-            let shutdown_for_signal = shutdown.clone();
-            tokio::spawn(async move {
-                if tokio::signal::ctrl_c().await.is_err() {
-                    exit_signals::exit(130);
-                }
-                eprintln!("\naivyx: shutting down the Matrix channel.");
-                shutdown_for_signal.cancel();
-            });
+            tokio::spawn(exit_signals::stop_gracefully(shutdown.clone(), "shutting down the Matrix channel."));
             eprintln!(
                 "aivyx-pa {} — Matrix live in {} (in-process)",
                 env!("CARGO_PKG_VERSION"),
@@ -13102,14 +13037,7 @@ async fn run_async(
             let transport = aivyx_signal::transport::CliTransport::new(socket);
             let policy = aivyx_signal::policy::SignalPolicy::new(&sc.allowed_senders);
             let shutdown = CancellationToken::new();
-            let shutdown_for_signal = shutdown.clone();
-            tokio::spawn(async move {
-                if tokio::signal::ctrl_c().await.is_err() {
-                    exit_signals::exit(130);
-                }
-                eprintln!("\naivyx: shutting down the Signal channel.");
-                shutdown_for_signal.cancel();
-            });
+            tokio::spawn(exit_signals::stop_gracefully(shutdown.clone(), "shutting down the Signal channel."));
             eprintln!(
                 "aivyx-pa {} — answering Signal messages to {} (in-process)",
                 env!("CARGO_PKG_VERSION"),
@@ -13149,14 +13077,7 @@ async fn run_async(
             let pc = proton.ok_or(chat_daemon::NO_PROTON)?;
             let (transport, policy, state_dir, channel_address) = chat_daemon::proton_parts(&pc)?;
             let shutdown = CancellationToken::new();
-            let shutdown_for_signal = shutdown.clone();
-            tokio::spawn(async move {
-                if tokio::signal::ctrl_c().await.is_err() {
-                    exit_signals::exit(130);
-                }
-                eprintln!("\naivyx: shutting down the Proton Mail channel.");
-                shutdown_for_signal.cancel();
-            });
+            tokio::spawn(exit_signals::stop_gracefully(shutdown.clone(), "shutting down the Proton Mail channel."));
             eprintln!(
                 "aivyx-pa {} — answering email to {channel_address} (in-process)",
                 env!("CARGO_PKG_VERSION")
@@ -13224,14 +13145,7 @@ async fn run_async(
             let channel_filter: Option<String> = sc.channel_filter.clone().map(|c| c.value);
 
             let shutdown = CancellationToken::new();
-            let shutdown_for_signal = shutdown.clone();
-            tokio::spawn(async move {
-                if tokio::signal::ctrl_c().await.is_err() {
-                    exit_signals::exit(130);
-                }
-                eprintln!("\naivyx: shutting down slack bot after current event drains.");
-                shutdown_for_signal.cancel();
-            });
+            tokio::spawn(exit_signals::stop_gracefully(shutdown.clone(), "shutting down slack bot after current event drains."));
 
             use secrecy::ExposeSecret;
             let bot_token_str = bot_token_secret.expose_secret();
@@ -13547,40 +13461,76 @@ mod tests {
         assert_eq!(plan_master_key(Ok(()), 0, false), MasterKeyPlan::Passphrase);
     }
 
+    /// Make a store under `master` with one audit entry, and close it.
+    fn seed_store_with_an_audit_row(store: &std::path::Path, master: aivyx_crypto::MasterKey) {
+        use aivyx_audit::AuditWriter;
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let key: [u8; 32] = {
+                let sub = master.derive_subkey(b"audit").unwrap();
+                let mut out = [0u8; 32];
+                out.copy_from_slice(sub.as_bytes());
+                out
+            };
+            let storage = RedbStorage::open(StorageConfig::new(store.to_path_buf()), master)
+                .await
+                .unwrap();
+            let log = PersistentAuditLog::open(Arc::clone(&storage), key).await.unwrap();
+            log.append(aivyx_audit::AuditEvent::StoreUnlocked { method: "passphrase".into() })
+                .unwrap();
+            for _ in 0..2000 {
+                if log.len() == 1
+                    && PersistentAuditLog::verify_from_disk(Arc::clone(&storage), key)
+                        .await
+                        .is_ok_and(|r| r.entries_verified == 1)
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        });
+    }
+
+    #[test]
+    fn a_passphrase_that_does_not_open_the_store_is_not_saved() {
+        use aivyx_channel::passphrase::{PassphraseSource, derive_master_key};
+        let dir = std::env::temp_dir().join(format!("aivyx-check-pass-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("aivyx.redb");
+        assert_eq!(card::check_passphrase_at(&store, "anything"), Ok(()), "no store yet");
+        let key = derive_master_key(
+            PassphraseSource::FromConfig(secrecy::SecretString::from("right".to_string())),
+            &salt_path_for(&store),
+            Argon2Params::d7_default(),
+        )
+        .unwrap();
+        seed_store_with_an_audit_row(&store, key);
+        assert_eq!(card::check_passphrase_at(&store, "right"), Ok(()));
+        assert!(card::check_passphrase_at(&store, "wrong").unwrap_err().contains("isn't the passphrase"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn only_a_config_pa_does_not_use_is_called_ignored() {
+        let dir = std::env::temp_dir().join(format!("aivyx-notice-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (here, used) = (dir.join("a.toml"), dir.join("b.toml"));
+        assert!(!is_unused_config(&here, &used), "nothing there");
+        std::fs::write(&here, "").unwrap();
+        assert!(is_unused_config(&here, &used));
+        assert!(!is_unused_config(&here, &dir.join("../").join(dir.file_name().unwrap()).join("a.toml")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn store_opens_with_accepts_the_stores_key_and_refuses_another() {
-        use aivyx_audit::AuditWriter;
         let dir = std::env::temp_dir().join(format!("aivyx-store-opens-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = dir.join("store.redb");
         let right = || aivyx_crypto::MasterKey::from_raw([5u8; 32]);
         // No store yet: nothing to check.
         assert!(card::store_opens_with(&store, &right()));
-        // Write one audit entry under the right key, then close the store.
-        {
-            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-            rt.block_on(async {
-                let key: [u8; 32] = {
-                    let sub = right().derive_subkey(b"audit").unwrap();
-                    let mut out = [0u8; 32];
-                    out.copy_from_slice(sub.as_bytes());
-                    out
-                };
-                let storage = RedbStorage::open(StorageConfig::new(store.clone()), right()).await.unwrap();
-                let log = PersistentAuditLog::open(Arc::clone(&storage), key).await.unwrap();
-                log.append(aivyx_audit::AuditEvent::StoreUnlocked { method: "passphrase".into() })
-                    .unwrap();
-                for _ in 0..2000 {
-                    if log.len() == 1 && PersistentAuditLog::verify_from_disk(Arc::clone(&storage), key)
-                        .await
-                        .is_ok_and(|r| r.entries_verified == 1)
-                    {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                }
-            });
-        }
+        seed_store_with_an_audit_row(&store, right());
         // The locked daemon calls it from `spawn_blocking` on its own runtime.
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let s2 = store.clone();

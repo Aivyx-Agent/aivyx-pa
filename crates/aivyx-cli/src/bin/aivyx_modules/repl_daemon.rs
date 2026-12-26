@@ -268,8 +268,15 @@ pub async fn start_and_connect(
     };
     let log_path = daemon_log_path(socket_path);
     if spawn {
-        if let Err(e) = spawn_daemon_and_wait(socket_path, AUTO_SPAWN_TIMEOUT).await {
-            return Ok(Reached::InProcess(start_failed_notice(&e.to_string(), &log_path)));
+        match spawn_daemon_and_wait(socket_path, AUTO_SPAWN_TIMEOUT).await {
+            Ok(_) => {}
+            // It holds the store, so this session couldn't open it.
+            Err(e @ aivyx_channel::daemon_server::DaemonError::StillStarting { .. }) => {
+                return Err(e.to_string());
+            }
+            Err(e) => {
+                return Ok(Reached::InProcess(start_failed_notice(&e.to_string(), &log_path)));
+            }
         }
         eprintln!("{}", started_line(&log_path));
     }

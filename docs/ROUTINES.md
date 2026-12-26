@@ -133,12 +133,16 @@ sections for the config knobs.
 
 - **Disable one:** set `enabled = false` on its `[[schedule]]` block and restart
   the daemon.
-- **Re-time one:** change its `cron`.
+- **Re-time one:** change its `cron` and restart the daemon.
+- **Remove one:** delete its block and restart the daemon.
 - **Add your own:** append a new `[[schedule]]` block, or have the agent create
   one with the `schedule.create` tool.
-- The daemon **syncs config schedules into its store on boot** (it logs
-  `synced N schedule(s) from config`); an already-synced schedule keeps its
-  `last_fired_at`, so a restart does not re-fire it.
+- The daemon **syncs config schedules into its store on boot** (it logs what it
+  added, changed and removed). A schedule keeps its `last_fired_at`, so a
+  restart does not re-fire it. Only what you changed in the file since the last
+  start is taken over: one you paused in the Studio stays paused when you edit
+  its prompt. `[[webhook]]` and `[[file_watch]]` blocks work the same way, and
+  an edited webhook keeps its secret.
 - `schedule.create`/`.update`/`.delete` are operator/interactive-only: they
   refuse when called from within a scheduled or triggered run (cron, webhook,
   file-watch, reflection, the autonomous loop, or any team mission started

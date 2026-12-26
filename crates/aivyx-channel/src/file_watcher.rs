@@ -28,27 +28,13 @@ const RELOAD_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_WAIT: Duration = Duration::from_secs(60);
 const SETTLE: Duration = Duration::from_millis(500);
 
-/// Merge TOML `[[file_watch]]` entries into the file-watch store.
-/// Entries whose `watch_id` already exists in storage are skipped
-/// (storage is authoritative after first sync). Called once at daemon
-/// startup.
+/// Bring the `[[file_watch]]` entries of `aivyx-pa.toml` into the store, once at
+/// daemon startup: see [`crate::config_sync`].
 pub async fn sync_config_file_watches(
     store: &DomainHandle,
-    config_watches: &[FileWatchRecord],
-) -> Result<usize, String> {
-    let mut synced = 0;
-    for record in config_watches {
-        let existing = file_watch::get_file_watch(store, &record.watch_id)
-            .await
-            .map_err(|e| format!("sync_config_file_watches get: {e}"))?;
-        if existing.is_none() {
-            file_watch::create_file_watch(store, record)
-                .await
-                .map_err(|e| format!("sync_config_file_watches create: {e}"))?;
-            synced += 1;
-        }
-    }
-    Ok(synced)
+    entries: &[FileWatchRecord],
+) -> Result<crate::config_sync::SyncReport, String> {
+    crate::config_sync::sync(store, entries).await
 }
 
 /// Convert config-layer `FileWatchConfig` entries into storage-layer

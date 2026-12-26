@@ -66,6 +66,11 @@ impl EgressPolicy {
         }
     }
 
+    /// Whether addresses on this machine and its network are refused.
+    pub fn blocks_private(&self) -> bool {
+        self.block_private
+    }
+
     /// A fully-permissive policy (SSRF guard off, no allow-list) — the escape
     /// hatch when the operator sets `allow_private_egress` and no host list.
     pub fn permissive() -> Self {

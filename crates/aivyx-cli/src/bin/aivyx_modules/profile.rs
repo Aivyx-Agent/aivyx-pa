@@ -55,9 +55,8 @@ pub fn run_profile_show() -> Result<(), String> {
 ///    chunk and write it to a tempfile.
 /// 3. Spawn `$EDITOR` (or `vi` if unset) against the tempfile and
 ///    wait for the operator to save and exit.
-/// 4. Parse the edited content; reject TOML syntax errors with a
-///    clear message pointing at the tempfile so the operator can
-///    retry without losing their edits.
+/// 4. Parse the edited content; on a TOML error, or a config PA wouldn't
+///    load, change nothing and name the tempfile, which keeps the edit.
 /// 5. Splice the new `[profile]` table back into the original
 ///    `aivyx-pa.toml` document via `toml_edit` — preserving every
 ///    other section, every comment, and the original whitespace.
@@ -65,7 +64,14 @@ pub fn run_profile_show() -> Result<(), String> {
 /// 7. Print a restart reminder per Q5(a) — Profile is load-time-only,
 ///    same as role configs.
 pub fn run_profile_edit() -> Result<(), String> {
-    let toml_path = &config_path();
+    let editor = std::env::var("EDITOR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "vi".to_string());
+    edit_profile_in(&config_path(), &editor)
+}
+
+fn edit_profile_in(toml_path: &Path, editor: &str) -> Result<(), String> {
 
     // Read the existing aivyx-pa.toml (or start with an empty document
     // if the operator has not run `aivyx-pa init` yet).
@@ -87,11 +93,18 @@ pub fn run_profile_edit() -> Result<(), String> {
         )
     })?;
 
-    let edited_text = open_in_editor(&current_profile_text)?;
+    let (edited_text, edited_file) = open_in_editor(&current_profile_text, editor)?;
 
-    let merged_text = merge_edited_profile_into_aivyx_toml(&original_text, &edited_text)?;
-
-    write_aivyx_toml(toml_path, &merged_text)?;
+    let saved = merge_edited_profile_into_aivyx_toml(&original_text, &edited_text)
+        .and_then(|merged| check_it_loads(&original_text, &merged).map(|()| merged))
+        .and_then(|merged| {
+            aivyx_config::config_write::write_toml_0600(toml_path, &merged)
+                .map_err(|e| e.to_string())
+        });
+    if let Err(e) = saved {
+        return Err(format!("{e}\nNothing was changed. Your edit is kept in {}", edited_file.display()));
+    }
+    let _ = std::fs::remove_file(&edited_file);
 
     eprintln!();
     eprintln!("Profile updated in {}.", toml_path.display());
@@ -295,11 +308,7 @@ fn merge_edited_profile_into_aivyx_toml(
 
     let edited_document: toml_edit::DocumentMut =
         edited_text.parse().map_err(|e: toml_edit::TomlError| {
-            format!(
-                "edited Profile is not valid TOML: {e}\n\
-                 Your edits have not been applied. Re-run `aivyx-pa profile \
-                 edit` to try again."
-            )
+            format!("edited Profile is not valid TOML: {e}")
         })?;
 
     let new_profile_table = edited_document
@@ -335,87 +344,74 @@ fn default_profile_template() -> String {
         .to_string()
 }
 
-/// Open `initial_contents` in the operator's `$EDITOR` (falling back
-/// to `vi`) and return whatever the editor writes back.
-///
-/// The tempfile lives in the OS temp directory and is removed when
-/// the function returns regardless of outcome. The tempfile path
-/// surfaces in error messages so the operator can recover edits
-/// from `/tmp` if the post-edit parse fails.
-fn open_in_editor(initial_contents: &str) -> Result<String, String> {
-    use std::io::Write;
+/// Refuse a config PA would no longer start with. One that already didn't
+/// load before the edit is let through, or it could never be mended here.
+fn check_it_loads(before: &str, after: &str) -> Result<(), String> {
+    let load = |text: &str| {
+        let path = private_temp_file("aivyx-profile-check", text)?;
+        let loaded = AivyxConfig::load_from_env_and_toml(&inspection_options(path.clone()));
+        let _ = std::fs::remove_file(&path);
+        loaded.map(|_| ()).map_err(|e| format!("the edited profile doesn't load: {e}"))
+    };
+    match load(after) {
+        Err(e) if load(before).is_ok() => Err(e),
+        _ => Ok(()),
+    }
+}
 
-    let editor = std::env::var("EDITOR")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "vi".to_string());
+/// A new file only its owner can read, in the system's temporary folder.
+fn private_temp_file(name: &str, contents: &str) -> Result<std::path::PathBuf, String> {
+    let path = std::env::temp_dir().join(format!("{name}-{}.toml", uuid::Uuid::new_v4()));
+    aivyx_config::config_write::write_0600(&path, contents)
+        .map_err(|e| format!("failed to create {}: {e}", path.display()))?;
+    Ok(path)
+}
 
-    // Use a unique-enough filename inside the OS temp dir. We do not
-    // depend on the `tempfile` crate to keep the dep count low; a
-    // process-pid-based name is sufficient since the file is deleted
-    // before the function returns.
-    let tempdir = std::env::temp_dir();
-    let pid = std::process::id();
-    let temp_path = tempdir.join(format!("aivyx-profile-edit-{pid}.toml"));
+/// Open `initial_contents` in `editor` and return what it leaves behind, with
+/// the file it is in. `editor` may carry options (`code --wait`), so a shell
+/// runs it, as git does. The file is the caller's to remove, once the edit is
+/// safely in the config.
+fn open_in_editor(
+    initial_contents: &str,
+    editor: &str,
+) -> Result<(String, std::path::PathBuf), String> {
+    let temp_path = private_temp_file("aivyx-profile-edit", initial_contents)?;
 
-    let mut file = std::fs::File::create(&temp_path)
-        .map_err(|e| format!("failed to create tempfile {}: {e}", temp_path.display()))?;
-    file.write_all(initial_contents.as_bytes())
-        .map_err(|e| format!("failed to write tempfile {}: {e}", temp_path.display()))?;
-    drop(file);
-
-    // Spawn the editor. We deliberately inherit stdin/stdout/stderr
-    // so interactive editors (vim, nano, emacs, etc.) work normally.
-    let status = std::process::Command::new(&editor)
+    // We deliberately inherit stdin/stdout/stderr so interactive editors
+    // (vim, nano, emacs, etc.) work normally.
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("{editor} \"$1\""))
+        .arg("sh")
         .arg(&temp_path)
-        .status()
-        .map_err(|e| {
-            // Best-effort cleanup before returning the error.
-            let _ = std::fs::remove_file(&temp_path);
-            format!(
-                "failed to launch editor `{editor}`: {e}\n\
-                 Set the `EDITOR` environment variable to a valid \
-                 editor command and retry."
-            )
-        })?;
-
-    if !status.success() {
+        .status();
+    let failed = match status {
+        Ok(status) if status.success() => None,
+        Ok(status) => Some(status.to_string()),
+        Err(e) => Some(e.to_string()),
+    };
+    if let Some(why) = failed {
         let _ = std::fs::remove_file(&temp_path);
         return Err(format!(
-            "editor `{editor}` exited with non-zero status: {status}. \
-             Edits not applied."
+            "editor `{editor}` failed: {why}. Nothing was changed. \
+             Set the `EDITOR` environment variable to another editor and retry."
         ));
     }
 
-    let edited = std::fs::read_to_string(&temp_path).map_err(|e| {
-        format!(
-            "failed to read edited tempfile {}: {e}",
-            temp_path.display()
-        )
-    })?;
-
-    // Best-effort cleanup of the tempfile. Failure to remove is not
-    // fatal — it just leaves a stray file in /tmp.
-    let _ = std::fs::remove_file(&temp_path);
-
-    Ok(edited)
+    let edited = std::fs::read_to_string(&temp_path)
+        .map_err(|e| format!("failed to read the edited file {}: {e}", temp_path.display()))?;
+    Ok((edited, temp_path))
 }
 
-/// Write the merged TOML back to `aivyx-pa.toml` with `0600` permissions
-/// on Unix. Mirrors the init wizard's `write_config` pattern.
-fn write_aivyx_toml(path: &Path, contents: &str) -> Result<(), String> {
-    std::fs::write(path, contents)
-        .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o600);
-        std::fs::set_permissions(path, perms)
-            .map_err(|e| format!("failed to set permissions on {}: {e}", path.display()))?;
+fn inspection_options(toml_path: std::path::PathBuf) -> LoadOptions {
+    LoadOptions {
+        toml_path: Some(toml_path),
+        require_api_key: false,
+        require_telegram_token: false,
+        require_discord_token: false,
+        require_slack_tokens: false,
+        role_override: None,
     }
-
-    Ok(())
 }
 
 /// Load `AivyxConfig` with relaxed validation. The Profile-inspection
@@ -423,15 +419,7 @@ fn write_aivyx_toml(path: &Path, contents: &str) -> Result<(), String> {
 /// passphrase — it only needs the loader to parse `aivyx-pa.toml` and
 /// populate the `profile` field (or synthesize the default).
 fn load_config_for_inspection() -> Result<AivyxConfig, String> {
-    let opts = LoadOptions {
-        toml_path: Some(config_path()),
-        require_api_key: false,
-        require_telegram_token: false,
-        require_discord_token: false,
-        require_slack_tokens: false,
-        role_override: None,
-    };
-    AivyxConfig::load_from_env_and_toml(&opts)
+    AivyxConfig::load_from_env_and_toml(&inspection_options(config_path()))
         .map_err(|e| format!("failed to load {}: {e}", config_path().display()))
 }
 
@@ -955,5 +943,56 @@ assistant_name = \"oops\"
         assert_eq!(AuditLog::len(&chain), 1);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A folder with a config and an "editor" that runs `script` on its last
+    /// argument; returns the config and the editor command.
+    #[cfg(unix)]
+    fn with_editor(script: &str) -> (std::path::PathBuf, std::path::PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!("aivyx-edit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("aivyx-pa.toml");
+        std::fs::write(&config, "# mine\n[profile]\nassistant_name = \"Old\"\n").unwrap();
+        let ed = dir.join("ed.sh");
+        std::fs::write(&ed, format!("[ \"$1\" = --wait ] || exit 3\nf=$2\n{script}\n")).unwrap();
+        let editor = format!("sh {} --wait", ed.display());
+        (dir, config, editor)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_editor_with_options_works_and_its_file_is_private() {
+        let (dir, config, editor) = with_editor(
+            "ls -l \"$f\" | cut -c1-10 > \"$(dirname \"$0\")/mode\"\n\
+             echo 'assistant_name = \"New\"' > \"$f.x\"; (echo '[profile]'; cat \"$f.x\") > \"$f\"; rm \"$f.x\"",
+        );
+        edit_profile_in(&config, &editor).unwrap();
+        let text = std::fs::read_to_string(&config).unwrap();
+        assert!(text.contains("New") && !text.contains("Old"), "{text}");
+        assert_eq!(std::fs::read_to_string(dir.join("mode")).unwrap().trim(), "-rw-------");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_that_does_not_load_changes_nothing_and_is_kept() {
+        for (edit, why) in [
+            ("[profile]\nassistant_name = \"New", "TOML"),
+            ("[profile]\nassistant_name = 5", "assistant_name"),
+        ] {
+            let (dir, config, editor) = with_editor(&format!("printf '%s' '{edit}' > \"$f\""));
+            let before = std::fs::read_to_string(&config).unwrap();
+            let err = edit_profile_in(&config, &editor).unwrap_err();
+            assert!(err.contains(why), "{err}");
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), before);
+            let kept = err
+                .split_whitespace()
+                .map(|w| w.trim_end_matches(['.', ',']))
+                .find(|w| w.contains("aivyx-profile-edit") && Path::new(w).exists())
+                .unwrap_or_else(|| panic!("the error names the kept file: {err}"));
+            assert_eq!(std::fs::read_to_string(kept).unwrap(), edit);
+            std::fs::remove_file(kept).unwrap();
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 }

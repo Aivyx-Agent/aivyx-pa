@@ -92,7 +92,7 @@ pub(crate) fn write_port(config: &Path, port: u16) -> Result<(), String> {
     if let Some(daemon) = doc.get_mut("daemon").and_then(|d| d.as_table_like_mut()) {
         daemon.remove("web_ui_port");
     }
-    std::fs::write(config, doc.to_string()).map_err(|e| format!("write {}: {e}", config.display()))
+    aivyx_config::config_write::write_toml_0600(config, &doc.to_string()).map_err(|e| e.to_string())
 }
 
 /// The Studio port written in `config`'s `[studio] port` (or the

@@ -148,6 +148,10 @@ pub fn render_systemd_unit_for(
     let config_env = explicit_config_path(working_dir)
         .map(|p| format!("Environment=AIVYX_PA_CONFIG_PATH={}\n", systemd_quote(&p)))
         .unwrap_or_default();
+    let exec = systemd_quote(bin_path);
+    // These two take the rest of the line as the path: no quoting, only `%`.
+    let working_dir = working_dir.replace('%', "%%");
+    let env_file = env_file.replace('%', "%%");
     format!(
         "[Unit]\n\
          Description=Aivyx personal-assistant daemon\n\
@@ -157,7 +161,7 @@ pub fn render_systemd_unit_for(
          \n\
          [Service]\n\
          Type=simple\n\
-         ExecStart={bin_path} daemon run{instance_flag}{web_ui_flag}\n\
+         ExecStart={exec} daemon run{instance_flag}{web_ui_flag}\n\
          WorkingDirectory={working_dir}\n\
          {config_env}\
          EnvironmentFile=-{env_file}\n\
@@ -195,8 +199,36 @@ pub fn render_systemd_unit(
 /// Render the 0o600 env file the unit references. The **only** place the
 /// passphrase is written, and it lives at rest under owner-only permissions
 /// (set by the caller) — never in the unit, never in the process table.
+///
+/// Anything but a plain word is double-quoted, with `\`, `"`, `$` and a
+/// backtick escaped: systemd reads the file the way a shell would.
 pub fn render_env_file(passphrase: &str) -> String {
-    format!("AIVYX_PA_PASSPHRASE={passphrase}\n")
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+:@%=,".contains(c);
+    if passphrase.chars().all(plain) {
+        return format!("AIVYX_PA_PASSPHRASE={passphrase}\n");
+    }
+    let mut quoted = String::new();
+    for c in passphrase.chars() {
+        if "\\\"$`".contains(c) {
+            quoted.push('\\');
+        }
+        quoted.push(c);
+    }
+    format!("AIVYX_PA_PASSPHRASE=\"{quoted}\"\n")
+}
+
+/// The passphrase in an env-file value: quoted by [`render_env_file`], or as
+/// is, which is how older versions wrote it.
+fn env_file_value(value: &str) -> String {
+    let Some(quoted) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else {
+        return value.to_string();
+    };
+    let mut out = String::new();
+    let mut chars = quoted.chars();
+    while let Some(c) = chars.next() {
+        out.push(if c == '\\' { chars.next().unwrap_or(c) } else { c });
+    }
+    out
 }
 
 /// Write the `daemon.env` file at `0600` from the moment it exists — never a
@@ -256,7 +288,7 @@ pub fn read_passphrase_file(path: &Path) -> Result<Option<String>, String> {
     Ok(text
         .lines()
         .find_map(|l| l.strip_prefix("AIVYX_PA_PASSPHRASE="))
-        .map(str::to_string)
+        .map(env_file_value)
         .filter(|p| !p.is_empty()))
 }
 
@@ -419,26 +451,24 @@ fn install_linux(web_ui: bool, start: bool, known: Option<String>) -> Result<(),
         None => resolve_passphrase()?,
     };
 
-    // A passphrase file saved by `init` stays if the install fails.
-    let env_file_existed = plan.env_file_path.exists();
-    // Write the 0o600 env file (the only secret on disk), then the unit.
-    if let Some(parent) = plan.env_file_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create config dir {}: {e}", parent.display()))?;
-    }
-    write_env_file_secure(&plan.env_file_path, &passphrase)
-        .map_err(|e| format!("write env file: {e}"))?;
+    crate::card::check_passphrase(&passphrase)?;
 
-    if let Some(parent) = plan.unit_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create unit dir {}: {e}", parent.display()))?;
-    }
-    std::fs::write(&plan.unit_path, &plan.unit_contents)
-        .map_err(|e| format!("write unit {}: {e}", plan.unit_path.display()))?;
-
-    let activate = || -> Result<(), String> {
+    let before = Before::of(&[&plan.unit_path, &plan.env_file_path]);
+    let was_installed = plan.unit_path.exists();
+    let install = || -> Result<(), String> {
+        for path in [&plan.env_file_path, &plan.unit_path] {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("create {}: {e}", parent.display()))?;
+            }
+        }
+        // The 0o600 env file (the only secret on disk), then the unit.
+        write_env_file_secure(&plan.env_file_path, &passphrase)
+            .map_err(|e| format!("write env file: {e}"))?;
+        std::fs::write(&plan.unit_path, &plan.unit_contents)
+            .map_err(|e| format!("write unit {}: {e}", plan.unit_path.display()))?;
         // Linger so the service runs without an active login session (runs-for-days).
-        run_cmd("loginctl", &["enable-linger", &current_user()])?;
+        run_cmd("loginctl", &["enable-linger", &current_user()?])?;
         run_cmd("systemctl", &["--user", "daemon-reload"])?;
         run_cmd("systemctl", &["--user", "enable", &unit])?;
         if start {
@@ -447,16 +477,23 @@ fn install_linux(web_ui: bool, start: bool, known: Option<String>) -> Result<(),
         }
         Ok(())
     };
-    if let Err(e) = activate() {
-        // Take back what this attempt wrote, so a failed install leaves
-        // neither a dead unit nor a stray copy of the passphrase.
-        let _ = run_cmd("systemctl", &["--user", "disable", &unit]);
-        let _ = std::fs::remove_file(&plan.unit_path);
-        if !env_file_existed {
-            let _ = std::fs::remove_file(&plan.env_file_path);
+    if let Err(e) = install() {
+        // Put back what was there: a failed install leaves neither a dead
+        // unit nor a stray passphrase, and a failed re-install keeps the
+        // service that worked.
+        if !was_installed {
+            let _ = run_cmd("systemctl", &["--user", "disable", &unit]);
         }
+        before.restore();
         let _ = run_cmd("systemctl", &["--user", "daemon-reload"]);
-        return Err(format!("{e} (nothing was left installed)"));
+        if was_installed && start {
+            let _ = run_cmd("systemctl", &["--user", "restart", &unit]);
+        }
+        return Err(if was_installed {
+            format!("{e} (the service is back as it was)")
+        } else {
+            format!("{e} (nothing was left installed)")
+        });
     }
 
     eprintln!(
@@ -486,17 +523,7 @@ fn uninstall_linux() -> Result<(), String> {
     // Stop + disable; ignore failures (the unit may already be gone/stopped).
     let _ = run_cmd("systemctl", &["--user", "disable", "--now", &unit]);
 
-    let mut removed = false;
-    if unit_path.exists() {
-        std::fs::remove_file(&unit_path)
-            .map_err(|e| format!("remove unit {}: {e}", unit_path.display()))?;
-        removed = true;
-    }
-    // The env file holds the passphrase — remove it on uninstall (hygiene).
-    if env_file_path.exists() {
-        std::fs::remove_file(&env_file_path)
-            .map_err(|e| format!("remove env file {}: {e}", env_file_path.display()))?;
-    }
+    let removed = remove_installed(&unit_path, &env_file_path)?;
     let _ = run_cmd("systemctl", &["--user", "daemon-reload"]);
 
     if removed {
@@ -609,7 +636,9 @@ fn install_macos(web_ui: bool, start: bool, known: Option<String>) -> Result<(),
         Some(p) => p,
         None => resolve_passphrase()?,
     };
+    crate::card::check_passphrase(&passphrase)?;
     let plist_path = macos_plist_path()?;
+    let before = Before::of(&[&plist_path]);
 
     if let Some(parent) = plist_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create LaunchAgents dir: {e}"))?;
@@ -634,8 +663,12 @@ fn install_macos(web_ui: bool, start: bool, known: Option<String>) -> Result<(),
         if let Err(e) = run_cmd("launchctl", &["bootstrap", &domain, &plist]) {
             // The plist carries the passphrase: don't leave it behind for an
             // agent that never loaded (same as the Linux path's rollback).
-            let _ = std::fs::remove_file(&plist_path);
-            return Err(format!("{e} (nothing was left installed)"));
+            before.restore();
+            if !plist_path.exists() {
+                return Err(format!("{e} (nothing was left installed)"));
+            }
+            let _ = run_cmd("launchctl", &["bootstrap", &domain, &plist]);
+            return Err(format!("{e} (the service is back as it was)"));
         }
         let _ = run_cmd(
             "launchctl",
@@ -815,10 +848,12 @@ fn explicit_config_path(working_dir: &str) -> Option<String> {
     p.is_file().then(|| p.display().to_string())
 }
 
-/// A systemd `Environment=` value: unquoted when plain, else double-quoted.
+/// One word in a systemd unit: unquoted when plain, else double-quoted, with
+/// `%` doubled (systemd fills in things like `%h`).
 fn systemd_quote(value: &str) -> String {
+    let value = value.replace('%', "%%");
     if value.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+:@%".contains(c)) {
-        value.to_string()
+        value
     } else {
         format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
     }
@@ -836,8 +871,48 @@ fn install_working_dir() -> String {
     std::env::var("HOME").unwrap_or_else(|_| ".".to_string())
 }
 
-fn current_user() -> String {
-    std::env::var("USER").unwrap_or_default()
+fn current_user() -> Result<String, String> {
+    if let Some(user) = std::env::var("USER").ok().filter(|u| !u.is_empty()) {
+        return Ok(user);
+    }
+    let out = Command::new("id").arg("-un").output().map_err(|e| format!("`id -un`: {e}"))?;
+    match String::from_utf8_lossy(&out.stdout).trim() {
+        "" => Err("can't tell which user this is (USER is not set)".into()),
+        user => Ok(user.to_string()),
+    }
+}
+
+/// Files as they were before an install, to put back when it fails.
+struct Before(Vec<(PathBuf, Option<Vec<u8>>)>);
+
+impl Before {
+    fn of(paths: &[&Path]) -> Self {
+        Before(paths.iter().map(|p| (p.to_path_buf(), std::fs::read(p).ok())).collect())
+    }
+
+    fn restore(&self) {
+        for (path, content) in &self.0 {
+            let _ = match content {
+                Some(content) => crate::connect::write_file_at_0600(path, content),
+                None => std::fs::remove_file(path),
+            };
+        }
+    }
+}
+
+/// Remove an installed unit and its env file. False when no unit is installed;
+/// the env file then stays, since it's where `init` and `keyring set` save the
+/// passphrase on a machine without a keyring.
+fn remove_installed(unit_path: &Path, env_file: &Path) -> Result<bool, String> {
+    if !unit_path.exists() {
+        return Ok(false);
+    }
+    for path in [unit_path, env_file] {
+        if path.exists() {
+            std::fs::remove_file(path).map_err(|e| format!("remove {}: {e}", path.display()))?;
+        }
+    }
+    Ok(true)
 }
 
 /// Run a command, mapping a non-zero exit (or spawn failure) to a readable
@@ -1261,5 +1336,78 @@ mod tests {
             &research_paths,
         );
         assert!(unit.contains("ExecStart=/b/aivyx-pa daemon run --instance research\n"));
+    }
+
+    /// systemd drops a plain `\\` and outer quotes, and trims spaces.
+    #[test]
+    fn an_unusual_passphrase_reaches_the_service_unchanged() {
+        assert_eq!(render_env_file("plain-1"), "AIVYX_PA_PASSPHRASE=plain-1\n");
+        assert_eq!(
+            render_env_file("a\\b \"c$`' "),
+            "AIVYX_PA_PASSPHRASE=\"a\\\\b \\\"c\\$\\`' \"\n"
+        );
+        let dir = std::env::temp_dir().join(format!("aivyx-odd-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("daemon.env");
+        for pass in ["plain-1", "a\\b", "\"quoted\"", " spaced ", "it's $5 `x`", "#1", "\\"] {
+            write_env_file_secure(&path, pass).unwrap();
+            assert_eq!(read_passphrase_file(&path), Ok(Some(pass.to_string())));
+        }
+        // Written as is by an older version.
+        crate::connect::write_file_at_0600(&path, b"AIVYX_PA_PASSPHRASE=a\\b c\n").unwrap();
+        assert_eq!(read_passphrase_file(&path), Ok(Some("a\\b c".to_string())));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_unit_with_odd_paths_names_the_right_files() {
+        let unit = render_systemd_unit("/opt/my apps/100%/aivyx-pa", false, "/c 1/50%.env", "/w 1/5%");
+        assert!(unit.contains("ExecStart=\"/opt/my apps/100%%/aivyx-pa\" daemon run"), "{unit}");
+        assert!(unit.contains("WorkingDirectory=/w 1/5%%\n"), "{unit}");
+        assert!(unit.contains("EnvironmentFile=-/c 1/50%%.env\n"), "{unit}");
+        assert_eq!(systemd_quote("/a%b"), "/a%%b");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_written_over_a_readable_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("aivyx-mode-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("daemon.env");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_env_file_secure(&path, "x").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uninstalling_nothing_keeps_the_saved_passphrase() {
+        let dir = std::env::temp_dir().join(format!("aivyx-uninst-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (unit, env) = (dir.join("x.service"), dir.join("daemon.env"));
+        std::fs::write(&env, "p").unwrap();
+        assert_eq!(remove_installed(&unit, &env), Ok(false));
+        assert!(env.exists());
+        std::fs::write(&unit, "u").unwrap();
+        assert_eq!(remove_installed(&unit, &env), Ok(true));
+        assert!(!unit.exists() && !env.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_install_puts_back_what_was_there() {
+        let dir = std::env::temp_dir().join(format!("aivyx-before-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (unit, env) = (dir.join("x.service"), dir.join("daemon.env"));
+        std::fs::write(&unit, "worked").unwrap();
+        let before = Before::of(&[&unit, &env]);
+        std::fs::write(&unit, "new").unwrap();
+        std::fs::write(&env, "wrong").unwrap();
+        before.restore();
+        assert_eq!(std::fs::read_to_string(&unit).unwrap(), "worked");
+        assert!(!env.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

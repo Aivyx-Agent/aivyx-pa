@@ -186,6 +186,37 @@ All notable changes to Aivyx are recorded here. This project adheres to
   answers or starts with a sentence, they are read, and for the right items.
 - `obsidian.update_note` waits until added text is in the note. On a full disk it
   said the text was added, and the text was lost.
+- Edits to `[[schedule]]`, `[[webhook]]` and `[[file_watch]]` blocks in
+  `aivyx-pa.toml` take effect at the next start, `enabled = false` and removing a
+  block included. Only the first version of each block ever counted. A routine
+  you paused in the Studio stays paused. **After updating**: a block you edited
+  before without effect is named in the log; change it once more to apply it.
+- `aivyx-pa role import` adds a role that PA loads. It wrote it in a form that was
+  ignored. The new role gets the prompt and tools of the role it builds on, plus
+  what the draft adds.
+- A passphrase with a backslash, quotes or spaces at its ends works for the
+  background service. systemd read another one from the file.
+- `aivyx-pa keyring set` and `daemon install` refuse a passphrase that doesn't
+  open your PA's store. The service kept restarting with it.
+- `aivyx-pa daemon install` puts the working service back when a re-install fails,
+  and works from folders with spaces or `%` in their name. `daemon uninstall`
+  keeps your saved passphrase when no service is installed.
+- Starting PA from the terminal waits up to two minutes for slow MCP servers. After
+  ten seconds it gave up and then couldn't open the store.
+- `aivyx-pa lock` works after an upgrade while PA was running.
+- `aivyx-pa profile edit` accepts an editor with options (`code --wait`), and keeps
+  your text when it can't be used.
+- `aivyx-pa team init` writes the team file where PA reads it, not in the current
+  folder. `access set --root` accepts a relative folder.
+- Installing a newer version of a pack switches to it. The old version stayed in
+  use.
+- `aivyx-pa doctor` finds an Ollama model named without a tag, and no longer reports
+  an empty reply from a model that thinks first.
+- `aivyx-pa cost` no longer crashes on long model names with accents, and `init`
+  writes folder names with quotes or backslashes correctly.
+- The bundled web reader no longer crashes on some Turkish pages, reports an error
+  page as an error, and stops downloading at 10 MB.
+- Stopping a chat app with SIGTERM saves its last audit entries.
 
 ### Security
 
@@ -212,6 +243,12 @@ All notable changes to Aivyx are recorded here. This project adheres to
 - On Signal, only senders in `team_command_allowed_senders` can approve or reject
   a mission's gates, as in the other apps. **Add your number** if you do this
   from Signal.
+- The bundled `web_read` tool keeps to the rules of `web.fetch`: it could read
+  addresses on your own machine and network, also through a redirect.
+  `[access] allow_private_egress` and `allow_egress_hosts` now apply to it.
+- When a SerpAPI search failed, the error shown to the model held your API key.
+- Files with secrets become owner-only also when they replace one that others
+  could read. Config files are replaced whole, so a crash can't leave half of one.
 
 ## [2.6.0] - 2026-12-26
 

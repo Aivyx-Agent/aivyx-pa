@@ -85,6 +85,10 @@ pub enum DaemonError {
     #[error("mission store error: {0}")]
     MissionStore(String),
 
+    /// A daemon this program started runs, but doesn't answer yet.
+    #[error("PA is still starting after {secs} s; try again in a moment (log: {})", log.display())]
+    StillStarting { secs: u64, log: std::path::PathBuf },
+
     /// Configuration error (missing or invalid config values).
     #[error("config error: {0}")]
     Config(String),

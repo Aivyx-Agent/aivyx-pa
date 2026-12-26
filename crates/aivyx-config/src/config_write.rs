@@ -1609,6 +1609,12 @@ fn spell_out_sections(table: &mut toml_edit::Table) {
 /// native config writers that own a whole file (Chapter Roster's team-config
 /// writer) reuse the one permission-pinning path.
 pub fn write_toml_0600(path: &Path, contents: &str) -> Result<(), ConfigWriteError> {
+    write_0600(path, contents)
+        .map_err(|e| ConfigWriteError::Io { reason: format!("failed to write {}: {e}", path.display()) })
+}
+
+/// [`write_toml_0600`] for any text only its owner may read.
+pub fn write_0600(path: &Path, contents: &str) -> std::io::Result<()> {
     use std::io::ErrorKind;
     // A config that links elsewhere (a dotfiles repo) stays a link.
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -1628,7 +1634,6 @@ pub fn write_toml_0600(path: &Path, contents: &str) -> Result<(), ConfigWriteErr
         }
         done => done,
     }
-    .map_err(|e| ConfigWriteError::Io { reason: format!("failed to write {}: {e}", path.display()) })
 }
 
 fn replace_file(target: &Path, contents: &str) -> std::io::Result<()> {

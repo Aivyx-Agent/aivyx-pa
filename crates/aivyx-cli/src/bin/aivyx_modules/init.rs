@@ -1511,12 +1511,12 @@ fn render_toml(cfg: &InitConfig) -> String {
     // (the level derives fs_root, with an explicit `root` for workspace).
     match cfg.access_level {
         AccessLevel::Sandbox => {
-            out.push_str(&format!("\n[fs]\nroot = \"{}\"\n", cfg.fs_root));
+            out.push_str(&format!("\n[fs]\nroot = \"{}\"\n", escape_toml_string(&cfg.fs_root)));
         }
         level => {
             out.push_str(&format!("\n[access]\nlevel = \"{level}\"\n"));
             if matches!(level, AccessLevel::Workspace | AccessLevel::Custom) {
-                out.push_str(&format!("root = \"{}\"\n", cfg.fs_root));
+                out.push_str(&format!("root = \"{}\"\n", escape_toml_string(&cfg.fs_root)));
             }
             // Confirmation on is the autonomy level's own default; write the
             // key only for a deliberate opt-out, so a later `unleashed` can
@@ -1527,7 +1527,7 @@ fn render_toml(cfg: &InitConfig) -> String {
         }
     }
     // [storage] section
-    out.push_str(&format!("\n[storage]\npath = \"{}\"\n", cfg.storage_path,));
+    out.push_str(&format!("\n[storage]\npath = \"{}\"\n", escape_toml_string(&cfg.storage_path)));
 
     // Chapter Engram — `[embedding]` + `[memory] profile`. Shared with the
     // `--template` path (backlog #3) so both render this identically.
@@ -1621,10 +1621,12 @@ fn render_embedding_section(cfg: &InitConfig) -> String {
     };
     let mut out = format!(
         "\n[embedding]\nbase_url = \"{}\"\nmodel = \"{}\"\ndimensions = {}\n",
-        emb.base_url, emb.model, emb.dimensions,
+        escape_toml_string(&emb.base_url),
+        escape_toml_string(&emb.model),
+        emb.dimensions,
     );
     if let Some(key) = &emb.api_key {
-        out.push_str(&format!("api_key = \"{key}\"\n"));
+        out.push_str(&format!("api_key = \"{}\"\n", escape_toml_string(key)));
     }
     out.push_str("\n[memory]\nprofile = \"smart\"\n");
     out
@@ -1706,6 +1708,7 @@ fn escape_toml_string(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
             c => out.push(c),
         }
     }
@@ -2475,38 +2478,12 @@ fn default_paths() -> (String, String) {
 
 /// Write `contents` to `path` with 0600 permissions on Unix.
 fn write_config(path: &Path, contents: &str) -> Result<(), String> {
-    use std::io::Write as _;
-
     // The default location (`~/.config/aivyx-pa/`) may not exist yet.
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
-    // Created 0600, so an API key in it is never briefly readable under the
-    // umask's mode.
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(path)
-        .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
-    file.write_all(contents.as_bytes())
-        .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
-
-    // An existing file keeps its old mode through `open`: tighten it too.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o600);
-        std::fs::set_permissions(path, perms)
-            .map_err(|e| format!("failed to set permissions on {}: {e}", path.display()))?;
-    }
-
-    Ok(())
+    aivyx_config::config_write::write_toml_0600(path, contents).map_err(|e| e.to_string())
 }
 
 /// Phase 66 — values extracted from a starter template that the
@@ -6052,5 +6029,24 @@ email customers without asking
         assert!(line.contains("aivyx-pa studio"), "{line}");
         assert!(line.contains("http://127.0.0.1:7843"), "{line}");
         assert!(!line.contains("--web-ui"), "{line}");
+    }
+
+    #[test]
+    fn odd_folders_and_control_characters_still_make_a_config() {
+        let text = format!("x = \"{}\"", escape_toml_string("a\u{1}\u{7f}b\\\"\n"));
+        let doc: toml_edit::DocumentMut = text.parse().expect("valid TOML");
+        assert_eq!(doc["x"].as_str(), Some("a\u{1}\u{7f}b\\\"\n"));
+
+        let cfg = init_config_no_profile(
+            Provider::Ollama,
+            "m",
+            None,
+            "/data/a\\b \"c\"/store.redb",
+            "/home/a\\b \"c\"",
+            false,
+        );
+        let doc: toml_edit::DocumentMut = render_toml(&cfg).parse().expect("valid TOML");
+        assert_eq!(doc["storage"]["path"].as_str(), Some("/data/a\\b \"c\"/store.redb"));
+        assert_eq!(doc["fs"]["root"].as_str(), Some("/home/a\\b \"c\""));
     }
 }

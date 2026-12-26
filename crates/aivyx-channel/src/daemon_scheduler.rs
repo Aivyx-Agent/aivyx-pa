@@ -127,26 +127,13 @@ fn needs_model(sched: &ScheduleRecord, has_report_ctx: bool) -> bool {
     !(sched.team_mission.is_none() && sched.report_kind.as_deref() == Some("digest") && has_report_ctx)
 }
 
-/// Merge TOML `[[schedule]]` entries into the schedule store. Entries
-/// whose `name` already exists in storage are skipped (storage is
-/// authoritative after first sync). Called once at daemon startup.
+/// Bring the `[[schedule]]` entries of `aivyx-pa.toml` into the store, once at
+/// daemon startup: see [`crate::config_sync`].
 pub async fn sync_config_schedules(
     store: &DomainHandle,
-    config_schedules: &[crate::schedule::ScheduleRecord],
-) -> Result<usize, String> {
-    let mut synced = 0;
-    for record in config_schedules {
-        let existing = schedule::get_schedule(store, &record.schedule_id)
-            .await
-            .map_err(|e| format!("sync_config_schedules get: {e}"))?;
-        if existing.is_none() {
-            schedule::create_schedule(store, record)
-                .await
-                .map_err(|e| format!("sync_config_schedules create: {e}"))?;
-            synced += 1;
-        }
-    }
-    Ok(synced)
+    entries: &[crate::schedule::ScheduleRecord],
+) -> Result<crate::config_sync::SyncReport, String> {
+    crate::config_sync::sync(store, entries).await
 }
 
 /// Convert config-layer `ScheduleConfig` entries into storage-layer

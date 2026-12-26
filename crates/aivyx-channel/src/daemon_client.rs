@@ -2379,7 +2379,9 @@ async fn send_query(
 
 /// How long a front end waits for a daemon it auto-spawned to come up.
 /// Shared by the REPL (both its connect paths) and the TUI, so they agree.
-pub const AUTO_SPAWN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Long, because the daemon first starts its MCP servers and waits up to 90 s
+/// for each; one that fails to start is reported at once all the same.
+pub const AUTO_SPAWN_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The auto-spawned daemon's log file: a sibling `daemon.log` next to
 /// the socket (and the `daemon.pid`), so the three live together in
@@ -2412,6 +2414,19 @@ fn daemon_log_stdio(socket_path: &Path) -> (std::process::Stdio, std::process::S
     }
 }
 
+/// The program file of this process, also after an upgrade replaced it: Linux
+/// then names the old one, with ` (deleted)` behind it.
+pub fn current_program() -> std::io::Result<PathBuf> {
+    std::env::current_exe().map(upgraded_program)
+}
+
+fn upgraded_program(exe: PathBuf) -> PathBuf {
+    match exe.to_str().and_then(|p| p.strip_suffix(" (deleted)")).map(PathBuf::from) {
+        Some(new) if !exe.exists() && new.is_file() => new,
+        _ => exe,
+    }
+}
+
 /// Spawn a daemon process in the background and wait for its socket
 /// to appear. Returns the socket path on success.
 ///
@@ -2428,7 +2443,7 @@ pub async fn spawn_daemon_and_wait(
     socket_path: &Path,
     timeout: Duration,
 ) -> Result<PathBuf, DaemonError> {
-    let exe = std::env::current_exe()?;
+    let exe = current_program()?;
     // In a test, this program is the test runner. It takes `daemon run` as
     // name filters and runs those tests again, each of which gets here again:
     // without end, until the machine is out of memory.
@@ -2501,11 +2516,10 @@ async fn wait_for_socket(
             }));
         }
         if start.elapsed() > timeout {
-            return Err(DaemonError::Internal(format!(
-                "daemon did not start within {}ms — socket not found at {}",
-                timeout.as_millis(),
-                socket_path.display(),
-            )));
+            return Err(DaemonError::StillStarting {
+                secs: timeout.as_secs(),
+                log: daemon_log_path(socket_path),
+            });
         }
         tokio::time::sleep(delay).await;
         delay = (delay * 2).min(Duration::from_millis(500));
@@ -3187,5 +3201,18 @@ mod tests {
 
         let _ = server.await;
         let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn an_upgraded_program_is_found_under_its_own_name() {
+        let dir = std::env::temp_dir().join(format!("aivyx-exe-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("aivyx-pa");
+        let gone = dir.join("aivyx-pa (deleted)");
+        assert_eq!(upgraded_program(gone.clone()), gone, "nothing took its place");
+        std::fs::write(&exe, "").unwrap();
+        assert_eq!(upgraded_program(gone), exe);
+        assert_eq!(upgraded_program(exe.clone()), exe);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -53,14 +53,10 @@ pub async fn run(
     }
 
     let shutdown = CancellationToken::new();
-    let stop = shutdown.clone();
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_err() {
-            super::exit_signals::exit(130);
-        }
-        eprintln!("\naivyx-pa: stopping once the current message is answered.");
-        stop.cancel();
-    });
+    tokio::spawn(super::exit_signals::stop_gracefully(
+        shutdown.clone(),
+        "stopping once the current message is answered.",
+    ));
     let live = |what: String| {
         eprintln!(
             "aivyx-pa {} — {what}\ndaemon: {}",

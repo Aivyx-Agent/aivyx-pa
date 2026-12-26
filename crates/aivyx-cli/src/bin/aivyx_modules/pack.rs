@@ -126,10 +126,8 @@ fn install(file: &Path) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
 
     // Unpack to the versioned install dir.
-    let install_dir = home
-        .join(".aivyx-pa/packs")
-        .join(&manifest.name)
-        .join(&manifest.version);
+    let pack_dir = home.join(".aivyx-pa/packs").join(&manifest.name);
+    let install_dir = pack_dir.join(&manifest.version);
     std::fs::create_dir_all(&install_dir)
         .map_err(|e| format!("create {}: {e}", install_dir.display()))?;
     unpack_payload(&bundle.payload, &install_dir).map_err(|e| e.to_string())?;
@@ -146,16 +144,20 @@ fn install(file: &Path) -> Result<(), String> {
 
     let mut wired = Vec::new();
     for tp in &manifest.tool_processes {
-        if tool_process_present(&doc, &tp.name) {
-            println!("tool process {:?} already wired — leaving it", tp.name);
-            continue;
-        }
         let bin = resolve_bin_path(&install_dir, &tp.bin)?;
         if !bin.is_file() {
             return Err(format!(
                 "manifest names bin {:?} but the payload didn't provide it",
                 tp.bin
             ));
+        }
+        if repoint_tool_process(&mut doc, &tp.name, &pack_dir, &bin, &tp.args) {
+            wired.push(tp.name.clone());
+            continue;
+        }
+        if tool_process_present(&doc, &tp.name) {
+            println!("tool process {:?} is already set up as something else — leaving it", tp.name);
+            continue;
         }
         append_tool_process(&mut doc, &tp.name, &bin.display().to_string());
         if !tp.args.is_empty() {
@@ -173,18 +175,18 @@ fn install(file: &Path) -> Result<(), String> {
                  didn't provide it"
             ));
         }
-        team_set = set_team_config_path_if_absent(&mut doc, &team_path.display().to_string());
+        team_set = repoint_team(&mut doc, &pack_dir, &team_path)
+            || set_team_config_path_if_absent(&mut doc, &team_path.display().to_string());
         if !team_set {
             println!(
-                "[team] config_path already set — not clobbering (pack team \
+                "[team] roster_path already set — not clobbering (pack team \
                  config at {})",
                 team_path.display()
             );
         }
     }
 
-    std::fs::write(&toml_path, doc.to_string())
-        .map_err(|e| format!("write {}: {e}", toml_path.display()))?;
+    aivyx_config::config_write::write_toml_0600(&toml_path, &doc.to_string()).map_err(|e| e.to_string())?;
 
     println!(
         "installed pack {} v{}: {} tool process(es) wired{}; restart the \
@@ -557,6 +559,51 @@ fn resolve_team_config_path(install_dir: &Path, team_rel: &str) -> Result<PathBu
 
 /// The last-appended `[[tool_process]]` gains an `args` array. Split
 /// from `append_tool_process` so connect's callers stay untouched.
+/// Point the tool process `name` at `bin`, when it now runs one from another
+/// version of the same pack (under `pack_dir`). False when it is something else.
+fn repoint_tool_process(
+    doc: &mut toml_edit::DocumentMut,
+    name: &str,
+    pack_dir: &Path,
+    bin: &Path,
+    args: &[String],
+) -> bool {
+    let entry = doc
+        .get_mut("tool_process")
+        .and_then(|i| i.as_array_of_tables_mut())
+        .and_then(|all| {
+            all.iter_mut().find(|t| t.get("name").and_then(|n| n.as_str()) == Some(name))
+        });
+    let Some(entry) = entry.filter(|t| {
+        t.get("command").and_then(|c| c.as_str()).is_some_and(|c| Path::new(c).starts_with(pack_dir))
+    }) else {
+        return false;
+    };
+    entry["command"] = toml_edit::value(bin.display().to_string());
+    if args.is_empty() {
+        entry.remove("args");
+    } else {
+        entry["args"] = toml_edit::value(toml_edit::Array::from_iter(args));
+    }
+    true
+}
+
+/// The same for the pack's team file.
+fn repoint_team(doc: &mut toml_edit::DocumentMut, pack_dir: &Path, team: &Path) -> bool {
+    let Some(section) = doc.get_mut("team").and_then(|t| t.as_table_like_mut()) else {
+        return false;
+    };
+    for key in ["roster_path", "config_path"] {
+        if let Some(item) = section.get_mut(key)
+            && item.as_str().is_some_and(|p| Path::new(p).starts_with(pack_dir))
+        {
+            *item = toml_edit::value(team.display().to_string());
+            return true;
+        }
+    }
+    false
+}
+
 fn set_last_tool_process_args(doc: &mut toml_edit::DocumentMut, args: &[String]) {
     if let Some(aot) = doc
         .get_mut("tool_process")
@@ -1083,5 +1130,21 @@ args = ["--flag"]
         let rendered = doc.to_string();
         assert!(rendered.contains("name = \"kitchen-toolkit\""));
         assert!(rendered.contains("args = [\"--a\", \"--b\"]"));
+    }
+
+    #[test]
+    fn a_newer_pack_version_takes_over_its_own_tool_only() {
+        let text = "[[tool_process]]\nname = \"boh\"\ncommand = \"/p/packs/boh/1.0/bin/boh\"\n\
+             args = [\"old\"]\ncall_timeout_secs = 9\n\n[[tool_process]]\nname = \"mine\"\n\
+             command = \"/opt/mine\"\n";
+        let mut doc: toml_edit::DocumentMut = text.parse().unwrap();
+        let pack = Path::new("/p/packs/boh");
+        let new = pack.join("2.0/bin/boh");
+        assert!(repoint_tool_process(&mut doc, "boh", pack, &new, &["--x".to_string()]));
+        assert!(!repoint_tool_process(&mut doc, "mine", pack, &new, &[]));
+        let out = doc.to_string();
+        assert!(out.contains("/p/packs/boh/2.0/bin/boh") && !out.contains("1.0"), "{out}");
+        assert!(out.contains("\"--x\"") && !out.contains("old"), "{out}");
+        assert!(out.contains("call_timeout_secs = 9") && out.contains("/opt/mine"), "{out}");
     }
 }

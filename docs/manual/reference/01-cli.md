@@ -233,9 +233,10 @@ Credential Manager).
 aivyx-pa keyring set|clear|status
 ```
 
-On a machine without a keyring (servers, WSL, minimal desktops),
-`keyring set` offers to keep the passphrase in an owner-only `daemon.env`
-file instead, which `aivyx-pa` and its daemon read (see
+`keyring set` saves your PA's passphrase, so you aren't asked for it. A
+passphrase that doesn't open your PA's store is refused (this can't be checked
+while PA runs). On a machine without a keyring (servers, WSL, minimal desktops),
+it offers to keep the passphrase in an owner-only `daemon.env` file instead, which `aivyx-pa` and its daemon read (see
 [Files and paths](04-files-and-paths.md)).
 
 ### `aivyx-pa access`
@@ -364,7 +365,8 @@ aivyx-pa team abort|pause|resume <mission-id>
 ```
 
 - `roster` — the team and each member's role.
-- `init` — write a team config to customise (from the default team or a pack).
+- `init` — write a team config to customise (from the default team or a pack),
+  to the file the daemon reads unless you name another with `--out`.
 - `run` — run a mission in the foreground; `start` — hand it to the daemon
   (from a goal, or a prepared plan file).
 - Without `--config`, `roster`, `run` and `start` use the installed team —

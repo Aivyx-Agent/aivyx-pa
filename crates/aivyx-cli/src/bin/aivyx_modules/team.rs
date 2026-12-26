@@ -98,6 +98,13 @@ fn load_team_from(config: Option<&str>, toml_path: &Path) -> Result<TeamConfig, 
 /// Nonagon ([`resolve_daemon_team_config`]). A config that doesn't load
 /// counts as setting no path.
 fn installed_team_at(toml_path: &Path) -> TeamConfig {
+    let (configured, base_dir) = team_setting(toml_path);
+    resolve_daemon_team_config(configured.as_deref(), &base_dir)
+}
+
+/// The `[team]` path set in the config at `toml_path`, and the folder a
+/// relative one starts from.
+fn team_setting(toml_path: &Path) -> (Option<PathBuf>, PathBuf) {
     let configured = toml_path
         .exists()
         .then(|| {
@@ -118,7 +125,7 @@ fn installed_team_at(toml_path: &Path) -> TeamConfig {
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    resolve_daemon_team_config(configured.as_deref(), &base_dir)
+    (configured, base_dir)
 }
 
 /// Load a team config, then clamp the lead's (and every specialist's)
@@ -207,6 +214,17 @@ fn init_source(pack: Option<&str>) -> Result<TeamConfig, String> {
     }
 }
 
+/// Where `team init` writes: `--out`, else the file the daemon reads.
+fn init_target(out: Option<&str>, toml_path: &Path) -> PathBuf {
+    match out {
+        Some(out) => PathBuf::from(out),
+        None => {
+            let (configured, base_dir) = team_setting(toml_path);
+            team_write_target(configured.as_deref(), &base_dir)
+        }
+    }
+}
+
 /// `aivyx-pa team init [--pack <default|path.toml>] [--out <path>] [--force]` —
 /// write a starter team config file the daemon adopts at startup (Chapter
 /// Roster RO.1) and the Studio's Teams screen edits (RO.3). Offline; shares the
@@ -214,7 +232,7 @@ fn init_source(pack: Option<&str>) -> Result<TeamConfig, String> {
 /// overwrite an existing file without `--force`.
 pub fn run_init(pack: Option<&str>, out: Option<&str>, force: bool) -> Result<(), String> {
     let roster = init_source(pack)?;
-    let out_path = PathBuf::from(out.unwrap_or("team.toml"));
+    let out_path = init_target(out, &aivyx_config::resolve_config_path());
     if out_path.exists() && !force {
         return Err(format!(
             "{} already exists — pass --force to overwrite",
@@ -232,12 +250,22 @@ pub fn run_init(pack: Option<&str>, out: Option<&str>, force: bool) -> Result<()
         },
     )?;
     println!(
-        "Wrote team {:?} ({} members) to {}.\n\
-         The daemon adopts it on the next start; edit it in the file or the Studio's Teams screen.",
+        "Wrote team {:?} ({} members) to {}.",
         roster.name,
         roster.members.len(),
-        out_path.display(),
+        out_path.display()
     );
+    if out.is_none() {
+        println!(
+            "The daemon adopts it on the next start; edit it in the file or the Studio's Teams \
+             screen."
+        );
+    } else {
+        println!(
+            "To have PA use it, name it in aivyx-pa.toml: `roster_path` under `[team]`; or pass \
+             it to `team run` and `team start` with `--config`."
+        );
+    }
     Ok(())
 }
 
@@ -691,5 +719,15 @@ mod tests {
             "the legitimate orchestration marker must still flow through: {:?}",
             lead.capability_scopes
         );
+    }
+
+    #[test]
+    fn init_writes_where_the_daemon_reads() {
+        let dir = scratch("init-target");
+        let toml = dir.join("aivyx-pa.toml");
+        assert_eq!(init_target(None, &toml), dir.join("team.toml"));
+        std::fs::write(&toml, "[team]\nroster_path = \"crew.toml\"\n").unwrap();
+        assert_eq!(init_target(None, &toml), dir.join("crew.toml"));
+        assert_eq!(init_target(Some("here.toml"), &toml), PathBuf::from("here.toml"));
     }
 }

@@ -29,6 +29,16 @@ passes.
   later, SIGKILL, so git can remove its lock files. `git.*` has a limit of ten
   minutes per command, hooks included.
 
+## Triggers in the config file
+
+A `[[schedule]]`, `[[webhook]]` or `[[file_watch]]` entry used to be read once:
+later edits and its removal did nothing. The store now keeps what the entry last
+said. At start, the fields that changed in the file since then are taken over,
+and a trigger whose entry is gone is removed (not when there is no config file
+at all). Changes made in the Studio stay until the same field changes in the
+file. For a record from an older version nobody can tell where a difference came
+from, so it stays and the log says so.
+
 ## Failed output
 
 The error text of a tool whose output is untrusted is scanned (Picket) and

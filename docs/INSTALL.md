@@ -1375,9 +1375,10 @@ enabled = true          # default; set false to silence
    # `aivyx-pa daemon stop && aivyx-pa`.
    ```
 
-   Refuses to overwrite an existing `[roles.<name>]`
-   section without `--force`. With `--force`, replaces the
-   section entirely.
+   The role is added as a `[[role]]` entry with the prompt and
+   tools of the role it builds on (`default` when it names
+   none) plus what the draft adds. An existing role of that
+   name is only replaced with `--force`.
 
 7. Either way, `aivyx-pa persona proposals approve pp-abc...`
    marks the chain entry as accepted (or `reject` to

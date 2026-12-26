@@ -71,38 +71,81 @@ pub fn unlock_failure_text(code: &str, message: &str, tries_left: Option<u8>) ->
 /// its own small runtime, so call it from a blocking thread, not from inside
 /// another runtime's task.
 pub fn store_opens_with(store_path: &Path, key: &aivyx_crypto::MasterKey) -> bool {
+    try_store_with(store_path, key).unwrap_or_else(|e| {
+        eprintln!("aivyx-pa: {e}");
+        false
+    })
+}
+
+/// [`store_opens_with`], with "couldn't tell" (PA is running and holds the
+/// store) as an error.
+fn try_store_with(store_path: &Path, key: &aivyx_crypto::MasterKey) -> Result<bool, String> {
     use aivyx_audit::PersistentAuditLog;
     use aivyx_storage::{RedbStorage, StorageConfig};
     if !store_path.exists() {
-        return true;
+        return Ok(true);
     }
-    let rt = match tokio::runtime::Builder::new_current_thread()
+    let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("aivyx-pa: can't check the key: {e}");
-            return false;
-        }
-    };
+        .map_err(|e| format!("can't check the key: {e}"))?;
     let path = store_path.to_path_buf();
     let key = key.clone();
     rt.block_on(async move {
-        let storage = match RedbStorage::open(StorageConfig::new(path), key).await {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("aivyx-pa: can't open the store to check the key: {e}");
-                return false;
-            }
-        };
+        let storage = RedbStorage::open(StorageConfig::new(path), key)
+            .await
+            .map_err(|e| format!("can't open the store to check the key: {e}"))?;
         let opens = PersistentAuditLog::key_opens_store(&storage).await;
         drop(storage);
-        opens.unwrap_or_else(|e| {
-            eprintln!("aivyx-pa: can't check the key: {e}");
-            false
-        })
+        opens.map_err(|e| format!("can't check the key: {e}"))
     })
+}
+
+/// Refuse a passphrase about to be saved when it isn't the one this PA's store
+/// was made with: PA would only fail to start with it, over and over. Passes
+/// when there is no store yet, and with a note when PA is running.
+pub fn check_passphrase(passphrase: &str) -> Result<(), String> {
+    let store = load_config()?.storage_path.value;
+    check_passphrase_at(&store, passphrase)
+}
+
+pub(crate) fn check_passphrase_at(store: &Path, passphrase: &str) -> Result<(), String> {
+    use aivyx_channel::passphrase::{PassphraseSource, derive_master_key};
+    let salt = crate::salt_path_for(store);
+    if !store.exists() || !salt.exists() {
+        return Ok(());
+    }
+    let key = derive_master_key(
+        PassphraseSource::FromConfig(SecretString::from(passphrase.to_string())),
+        &salt,
+        aivyx_crypto::Argon2Params::d7_default(),
+    )
+    .map_err(|e| format!("failed to derive the key: {e}"))?;
+    // On its own thread: the check drives a runtime, and `init` is in one.
+    let checked = std::thread::scope(|s| s.spawn(|| try_store_with(store, &key)).join())
+        .map_err(|_| "the check of the passphrase stopped".to_string())?;
+    match checked {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(
+            "that isn't the passphrase this PA's memory was set up with; nothing was saved".into(),
+        ),
+        Err(e) => {
+            eprintln!("aivyx-pa: note: the passphrase wasn't checked ({e})");
+            Ok(())
+        }
+    }
+}
+
+fn load_config() -> Result<aivyx_config::AivyxConfig, String> {
+    aivyx_config::AivyxConfig::load_from_env_and_toml(&aivyx_config::LoadOptions {
+        toml_path: Some(aivyx_config::resolve_config_path()),
+        require_api_key: false,
+        require_telegram_token: false,
+        require_discord_token: false,
+        require_slack_tokens: false,
+        role_override: None,
+    })
+    .map_err(|e| format!("failed to load the config: {e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -140,7 +183,7 @@ fn ask_yes(prompt: &str) -> Result<bool, String> {
 // unlock / lock
 // ---------------------------------------------------------------------------
 
-const NOT_RUNNING: &str = "aivyx-pa isn't running — start it with `aivyx-pa daemon start`";
+const NOT_RUNNING: &str = "aivyx-pa isn't running — start it with `aivyx-pa daemon run` (or `aivyx-pa`)";
 
 pub async fn run_unlock(
     card: Option<String>,
@@ -446,16 +489,7 @@ fn enroll_offline(
     use aivyx_channel::passphrase::{PassphraseSource, derive_master_key};
     use aivyx_crypto::Argon2Params;
 
-    let cfg = aivyx_config::AivyxConfig::load_from_env_and_toml(&aivyx_config::LoadOptions {
-        toml_path: Some(aivyx_config::resolve_config_path()),
-        require_api_key: false,
-        require_telegram_token: false,
-        require_discord_token: false,
-        require_slack_tokens: false,
-        role_override: None,
-    })
-    .map_err(|e| format!("failed to load the config: {e}"))?;
-    let store = cfg.storage_path.value.clone();
+    let store = load_config()?.storage_path.value;
     let salt = crate::salt_path_for(&store);
 
     let typed = secret("Passphrase: ")?;

@@ -5,8 +5,8 @@
 //!
 //! - `aivyx-pa profile apply-hint <id>` (Task 4) — set or append a single
 //!   `[profile]` field per an approved `ProfileFieldHint`.
-//! - `aivyx-pa role import <id>` (Task 5) — add a new `[roles.<name>]`
-//!   section per an approved `RoleDraft`.
+//! - `aivyx-pa role import <id>` (Task 5) — add a new `[[role]]`
+//!   entry per an approved `RoleDraft`.
 //!
 //! Both mutations share the same shape: parse the existing TOML with
 //! `toml_edit` (comment-preserving), apply a single surgical change,
@@ -22,15 +22,8 @@
 //!
 //! ## Atomicity
 //!
-//! Write-to-temporary + `rename` within the same directory. POSIX
-//! guarantees `rename(2)` on the same filesystem is atomic — either
-//! the target ends up fully written or it does not change at all. A
-//! crash mid-write leaves the original file intact.
-//!
-//! The tmp file is created with `0o600` permissions before writing
-//! to it; the rename inherits those permissions. Matches the
-//! Phase 58 `write_aivyx_toml` posture and Phase 64 identity-export
-//! posture (file permissions 0600 on Unix).
+//! The file is written by `aivyx_config`'s shared writer: a temporary file,
+//! then a rename, at `0600`.
 //!
 //! ## Pure transforms vs. I/O
 //!
@@ -78,6 +71,8 @@ pub enum TomlApplyError {
     Write { path: String, reason: String },
     #[error("role `{name}` already exists in {path}; re-run with --force to overwrite")]
     RoleExists { name: String, path: String },
+    #[error("can't add role `{name}` to {path}: {reason}")]
+    Role { name: String, path: String, reason: String },
 }
 
 // ---------------------------------------------------------------------------
@@ -98,13 +93,13 @@ pub fn apply_profile_hint_to_doc(
     hint: &ProfileFieldHint,
 ) -> AppliedProfileHint {
     // Ensure the [profile] table exists.
-    if !doc.contains_table("profile") {
+    if doc.get("profile").is_none_or(|p| !p.is_table_like()) {
         let table = toml_edit::Table::new();
         doc.insert("profile", toml_edit::Item::Table(table));
     }
     let profile_table = doc
         .get_mut("profile")
-        .and_then(|item| item.as_table_mut())
+        .and_then(|item| item.as_table_like_mut())
         .expect("profile table just inserted");
 
     let key = hint.field.label();
@@ -137,8 +132,8 @@ pub fn apply_profile_hint_to_doc(
     }
 }
 
-/// I/O wrapper: read `path`, apply, write atomically. The atomic-
-/// write contract (tmp + rename) lives in [`write_atomic_with_0600`].
+/// I/O wrapper: read `path`, apply, write atomically. See
+/// [`write_config`] for how it's written.
 pub fn apply_profile_hint_to_path(
     path: &Path,
     hint: &ProfileFieldHint,
@@ -146,7 +141,7 @@ pub fn apply_profile_hint_to_path(
     let original = read_or_empty(path)?;
     let mut doc = parse_document(path, &original)?;
     let applied = apply_profile_hint_to_doc(&mut doc, hint);
-    write_atomic_with_0600(path, &doc.to_string())?;
+    write_config(path, &doc.to_string())?;
     Ok(applied)
 }
 
@@ -154,69 +149,120 @@ pub fn apply_profile_hint_to_path(
 // RoleDraft apply path
 // ---------------------------------------------------------------------------
 
-/// Pure transform: apply a `RoleDraft` to a parsed `DocumentMut`,
-/// returning the description of what got written for downstream audit.
+/// Pure transform: add `role` to the document as a `[[role]]` entry.
 ///
-/// Refuses to overwrite an existing `[roles.<name>]` section unless
-/// `force` is set — operator opts in to overwrite by passing
-/// `--force` to the CLI command.
+/// A draft only says what to add to the role it builds on (`default` when it
+/// names none), while a `[[role]]` entry's prompt and tool list stand on their
+/// own. So the entry gets that role's prompt and tools with the additions.
 ///
-/// The written section uses the addendum fields directly: Phase 13's
-/// role inheritance primitive applies the addendum over any inherited
-/// envelope at role-resolution time, so the section captures just the
-/// delta the draft drafted.
+/// Refuses to replace an existing role of that name unless `force` is set.
+/// Nothing is changed when it returns an error.
 pub fn apply_role_draft_to_doc(
     doc: &mut toml_edit::DocumentMut,
     role: &RoleDraft,
     force: bool,
     path_for_error: &str,
 ) -> Result<AppliedRoleDraft, TomlApplyError> {
-    // Ensure the top-level [roles] table exists. TOML dotted-key
-    // syntax `roles.<name>` works without an explicit [roles]
-    // wrapper, but creating the wrapper first keeps the layout
-    // predictable across multiple appends.
-    if !doc.contains_table("roles") {
-        let mut table = toml_edit::Table::new();
-        // Mark the table as implicit so it doesn't print a bare
-        // `[roles]` header above the per-role tables.
-        table.set_implicit(true);
-        doc.insert("roles", toml_edit::Item::Table(table));
-    }
-    let roles_table = doc
-        .get_mut("roles")
-        .and_then(|item| item.as_table_mut())
-        .expect("roles table just inserted");
+    const DEFAULT: &str = aivyx_config::DEFAULT_ROLE_NAME;
+    let refuse = |reason: String| TomlApplyError::Role {
+        name: role.name.clone(),
+        path: path_for_error.to_string(),
+        reason,
+    };
+    let own_prompt = doc
+        .get("agent")
+        .and_then(|a| a.get("system_prompt"))
+        .and_then(|p| p.as_str())
+        .map(str::to_string);
+    let mut roles = match doc.get("role") {
+        Some(item) => item
+            .as_array_of_tables()
+            .cloned()
+            .ok_or_else(|| refuse("its roles aren't written as [[role]] entries".into()))?,
+        None => {
+            // The first entry replaces the role PA runs with when there are
+            // none, so that one has to be written down too.
+            let mut table = toml_edit::Table::new();
+            table.insert("name", toml_edit::value(DEFAULT));
+            if let Some(prompt) = &own_prompt {
+                table.insert("system_prompt", toml_edit::value(prompt));
+            }
+            toml_edit::ArrayOfTables::from_iter([table])
+        }
+    };
+    let first = doc.get("role").is_none();
+    let named = |name: &str| {
+        roles.iter().position(|t| t.get("name").and_then(|n| n.as_str()) == Some(name))
+    };
 
-    if roles_table.contains_key(&role.name) && !force {
+    let existing = named(&role.name);
+    if existing.is_some() && !force {
         return Err(TomlApplyError::RoleExists {
             name: role.name.clone(),
             path: path_for_error.to_string(),
         });
     }
+    let base_name = role.parent.as_deref().unwrap_or(DEFAULT);
+    if base_name == role.name {
+        return Err(refuse("it would build on itself".into()));
+    }
+    let base = named(base_name).and_then(|i| roles.get(i));
+    if base.is_none() && role.parent.is_some() {
+        return Err(refuse(format!("it builds on the role `{base_name}`, which isn't there")));
+    }
 
-    let mut new_table = toml_edit::Table::new();
+    let mut table = toml_edit::Table::new();
+    table.insert("name", toml_edit::value(&role.name));
     if let Some(parent) = &role.parent {
-        new_table.insert("inherits_from", toml_edit::value(parent.clone()));
+        table.insert("parent_role", toml_edit::value(parent));
     }
-    if !role.system_prompt_addendum.is_empty() {
-        new_table.insert(
-            "system_prompt",
-            toml_edit::value(role.system_prompt_addendum.clone()),
-        );
+    let base_prompt = base
+        .and_then(|t| t.get("system_prompt"))
+        .and_then(|p| p.as_str())
+        .unwrap_or(aivyx_config::DEFAULT_SYSTEM_PROMPT);
+    let addendum = role.system_prompt_addendum.trim();
+    let prompt = if addendum.is_empty() {
+        base_prompt.to_string()
+    } else {
+        format!("{}\n\n{addendum}", base_prompt.trim_end())
+    };
+    table.insert("system_prompt", toml_edit::value(prompt));
+    // A role without a list may use every tool: nothing to add to it.
+    let base_tools = base.map(|t| t.get("tool_allowlist").and_then(|l| l.as_array()));
+    let mut tools: Vec<&str> = Vec::new();
+    if let Some(Some(list)) = base_tools {
+        tools.extend(list.iter().filter_map(|v| v.as_str()));
     }
-    if !role.tool_allowlist_additions.is_empty() {
-        let mut array = toml_edit::Array::new();
+    if !matches!(base_tools, Some(None)) {
         for tool in &role.tool_allowlist_additions {
-            array.push(tool.clone());
+            if !tools.contains(&tool.as_str()) {
+                tools.push(tool);
+            }
         }
-        new_table.insert("tool_allowlist", toml_edit::value(array));
+        table.insert("tool_allowlist", toml_edit::value(toml_edit::Array::from_iter(tools)));
     }
-    roles_table.insert(&role.name, toml_edit::Item::Table(new_table));
 
-    Ok(AppliedRoleDraft {
-        role_name: role.name.clone(),
-        parent: role.parent.clone(),
-    })
+    match existing.and_then(|i| roles.get_mut(i)) {
+        Some(old) => {
+            // Keep its place in the file and the comment above it.
+            *table.decor_mut() = old.decor().clone();
+            if let Some(position) = old.position() {
+                table.set_position(position);
+            }
+            *old = table;
+        }
+        None => roles.push(table),
+    }
+    doc.insert("role", toml_edit::Item::ArrayOfTables(roles));
+    if first
+        && own_prompt.is_some()
+        && let Some(agent) = doc.get_mut("agent").and_then(|a| a.as_table_like_mut())
+    {
+        // It moved into the `default` role, where it still counts.
+        agent.remove("system_prompt");
+    }
+
+    Ok(AppliedRoleDraft { role_name: role.name.clone(), parent: role.parent.clone() })
 }
 
 /// I/O wrapper for the RoleDraft apply path.
@@ -229,7 +275,7 @@ pub fn apply_role_draft_to_path(
     let mut doc = parse_document(path, &original)?;
     let path_str = path.display().to_string();
     let applied = apply_role_draft_to_doc(&mut doc, role, force, &path_str)?;
-    write_atomic_with_0600(path, &doc.to_string())?;
+    write_config(path, &doc.to_string())?;
     Ok(applied)
 }
 
@@ -255,56 +301,12 @@ fn parse_document(path: &Path, text: &str) -> Result<toml_edit::DocumentMut, Tom
         })
 }
 
-/// Atomic write to `path`: create a sibling tmp file with `0o600`
-/// permissions on Unix, write the new contents, then `rename` over the
-/// destination. POSIX guarantees `rename(2)` is atomic on the same
-/// filesystem; a crash mid-write leaves the original intact.
-///
-/// The tmp filename derives from the destination plus a per-process
-/// unique suffix so concurrent applies (unlikely but possible) don't
-/// clobber each other's tmp files. The destination's parent
-/// directory is the tmp file's directory so the rename stays
-/// same-filesystem.
-fn write_atomic_with_0600(path: &Path, contents: &str) -> Result<(), TomlApplyError> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "aivyx-pa.toml".to_string());
-    let tmp_name = format!(".{}.phase119-tmp.{}", file_name, std::process::id());
-    let tmp_path = parent.join(tmp_name);
-
-    // Write the tmp file.
-    std::fs::write(&tmp_path, contents).map_err(|e| TomlApplyError::Write {
-        path: tmp_path.display().to_string(),
+/// The shared config writer: whole-file replacement at `0600`, following links.
+fn write_config(path: &Path, contents: &str) -> Result<(), TomlApplyError> {
+    aivyx_config::config_write::write_toml_0600(path, contents).map_err(|e| TomlApplyError::Write {
+        path: path.display().to_string(),
         reason: e.to_string(),
-    })?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o600);
-        if let Err(e) = std::fs::set_permissions(&tmp_path, perms) {
-            // Best-effort cleanup of the tmp file on permission
-            // failure. The rename below won't have happened yet.
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(TomlApplyError::Write {
-                path: tmp_path.display().to_string(),
-                reason: format!("set_permissions: {e}"),
-            });
-        }
-    }
-
-    // Atomic rename. On any failure we clean up the tmp file so a
-    // failed apply doesn't leave debris.
-    if let Err(e) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(TomlApplyError::Write {
-            path: path.display().to_string(),
-            reason: format!("rename: {e}"),
-        });
-    }
-    Ok(())
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -413,7 +415,8 @@ mod tests {
              # Operator-declared identity.\n\
              assistant_name = \"Aivyx PA\"\n\
              \n\
-             [roles.coder]\n\
+             [[role]]\n\
+             name = \"coder\"\n\
              tool_allowlist = [\"fs.read\"]\n",
         );
         let hint = ProfileFieldHint {
@@ -428,142 +431,137 @@ mod tests {
         // Profile comment retained.
         assert!(out.contains("# Operator-declared identity."));
         // Other section retained.
-        assert!(out.contains("[roles.coder]"));
+        assert!(out.contains("name = \"coder\""));
         assert!(out.contains("\"fs.read\""));
         // The scalar still set.
         assert!(out.contains("communication_style = \"terse\""));
     }
 
-    // ----- RoleDraft apply (pure transform) -----
-
+    /// `profile = { … }` is the same section written on one line.
     #[test]
-    fn role_draft_adds_section_to_empty_document() {
-        let mut doc = parse("");
-        let role = RoleDraft {
-            name: "research-deploy".into(),
-            parent: Some("research".into()),
-            system_prompt_addendum: "After research, summarize the diff.".into(),
-            tool_allowlist_additions: vec!["git.commit".into(), "shell.deploy".into()],
+    fn profile_hint_keeps_an_inline_profile() {
+        let mut doc = parse("profile = { assistant_name = \"Iris\" }\n");
+        let hint = ProfileFieldHint {
+            field: ProfileField::CommunicationStyle,
+            suggested_value: "terse".into(),
             rationale: "...".into(),
         };
-        let applied =
-            apply_role_draft_to_doc(&mut doc, &role, false, "test.toml").expect("applies");
-        assert_eq!(applied.role_name, "research-deploy");
-        assert_eq!(applied.parent.as_deref(), Some("research"));
-        let out = doc.to_string();
-        assert!(out.contains("[roles.research-deploy]"));
-        assert!(out.contains("inherits_from = \"research\""));
-        assert!(out.contains("system_prompt = \"After research, summarize the diff.\""));
-        assert!(out.contains("\"git.commit\""));
-        assert!(out.contains("\"shell.deploy\""));
+        apply_profile_hint_to_doc(&mut doc, &hint);
+        assert_eq!(doc["profile"]["assistant_name"].as_str(), Some("Iris"));
+        assert_eq!(doc["profile"]["communication_style"].as_str(), Some("terse"));
+    }
+
+    // ----- RoleDraft apply -----
+
+    fn draft(name: &str, parent: Option<&str>, tools: &[&str]) -> RoleDraft {
+        RoleDraft {
+            name: name.into(),
+            parent: parent.map(Into::into),
+            system_prompt_addendum: "Summarize the diff.".into(),
+            tool_allowlist_additions: tools.iter().map(|t| t.to_string()).collect(),
+            rationale: "...".into(),
+        }
+    }
+
+    /// Import `role` into a config holding `before`, then load that config the
+    /// way PA does.
+    fn import(before: &str, role: &RoleDraft, force: bool) -> aivyx_config::AivyxConfig {
+        let dir = tempdir("role-load");
+        let path = dir.join("aivyx-pa.toml");
+        std::fs::write(&path, before).unwrap();
+        apply_role_draft_to_path(&path, role, force).expect("applies");
+        let written = std::fs::read_to_string(&path).unwrap();
+        let config = aivyx_config::AivyxConfig::load_from_env_and_toml(&aivyx_config::LoadOptions {
+            toml_path: Some(path),
+            require_api_key: false,
+            require_telegram_token: false,
+            require_discord_token: false,
+            require_slack_tokens: false,
+            role_override: None,
+        })
+        .unwrap_or_else(|e| panic!("PA must still start: {e}\n{written}"));
+        std::fs::remove_dir_all(&dir).ok();
+        config
+    }
+
+    fn tools_of(config: &aivyx_config::AivyxConfig, role: &str) -> Option<Vec<String>> {
+        match &config.roles[role].tool_allowlist.value {
+            aivyx_config::ToolAllowlist::AllowAll => None,
+            aivyx_config::ToolAllowlist::Only(list) => Some(list.clone()),
+        }
     }
 
     #[test]
-    fn role_draft_omits_inherits_from_for_top_level_role() {
-        let mut doc = parse("");
-        let role = RoleDraft {
-            name: "operator-mode".into(),
-            parent: None,
-            system_prompt_addendum: "Direct operator mode.".into(),
-            tool_allowlist_additions: vec![],
-            rationale: "...".into(),
-        };
-        let applied =
-            apply_role_draft_to_doc(&mut doc, &role, false, "test.toml").expect("applies");
-        assert_eq!(applied.parent, None);
-        let out = doc.to_string();
-        assert!(out.contains("[roles.operator-mode]"));
-        assert!(!out.contains("inherits_from"));
+    fn an_imported_role_is_one_pa_loads() {
+        let config = import("", &draft("deploy", None, &["git.commit"]), false);
+        assert!(config.roles.contains_key("deploy"), "{:?}", config.roles.keys());
+        assert!(config.roles.contains_key("default"), "the role in use stays");
+        // `default` may use every tool, so there's nothing to add to it.
+        assert_eq!(tools_of(&config, "deploy"), None);
     }
 
     #[test]
-    fn role_draft_omits_tool_allowlist_when_empty() {
-        let mut doc = parse("");
-        let role = RoleDraft {
-            name: "prompt-only".into(),
-            parent: Some("base".into()),
-            system_prompt_addendum: "Just a system prompt extension.".into(),
-            tool_allowlist_additions: vec![],
-            rationale: "...".into(),
-        };
-        apply_role_draft_to_doc(&mut doc, &role, false, "test.toml").expect("applies");
-        let out = doc.to_string();
-        assert!(out.contains("system_prompt"));
-        assert!(!out.contains("tool_allowlist"));
+    fn the_first_imported_role_keeps_your_own_system_prompt() {
+        let config = import(
+            "[agent]\nsystem_prompt = \"You are Iris.\"\n",
+            &draft("deploy", None, &[]),
+            false,
+        );
+        assert_eq!(config.roles["default"].system_prompt.value, "You are Iris.");
+        assert_eq!(
+            config.roles["deploy"].system_prompt.value,
+            "You are Iris.\n\nSummarize the diff."
+        );
     }
+
+    #[test]
+    fn an_imported_role_adds_to_the_role_it_builds_on() {
+        let config = import(
+            "[[role]]\nname = \"default\"\n\n[[role]]\nname = \"research\"\n\
+             system_prompt = \"Find sources.\"\ntool_allowlist = [\"web.fetch\"]\n",
+            &draft("deploy", Some("research"), &["git.commit", "web.fetch"]),
+            false,
+        );
+        let role = &config.roles["deploy"];
+        assert_eq!(role.parent_role.value.as_deref(), Some("research"));
+        assert_eq!(role.system_prompt.value, "Find sources.\n\nSummarize the diff.");
+        assert_eq!(
+            tools_of(&config, "deploy"),
+            Some(vec!["web.fetch".to_string(), "git.commit".to_string()])
+        );
+    }
+
+    #[test]
+    fn role_draft_with_an_unknown_parent_is_refused() {
+        let mut doc = parse("");
+        let before = doc.to_string();
+        let err =
+            apply_role_draft_to_doc(&mut doc, &draft("deploy", Some("gone"), &[]), false, "x.toml")
+                .unwrap_err();
+        assert!(err.to_string().contains("`gone`"), "{err}");
+        assert_eq!(doc.to_string(), before);
+    }
+
+    const EXISTING: &str = "# mine\n[[role]]\nname = \"default\"\n\n[[role]]\n\
+         name = \"deploy\"\ntool_allowlist = [\"git.status\"]\n";
 
     #[test]
     fn role_draft_refuses_to_overwrite_existing_role_without_force() {
-        let mut doc = parse(
-            "[roles.research-deploy]\n\
-             tool_allowlist = [\"git.status\"]\n",
-        );
-        let role = RoleDraft {
-            name: "research-deploy".into(),
-            parent: None,
-            system_prompt_addendum: "new".into(),
-            tool_allowlist_additions: vec![],
-            rationale: "...".into(),
-        };
-        let err = apply_role_draft_to_doc(&mut doc, &role, false, "aivyx-pa.toml").unwrap_err();
-        match err {
-            TomlApplyError::RoleExists { name, path } => {
-                assert_eq!(name, "research-deploy");
-                assert_eq!(path, "aivyx-pa.toml");
-            }
-            other => panic!("expected RoleExists, got {other:?}"),
-        }
-        // The original section MUST stay intact — the refusal
-        // didn't mutate anything.
-        let out = doc.to_string();
-        assert!(out.contains("\"git.status\""));
+        let mut doc = parse(EXISTING);
+        let err = apply_role_draft_to_doc(&mut doc, &draft("deploy", None, &[]), false, "x.toml")
+            .unwrap_err();
+        assert!(matches!(err, TomlApplyError::RoleExists { .. }), "{err:?}");
+        assert_eq!(doc.to_string(), EXISTING);
     }
 
     #[test]
     fn role_draft_overwrites_existing_role_with_force() {
-        let mut doc = parse(
-            "[roles.research-deploy]\n\
-             tool_allowlist = [\"git.status\"]\n",
-        );
-        let role = RoleDraft {
-            name: "research-deploy".into(),
-            parent: Some("research".into()),
-            system_prompt_addendum: "new".into(),
-            tool_allowlist_additions: vec!["git.commit".into()],
-            rationale: "...".into(),
-        };
-        apply_role_draft_to_doc(&mut doc, &role, true, "aivyx-pa.toml").expect("applies with force");
+        let mut doc = parse(EXISTING);
+        apply_role_draft_to_doc(&mut doc, &draft("deploy", None, &[]), true, "x.toml").unwrap();
         let out = doc.to_string();
-        assert!(out.contains("inherits_from = \"research\""));
-        assert!(out.contains("\"git.commit\""));
-        // The pre-existing tool_allowlist value gone (force = full replace).
-        assert!(!out.contains("\"git.status\""));
-    }
-
-    #[test]
-    fn role_draft_preserves_other_sections() {
-        let mut doc = parse(
-            "[profile]\n\
-             assistant_name = \"Aivyx PA\"\n\
-             \n\
-             [roles.coder]\n\
-             tool_allowlist = [\"fs.read\"]\n",
-        );
-        let role = RoleDraft {
-            name: "researcher".into(),
-            parent: None,
-            system_prompt_addendum: "Research mode.".into(),
-            tool_allowlist_additions: vec!["web.fetch".into()],
-            rationale: "...".into(),
-        };
-        apply_role_draft_to_doc(&mut doc, &role, false, "test.toml").expect("applies");
-        let out = doc.to_string();
-        assert!(out.contains("[profile]"));
-        assert!(out.contains("\"Aivyx PA\""));
-        assert!(out.contains("[roles.coder]"));
-        assert!(out.contains("\"fs.read\""));
-        assert!(out.contains("[roles.researcher]"));
-        assert!(out.contains("\"web.fetch\""));
+        assert!(!out.contains("git.status"), "{out}");
+        assert_eq!(out.matches("name = \"deploy\"").count(), 1);
+        assert!(out.starts_with("# mine\n"), "{out}");
     }
 
     // ----- Atomic I/O wrapper -----
@@ -597,7 +595,7 @@ mod tests {
         // The tmp-file + rename pattern leaves no debris behind
         // after a successful apply. Concretely: walk the parent
         // directory after the apply and assert only `aivyx-pa.toml`
-        // exists (no `.aivyx-pa.toml.phase119-tmp.*` survivor).
+        // exists (no temporary file left).
         let dir = tempdir("atomic");
         let path = dir.join("aivyx-pa.toml");
         std::fs::write(&path, "[profile]\n").unwrap();
@@ -639,7 +637,7 @@ mod tests {
         let path = dir.join("aivyx-pa.toml");
         std::fs::write(
             &path,
-            "[roles.research-deploy]\ntool_allowlist = [\"git.status\"]\n",
+            "[[role]]\nname = \"research-deploy\"\ntool_allowlist = [\"git.status\"]\n",
         )
         .unwrap();
         let role = RoleDraft {

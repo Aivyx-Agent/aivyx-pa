@@ -30,6 +30,7 @@ pub use aivyx_core::{
 
 pub mod board;
 pub mod card_unlock;
+pub mod config_sync;
 mod chat_session;
 pub mod daemon_client;
 pub mod daemon_ipc;

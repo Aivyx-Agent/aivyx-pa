@@ -112,7 +112,7 @@ pub async fn run_team_daemon(sub: TeamSubcommand) -> Result<(), String> {
                 aivyx_channel::daemon_client::resume_team_mission(&socket_path, mission_id.clone())
                     .await
                     .map_err(|e| format!("team resume failed: {e}"))?;
-            println!("mission {mission_id} resumed (now {phase:?})");
+            println!("mission {mission_id} resumed (now {})", phase_label(phase));
             println!("track it with `aivyx-pa team status {mission_id}`");
             Ok(())
         }
@@ -135,11 +135,13 @@ async fn resolve_gate(
     let phase = resolve_team_gate(socket_path, mission_id.clone(), step.clone(), approve)
         .await
         .map_err(|e| format!("team {verb} failed: {e}"))?;
-    println!(
-        "{verb}d gate `{step}` of mission {mission_id} → {}",
-        phase_label(phase)
-    );
+    println!("{}", gate_line(approve, &step, &mission_id, phase));
     Ok(())
+}
+
+fn gate_line(approve: bool, step: &str, mission_id: &str, phase: TeamMissionPhase) -> String {
+    let done = if approve { "approved" } else { "rejected" };
+    format!("{done} gate `{step}` of mission {mission_id} → {}", phase_label(phase))
 }
 
 /// Load an optional vertical-pack `TeamConfig` from `--config <path.toml>`.
@@ -278,7 +280,11 @@ fn step_state_label(record: &TeamMissionRecord, step_id: &str) -> &'static str {
         return "awaiting";
     }
     match record.outputs.get(step_id) {
-        Some(v) if v.starts_with("rejected") => "rejected",
+        // The two texts the mission driver puts there; a member's own
+        // answer may start with the word too.
+        Some(v) if v == "rejected by operator" || v.starts_with("rejected: headless run") => {
+            "rejected"
+        }
         Some(_) => "done",
         None => "pending",
     }
@@ -372,6 +378,22 @@ mod tests {
         let out = render_mission_status(&rec);
         assert!(out.contains("[rejected ] approve"));
         assert!(out.contains("[pending  ] write"), "the dependent never ran");
+    }
+
+    #[test]
+    fn a_step_whose_text_starts_with_rejected_is_still_done() {
+        let mut rec = sample(TeamMissionPhase::Executing, None);
+        rec.outputs.insert("write".into(), "rejected two drafts, kept the third".into());
+        assert!(render_mission_status(&rec).contains("[done     ] write"));
+        rec.outputs.insert("write".into(), "rejected: headless run (no operator)".into());
+        assert!(render_mission_status(&rec).contains("[rejected ] write"));
+    }
+
+    #[test]
+    fn answering_a_gate_is_told_in_words() {
+        let line = |approve| gate_line(approve, "s", "m-1", TeamMissionPhase::Rejected);
+        assert_eq!(line(false), "rejected gate `s` of mission m-1 → rejected");
+        assert!(line(true).starts_with("approved gate"));
     }
 
     #[test]

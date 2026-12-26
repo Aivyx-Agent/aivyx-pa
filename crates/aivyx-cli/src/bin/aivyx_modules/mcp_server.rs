@@ -258,37 +258,33 @@ fn clean_ddg_url(url: &str) -> String {
 
 /// Minimal percent-decoding for URL values.
 fn url_decode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '%' {
-            let hi = chars.next().unwrap_or('0');
-            let lo = chars.next().unwrap_or('0');
-            let hex = format!("{hi}{lo}");
-            if let Ok(byte) = u8::from_str_radix(&hex, 16) {
-                out.push(byte as char);
-            } else {
-                out.push('%');
-                out.push(hi);
-                out.push(lo);
+    let bytes = s.as_bytes();
+    let hex = |i: usize| bytes.get(i).and_then(|b| (*b as char).to_digit(16));
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match (bytes[i], hex(i + 1), hex(i + 2)) {
+            (b'%', Some(hi), Some(lo)) => {
+                out.push((hi * 16 + lo) as u8);
+                i += 2;
             }
-        } else if ch == '+' {
-            out.push(' ');
-        } else {
-            out.push(ch);
+            (b'+', ..) => out.push(b' '),
+            (b, ..) => out.push(b),
         }
+        i += 1;
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Decode basic HTML entities.
 fn html_decode(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
+    // `&amp;` last, or `&amp;lt;` would turn into `<`.
+    s.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#x27;", "'")
         .replace("&#39;", "'")
+        .replace("&amp;", "&")
 }
 
 /// Minimal percent-encoding for query parameters.
@@ -387,6 +383,11 @@ fn parse_serpapi_json(json: &str) -> Vec<SearchResult> {
 // Unified search handler
 // ---------------------------------------------------------------------------
 
+/// A failed request, without its address: SerpAPI's holds the key.
+fn request_error(service: &str, e: reqwest::Error) -> String {
+    format!("{service} request failed: {}", e.without_url())
+}
+
 async fn handle_web_search(args: Value, backend: &SearchBackend) -> Result<String, String> {
     let query = args
         .get("query")
@@ -419,12 +420,12 @@ async fn handle_web_search(args: Value, backend: &SearchBackend) -> Result<Strin
                 .header("Accept", "application/json")
                 .send()
                 .await
-                .map_err(|e| format!("Brave Search request failed: {e}"))?;
+                .map_err(|e| request_error("Brave Search", e))?;
             let status = resp.status();
             let body = resp
                 .text()
                 .await
-                .map_err(|e| format!("read Brave Search response: {e}"))?;
+                .map_err(|e| request_error("Brave Search", e))?;
             if !status.is_success() {
                 return Err(format!(
                     "Brave Search returned HTTP {status} — the backend refused the \
@@ -447,12 +448,12 @@ async fn handle_web_search(args: Value, backend: &SearchBackend) -> Result<Strin
                 .get(&url)
                 .send()
                 .await
-                .map_err(|e| format!("SerpAPI request failed: {e}"))?;
+                .map_err(|e| request_error("SerpAPI", e))?;
             let status = resp.status();
             let body = resp
                 .text()
                 .await
-                .map_err(|e| format!("read SerpAPI response: {e}"))?;
+                .map_err(|e| request_error("SerpAPI", e))?;
             if !status.is_success() {
                 return Err(format!(
                     "SerpAPI returned HTTP {status} — the backend refused the \
@@ -469,12 +470,12 @@ async fn handle_web_search(args: Value, backend: &SearchBackend) -> Result<Strin
                 .get(&url)
                 .send()
                 .await
-                .map_err(|e| format!("DuckDuckGo request failed: {e}"))?;
+                .map_err(|e| request_error("DuckDuckGo", e))?;
             let status = resp.status();
             let html = resp
                 .text()
                 .await
-                .map_err(|e| format!("read DuckDuckGo response: {e}"))?;
+                .map_err(|e| request_error("DuckDuckGo", e))?;
             // DDG answers bot-flagged traffic with HTTP **202** + a
             // challenge page — a 2xx, so `is_success()` would wave it
             // through and the parser would yield a silent `[]` that the
@@ -510,24 +511,62 @@ fn handle_echo(args: Value) -> Result<String, String> {
 
 const WEB_READ_MAX_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
 
-async fn handle_web_read(args: Value) -> Result<String, String> {
+/// Set by PA on its own server, from `[access]`.
+pub const ENV_ALLOW_PRIVATE: &str = "AIVYX_PA_WEB_ALLOW_PRIVATE";
+pub const ENV_ALLOW_HOSTS: &str = "AIVYX_PA_WEB_ALLOW_HOSTS";
+
+/// Which addresses `web_read` may reach: the rules PA's own `web.fetch` keeps.
+/// Without PA's word for it, this machine and its network are off limits.
+fn egress_from_env() -> aivyx_core::egress::EgressPolicy {
+    let hosts = std::env::var(ENV_ALLOW_HOSTS).unwrap_or_default();
+    aivyx_core::egress::EgressPolicy::new(
+        std::env::var(ENV_ALLOW_PRIVATE).as_deref() != Ok("1"),
+        hosts.split(',').filter(|h| !h.trim().is_empty()).map(str::to_string).collect(),
+    )
+}
+
+const WEB_READ_MAX_REDIRECTS: usize = 10;
+
+async fn handle_web_read(
+    args: Value,
+    egress: &aivyx_core::egress::EgressPolicy,
+) -> Result<String, String> {
+    use aivyx_core::tools::web_fetch::{build_redirect_free_client, describe_send_error};
     let url = args
         .get("url")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "missing required parameter: url".to_string())?;
 
-    let client = reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (compatible; aivyx-pa/1.0)")
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| format!("build HTTP client: {e}"))?;
+    let client = build_redirect_free_client("web_read", egress.blocks_private())
+        .map_err(|e| e.to_string())?;
+    let mut at = reqwest::Url::parse(url).map_err(|e| format!("not a web address: {e}"))?;
+    let mut hops = 0;
+    let mut resp = loop {
+        if let Some(reason) = egress.classify(at.as_str()) {
+            return Err(format!("not reading {at}: {reason}"));
+        }
+        let resp = client
+            .get(at.clone())
+            .header(reqwest::header::USER_AGENT, "Mozilla/5.0 (compatible; aivyx-pa/1.0)")
+            .timeout(std::time::Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| format!("fetch failed: {}", describe_send_error(&e)))?;
+        let next = resp
+            .status()
+            .is_redirection()
+            .then(|| resp.headers().get(reqwest::header::LOCATION)?.to_str().ok())
+            .flatten()
+            .and_then(|to| at.join(to).ok());
+        let Some(next) = next else { break resp };
+        hops += 1;
+        if hops > WEB_READ_MAX_REDIRECTS {
+            return Err(format!("{url} keeps sending the reader on to other pages"));
+        }
+        at = next;
+    };
 
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("fetch failed: {e}"))?;
-
+    let status = resp.status();
     let content_type = resp
         .headers()
         .get("content-type")
@@ -535,17 +574,16 @@ async fn handle_web_read(args: Value) -> Result<String, String> {
         .unwrap_or("")
         .to_string();
 
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("read response body: {e}"))?;
-
-    if bytes.len() > WEB_READ_MAX_BYTES {
-        return Err(format!(
-            "response too large: {} bytes (limit: {} bytes)",
-            bytes.len(),
-            WEB_READ_MAX_BYTES
-        ));
+    let too_large = || format!("response too large (limit: {WEB_READ_MAX_BYTES} bytes)");
+    if resp.content_length().is_some_and(|n| n > WEB_READ_MAX_BYTES as u64) {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("read response body: {e}"))? {
+        if bytes.len() + chunk.len() > WEB_READ_MAX_BYTES {
+            return Err(too_large());
+        }
+        bytes.extend_from_slice(&chunk);
     }
 
     let body = String::from_utf8_lossy(&bytes);
@@ -558,6 +596,11 @@ async fn handle_web_read(args: Value) -> Result<String, String> {
         (String::new(), body.into_owned())
     };
 
+    if !status.is_success() {
+        let says: String = content.chars().take(300).collect();
+        return Err(format!("{at} answered HTTP {status}, not the page: {says}"));
+    }
+
     let result = serde_json::json!({
         "title": title,
         "url": url,
@@ -568,13 +611,13 @@ async fn handle_web_read(args: Value) -> Result<String, String> {
 
 /// Extract `<title>` text from an HTML document.
 fn extract_html_title(html: &str) -> String {
-    let lower = html.to_lowercase();
+    let lower = html.to_ascii_lowercase();
     if let Some(start) = lower.find("<title") {
         let rest = &html[start..];
         // Skip past the closing `>` of the opening tag.
         if let Some(gt) = rest.find('>') {
             let after_tag = &rest[gt + 1..];
-            if let Some(end) = after_tag.to_lowercase().find("</title") {
+            if let Some(end) = after_tag.to_ascii_lowercase().find("</title") {
                 return strip_html_tags(&after_tag[..end]).trim().to_string();
             }
         }
@@ -644,31 +687,26 @@ fn insert_block_breaks(html: &str) -> String {
         "</blockquote",
         "<hr",
     ];
-    let mut result = html.to_string();
-    let lower = html.to_lowercase();
-
-    // Work backwards through tag positions to avoid index invalidation.
-    let mut positions: Vec<(usize, usize)> = Vec::new();
+    // Same length as `html`, so positions fit both.
+    let lower = html.to_ascii_lowercase();
+    let mut breaks: Vec<usize> = Vec::new();
     for tag in &block_tags {
-        let mut start = 0;
-        while let Some(pos) = lower[start..].find(tag) {
-            let abs = start + pos;
-            // Find the end of this tag.
-            if let Some(end) = lower[abs..].find('>') {
-                positions.push((abs, abs + end + 1));
+        for (start, _) in lower.match_indices(tag) {
+            if let Some(end) = lower[start..].find('>') {
+                breaks.extend([start, start + end + 1]);
             }
-            start = abs + 1;
         }
     }
-    positions.sort_by_key(|p| std::cmp::Reverse(p.0));
-    positions.dedup_by(|a, b| a.0 == b.0);
+    breaks.sort_unstable();
 
-    for (start, end) in positions {
-        if end <= result.len() {
-            result.insert(end, '\n');
-            result.insert(start, '\n');
-        }
+    let mut result = String::with_capacity(html.len() + breaks.len());
+    let mut done = 0;
+    for at in breaks {
+        result.push_str(&html[done..at]);
+        result.push('\n');
+        done = at;
     }
+    result.push_str(&html[done..]);
     result
 }
 
@@ -677,7 +715,7 @@ fn remove_tag_block(html: &str, tag: &str) -> String {
     let open = format!("<{}", tag);
     let close = format!("</{}", tag);
     let mut result = String::with_capacity(html.len());
-    let lower = html.to_lowercase();
+    let lower = html.to_ascii_lowercase();
     let mut cursor = 0;
 
     while let Some(start) = lower[cursor..].find(&open) {
@@ -865,7 +903,7 @@ async fn dispatch_tool_call(
 
     let result = match tool_name {
         "web_search" => handle_web_search(arguments, backend).await,
-        "web_read" => handle_web_read(arguments).await,
+        "web_read" => handle_web_read(arguments, &egress_from_env()).await,
         "echo" => handle_echo(arguments),
         _ => return JsonRpcResponse::err(id, -32602, format!("unknown tool: {tool_name}")),
     };
@@ -1314,5 +1352,104 @@ mod tests {
         // but we can verify the enum construction.
         let ddg = SearchBackend::DuckDuckGo;
         assert_eq!(ddg, SearchBackend::DuckDuckGo);
+    }
+
+    /// `İ` gets longer in lower case, so positions found there don't fit the
+    /// page itself.
+    #[test]
+    fn a_page_with_letters_that_change_length_reads_whole() {
+        let page = "<title>İstanbul é</title><p>İİİİ</p><SCRIPT>x()</SCRIPT><p>ömür</p>";
+        assert_eq!(extract_html_title(page), "İstanbul é");
+        assert_eq!(html_to_text("<p>İİİİ</p><SCRIPT>x()</SCRIPT><p>ömür</p>"), "İİİİ\n\nömür");
+    }
+
+    #[test]
+    fn a_result_link_with_accents_stays_right() {
+        assert_eq!(url_decode("caf%C3%A9+x%zz%"), "café x%zz%");
+    }
+
+    #[test]
+    fn an_escaped_entity_is_decoded_once() {
+        assert_eq!(html_decode("&amp;lt;b&amp;gt; &lt;"), "&lt;b&gt; <");
+    }
+
+    /// Serves `answer` to every connection; returns the address.
+    async fn site(answer: String) -> String {
+        use tokio::io::AsyncReadExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut conn, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = conn.read(&mut buf).await;
+                let _ = conn.write_all(answer.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}/")
+    }
+
+    fn page(status: &str, headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\ncontent-type: text/html\r\n{headers}content-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn open_policy() -> aivyx_core::egress::EgressPolicy {
+        aivyx_core::egress::EgressPolicy::permissive()
+    }
+
+    #[tokio::test]
+    async fn web_read_reads_a_page() {
+        let url = site(page("200 OK", "", "<title>T</title><p>hello</p>")).await;
+        let got = handle_web_read(serde_json::json!({ "url": url }), &open_policy()).await.unwrap();
+        assert!(got.contains("hello"), "{got}");
+    }
+
+    #[tokio::test]
+    async fn web_read_reports_an_error_page_as_an_error() {
+        let url = site(page("404 Not Found", "", "<p>nothing here</p>")).await;
+        let got = handle_web_read(serde_json::json!({ "url": url }), &open_policy()).await;
+        assert!(got.as_ref().is_err_and(|e| e.contains("404")), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn web_read_leaves_this_machine_and_its_network_alone() {
+        let url = site(page("200 OK", "", "secret")).await;
+        let guarded = aivyx_core::egress::EgressPolicy::default();
+        let got = handle_web_read(serde_json::json!({ "url": url }), &guarded).await;
+        assert!(got.as_ref().is_err_and(|e| e.contains("private")), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn web_read_checks_where_a_page_sends_it() {
+        let secret = site(page("200 OK", "", "secret")).await.replace("127.0.0.1", "localhost");
+        let url = site(page("302 Found", &format!("location: {secret}\r\n"), "")).await;
+        let only_first = aivyx_core::egress::EgressPolicy::new(false, vec!["127.0.0.1".into()]);
+        let got = handle_web_read(serde_json::json!({ "url": url }), &only_first).await;
+        assert!(got.as_ref().is_err_and(|e| e.contains("localhost")), "{got:?}");
+        let got = handle_web_read(serde_json::json!({ "url": url }), &open_policy()).await.unwrap();
+        assert!(got.contains("secret"), "followed when it's allowed: {got}");
+    }
+
+    #[tokio::test]
+    async fn web_read_stops_at_the_size_limit() {
+        let url = site(format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\nabc",
+            WEB_READ_MAX_BYTES + 1
+        ))
+        .await;
+        let got = handle_web_read(serde_json::json!({ "url": url }), &open_policy()).await;
+        assert!(got.as_ref().is_err_and(|e| e.contains("too large")), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_search_keeps_the_key_to_itself() {
+        let e = reqwest::get("http://127.0.0.1:1/search.json?api_key=hunter2").await.unwrap_err();
+        assert!(e.to_string().contains("hunter2"), "the raw error has it");
+        let shown = request_error("SerpAPI", e);
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(shown.starts_with("SerpAPI request failed: "), "{shown}");
     }
 }

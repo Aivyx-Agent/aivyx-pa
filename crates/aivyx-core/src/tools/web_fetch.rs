@@ -121,7 +121,7 @@ pub const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
 /// scope gate is re-checked per hop by the caller; a short connect timeout keeps
 /// a dead host from eating the whole per-call budget. `label` names the tool in
 /// the error so a startup misconfig is attributable.
-fn build_redirect_free_client(
+pub fn build_redirect_free_client(
     label: &str,
     block_private: bool,
 ) -> Result<reqwest::Client, AivyxError> {
@@ -148,7 +148,7 @@ fn build_redirect_free_client(
 /// private/loopback/link-local …") — so we walk `source()` and append each
 /// layer, giving the operator (and the agent) the real reason a request was
 /// blocked or failed.
-fn describe_send_error(e: &reqwest::Error) -> String {
+pub fn describe_send_error(e: &reqwest::Error) -> String {
     let mut out = e.to_string();
     let mut src = std::error::Error::source(e);
     while let Some(inner) = src {

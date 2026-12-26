@@ -460,8 +460,7 @@ fn check_service() {
             match crate::daemon_service::is_active() {
                 Some(true) => pass("running — survives logout/reboot"),
                 Some(false) => println!(
-                    "  ⚠ installed but not running\n     \
-                     → start it: `systemctl --user start aivyx-pa-daemon` (or re-run `aivyx-pa daemon install`)"
+                    "  ⚠ installed but not running\n     → start it: `aivyx-pa daemon install`"
                 ),
                 None => {}
             }
@@ -748,6 +747,11 @@ fn fail(label: &str, hint: &str) {
     println!("  ✗ {label}\n     → {hint}");
 }
 
+/// Whether Ollama has `model`; without a tag it means `:latest`, as in Ollama.
+fn has_model(models: &[String], model: &str) -> bool {
+    models.iter().any(|m| m == model || m.strip_suffix(":latest") == Some(model))
+}
+
 /// Run the local-Ollama checks. Returns `true` iff every check passed.
 async fn check_ollama(cfg: &AivyxConfig) -> bool {
     let base_url = cfg
@@ -772,7 +776,7 @@ async fn check_ollama(cfg: &AivyxConfig) -> bool {
     let models = crate::init::list_ollama_models(&base_url)
         .await
         .unwrap_or_default();
-    if !models.iter().any(|m| m == &model) {
+    if !has_model(&models, &model) {
         fail(
             &format!("model `{model}` is not downloaded"),
             &format!("Pull it with `ollama pull {model}` (or `aivyx-pa init` to pick/pull a model)."),
@@ -896,7 +900,8 @@ async fn reply_from(
         system: Some("You are a helpful assistant."),
         messages: &messages,
         tools: &tools,
-        max_tokens: 64,
+        // A model that thinks first needs room for that too.
+        max_tokens: if no_thinking { 64 } else { 1024 },
         temperature: None,
         id_slot: None,
         slot_hint: None,
@@ -1378,10 +1383,7 @@ async fn check_memory(cfg: &AivyxConfig) -> bool {
         let models = crate::init::list_ollama_models(&emb.base_url)
             .await
             .unwrap_or_default();
-        let present = models
-            .iter()
-            .any(|m| m == &emb.model || m.starts_with(&format!("{}:", emb.model)));
-        if !present {
+        if !has_model(&models, &emb.model) {
             fail(
                 &format!("embedding model `{}` is not downloaded", emb.model),
                 &format!("Pull it with `ollama pull {}`.", emb.model),
@@ -2291,5 +2293,15 @@ mod tests {
         assert!(ignored_local_config_notices(std::slice::from_ref(&dir), &dir.join("aivyx-pa.toml"), false).is_empty());
         assert!(ignored_local_config_notices(std::slice::from_ref(&dir), &active, true).is_empty());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_model_without_a_tag_is_its_latest() {
+        let have = ["gemma3:latest".to_string(), "qwen3:8b".to_string()];
+        assert!(has_model(&have, "gemma3"));
+        assert!(has_model(&have, "gemma3:latest"));
+        assert!(has_model(&have, "qwen3:8b"));
+        assert!(!has_model(&have, "qwen3"), "Ollama would look for qwen3:latest");
+        assert!(!has_model(&have, "gemma3:4b"));
     }
 }

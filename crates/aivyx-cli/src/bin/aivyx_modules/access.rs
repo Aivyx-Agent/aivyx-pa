@@ -75,6 +75,7 @@ pub fn run_access_set(level: AccessLevel, root: Option<String>, yes: bool) -> Re
     // flag-phrased validation above and the stdin confirm; the helper performs
     // the structural rewrite at `0600`.
     let path = &config_path();
+    let root = root.as_deref().map(full_root).transpose()?;
     write_access_section(path, level, root.as_deref()).map_err(|e| e.to_string())?;
 
     if let Some(root) = std::env::var_os("AIVYX_PA_FS_ROOT").filter(|r| !r.is_empty()) {
@@ -136,6 +137,17 @@ fn render_access_for_show(cfg: &AivyxConfig) -> String {
          stay tier-attenuated)\n",
     );
     out
+}
+
+/// `root` as the config needs it: the daemon runs in another folder than the
+/// shell `--root notes` was typed in. A leading `~` is the config's to fill in.
+fn full_root(root: &str) -> Result<String, String> {
+    if std::path::Path::new(root).starts_with("~") {
+        return Ok(root.to_string());
+    }
+    std::path::absolute(root)
+        .map(|p| p.display().to_string())
+        .map_err(|e| format!("can't use `{root}` as the folder: {e}"))
 }
 
 /// Prompt the operator for a yes/no on stdin; defaults to NO on empty input.
@@ -213,5 +225,14 @@ mod tests {
             "stale root must be dropped: {written}"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The daemon has another working directory than the shell.
+    #[test]
+    fn a_root_is_written_in_full() {
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(full_root("notes").unwrap(), here.join("notes").display().to_string());
+        assert_eq!(full_root("/srv/x").unwrap(), "/srv/x");
+        assert_eq!(full_root("~/x").unwrap(), "~/x", "the config fills that in");
     }
 }

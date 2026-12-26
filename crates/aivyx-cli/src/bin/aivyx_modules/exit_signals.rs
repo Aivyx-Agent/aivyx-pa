@@ -76,6 +76,18 @@ pub(crate) fn spawn_exit_on_signal(interrupt: bool) {
     let _ = interrupt;
 }
 
+/// For a chat app's own process: on the first [`stop_signal`] kill running
+/// commands and cancel `shutdown`, so the session ends in order and the last
+/// audit entries reach the disk; on a second one exit at once.
+pub(crate) async fn stop_gracefully(shutdown: aivyx_core::CancellationToken, doing: &str) {
+    stop_signal().await;
+    eprintln!("\naivyx: {doing}");
+    aivyx_core::kill_all_process_groups();
+    shutdown.cancel();
+    stop_signal().await;
+    exit(130)
+}
+
 /// Wait for a request to stop: Ctrl-C, `SIGTERM` or `SIGHUP`. For the
 /// daemon's graceful shutdown. A signal that can't be listened to is left
 /// out (and off Unix, where only Ctrl-C exists, failing to listen to it

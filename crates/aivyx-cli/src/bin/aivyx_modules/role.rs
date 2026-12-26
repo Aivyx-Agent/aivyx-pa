@@ -4,7 +4,7 @@
 //!
 //! - `aivyx-pa role import <proposal-id> [--yes] [--force]` — applies an
 //!   operator-approved Phase 118 `RoleDefinitionSuggestion` proposal
-//!   to `aivyx-pa.toml`'s `[roles.<name>]` section via the Task 3 atomic
+//!   to `aivyx-pa.toml` as a `[[role]]` entry via the Task 3 atomic
 //!   primitive, then records the `AuditEvent::RoleDraftImported`
 //!   audit-event via daemon IPC.
 //!
@@ -69,8 +69,8 @@ pub async fn run_role_import(proposal_id: &str, yes: bool, force: bool) -> Resul
         );
         if force {
             eprintln!(
-                "  (--force: will overwrite any existing `[roles.{}]` \
-                 section)",
+                "  (--force: will overwrite any existing role \
+                 `{}`)",
                 draft.name,
             );
         }
@@ -310,7 +310,7 @@ mod tests {
         //   1. Build the wire-shape PersonaProposalSummary.
         //   2. Validate via the pure parser.
         //   3. Apply via the Task 3 atomic primitive.
-        //   4. Read back the file; assert the [roles.<name>] section
+        //   4. Read back the file; assert the [[role]] entry
         //      landed with the right addendum + parent + allowlist.
         //   5. Append the audit event the daemon would have written,
         //      assert chain HMAC verifies.
@@ -324,7 +324,8 @@ mod tests {
             "[profile]\n\
              assistant_name = \"Aivyx PA\"\n\
              \n\
-             [roles.coder]\n\
+             [[role]]\n\
+             name = \"research\"\n\
              tool_allowlist = [\"fs.read\"]\n",
         )
         .unwrap();
@@ -353,14 +354,14 @@ mod tests {
         // Step 4 — file contents reflect the apply.
         let post = std::fs::read_to_string(&aivyx_toml).unwrap();
         // New section landed.
-        assert!(post.contains("[roles.research-deploy]"));
-        assert!(post.contains("inherits_from = \"research\""));
-        assert!(post.contains("system_prompt = \"Test addendum.\""));
+        assert!(post.contains("name = \"research-deploy\""));
+        assert!(post.contains("parent_role = \"research\""));
+        assert!(post.contains("Test addendum."));
         assert!(post.contains("\"git.commit\""));
         // Pre-existing state untouched.
         assert!(post.contains("[profile]"));
         assert!(post.contains("\"Aivyx PA\""));
-        assert!(post.contains("[roles.coder]"));
+        assert!(post.contains("name = \"research\""));
         assert!(post.contains("\"fs.read\""));
 
         // Step 5 — audit event linkage.
@@ -390,7 +391,12 @@ mod tests {
         let aivyx_toml = dir.join("aivyx-pa.toml");
         std::fs::write(
             &aivyx_toml,
-            "[roles.research-deploy]\n\
+            "[[role]]\n\
+             name = \"default\"\n\
+             tool_allowlist = [\"fs.read\"]\n\
+             \n\
+             [[role]]\n\
+             name = \"research-deploy\"\n\
              tool_allowlist = [\"git.status\"]\n",
         )
         .unwrap();

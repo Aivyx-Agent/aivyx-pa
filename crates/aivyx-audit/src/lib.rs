@@ -522,7 +522,7 @@ pub enum AuditEvent {
     /// `RoleDefinitionSuggestion` proposal. Mirrors
     /// `ProfileHintApplied` for the second Phase 118
     /// category; records the act-on-approval gesture that
-    /// adds a `[roles.<name>]` section to `aivyx-pa.toml`.
+    /// adds a `[[role]]` entry to `aivyx-pa.toml`.
     RoleDraftImported {
         /// The session whose CLI invocation fired the import.
         session_id: SessionId,
