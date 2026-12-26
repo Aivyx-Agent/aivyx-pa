@@ -1,20 +1,23 @@
 # Access and settings
 
-The **Settings** screen is where you control what matters most for safety
-and cost: how far your assistant can reach, how much it does on its own,
-and how much it can spend. Each of these also has a terminal command.
+The **Settings** screen is where you control what matters most for safety:
+how far your assistant can reach and how much it does on its own. Every
+setting is a strip that says in words how it is set now. Open it to change
+it. Nothing changes until you press **Save**, and what you picked stays there
+until you save it or press **Put it back**.
 
 ## Access levels
 
 Access controls which parts of your machine the assistant's tools can touch.
-Set it in **Settings → Access level** or with `aivyx-pa access set`:
+Set it with the **Reach** strip on Settings or with `aivyx-pa access set`. The
+Studio's words for each level are in brackets:
 
-- **Sandbox** *(the default)* — one dedicated folder, `~/aivyx-pa-sandbox`.
+- **Sandbox** *(the default; "Its own folder only")* — one dedicated folder, `~/aivyx-pa-sandbox`.
   The assistant reads and writes files only there. Safest.
-- **Workspace** — a folder you choose, such as a project. Files and shell
+- **Workspace** ("One folder you choose") — a folder you choose, such as a project. Files and shell
   commands work inside it.
-- **Home** — your whole home directory: documents, projects, downloads.
-- **Full** — the whole filesystem, system files included.
+- **Home** ("Your home directory") — your whole home directory: documents, projects, downloads.
+- **Full** ("The whole machine") — the whole filesystem, system files included.
 - **Custom** — the folder or folders you set in the config file.
 
 Changing the level takes effect after a restart, and anything beyond the
@@ -34,16 +37,16 @@ credentials, `.env` files, and Aivyx PA's own encrypted store. See
 
 ## Autonomy
 
-Autonomy is how much your assistant does on its own. Set it in **Settings →
-Autonomy** or with `aivyx-pa autonomy set`:
+Autonomy is how much your assistant does on its own. Set it with the **Alone**
+strip on Settings or with `aivyx-pa autonomy set`:
 
 | Level | What changes |
 |---|---|
-| **Manual** | Every change it makes — saving a note, writing a file, running a command — asks first. Looking things up doesn't. |
-| **Assisted** *(default)* | Only irreversible steps ask. |
-| **Supervised** | As assisted, and it may work through its backlog on its own (the [autonomous loop](15-autonomy-and-routines.md)); a step an unattended run would have to refuse is parked for your review instead. |
-| **Autonomous** | As supervised, and routines it creates start without waiting for your approval. |
-| **Unleashed** | For a dedicated, isolated machine only: as autonomous, and deletes and overwrites stop asking — unless you've set `confirm_destructive` under `[access]` yourself. |
+| **Manual**<br>"Asks before every change" | Every change it makes — saving a note, writing a file, running a command — asks first. Looking things up doesn't. |
+| **Assisted** *(default)*<br>"Asks before what can't be undone" | Only irreversible steps ask. |
+| **Supervised**<br>"May work through its backlog alone" | As assisted, and it may work through its backlog on its own (the [autonomous loop](15-autonomy-and-routines.md)); a step an unattended run would have to refuse is parked for your review instead. |
+| **Autonomous**<br>"Works on its own" | As supervised, and routines it creates start without waiting for your approval. |
+| **Unleashed**<br>"Deletes and overwrites without asking" | For a dedicated, isolated machine only: as autonomous, and deletes and overwrites stop asking — unless you've set `confirm_destructive` under `[access]` yourself. |
 
 Two things hold at every level:
 
@@ -61,20 +64,24 @@ but unleashed for files — in the config file; see
 ## Budgets
 
 Aivyx PA is local-only, so models cost nothing and there are no dollar caps
-(a money cap in the config is refused). This card is read-only: `aivyx-pa cost`
+(a money cap in the config is refused). `aivyx-pa cost`
 shows turns and tokens per model, recorded on the same audited trail as
 everything else. To bound long autonomous jobs, use token or run caps in the
 config (a team mission's `per_mission_tokens`, the loop's `max_run_tokens`).
 
 ## Also on this screen
 
-- **Proactive surfacing** — whether the assistant may reach out to you first
-  (rarely, and only for a concrete reason, such as a reminder that's due).
-- **Agent** — the model and provider in use, and the *cycle breaker*, which
-  stops a turn that keeps repeating the same few steps.
-- **Embeddings** — the model used for memory search, if any.
+- **Repeats** — whether a reply that keeps repeating the same few steps is
+  stopped.
+- **Model** — the model and provider in use.
+- **Recall** — whether it looks for memories that fit what you say, by their
+  words or by their meaning.
+- **Meaning** — the model that finds memories by what they mean, if any.
+- **Messages** — whether the assistant may write to you first (rarely, and only
+  for a concrete reason, such as a reminder that's due), and through what.
 
-Settings are read when the daemon starts, so after saving, restart it:
+Settings are read when the daemon starts, so after saving, restart it. The
+Studio says so at the top of the page until you have:
 `aivyx-pa daemon stop && aivyx-pa daemon run`, or **Restart daemon** in the
 desktop app's tray menu. To
 change the model or server, run `aivyx-pa init` again.

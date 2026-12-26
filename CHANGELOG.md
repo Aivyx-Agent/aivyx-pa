@@ -29,6 +29,10 @@ All notable changes to Aivyx are recorded here. This project adheres to
   skill or tip is written out instead of shown as JSON, and can be reworded
   before you approve it. A team you are changing, a profile text or a new skill
   stays until you save it, also when you look at another page.
+- The Studio's **Settings** uses strips too. Every setting says in words how it
+  is set now, and opens to be changed. What you typed stays until it is saved,
+  and a refused save says why where you made it. Models, MCP, Tools, Secrets,
+  Voice, the Guide and Create look and work the same way.
 - Documents keeps text you haven't saved: when you open something else it asks
   first, and it is still there after a look at another page.
 - A mission started from the Studio that can't be planned puts your words back
@@ -58,6 +62,16 @@ All notable changes to Aivyx are recorded here. This project adheres to
   prompt injection says so in the Studio.
 - Agents listed the first 50 changes to the character, so newer ones never
   showed once there were more. It now starts with the newest.
+- A new assistant couldn't be given a character in the Studio: the skills it
+  starts with counted as one. They no longer do (`SeedPersona`).
+- Create widened what the assistant may reach without asking first, and could
+  empty parts of the profile you had filled in before.
+- MCP: saving a server split an argument with a space in it into two, a line in
+  the environment that couldn't be read was dropped without a word, and a
+  refused save lost what you typed.
+- A mistyped number under Voice or Embedding cleared the setting or was ignored.
+  It is now refused, and says so.
+- The note that a restart is needed stayed after the restart.
 - Teams: renaming the lead left the team without one, so it couldn't be saved.
 - Skills: a skill that couldn't be saved was cleared from the form, and one that
   couldn't be forgotten said nothing.

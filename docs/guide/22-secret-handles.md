@@ -11,27 +11,25 @@ which is how the Studio runs anyway.
 
 ## Add a secret
 
-Open **Secrets** in the Studio, under **Settings**, and fill in **Add or replace a
-secret**:
+Open **Secrets** in the Studio, under **Settings**, and then **Keep a secret**:
 
 - **Name**: lowercase letters, digits, `.`, `_` and `-`, starting with a
   letter or digit, up to 64 characters (`github`, `nas-admin`).
 - **Value**: at least 6 characters. It is stored encrypted and never shown
   again, not even to you.
-- **Tools**: the tools that may use it, comma-separated. An exact name, or
+- **With the tools**: the tools that may use it, comma-separated. An exact name, or
   a trailing `*` for a family (`web.*`).
-- **Hosts**, **URL prefixes**, **Paths** (optional): where those tools may
-  use it.
+- **On the machines**, **At addresses from**, **In the folders** (optional): where
+  those tools may use it.
 
 A secret does nothing until it has tools. With tools only, those tools can
 use it anywhere. Add hosts, URL prefixes or paths and a call must match
 every list you filled in; a tool that doesn't say where it is going is
 refused.
 
-**Stored secrets** lists each secret with its binding and when it was last
-used, never its value. **Edit binding** changes where a secret may go;
-**Remove** deletes it. To change a value, add the secret again with the same
-name.
+Each secret is a strip that says when it was last used, never its value. Open
+it to change where it may go, or to remove it. To change a value, keep the
+secret again with the same name.
 
 ## Use one
 

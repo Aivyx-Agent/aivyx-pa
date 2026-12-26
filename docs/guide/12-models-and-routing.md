@@ -40,8 +40,8 @@ section) walks through every option. Restart the daemon after changing it.
   chose for this conversation; hover over it for the reason.
 - **The Models screen** (under **Settings**) lists every model routing
   can choose from: what each can do, how much it can read at once (context),
-  and whether it's loaded or would need loading. It also shows which model this
-  conversation is using and why.
+  and whether it's loaded or would need loading. The first strip says which model
+  this conversation uses and why; open it to choose one yourself.
 - **In chat** — in the terminal, the Studio or a chat app — these commands work
   anywhere:
 

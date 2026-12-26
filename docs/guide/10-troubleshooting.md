@@ -60,14 +60,14 @@ network: Aivyx PA refuses a model URL that isn't local, and `aivyx-pa doctor`'s
 
 **The assistant won't do something / says it's not allowed.**
 That's the access and permission system working as intended. Check your **access
-level** on the Settings screen — if the assistant needs to reach a folder outside
+level** (**Reach** on the Settings screen) — if the assistant needs to reach a folder outside
 its current scope, raise the level. Some actions are also confirm-first by
 design and will pause for your approval rather than refuse.
 
 **It stopped a long job partway through.**
 Two likely reasons, both intentional: it hit an **approval gate** (a step that
 needs your sign-off — approve it to continue), or it reached a **budget** limit
-(raise the budget on Settings, or wait — the daily cap is a rolling 24 hours).
+(raise the token cap in the config file).
 
 **A second assistant won't start, or its Studio shows the wrong one.**
 With [named instances](16-named-instances.md), each needs its own Studio port.

@@ -79,6 +79,13 @@ later; it is not built here.
 - `character_view.rs`, `skills_view.rs`, `teams_view.rs`, `playbooks_view.rs`:
   the pages of Team. A suggested change to the character has its words in
   `character_view.rs`; a new `PersonaDeltaCategory` needs some there.
+- `settings_view.rs`, `models_view.rs`, `mcp_view.rs`, `tools_view.rs`,
+  `secrets_view.rs`, `voice_view.rs`, `guide_view.rs`: the pages of Settings.
+  A setting's strip has its value, in words, as its title.
+- `setup_view.rs`: Create, and the form for a first character.
+- `form.rs`: the rows, choices and Save bar those pages share. What was typed
+  stays in the page's state until the daemon has accepted it. A choice that
+  widens what the assistant may do asks once more (`SaveFoot`'s `sure`).
 - `map_view.rs`: the map of dots and lines that Memory and Graph draw.
 - `crates/aivyx-desk`: turns stream events and the briefing into strips; shared
   with `aivyx-tui`. It must compile for wasm32.
@@ -99,7 +106,7 @@ An answer button takes a click only once the whole step has been shown and
 | Knowledge | **Memory** | topics and the newest entries as strips, search, contradicting memories to decide on, and a map of topics — see §13 | ✅ Live (Ch. T + MG) |
 | Knowledge | **Wiki** | synthesized per-topic pages, each a strip (LLM summary + co-occurrence backlinks + source-entry count) over read-only IPC | ✅ Live (Ch. Codex) |
 | Knowledge | **Graph** | typed knowledge-graph view, with every entity as a strip under it: entity nodes + directed, predicate-labeled relation edges (force-laid-out) over read-only IPC; distinct from the Memory co-occurrence graph | ✅ Live (Ch. Lattice) |
-| Agent | **Create**\* | the guided agent-creation flow (Profile → Persona seed → access); first-run lands here when the Profile isn't yet declared | ✅ Live (Ch. Genesis) |
+| Agent | **Create**\* | the guided agent-creation flow (profile, character, team, access), a strip per step; first-run lands here when the Profile isn't yet declared | ✅ Live (Ch. Genesis) |
 | Agent | **Agents** | the profile field by field, what was learned, suggested changes, and the approved ones by day, each a strip — see §9 | ✅ Live (Ch. V) |
 | Agent | **Skills** | every skill as a strip with its use and effectiveness; opens to the procedure and lineage; teach, forget, and answer suggested ones | ✅ Live (Ch. Repertoire) |
 | Agent | **Teams** | the Nonagon roster, a strip per member that opens to its form; unsaved changes outlive a look at another page — see §10 | ✅ Live (Ch. Y) |
@@ -110,11 +117,11 @@ An answer button takes a click only once the whole step has been shown and
 | System | **Notifications** | notify targets and channel accounts (editable) + dispatch history, for missions/schedules that notify outside the Studio | ✅ Live (Ch. Herald) |
 | System | **Loop** | the daemon's autonomous loop control: start/stop/status/log/skip, backlog add/list — full read+write IPC (`QueryPayload::Loop*`) | ✅ Live |
 | System | **Reminders** | pending reminders list, soonest-first — read-only `GetReminders` IPC, shared with the TUI Dashboard | ✅ Live |
-| System | **MCP** | each configured MCP server's last-start health (connected + tool count, or failed + reason) | ✅ Live (Ch. Lantern) |
-| System | **Tools** | a read-only, searchable catalog of every registered tool (name, capability base, minimum trust tier, description) | ✅ Live (Ch. Almanac) |
+| System | **MCP** | each configured MCP server's last-start health (connected + tool count, or failed + reason), a strip each; add, try, change and remove them | ✅ Live (Ch. Lantern) |
+| System | **Tools** | a read-only, searchable catalog of every registered tool (name, capability base, minimum trust tier, description), folded by family | ✅ Live (Ch. Almanac) |
 | System | **Voice** | `[voice]` config editor + readiness check + launch command (audio runs host-side) — see §12 | ✅ Live (Ch. Voice) |
-| System | **Settings** | the first config **write** surface: access level + autonomy level (both confirm-first) + budgets editable; provider/model read-only — see §8 | ✅ Live (Ch. U, + Reins) |
-| System | **Guide** | the in-app end-user guide — the `docs/guide/*.md` pages rendered in the Studio (see `guide.rs`); pure static content, no daemon IPC | ✅ Live |
+| System | **Settings** | the first config **write** surface: access level + autonomy level (both confirm-first), recall, embedding, proactive messages; provider/model read-only — see §8 | ✅ Live (Ch. U, + Reins) |
+| System | **Guide** | the in-app end-user guide — the `docs/guide/*.md` pages rendered in the Studio, a strip per chapter (see `guide.rs`, `guide_view.rs`); pure static content, no daemon IPC | ✅ Live |
 
 \* **Create** only appears pre-genesis — before an agent Profile is
 declared. Once a Profile exists, the entry is hidden (`Facts::not_set_up`

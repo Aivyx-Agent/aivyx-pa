@@ -7,8 +7,8 @@ page covers all of that, and the dial that governs it.
 
 ## The autonomy dial
 
-Autonomy is how much your assistant does without asking you. Set it on
-**Settings → Autonomy** or with `aivyx-pa autonomy set <level>`:
+Autonomy is how much your assistant does without asking you. Set it with
+the **Alone** strip on **Settings** or with `aivyx-pa autonomy set <level>`:
 
 | Level | What it means |
 |---|---|

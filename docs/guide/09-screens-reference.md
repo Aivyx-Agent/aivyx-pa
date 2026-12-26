@@ -34,17 +34,17 @@ Some of these have their own page in this guide; this is the map.
 | **Field notes** | Facts about your machines and services: the ones suggested to you and the ones you approved (see [Field notes](21-field-notes.md)). |
 | **Wiki** | Your assistant's knowledge as readable per-topic pages (needs the smart memory profile). |
 | **Graph** | Your assistant's knowledge as a map of things and the named relationships between them (needs the smart memory profile — see [Memory](05-memory.md)). |
-| **Settings** | Access level, autonomy and token budgets (see [Access & settings](08-access-and-settings.md)). |
+| **Settings** | How far it reaches, how much it does alone, its memory and when it may write to you (see [Access & settings](08-access-and-settings.md)). |
 | **Agents** | What you told your assistant, what it learned about you, and the changes to its character it suggests (see [Skills & personality](06-skills-and-persona.md)). |
 | **Skills** | What your assistant has learned to do, and how well each skill works. Teach it one here. |
 | **Teams** | Your team: its lead and specialists, and what each may do (see [Teams](07-teams.md)). |
 | **Documents** | The files your assistant can reach. Open one to read, change, rename or delete it (see below). |
-| **MCP** | The status of any external tool servers you've connected. |
-| **Tools** | A searchable catalog of every tool your assistant has, with the permission each one needs. Each card says in a sentence what the tool does; **Details** shows the full text the model reads. |
+| **MCP** | External tool servers: how each one is doing, and adding, trying, changing and removing them. |
+| **Tools** | A searchable catalog of every tool your assistant has, with the permission each one needs. A family of tools opens to its tools, and a tool to what it does, who can use it and the full text the model reads. |
 | **Audit** | Everything the assistant did, in a log that shows if it was altered (see below). |
 | **Sessions** | What is connected to your assistant right now — each Studio tab, terminal chat and chat app, with its trust level and when it last sent a message. A session leaves the list when its tab or app closes; ones quiet for 30 minutes fold into one strip. |
 | **Gallery** | Browse images your assistant has generated through a connected ComfyUI server. |
-| **Models** | Which models routing can choose from, what's loaded, and which one this conversation uses — with a pin control (see [Models & routing](12-models-and-routing.md)). |
+| **Models** | Which models routing can choose from, what's loaded, and which one this conversation uses, which you can change (see [Models & routing](12-models-and-routing.md)). |
 | **Board** | Goals, projects and tasks for your assistant (see [Board](20-board.md)). |
 | **Playbooks** | Fixed sequences of steps that run without the model (see [Playbooks](23-playbooks.md)). |
 | **Secrets** | Passwords and keys your assistant can use without seeing them (see [Secrets](22-secret-handles.md)). |
@@ -99,9 +99,11 @@ the command line.
 
 MCP is an open standard for plugging external tool servers into an assistant —
 things like a GitHub connector, a database, or a web-search service. You add
-servers in your config file; the **MCP** screen shows each one's status: whether
-it connected, how many tools it offers, and any errors. This is how you extend
-your assistant with capabilities beyond what ships in the box.
+one on the **MCP** screen or in your config file. The screen shows whether each
+server connected, how many tools it offers, and what it wrote if it failed.
+**Try it** starts a server once with what the form says, before you save it. A
+server you add, change or remove takes effect after a restart. This is how you
+extend your assistant with capabilities beyond what ships in the box.
 
 ## The record
 
