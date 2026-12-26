@@ -394,6 +394,15 @@ impl OllamaProvider {
             .and_then(|n| u32::try_from(n).ok())
     }
 
+    /// The window a request for `model` gets when `[ollama] num_ctx` is unset:
+    /// its native one, capped at [`AUTO_NUM_CTX_CAP`]. `None` when Ollama isn't
+    /// up or doesn't say; not cached.
+    pub async fn served_context(&self, model: &str) -> Option<usize> {
+        self.query_model_context_length(model)
+            .await
+            .map(|native| native.min(AUTO_NUM_CTX_CAP) as usize)
+    }
+
     /// Cached auto-`num_ctx`: the model's native context length capped at
     /// [`AUTO_NUM_CTX_CAP`]. `None` when `/api/show` yields nothing (→ Ollama's
     /// own default applies). Queried once per model, then served from cache.

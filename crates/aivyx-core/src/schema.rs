@@ -167,6 +167,29 @@ impl std::fmt::Display for ValidationError {
 
 impl std::error::Error for ValidationError {}
 
+/// Drop fields the model filled with `null` to mean "not given": optional, of
+/// a declared type that isn't `null`. Nested objects too.
+pub fn drop_null_optionals(schema: &Value, input: &mut Value) {
+    let (Some(props), Some(fields)) = (schema["properties"].as_object(), input.as_object_mut())
+    else {
+        return;
+    };
+    let required = |name: &str| {
+        schema["required"]
+            .as_array()
+            .is_some_and(|r| r.iter().any(|v| v == name))
+    };
+    fields.retain(|name, value| {
+        let typed = |s: &Value| s["type"].as_str().is_some_and(|t| t != "null");
+        !(value.is_null() && !required(name) && props.get(name).is_some_and(typed))
+    });
+    for (name, value) in fields.iter_mut().filter(|(_, v)| v.is_object()) {
+        if let Some(inner) = props.get(name) {
+            drop_null_optionals(inner, value);
+        }
+    }
+}
+
 /// Validate `input` against `schema`. Returns `Ok(())` on success,
 /// or the first `ValidationError` encountered. Order of field
 /// checks is insertion order of the `properties` map — callers
@@ -388,6 +411,18 @@ mod tests {
     use serde_json::json;
 
     // ---- Base: empty schema accepts empty input --------------------
+
+    #[test]
+    fn null_means_not_given_for_an_optional_field_only() {
+        let schema = json!({"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string"}, "limit": {"type": "integer"},
+            "any": {"type": ["string", "null"]},
+            "opts": {"type": "object", "properties": {"cwd": {"type": "string"}}}
+        }});
+        let mut input = json!({"path": null, "limit": null, "any": null, "x": null, "opts": {"cwd": null}});
+        drop_null_optionals(&schema, &mut input);
+        assert_eq!(input, json!({"path": null, "any": null, "x": null, "opts": {}}));
+    }
 
     #[test]
     fn empty_schema_accepts_empty_object() {

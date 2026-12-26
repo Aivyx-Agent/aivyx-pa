@@ -90,7 +90,7 @@ pub(crate) fn configured_backend_url<'a>(
 /// the provider's own default (the same defaults the provider is built
 /// with). `None` for the in-process backend, and for a provider on
 /// its built-in address.
-fn backend_url(kind: ProviderKind, configured: Option<&str>) -> Option<String> {
+pub(crate) fn backend_url(kind: ProviderKind, configured: Option<&str>) -> Option<String> {
     let default = match kind {
         ProviderKind::Ollama => Some(DEFAULT_OLLAMA_BASE_URL),
         ProviderKind::LlamaCpp => Some(DEFAULT_LLAMACPP_BASE_URL),

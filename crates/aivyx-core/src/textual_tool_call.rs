@@ -87,6 +87,24 @@ pub struct ExtractedToolCall {
     pub arguments: Value,
     pub wrapper_tag: String,
     pub inner_format: String,
+    /// The text of each value that was read as JSON although the format
+    /// (Qwen's XML) doesn't say its type. See [`Self::keep_declared_strings`].
+    pub raw_values: std::collections::BTreeMap<String, String>,
+}
+
+impl ExtractedToolCall {
+    /// Give the parameters `schema` declares as strings their text back: file
+    /// content that happens to be JSON is still text.
+    pub fn keep_declared_strings(&mut self, schema: &Value) {
+        let Some(args) = self.arguments.as_object_mut() else {
+            return;
+        };
+        for (key, raw) in std::mem::take(&mut self.raw_values) {
+            if schema["properties"][&key]["type"] == "string" {
+                args.insert(key, Value::String(raw));
+            }
+        }
+    }
 }
 
 /// Wrapper spec — open and close literals plus the audit-
@@ -461,6 +479,7 @@ fn parse_json_name_arguments(
         arguments: args.clone(),
         wrapper_tag: wrapper_tag.to_string(),
         inner_format: inner_format.to_string(),
+        raw_values: Default::default(),
     })
 }
 
@@ -481,6 +500,7 @@ fn parse_json_tool_parameters(value: &Value, wrapper_tag: &str) -> Option<Extrac
         arguments: params.clone(),
         wrapper_tag: wrapper_tag.to_string(),
         inner_format: "json-tool-parameters".to_string(),
+        raw_values: Default::default(),
     })
 }
 
@@ -527,6 +547,7 @@ fn parse_qwen3_coder_xml(inner: &str, wrapper_tag: &str) -> Option<ExtractedTool
 
     // Walk the body, extracting each `<parameter=KEY>V</parameter>`.
     let mut args = serde_json::Map::<String, Value>::new();
+    let mut raw_values = std::collections::BTreeMap::new();
     let mut cursor = 0;
     let param_open_prefix = "<parameter=";
     let param_close = "</parameter>";
@@ -551,7 +572,14 @@ fn parse_qwen3_coder_xml(inner: &str, wrapper_tag: &str) -> Option<ExtractedTool
         };
         let raw_value = &body[value_start..value_start + close_rel];
         if !key.is_empty() {
-            args.insert(key, coerce_xml_param_value(raw_value));
+            let value = coerce_xml_param_value(raw_value);
+            // The last value of a repeated parameter wins, its text too.
+            if value.is_string() {
+                raw_values.remove(&key);
+            } else {
+                raw_values.insert(key.clone(), strip_value_newlines(raw_value).to_string());
+            }
+            args.insert(key, value);
         }
         cursor = value_start + close_rel + param_close.len();
     }
@@ -561,6 +589,7 @@ fn parse_qwen3_coder_xml(inner: &str, wrapper_tag: &str) -> Option<ExtractedTool
         arguments: Value::Object(args),
         wrapper_tag: wrapper_tag.to_string(),
         inner_format: "qwen3-coder-xml".to_string(),
+        raw_values,
     })
 }
 
@@ -587,8 +616,20 @@ fn coerce_xml_param_value(raw: &str) -> Value {
     }
     match serde_json::from_str::<Value>(trimmed) {
         Ok(v) => v,
-        Err(_) => Value::String(raw.to_string()),
+        Err(_) => Value::String(strip_value_newlines(raw).to_string()),
     }
+}
+
+/// Qwen's template puts each value on its own lines: drop the one line break
+/// after the opening tag and the one before the closing tag, nothing more.
+fn strip_value_newlines(raw: &str) -> &str {
+    let raw = raw
+        .strip_prefix("\r\n")
+        .or_else(|| raw.strip_prefix('\n'))
+        .unwrap_or(raw);
+    raw.strip_suffix("\r\n")
+        .or_else(|| raw.strip_suffix('\n'))
+        .unwrap_or(raw)
 }
 
 // ========================================================
@@ -653,6 +694,7 @@ fn parse_python_call(inner: &str, wrapper_tag: &str) -> Vec<ExtractedToolCall> {
                     arguments: Value::Object(args),
                     wrapper_tag: wrapper_tag.to_string(),
                     inner_format: "python-call".to_string(),
+                    raw_values: Default::default(),
                 });
             }
             // Couldn't parse from this position — bail.
@@ -993,6 +1035,21 @@ mod tests {
     use serde_json::json;
 
     // ---- single-block extraction ----------------------
+
+    #[test]
+    fn qwen_values_lose_the_template_newlines_and_strings_stay_text() {
+        let t = "<tool_call>\n<function=fs.write>\n<parameter=path>\nnotes.txt\n</parameter>\n\
+                 <parameter=content>\n{\"a\": 1}\n\n</parameter>\n\
+                 <parameter=count>\n3\n</parameter>\n</function>\n</tool_call>";
+        let mut c = extract_tool_calls_with_hint(t, Some("qwen3.8")).remove(0);
+        c.keep_declared_strings(&json!({"properties": {
+            "path": {"type": "string"}, "content": {"type": "string"}, "count": {"type": "integer"}
+        }}));
+        assert_eq!(
+            c.arguments,
+            json!({"path": "notes.txt", "content": "{\"a\": 1}\n", "count": 3})
+        );
+    }
 
     #[test]
     fn extracts_tool_code_with_name_arguments_shape() {

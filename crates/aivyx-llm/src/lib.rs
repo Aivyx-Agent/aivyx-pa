@@ -97,7 +97,7 @@ pub use kvcache_probe::{KVCACHE_PROBE_TIMEOUT, LlamaSlotsInfo, parse_llama_slots
 
 /// fetch_llama_slots_info requires the provider-openai feature (for reqwest).
 #[cfg(feature = "provider-openai")]
-pub use kvcache_probe::fetch_llama_slots_info;
+pub use kvcache_probe::{fetch_llama_slots_info, fetch_served_context};
 
 /// Phase 75 — embedding provider for semantic memory search.
 /// Reuses the shared HTTP transport; an OpenAI-compatible

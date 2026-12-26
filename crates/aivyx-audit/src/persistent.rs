@@ -117,6 +117,10 @@ use crate::{
 /// Durable audit hook. See module docs for the invariant list.
 pub struct PersistentAuditLog {
     chain: Arc<HmacChainLog>,
+    /// Held from chaining an entry until it is queued, so two threads can't
+    /// queue theirs in the wrong order: a crash in between would leave a gap
+    /// on disk, and a log with a gap doesn't open.
+    order: StdMutex<()>,
     sender: mpsc::Sender<SignedEntry>,
     health: Arc<AtomicBool>,
     first_error: Arc<StdMutex<Option<String>>>,
@@ -399,6 +403,7 @@ impl PersistentAuditLog {
         );
 
         Ok(PersistentAuditLog {
+            order: StdMutex::new(()),
             chain,
             sender,
             health,
@@ -588,6 +593,7 @@ impl VerifyReport {
 
 impl AuditWriter for PersistentAuditLog {
     fn append(&self, event: AuditEvent) -> Result<u64, AuditError> {
+        let order = self.order.lock().unwrap_or_else(|e| e.into_inner());
         // Invariant 1: chain computation happens synchronously here.
         let seq = self.chain.append(event)?;
 
@@ -597,6 +603,7 @@ impl AuditWriter for PersistentAuditLog {
         // intentional, since the chain is the authority and future
         // verify() calls must still see a consistent tail.
         if !self.health.load(Ordering::SeqCst) {
+            drop(order);
             let msg = self
                 .first_error
                 .lock()
@@ -614,6 +621,7 @@ impl AuditWriter for PersistentAuditLog {
         let Some(entry) = self.chain.get(seq) else {
             // Can't happen short of a simultaneous external truncate,
             // but we surface instead of panicking.
+            drop(order);
             (self.on_error)(AuditError::Storage(format!(
                 "just-appended entry seq={seq} missing from chain"
             )));
@@ -625,7 +633,9 @@ impl AuditWriter for PersistentAuditLog {
         // turn loop. A full channel at 1024 capacity means the drain
         // is wedged — which is exactly the condition the health flag
         // was designed to surface, via this same handler.
-        if let Err(e) = self.sender.try_send(entry) {
+        let sent = self.sender.try_send(entry);
+        drop(order);
+        if let Err(e) = sent {
             (self.on_error)(AuditError::Storage(format!(
                 "audit drain channel send failed: {e}"
             )));

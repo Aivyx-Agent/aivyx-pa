@@ -737,13 +737,13 @@ impl Tool for ShellExecTool {
                     verified: Verification::NotApplicable,
                 };
             }
-            Ok(GroupRun::TimedOut) => {
+            Ok(GroupRun::TimedOut(output)) => {
                 return ToolOutcome::Completed {
                     output: json!({
                         "cmd": cmd,
                         "cwd": canonical_cwd.display().to_string(),
-                        "stdout": "",
-                        "stderr": "",
+                        "stdout": captured_text(&output.stdout, scrubber),
+                        "stderr": captured_text(&output.stderr, scrubber),
                         "exit_code": -1_i64,
                         "timed_out": true,
                         "timeout_ms": timeout_ms,

@@ -182,15 +182,17 @@ impl EmbeddingProvider for OpenAiEmbeddingProvider {
         }
 
         let cancellation = CancellationToken::new();
-        let raw = self
+        // Recall embeds the message before a turn's own deadline starts, so a
+        // server that accepts the connection and never answers must not hold
+        // it. A backfill sends many texts at once and gets longer.
+        let limit = std::time::Duration::from_secs(30 + 2 * texts.len() as u64);
+        let endpoint = self.endpoint();
+        let request = self
             .transport
-            .post_json(
-                &self.endpoint(),
-                &headers,
-                body_bytes,
-                &cancellation,
-            )
+            .post_json(&endpoint, &headers, body_bytes, &cancellation);
+        let raw = tokio::time::timeout(limit, request)
             .await
+            .map_err(|_| EmbeddingError::Timeout)?
             .map_err(map_transport_error)?;
 
         let parsed: EmbeddingResponse = serde_json::from_slice(&raw)

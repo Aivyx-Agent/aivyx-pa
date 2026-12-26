@@ -53,7 +53,30 @@ const SENSITIVE_DIR_SEGMENTS: &[&str] = &[
     ".mozilla",
     ".password-store",
     "keyrings",
+    "kwalletd",
     "Keychains",
+    ".thunderbird",
+    "google-chrome",
+    "BraveSoftware",
+    "signal-cli",
+];
+
+/// Folders and files that are secret only under a given parent, because their
+/// own name is too ordinary: matched as consecutive path components.
+/// Together with the lists above this covers what `aivyx-confine` keeps from
+/// a sandboxed command.
+const SENSITIVE_SEQUENCES: &[&[&str]] = &[
+    &[".config", "gh"],
+    &[".config", "hub"],
+    &[".config", "rclone"],
+    &[".config", "chromium"],
+    &["config", "chromium"], // Flatpak: ~/.var/app/<id>/config/chromium
+    &[".config", "Signal"],
+    &["Google", "Chrome"], // macOS: ~/Library/Application Support/…
+    &["Application Support", "Chromium"],
+    &["Application Support", "Firefox"],
+    &[".cargo", "credentials.toml"],
+    &[".terraform.d", "credentials.tfrc.json"],
 ];
 
 /// Exact basenames that are secret by default (dotfiles holding tokens/keys,
@@ -65,7 +88,17 @@ const SENSITIVE_BASENAMES: &[&str] = &[
     ".pgpass",
     ".git-credentials",
     ".npmrc",
+    ".pypirc",
+    ".vault-token",
     ".dockercfg",
+    // Shell and client histories: tokens get typed on command lines.
+    ".bash_history",
+    ".zsh_history",
+    ".histfile",
+    "fish_history",
+    ".python_history",
+    ".psql_history",
+    ".mysql_history",
     "credentials",
     "credentials.json",
     "daemon.env",
@@ -253,6 +286,16 @@ fn read_sensitive_reason(canonical: &Path) -> Option<String> {
             }
         }
     }
+    let parts: Vec<&str> = canonical
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    if let Some(seq) = SENSITIVE_SEQUENCES
+        .iter()
+        .find(|seq| parts.windows(seq.len()).any(|w| w == **seq))
+    {
+        return Some(format!("a sensitive location ({})", seq.join("/")));
+    }
     if let Some(name) = canonical.file_name().and_then(|n| n.to_str()) {
         if SENSITIVE_BASENAMES.contains(&name) {
             return Some(format!("a sensitive file ({name})"));
@@ -277,6 +320,33 @@ mod tests {
 
     fn guard() -> SensitivePolicy {
         SensitivePolicy::new(Vec::new(), Vec::new())
+    }
+
+    #[test]
+    fn common_token_files_and_browser_profiles_are_secret() {
+        let p = SensitivePolicy::new(vec![], vec![]);
+        let open: Vec<_> = [
+            "/h/.config/gh/hosts.yml",
+            "/h/.config/google-chrome/Default/Cookies",
+            "/h/.config/chromium/Default/Login Data",
+            "/h/.var/app/org.chromium.Chromium/config/chromium/Default/Cookies",
+            "/h/.config/BraveSoftware/Brave-Browser/Default/Cookies",
+            "/h/Library/Application Support/Google/Chrome/Default/Cookies",
+            "/h/.cargo/credentials.toml",
+            "/h/.pypirc",
+            "/h/.vault-token",
+            "/h/.bash_history",
+            "/h/.config/git/credentials",
+            "/h/.config/rclone/rclone.conf",
+        ]
+        .into_iter()
+        .filter(|x| p.classify(Path::new(x)).is_none())
+        .collect();
+        assert!(open.is_empty(), "readable: {open:#?}");
+        // The same ordinary names elsewhere stay readable.
+        for ok in ["/h/projects/chromium/README.md", "/h/src/gh/main.go", "/h/.cargo/config.toml"] {
+            assert!(p.classify(Path::new(ok)).is_none(), "refused: {ok}");
+        }
     }
 
     #[test]

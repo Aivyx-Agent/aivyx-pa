@@ -58,7 +58,7 @@ const RULES: &[ClaimRule] = &[
             "set a reminder",
             "added a schedule",
         ],
-        fulfilling_tools: &["schedule.create"],
+        fulfilling_tools: &["schedule.create", "remind.set", "calendar.create_event"],
         note: "I mentioned scheduling something, but I didn't actually create a \
                schedule this turn.",
     },
@@ -92,7 +92,7 @@ const RULES: &[ClaimRule] = &[
             "i'll let you know when",
             "i will let you know when",
         ],
-        fulfilling_tools: &["schedule.create"],
+        fulfilling_tools: &["schedule.create", "remind.set"],
         note: "I said I'd remind you or check back later, but I didn't set up a \
                schedule this turn, so nothing will happen unless you ask me to \
                create one.",
@@ -369,6 +369,13 @@ mod tests {
         );
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].contains("remind"), "{notes:?}");
+    }
+
+    #[test]
+    fn a_real_reminder_is_not_denied() {
+        let said = "Done, I've set a reminder for 9am. I'll remind you then.";
+        assert!(detect_unfulfilled_claims(said, &tools(&["remind.set"])).is_empty());
+        assert_eq!(detect_unfulfilled_claims(said, &tools(&[])).len(), 2);
     }
 
     #[test]

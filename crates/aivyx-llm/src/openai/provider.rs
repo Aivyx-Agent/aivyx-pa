@@ -577,7 +577,8 @@ impl OpenAiStream {
                 return Ok(Some(line));
             }
             if self.exhausted {
-                return Ok(None);
+                // The stream may end without a final newline.
+                return Ok(data_payload(&std::mem::take(&mut self.buf)));
             }
             match self.stream.next().await {
                 Some(Ok(chunk)) => self.buf.extend_from_slice(&chunk),
@@ -685,7 +686,9 @@ impl OpenAiStream {
             }
         }
 
-        if reason == "tool_calls" {
+        // Some servers send tool calls and finish with "stop". Only a reply
+        // cut off at the length limit leaves a call that can't be trusted.
+        if reason == "tool_calls" || (reason != "length" && !self.state.pending_tools.is_empty()) {
             let mut calls = Vec::with_capacity(self.state.pending_tools.len());
             for pending in std::mem::take(&mut self.state.pending_tools) {
                 let input: Value = if pending.arguments.is_empty() {
@@ -721,30 +724,52 @@ impl OpenAiStream {
                 usage,
             })
         } else {
+            let mut text = std::mem::take(&mut self.state.accumulated_text);
+            if let Some(cut) = self.state.pending_tools.last() {
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(&format!(
+                    "(The reply hit its length limit while the model was still writing a \
+                     `{}` call, so that call was not run.)",
+                    cut.tool_name
+                ));
+            }
             Ok(LlmStepEnd::FinalMessage {
-                text: std::mem::take(&mut self.state.accumulated_text),
+                text,
                 usage,
             })
         }
     }
 }
 
+/// The payload of the next complete `data:` line in `buf`, consuming it and
+/// everything before it. A line still missing its `\n` stays in the buffer:
+/// a network chunk can end anywhere, also inside a line or a character. A
+/// line that isn't valid UTF-8 is read lossily rather than stalling the
+/// stream.
 fn try_extract_data_line(buf: &mut Vec<u8>) -> Option<String> {
-    let s = std::str::from_utf8(buf).ok()?;
-    for (i, line) in s.split('\n').enumerate() {
-        let trimmed = line.trim();
-        if let Some(data) = trimmed.strip_prefix("data:") {
-            let data = data.strip_prefix(' ').unwrap_or(data);
-            let result = data.to_string();
-            let consumed = s.split('\n')
-                .take(i + 1)
-                .map(|l| l.len() + 1)
-                .sum::<usize>();
-            buf.drain(..consumed.min(buf.len()));
-            return Some(result);
+    let mut start = 0;
+    let mut found = None;
+    while let Some(len) = buf[start..].iter().position(|&b| b == b'\n') {
+        let line = &buf[start..start + len];
+        start += len + 1;
+        found = data_payload(line);
+        if found.is_some() {
+            break;
         }
     }
-    None
+    buf.drain(..start);
+    found
+}
+
+/// What follows `data:` in one line; `None` for a comment, an `event:` line
+/// or a blank one.
+fn data_payload(line: &[u8]) -> Option<String> {
+    let line = String::from_utf8_lossy(line);
+    line.trim()
+        .strip_prefix("data:")
+        .map(|data| data.trim_start().to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -897,6 +922,17 @@ mod tests {
             vec![LlmMessage::user_text("hello")],
             vec![],
         )
+    }
+
+    #[test]
+    fn a_half_received_line_waits_for_the_rest() {
+        let mut buf = b"data: {\"choices\":[{\"del".to_vec();
+        assert_eq!(try_extract_data_line(&mut buf), None);
+    }
+    #[test]
+    fn a_line_that_is_not_utf8_does_not_stall_the_stream() {
+        let mut buf = b"data: \xff\n\ndata: ok\n\n".to_vec();
+        assert!(try_extract_data_line(&mut buf).is_some());
     }
 
     /// Task 5c item 11: a stream ending in `finish_reason: "length"` (the

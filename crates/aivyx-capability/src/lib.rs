@@ -935,6 +935,12 @@ fn url_prefix_grants(held: &str, needed: &str) -> bool {
     // `/foo/barbaz` because the boundary check fires.
     let held_path = h.path.strip_suffix('/').unwrap_or(h.path);
     let needed_path = n.path.strip_suffix('/').unwrap_or(n.path);
+    // A grant for part of a site: a path that climbs out of it (`..`, also
+    // percent-encoded or with `\`) is refused, because the server resolves it
+    // after this check.
+    if !held_path.is_empty() && climbs(n.path) {
+        return false;
+    }
     if needed_path == held_path {
         return true;
     }
@@ -943,6 +949,22 @@ fn url_prefix_grants(held: &str, needed: &str) -> bool {
     } else {
         false
     }
+}
+
+/// Whether a URL path has a `..` segment as a server or URL library may read
+/// it: `%2e` is a dot, `%2f`, `%5c` and `\` separate segments, tabs and line
+/// breaks are dropped, and `..;x` is `..` with a path parameter.
+fn climbs(path: &str) -> bool {
+    let plain = path
+        .replace(['\t', '\r', '\n'], "")
+        .to_ascii_lowercase()
+        .replace("%2e", ".")
+        .replace("%2f", "/")
+        .replace("%5c", "/")
+        .replace('\\', "/");
+    plain
+        .split('/')
+        .any(|segment| segment.split(';').next() == Some(".."))
 }
 
 /// Minimal scope-URL parser: scheme, lowercased host, effective
@@ -1761,6 +1783,39 @@ mod tests {
     }
 
     // ---- Attenuation rule 3: qualified held grants qualified needed per kind ----
+
+    #[test]
+    fn a_path_grant_cannot_be_climbed_out_of() {
+        let held = s("net.fetch:https://api.example.com/api");
+        let grants = |u: &str| s(&format!("net.fetch:{u}")).is_granted_by(&held);
+        for bad in [
+            "https://api.example.com/api/../admin",
+            "https://api.example.com/api/%2e%2E/admin",
+            "https://api.example.com/api/.%2e/admin",
+            "https://api.example.com/api/..%2fadmin",
+            "https://api.example.com/api/..\\admin",
+            "https://api.example.com/api/x/..;a/../admin",
+            "https://api.example.com/api/.\t./admin",
+            "https://evil.com\\@api.example.com/api/x",
+            "https://evil.com\\.api.example.com/api",
+        ] {
+            assert!(!grants(bad), "granted: {bad:?}");
+        }
+        for ok in [
+            "https://api.example.com/api/v1..v2",
+            "https://api.example.com/api/group%2Fproject",
+            "https://api.example.com/api/x?back=../y",
+        ] {
+            assert!(grants(ok), "refused: {ok:?}");
+        }
+    }
+
+    #[test]
+    fn a_whole_host_grant_stays_on_its_host() {
+        let held = s("net.fetch:https://api.example.com/");
+        assert!(!s("net.fetch:https://evil.com\\@api.example.com/x").is_granted_by(&held));
+        assert!(s("net.fetch:https://api.example.com/a/../b").is_granted_by(&held));
+    }
 
     #[test]
     fn rule3_path_glob_match() {

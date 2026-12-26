@@ -55,9 +55,87 @@ pub async fn fetch_llama_slots_info(base_url: &str) -> Option<LlamaSlotsInfo> {
     parse_llama_slots_info(&json)
 }
 
+/// The context window one conversation gets from a llama-server, out of its
+/// `/props` body: `n_ctx` there is per slot.
+pub fn parse_props_context(props: &serde_json::Value) -> Option<usize> {
+    positive(&props["default_generation_settings"]["n_ctx"])
+}
+
+/// The context window an OpenAI-compatible `/v1/models` body states for
+/// `model` (`max_model_len` from vLLM and SGLang, `meta.n_ctx` from
+/// llama-server). A server with one model is asked about by any name.
+pub fn parse_models_context(models: &serde_json::Value, model: &str) -> Option<usize> {
+    let list = models["data"].as_array()?;
+    let entry = list
+        .iter()
+        .find(|m| m["id"] == model)
+        .or_else(|| (list.len() == 1).then(|| &list[0]))?;
+    positive(&entry["max_model_len"]).or_else(|| positive(&entry["meta"]["n_ctx"]))
+}
+
+fn positive(v: &serde_json::Value) -> Option<usize> {
+    v.as_u64().filter(|n| *n > 0).and_then(|n| usize::try_from(n).ok())
+}
+
+/// Ask the model server at `base_url` how large a context it really serves
+/// for `model`: llama-server's `/props` (through `aivyx-broker`'s `/status`
+/// when that is what answers), else `/v1/models`. `None` when it doesn't
+/// say or isn't up. Only local servers are contacted.
+#[cfg(feature = "provider-openai")]
+pub async fn fetch_served_context(base_url: &str, model: &str) -> Option<usize> {
+    let base = base_url.trim_end_matches('/');
+    let base = base.strip_suffix("/v1").unwrap_or(base);
+    let props = get_json(&format!("{base}/props")).await;
+    if let Some(n) = props.as_ref().and_then(parse_props_context) {
+        return Some(n);
+    }
+    if let Some(status) = get_json(&format!("{base}/status")).await
+        && let Some(upstream) = status["llama_server_url"].as_str()
+        && let Some(props) = get_json(&format!("{}/props", upstream.trim_end_matches('/'))).await
+        && let Some(n) = parse_props_context(&props)
+    {
+        return Some(n);
+    }
+    parse_models_context(&get_json(&format!("{base}/v1/models")).await?, model)
+}
+
+#[cfg(feature = "provider-openai")]
+async fn get_json(url: &str) -> Option<serde_json::Value> {
+    crate::local_only::require_local_async(url).await.ok()?;
+    let client = crate::local_only::model_client_builder()
+        .timeout(KVCACHE_PROBE_TIMEOUT)
+        .build()
+        .ok()?;
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json().await.ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_served_context_from_props_and_models() {
+        let props = serde_json::json!({"default_generation_settings": {"n_ctx": 65536}});
+        assert_eq!(parse_props_context(&props), Some(65536));
+        assert_eq!(parse_props_context(&serde_json::json!({})), None);
+
+        let vllm = serde_json::json!({"data": [
+            {"id": "a", "max_model_len": 4096}, {"id": "b", "max_model_len": 32768}
+        ]});
+        assert_eq!(parse_models_context(&vllm, "b"), Some(32768));
+        assert_eq!(parse_models_context(&vllm, "missing"), None);
+        // n_ctx_train is what the model could do, not what is served.
+        let llama = serde_json::json!({"data": [
+            {"id": "x", "meta": {"n_ctx": 65536, "n_ctx_train": 262144}}
+        ]});
+        assert_eq!(parse_models_context(&llama, "other-name"), Some(65536));
+        let silent = serde_json::json!({"data": [{"id": "x", "meta": {"n_ctx_train": 262144}}]});
+        assert_eq!(parse_models_context(&silent, "x"), None);
+    }
 
     #[test]
     fn parses_llama_slots_info_from_real_props_shape() {

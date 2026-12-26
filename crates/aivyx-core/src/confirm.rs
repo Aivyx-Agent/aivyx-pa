@@ -218,7 +218,7 @@ impl OperatorConfirmations {
 /// `approve(d)`, `confirm(ed)`, `go ahead`, `do it`, `sure`, `yep`, `yeah`,
 /// trimmed and case-insensitive, optionally followed by a few more words after
 /// a comma or full stop ("yes, send it"). Anything else, "no" included, is
-/// not an approval.
+/// not an approval, nor is a "yes" the rest takes back ("ok, don't do that").
 pub fn is_affirmative(reply: &str) -> bool {
     const YES: &[&str] = &[
         "yes", "y", "ok", "okay", "approve", "approved", "confirm", "confirmed", "go ahead",
@@ -233,7 +233,15 @@ pub fn is_affirmative(reply: &str) -> bool {
         .next()
         .unwrap_or("")
         .trim();
+    const TAKES_BACK: &[&str] = &[
+        "no", "not", "nope", "nah", "never", "don't", "dont", "cancel", "stop", "wait", "hold",
+        "but", "instead", "later", "abort", "skip", "undo", "won't", "can't", "shouldn't",
+    ];
+    let rest = lower.replace('\u{2019}', "'");
     YES.contains(&head)
+        && !rest
+            .split(|c: char| !c.is_alphanumeric() && c != '\'')
+            .any(|w| TAKES_BACK.contains(&w))
 }
 
 /// Whether a tool's input schema declares the `confirmed` flag — how a
@@ -274,6 +282,22 @@ mod tests {
         let t = TurnId::new();
         l.begin_turn(s, t, true);
         t
+    }
+
+    #[test]
+    fn a_yes_that_is_taken_back_is_not_an_approval() {
+        for s in [
+            "ok, don't do that",
+            "ok, don\u{2019}t",
+            "yes. no wait",
+            "ok, cancel it",
+            "sure, but not yet",
+        ] {
+            assert!(!is_affirmative(s), "approves: {s:?}");
+        }
+        for s in ["yes", "Yes, send it", "ok. go on", "go ahead!"] {
+            assert!(is_affirmative(s), "refuses: {s:?}");
+        }
     }
 
     #[test]

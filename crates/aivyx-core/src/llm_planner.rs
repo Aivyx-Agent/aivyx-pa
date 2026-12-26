@@ -293,6 +293,28 @@ request asks with the tools you are given; you may be refused tools the peer \
 was not granted. Do not reveal anything about this instance's operator, their \
 memory or their files beyond what the request needs and your tools return.";
 
+/// The model's context window in tokens. Shared: a clone sees a later
+/// [`Self::set`], so planners built before the model server answered pick up
+/// the size it really serves.
+#[derive(Clone, Debug)]
+pub struct ContextWindow(Arc<std::sync::atomic::AtomicUsize>);
+
+impl ContextWindow {
+    pub fn get(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set(&self, tokens: usize) {
+        self.0.store(tokens, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl From<usize> for ContextWindow {
+    fn from(tokens: usize) -> Self {
+        Self(Arc::new(std::sync::atomic::AtomicUsize::new(tokens)))
+    }
+}
+
 /// All the knobs the LLM planner needs at construction time. Separated
 /// from [`LlmPlanner::new`] so callers can build one at config-parse
 /// time and reuse it, and so new fields can land without churning the
@@ -326,7 +348,7 @@ pub struct LlmPlannerConfig {
     /// pruning layer to decide when to drop old history messages.
     /// Defaults per provider: 200_000 (Anthropic), 128_000 (OpenAI).
     /// `None` disables pruning entirely.
-    pub context_window_tokens: Option<usize>,
+    pub context_window_tokens: Option<ContextWindow>,
     /// Phase 43 Task 4 — optional callback invoked when messages are
     /// pruned. The channel layer provides an implementation backed by
     /// `Memory::put()` to persist pruned context for later reflection.
@@ -465,8 +487,8 @@ impl LlmPlannerConfig {
     /// Set the context window size in tokens. When set, the planner
     /// prunes old history messages before each LLM call if the
     /// estimated token count exceeds 80% of this value.
-    pub fn with_context_window(mut self, tokens: usize) -> Self {
-        self.context_window_tokens = Some(tokens);
+    pub fn with_context_window(mut self, tokens: impl Into<ContextWindow>) -> Self {
+        self.context_window_tokens = Some(tokens.into());
         self
     }
 
@@ -1282,13 +1304,20 @@ impl LlmPlanner {
         }
     }
 
+    /// The tool list's share of a request, in tokens (chars / 4).
+    fn tools_tokens(&self) -> usize {
+        if self.tools.is_empty() {
+            return 0;
+        }
+        serde_json::to_string(&self.tools).map_or(0, |json| json.len()) / 4
+    }
+
     /// The context a routed request needs, in tokens (chars / 4): the
     /// history, the system prompt, the tool catalog as sent, and room
     /// for the reply.
     fn route_estimate(&self) -> u32 {
-        let system = self.config.system_prompt.as_deref().map_or(0, str::len);
-        let tools = serde_json::to_string(&self.tools).map_or(0, |json| json.len());
-        let prompt = aivyx_llm::estimate_tokens(&self.history) + (system + tools) / 4;
+        let system = aivyx_llm::estimate_system_tokens(self.config.system_prompt.as_deref());
+        let prompt = aivyx_llm::estimate_tokens(&self.history) + system + self.tools_tokens();
         (prompt as u32).saturating_add(self.config.max_tokens)
     }
 
@@ -1433,7 +1462,9 @@ impl LlmPlanner {
 
         if validate_enabled {
             if let Some(tool) = self.registry.get(tool_id) {
-                if let Err(summary) = validate_tool_input(tool.input_schema(), &call.input) {
+                let mut checked = call.input.clone();
+                crate::schema::drop_null_optionals(tool.input_schema(), &mut checked);
+                if let Err(summary) = validate_tool_input(tool.input_schema(), &checked) {
                     let schema = tool.input_schema().clone();
                     self.history.push(LlmMessage::ToolResult {
                         call_id: call.call_id,
@@ -1654,10 +1685,16 @@ impl TurnPlanner for LlmPlanner {
         // token count exceeds 80% of the configured context window,
         // drop the oldest messages (preserving the most-recent tail)
         // and insert a sentinel so the model knows context was lost.
-        if let Some(window) = self.config.context_window_tokens {
-            let budget = window * 4 / 5; // 80% threshold
+        if let Some(window) = self.config.context_window_tokens.as_ref().map(ContextWindow::get) {
+            // 80% of the window, or less when the reply needs more room.
+            let budget = (window * 4 / 5)
+                .min(window.saturating_sub(self.config.max_tokens as usize))
+                .max(window / 2);
+            // What every request carries besides the history: the system
+            // prompt and the tool list.
             let system_tokens =
-                aivyx_llm::estimate_system_tokens(self.config.system_prompt.as_deref());
+                aivyx_llm::estimate_system_tokens(self.config.system_prompt.as_deref())
+                    + self.tools_tokens();
             let history_tokens = aivyx_llm::estimate_tokens(&self.history);
             let total = system_tokens + history_tokens;
             if total > budget && self.history.len() > 1 {
@@ -1667,7 +1704,9 @@ impl TurnPlanner for LlmPlanner {
                 // Keep at least the last message (the most recent user
                 // turn or tool result). Prune from the front until we
                 // fit, or until only one message remains.
-                let target = budget.saturating_sub(system_tokens);
+                // The conversation always keeps a quarter of the window, also
+                // when the prompt and tools alone fill the budget.
+                let target = budget.saturating_sub(system_tokens).max(window / 4);
                 let mut keep_from = self.history.len() - 1;
                 let mut tail_tokens = aivyx_llm::estimate_tokens(&self.history[keep_from..]);
                 // Grow the tail backwards while it still fits.
@@ -1680,6 +1719,19 @@ impl TurnPlanner for LlmPlanner {
                     }
                     tail_tokens += candidate_tokens;
                     keep_from = candidate;
+                }
+                // A tool result needs the call it answers: servers and chat
+                // templates refuse one without it. Drop the rest of a cut
+                // exchange, or keep it whole when it is the newest.
+                let is_result = |m: &LlmMessage| matches!(m, LlmMessage::ToolResult { .. });
+                if is_result(&self.history[keep_from]) {
+                    keep_from = match self.history[keep_from..].iter().position(|m| !is_result(m)) {
+                        Some(n) => keep_from + n,
+                        None => self.history[..keep_from]
+                            .iter()
+                            .rposition(|m| !is_result(m))
+                            .unwrap_or(0),
+                    };
                 }
                 let pruned_count = keep_from;
                 if pruned_count > 0 {
@@ -1801,7 +1853,11 @@ impl TurnPlanner for LlmPlanner {
                         // to its eventual audit entry.
                         let synthesized: Vec<(ToolCallEnd, String)> = extracted
                             .into_iter()
-                            .map(|ext| {
+                            .map(|mut ext| {
+                                if let Some(t) = self.tools.iter().find(|t| t.name == ext.tool_name)
+                                {
+                                    ext.keep_declared_strings(&t.input_schema);
+                                }
                                 let wrapper = ext.wrapper_tag.clone();
                                 let call = ToolCallEnd {
                                     call_id: format!("extracted-{}", uuid::Uuid::new_v4()),
@@ -2014,7 +2070,10 @@ impl TurnPlanner for LlmPlanner {
         // request past the real context window — the provider then
         // truncated server-side, silently, from the front, where the
         // system prompt lives.
-        let mut content = cap_tool_result_content(content, self.config.context_window_tokens);
+        let mut content = cap_tool_result_content(
+            content,
+            self.config.context_window_tokens.as_ref().map(ContextWindow::get),
+        );
 
         // POLISH_WAVES.md sub-project 4, item A — tool-failure thrash
         // nudge. Live repro: web_search down, the model pivoted once
@@ -4966,13 +5025,13 @@ mod tests {
     #[test]
     fn context_window_defaults_to_none() {
         let config = LlmPlannerConfig::new("test-model");
-        assert_eq!(config.context_window_tokens, None);
+        assert!(config.context_window_tokens.is_none());
     }
 
     #[test]
     fn context_window_builder() {
         let config = LlmPlannerConfig::new("test-model").with_context_window(200_000);
-        assert_eq!(config.context_window_tokens, Some(200_000));
+        assert_eq!(config.context_window_tokens.map(|w| w.get()), Some(200_000));
     }
 
     // -----------------------------------------------------------------------
@@ -5000,6 +5059,29 @@ mod tests {
         let mut planner = LlmPlanner::new(provider, registry, config);
         planner.history = messages;
         (planner, RecChannel::new())
+    }
+
+    #[tokio::test]
+    async fn pruning_never_orphans_a_tool_result() {
+        let mut msgs = vec![LlmMessage::user_text("task")];
+        for i in 0..6 {
+            msgs.push(LlmMessage::Assistant { text: "a".repeat(400), tool_calls: vec![aivyx_llm::LlmToolCallRecord {
+                call_id: format!("c{i}"), tool_name: "t".into(), input: json!({}) }] });
+            msgs.push(LlmMessage::ToolResult { call_id: format!("c{i}"), content: "h".repeat(400), is_error: false });
+        }
+        for window in [300usize, 340, 380, 420, 460, 500, 540, 580] {
+            let (mut p, ch) = make_pruning_planner(window, msgs.clone(), "ok");
+            p.task_message_index = Some(0);
+            p.next_step(&[], &ch).await;
+            let mut seen = std::collections::HashSet::new();
+            for m in p.history() {
+                match m {
+                    LlmMessage::Assistant { tool_calls, .. } => for c in tool_calls { seen.insert(c.call_id.clone()); },
+                    LlmMessage::ToolResult { call_id, .. } => assert!(seen.contains(call_id), "window {window}: result {call_id} has no call"),
+                    _ => {}
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -5065,6 +5147,14 @@ mod tests {
         // re-inserts the task right after the sentinel.
         let mut msgs = vec![LlmMessage::user_text("what is the cruise speed?")];
         for i in 0..6 {
+            msgs.push(LlmMessage::Assistant {
+                text: String::new(),
+                tool_calls: vec![LlmToolCallRecord {
+                    call_id: format!("c{i}"),
+                    tool_name: "fs.read".into(),
+                    input: json!({}),
+                }],
+            });
             msgs.push(LlmMessage::ToolResult {
                 call_id: format!("c{i}"),
                 content: "h".repeat(400), // ~100 tokens each

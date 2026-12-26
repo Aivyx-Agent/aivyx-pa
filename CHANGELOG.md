@@ -5,6 +5,54 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- `[agent] context_window`: the size of the model's context, for a server that
+  doesn't report it or to use less of it.
+
+### Changed
+
+- Aivyx PA asks the model server how large its context is (llama-server,
+  aivyx-broker, vLLM and others that report it, Ollama) and uses all of it. It
+  used to assume 8,000 tokens for most servers and 128,000 for an
+  OpenAI-compatible one. Until a server answers it assumes 16,384. The tool
+  list and room for the reply now count toward the limit.
+- More shell commands ask first: `trap`, `coproc`, `git commit --amend`,
+  `git pull --rebase`, `git submodule foreach`, `git bisect run`, `make clean`
+  and its like, removing containers, volumes, cluster resources or software,
+  and stopping services.
+- Each turn has its own per-turn tool limits. A call you approved counts once.
+
+### Fixed
+
+- A reply no longer fails when a network packet ends in the middle of a line.
+- A tool call is no longer lost when a server ends it with `stop`. One cut off
+  by the length limit is named in the reply.
+- Stop also stops the actions still waiting in the same step, and git commands,
+  which had no time limit either.
+- `git.commit` leaves what you had already staged out of the commit.
+- Overwriting a file keeps its permissions, in `fs.write`, the data tools and
+  Documents.
+- A command that runs out of time returns what it printed.
+- An approval that is taken back ("ok, don't do that") is not an approval.
+- A reminder that was set is no longer followed by a note that it wasn't.
+- Trimming an old conversation never leaves a tool's answer without its call.
+- Tool calls that Qwen models write as text keep file names and JSON content as
+  written.
+- An optional field a model fills with `null` counts as not given.
+- A model server that doesn't answer can't hold up memory recall for more than
+  half a minute.
+- Notes in the agent's workspace are filed under your local date.
+- Two audit entries written at the same moment always reach the disk in order.
+
+### Security
+
+- Error text from tool servers is checked for injected instructions and marked
+  as data, like their normal output.
+- The file tools refuse Chrome, Chromium, Brave and Thunderbird profiles,
+  tokens of the GitHub CLI, Cargo, PyPI, Vault and rclone, and shell histories.
+- A web permission for part of a site can't be left with `..` in the address.
+
 ## [2.6.0] - 2026-12-26
 
 ### Added

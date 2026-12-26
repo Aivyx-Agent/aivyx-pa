@@ -698,33 +698,6 @@ impl ProviderKind {
     pub fn is_in_process(&self) -> bool {
         matches!(self, ProviderKind::MistralRs)
     }
-
-    /// Default context window size in tokens for this provider.
-    /// Used by the planner's pruning layer (Phase 43) to decide
-    /// when to drop old history messages.
-    pub fn default_context_window(&self) -> usize {
-        match self {
-            ProviderKind::OpenAi => 128_000,
-            // Local-LLM defaults vary widely with the loaded
-            // model; 8k is a conservative default that works for
-            // most 7B/13B models. Operators on llama-server / Jan
-            // routinely load larger-context models (Qwen 32B at
-            // 32k, etc.) and override via config.
-            ProviderKind::Ollama
-            | ProviderKind::LlamaCpp
-            | ProviderKind::Jan
-            | ProviderKind::Lemonade => 8_000,
-            // Phase 134 — same conservative posture as the other
-            // local-LLM providers. The actual context depends on
-            // the loaded GGUF's metadata; mistralrs honors the
-            // model's declared max_seq_len at load time.
-            ProviderKind::MistralRs => 8_000,
-            // GPU-slot broker coordination — same conservative posture; the broker proxies
-            // to a real `llama-server`, whose actual context depends
-            // on the loaded model, same as the direct LlamaCpp path.
-            ProviderKind::Broker => 8_000,
-        }
-    }
 }
 
 impl std::fmt::Display for ProviderKind {
@@ -1480,6 +1453,10 @@ pub struct AivyxConfig {
     /// still applies; a server that refuses a larger value says so as a
     /// provider error.
     pub max_reply_tokens: u32,
+    /// `[agent] context_window`: the model's context window in tokens, for a
+    /// server that doesn't report it (or to use less of it). `None`: the
+    /// binary asks the server.
+    pub context_window: Option<u32>,
     /// `[agent] cycle_detection` — the loop's small-cycle breaker
     /// (`A,B,A,B,…`). `None`/`Some(true)` → on (the default since 2.1.3);
     /// `Some(false)` → off. Mapped by `TurnSafety::interactive`.
@@ -2950,6 +2927,12 @@ pub const DEFAULT_CONVERSATION_HISTORY_TURNS: usize = 8;
 /// Task 5c part 3 — default for `[agent] max_reply_tokens`. Was a fixed
 /// 1024, which a reasoning model's thinking alone could use up.
 pub const DEFAULT_MAX_REPLY_TOKENS: u32 = 4096;
+
+/// The smallest `[agent] context_window` accepted.
+pub const MIN_CONTEXT_WINDOW: u32 = 2048;
+
+/// The context window assumed until the model server says what it serves.
+pub const UNKNOWN_CONTEXT_WINDOW: usize = 16_384;
 
 /// Phase 96 — default ANN rebuild threshold (number of new
 /// vector writes that mark the index stale and trigger a
@@ -5370,6 +5353,10 @@ struct RawAgent {
     /// [`DEFAULT_MAX_REPLY_TOKENS`]; `0` is refused.
     #[serde(default)]
     max_reply_tokens: Option<u32>,
+    /// The model's context window in tokens. Unset → asked from the model
+    /// server; below [`MIN_CONTEXT_WINDOW`] is refused.
+    #[serde(default)]
+    context_window: Option<u32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -8550,6 +8537,18 @@ impl AivyxConfig {
             None => DEFAULT_MAX_REPLY_TOKENS,
         };
 
+        // --- context_window ---------------------------------------
+        let context_window = toml.agent.context_window;
+        if context_window.is_some_and(|n| n < MIN_CONTEXT_WINDOW) {
+            return Err(ConfigError::Invalid {
+                field: "agent.context_window",
+                reason: format!(
+                    "must be at least {MIN_CONTEXT_WINDOW} (unset it to use what the model \
+                     server reports)"
+                ),
+            });
+        }
+
         let active_role = if let Some(name) = opts.role_override.clone() {
             Sourced::new(name, FieldSource::Env)
         } else if let Some(name) = env_string(ENV_ROLE) {
@@ -9593,6 +9592,7 @@ impl AivyxConfig {
                 .or_else(|| toml.agent.reasoning_effort.clone()),
             model_entry: toml.agent.model_entry.clone(),
             max_reply_tokens,
+            context_window,
             cycle_detection: toml.agent.cycle_detection,
             injection_scan_enabled,
             injection_scan_exempt,

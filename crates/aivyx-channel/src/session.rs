@@ -143,7 +143,7 @@ pub struct SessionConfig {
     /// Phase 43 — context window size in tokens for pruning. When
     /// `Some`, the planner prunes old history when estimated tokens
     /// exceed 80% of this value. `None` disables pruning.
-    pub context_window_tokens: Option<usize>,
+    pub context_window_tokens: Option<aivyx_core::llm_planner::ContextWindow>,
     /// Phase 43 Task 4 — optional sink for persisting pruned context
     /// summaries. When `Some`, the planner calls it whenever messages
     /// are dropped during context-window pruning. `None` means pruned
@@ -222,7 +222,7 @@ pub struct AgentStackSpec {
     pub tool_allowlist: Option<std::collections::BTreeSet<String>>,
     pub memory_topic_prefix: Option<String>,
     pub role_overrides: Option<crate::role_overrides::SharedRoleOverrides>,
-    pub context_window_tokens: Option<usize>,
+    pub context_window_tokens: Option<aivyx_core::llm_planner::ContextWindow>,
     pub prune_sink: Option<Arc<dyn aivyx_core::llm_planner::PruneSink>>,
     pub context_provider:
         Option<Arc<dyn aivyx_core::llm_planner::ContextProvider>>,
@@ -294,7 +294,7 @@ impl AgentStackSpec {
             tool_allowlist: c.tool_allowlist.clone(),
             memory_topic_prefix: c.memory_topic_prefix.clone(),
             role_overrides: c.role_overrides.clone(),
-            context_window_tokens: c.context_window_tokens,
+            context_window_tokens: c.context_window_tokens.clone(),
             prune_sink: c.prune_sink.clone(),
             context_provider: c.context_provider.clone(),
             system_prompt_refiner: c.system_prompt_refiner.clone(),

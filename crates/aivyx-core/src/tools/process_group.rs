@@ -163,11 +163,11 @@ impl Drop for ProcessGroupGuard {
 pub(crate) enum GroupRun {
     /// The command exited; its status and everything it wrote.
     Finished(Output),
-    /// The timeout fired first. The group has been sent SIGTERM and gets
-    /// SIGKILL two seconds later; nothing that was written is returned.
-    TimedOut,
+    /// The timeout fired first. The group was ended; what it had written by
+    /// then.
+    TimedOut(Output),
     /// The cancellation token fired first (the turn was cancelled or hit
-    /// its deadline). The group was killed; what it had written by then.
+    /// its deadline). The group was ended; what it had written by then.
     Cancelled(Output),
 }
 
@@ -187,6 +187,9 @@ impl std::fmt::Display for RunError {
     }
 }
 
+/// How long an ended command gets between SIGTERM and SIGKILL.
+const STOP_GRACE: Duration = Duration::from_millis(1500);
+
 /// Run an (already confined) command under the process-group contract
 /// and capture its output. Shared by `shell.exec` and the `git.*` tools.
 ///
@@ -195,12 +198,11 @@ impl std::fmt::Display for RunError {
 /// group is killed first, which closes any pipe a background job (`cmd
 /// &`, a git hook's detached child) still holds, and then the pipes are
 /// drained. The group is also killed if this future is dropped. With
-/// `timeout`, a command still running when it fires gets SIGTERM on its
-/// whole group, then SIGKILL two seconds later. With `cancellation`, a
-/// command still running when the token fires is killed at once, and the
-/// call returns what it wrote — the turn loop waits for a running tool
-/// rather than dropping it, so without this a cancelled turn (Ctrl-C, its
-/// deadline) sat out the command's whole timeout.
+/// `timeout` or `cancellation`, a command still running when either fires is
+/// ended: SIGTERM on its whole group, so git can remove its lock files, then
+/// SIGKILL after [`STOP_GRACE`]. The call returns what it wrote. The turn loop
+/// waits for a running tool rather than dropping it, so without
+/// `cancellation` a cancelled turn sat out the command's whole timeout.
 pub(crate) async fn run_in_own_group(
     mut command: Command,
     timeout: Option<Duration>,
@@ -217,22 +219,20 @@ pub(crate) async fn run_in_own_group(
     let mut group = ProcessGroupGuard::new(&child);
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
+    // Outside `run`, so what was read survives a pipe that never closes.
+    let (out, err) = (Capture::default(), Capture::default());
 
     let run = async {
-        let (status, stdout, stderr) = tokio::join!(
+        let (status, (), ()) = tokio::join!(
             async {
                 let status = child.wait().await;
                 group.kill_now();
                 status
             },
-            read_pipe(stdout_pipe.as_mut(), MAX_CAPTURED_OUTPUT + extra_capture),
-            read_pipe(stderr_pipe.as_mut(), MAX_CAPTURED_OUTPUT + extra_capture),
+            read_pipe(stdout_pipe.as_mut(), &out, MAX_CAPTURED_OUTPUT + extra_capture),
+            read_pipe(stderr_pipe.as_mut(), &err, MAX_CAPTURED_OUTPUT + extra_capture),
         );
-        status.map(|status| Output {
-            status,
-            stdout,
-            stderr,
-        })
+        status
     };
     let mut run = Box::pin(run);
     let deadline = async {
@@ -248,7 +248,7 @@ pub(crate) async fn run_in_own_group(
         }
     };
     enum Ended {
-        Finished(std::io::Result<Output>),
+        Finished(std::io::Result<std::process::ExitStatus>),
         TimedOut,
         Cancelled,
     }
@@ -258,37 +258,48 @@ pub(crate) async fn run_in_own_group(
         () = deadline => Ended::TimedOut,
         () = cancelled => Ended::Cancelled,
     };
-    match ended {
-        Ended::Finished(result) => result.map(GroupRun::Finished).map_err(RunError::Wait),
-        Ended::Cancelled => {
-            // Killing the group ends `sh` and closes every pipe, so `run`
-            // finishes promptly with what was written so far.
-            if let Some(pgid) = pgid {
-                let _ = kill_group(pgid);
-            }
-            run.await.map(GroupRun::Cancelled).map_err(RunError::Wait)
-        }
-        Ended::TimedOut => {
+    let output = |status| Output {
+        status,
+        stdout: out.take(MAX_CAPTURED_OUTPUT + extra_capture),
+        stderr: err.take(MAX_CAPTURED_OUTPUT + extra_capture),
+    };
+    let timed_out = match ended {
+        Ended::Finished(result) => {
             drop(run);
-            // Graceful shutdown: SIGTERM the group so processes can flush
-            // and clean up, SIGKILL it two seconds later. The guard is
-            // disarmed so it doesn't SIGKILL straight away on return.
-            if let Some(pgid) = group.disarm() {
-                if let Ok(raw) = libc::pid_t::try_from(pgid) {
-                    // SAFETY: killpg with a positive group id. A group that
-                    // already exited returns ESRCH, ignored.
-                    unsafe {
-                        libc::killpg(raw, libc::SIGTERM);
-                    }
-                }
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    let _ = kill_registered(pgid);
-                });
-            }
-            Ok(GroupRun::TimedOut)
+            return result
+                .map(|status| GroupRun::Finished(output(status)))
+                .map_err(RunError::Wait);
+        }
+        Ended::TimedOut => true,
+        Ended::Cancelled => false,
+    };
+    // `run` keeps draining the pipes and reaps the command meanwhile.
+    if let Some(raw) = pgid.and_then(|p| libc::pid_t::try_from(p).ok()) {
+        // SAFETY: killpg with a positive group id. A group that already
+        // exited returns ESRCH, ignored.
+        unsafe {
+            libc::killpg(raw, libc::SIGTERM);
         }
     }
+    let mut status = tokio::time::timeout(STOP_GRACE, &mut run).await.ok();
+    if status.is_none() {
+        if let Some(pgid) = pgid {
+            let _ = kill_group(pgid);
+        }
+        // A process that left the group may still hold a pipe: don't wait for
+        // it past this.
+        status = tokio::time::timeout(Duration::from_secs(1), &mut run).await.ok();
+    }
+    drop(run);
+    let status = match status {
+        Some(result) => result.map_err(RunError::Wait)?,
+        None => std::os::unix::process::ExitStatusExt::from_raw(libc::SIGKILL),
+    };
+    Ok(if timed_out {
+        GroupRun::TimedOut(output(status))
+    } else {
+        GroupRun::Cancelled(output(status))
+    })
 }
 
 /// How [`run_command_in_group`] ended.
@@ -313,20 +324,27 @@ pub async fn run_command_in_group(
         Ok(GroupRun::Finished(output) | GroupRun::Cancelled(output)) => {
             Ok(CommandRun::Finished(output))
         }
-        Ok(GroupRun::TimedOut) => Ok(CommandRun::TimedOut),
+        Ok(GroupRun::TimedOut(_)) => Ok(CommandRun::TimedOut),
         Err(e) => Err(e.to_string()),
     }
 }
 
-/// [`run_in_own_group`] without a timeout, as an `io::Result<Output>`
-/// like `Command::output()`. stdin is `/dev/null`.
-pub(crate) async fn confined_output(mut command: Command) -> std::io::Result<Output> {
+/// [`run_in_own_group`] as an `io::Result<Output>` like `Command::output()`,
+/// where running past `timeout` or being stopped is an error. stdin is
+/// `/dev/null`.
+pub(crate) async fn confined_output(
+    mut command: Command,
+    timeout: Duration,
+    cancellation: &CancellationToken,
+) -> std::io::Result<Output> {
     command.stdin(std::process::Stdio::null());
-    match run_in_own_group(command, None, None, 0).await {
+    match run_in_own_group(command, Some(timeout), Some(cancellation), 0).await {
         Ok(GroupRun::Finished(output)) => Ok(output),
-        Ok(GroupRun::TimedOut | GroupRun::Cancelled(_)) => {
-            unreachable!("no timeout or cancellation was set")
-        }
+        Ok(GroupRun::TimedOut(_)) => Err(std::io::Error::other(format!(
+            "stopped after {} seconds without finishing",
+            timeout.as_secs()
+        ))),
+        Ok(GroupRun::Cancelled(_)) => Err(std::io::Error::other("stopped with the turn")),
         Err(RunError::Spawn(e) | RunError::Wait(e)) => Err(e),
     }
 }
@@ -335,34 +353,48 @@ pub(crate) async fn confined_output(mut command: Command) -> std::io::Result<Out
 /// without end (a build log, `yes`) must not grow the daemon without bound.
 pub(crate) const MAX_CAPTURED_OUTPUT: usize = 1024 * 1024;
 
-/// Read a child's captured pipe to EOF, keeping only the last `keep` bytes
-/// while reading ([`MAX_CAPTURED_OUTPUT`], plus the margin a caller that
-/// scrubs secrets asks for). A read error ends the capture early with what
-/// was read so far — the command's own exit status is what the caller acts
-/// on, not a broken pipe.
-async fn read_pipe<R: tokio::io::AsyncRead + Unpin>(pipe: Option<&mut R>, keep: usize) -> Vec<u8> {
-    use tokio::io::AsyncReadExt;
-    let mut buf = Vec::new();
-    if let Some(pipe) = pipe {
-        let mut chunk = vec![0u8; 64 * 1024];
-        loop {
-            match pipe.read(&mut chunk).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    buf.extend_from_slice(&chunk[..n]);
-                    if buf.len() > 2 * keep {
-                        let excess = buf.len() - keep;
-                        buf.drain(..excess);
-                    }
-                }
-            }
-        }
-        if buf.len() > keep {
+/// The tail of one output stream, filled by [`read_pipe`].
+#[derive(Default)]
+struct Capture(std::sync::Mutex<Vec<u8>>);
+
+impl Capture {
+    /// Add `bytes`, keeping only about the last `keep` of everything.
+    fn push(&self, bytes: &[u8], keep: usize) {
+        let mut buf = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        buf.extend_from_slice(bytes);
+        if buf.len() > 2 * keep {
             let excess = buf.len() - keep;
             buf.drain(..excess);
         }
     }
-    buf
+
+    /// The last `keep` bytes captured.
+    fn take(&self, keep: usize) -> Vec<u8> {
+        let mut buf = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        if buf.len() > keep {
+            let excess = buf.len() - keep;
+            buf.drain(..excess);
+        }
+        buf
+    }
+}
+
+/// Read a child's captured pipe to EOF into `into`, which keeps only its last
+/// `keep` bytes ([`MAX_CAPTURED_OUTPUT`], plus the margin a caller that
+/// scrubs secrets asks for). A read error ends the capture early with what
+/// was read so far — the command's own exit status is what the caller acts
+/// on, not a broken pipe.
+async fn read_pipe<R: tokio::io::AsyncRead + Unpin>(
+    pipe: Option<&mut R>,
+    into: &Capture,
+    keep: usize,
+) {
+    use tokio::io::AsyncReadExt;
+    let Some(pipe) = pipe else { return };
+    let mut chunk = vec![0u8; 64 * 1024];
+    while let Ok(n @ 1..) = pipe.read(&mut chunk).await {
+        into.push(&chunk[..n], keep);
+    }
 }
 
 /// A captured stream as text. With a scrubber (the call carries secrets) a

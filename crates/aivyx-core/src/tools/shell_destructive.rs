@@ -23,7 +23,9 @@
 //!   `chown -R`
 //! - git history and work tree: `reset --hard`, `clean`, forced or deleting
 //!   `push`, `checkout -f/--/.`, `restore`, `stash drop/clear`,
-//!   `branch -D`, `reflog expire`, `gc --prune`
+//!   `branch -D`, `reflog expire`, `gc --prune`, `commit --amend`
+//! - build output, containers and services: `make clean` and its like,
+//!   `docker volume rm`, `kubectl delete`, `systemctl disable`, package removal
 
 use std::path::Path;
 
@@ -48,6 +50,7 @@ const WRAPPERS: &[(&str, &[&str])] = &[
     ("unbuffer", &[]),
     ("busybox", &[]),
     ("watch", &["-n", "-d"]),
+    ("coproc", &[]),
 ];
 
 /// Wrappers and tools that run a command through option syntax too varied to
@@ -329,7 +332,11 @@ impl State<'_> {
         // Wrappers: the rest of the words are a command.
         if let Some((_, value_flags)) = WRAPPERS.iter().find(|(n, _)| *n == name) {
             let mut i = 0;
-            let mut positionals_to_skip = usize::from(name == "timeout"); // the duration
+            // The duration of `timeout`, the name in `coproc NAME { ...; }`.
+            let mut positionals_to_skip = usize::from(
+                name == "timeout"
+                    || (name == "coproc" && args.get(1).is_some_and(|w| w.text == "{")),
+            );
             while i < args.len() {
                 let w = &args[i];
                 if name == "env" && w.text.contains('=') && !w.text.starts_with('-') {
@@ -366,6 +373,15 @@ impl State<'_> {
                 return None;
             }
             return Some(format!("`{name}` runs a command this check cannot parse"));
+        }
+
+        // `trap 'cmd' EXIT` runs its text later.
+        if name == "trap" {
+            let action = args.iter().find(|w| w.quoted || !matches!(w.text.as_str(), "--" | "-p" | "-l"))?;
+            if action.dynamic {
+                return Some("a `trap` command it cannot see".into());
+            }
+            return self.scan(&action.text, depth + 1);
         }
 
         // In git-only mode nothing below matters except the shells and `eval`
@@ -548,6 +564,58 @@ impl State<'_> {
             }
             "mv" | "cp" | "install" | "ln" => self.check_move_like(name, args, &positionals(), &flag),
             "git" => self.check_git(args),
+            "make" | "gmake" | "just" | "task" | "ninja" | "npm" | "pnpm" | "yarn" | "gradle"
+            | "gradlew" | "mvn" | "cargo" => positionals()
+                .iter()
+                .find(|w| {
+                    w.text.split([':', '-', '_', '.']).any(|part| {
+                        matches!(part, "clean" | "distclean" | "mrproper" | "purge" | "uninstall")
+                    })
+                })
+                .map(|w| format!("`{name} {}` removes files", w.text)),
+            "docker" | "podman" | "nerdctl" | "docker-compose" | "podman-compose" => {
+                let pos = positionals();
+                // The subcommand, or the one under `volume`, `system`, ….
+                let named = pos
+                    .iter()
+                    .take(2)
+                    .find(|w| matches!(w.text.as_str(), "rm" | "rmi" | "prune" | "remove"));
+                if let Some(w) = named {
+                    return Some(format!("`{name} … {}` removes containers, images or data", w.text));
+                }
+                (pos.iter().any(|w| w.text == "down") && has_flag('v', "--volumes"))
+                    .then(|| format!("`{name} down -v` deletes the stored data"))
+            }
+            "kubectl" | "oc" | "helm" | "terraform" | "tofu" => positionals()
+                .iter()
+                .take(1)
+                .find(|w| matches!(w.text.as_str(), "delete" | "drain" | "uninstall" | "destroy"))
+                .map(|w| format!("`{name} {}` removes running resources", w.text)),
+            "systemctl" => positionals()
+                .iter()
+                .take(1)
+                .find(|w| {
+                    matches!(
+                        w.text.as_str(),
+                        "stop" | "disable" | "mask" | "kill" | "poweroff" | "reboot" | "halt"
+                            | "suspend" | "hibernate" | "isolate"
+                    )
+                })
+                .map(|w| format!("`systemctl {}` stops a service or the computer", w.text)),
+            "shutdown" | "reboot" | "poweroff" | "halt" => {
+                Some(format!("`{name}` stops the computer"))
+            }
+            "apt" | "apt-get" | "dnf" | "yum" | "zypper" | "brew" | "flatpak" | "snap" => positionals()
+                .iter()
+                .take(1)
+                .find(|w| {
+                    matches!(w.text.as_str(), "remove" | "purge" | "autoremove" | "erase" | "uninstall")
+                })
+                .map(|w| format!("`{name} {}` removes software", w.text)),
+            "pacman" | "yay" | "paru" => args
+                .iter()
+                .any(|w| flag(w) && (w.text.starts_with("-R") || w.text == "--remove"))
+                .then(|| format!("`{name} -R` removes software")),
             _ => None,
         }
     }
@@ -795,6 +863,20 @@ impl State<'_> {
             "gc" => any(&|t| t.starts_with("--prune"))
                 .then_some("`git gc --prune` removes unreachable objects"),
             "update-ref" => any(&|t| t == "-d").then_some("`git update-ref -d` deletes a ref"),
+            "commit" => any(&|t| t == "--amend").then_some("`git commit --amend` rewrites the last commit"),
+            "pull" => any(&|t| {
+                t == "-r" || t == "--rebase" || (t.starts_with("--rebase=") && t != "--rebase=false")
+            })
+            .then_some("`git pull --rebase` rewrites local commits"),
+            "submodule" => any(&|t| t == "foreach")
+                .then_some("`git submodule foreach` runs a command in every submodule"),
+            "bisect" => any(&|t| t == "run").then_some("`git bisect run` runs a command at each step"),
+            "checkout-index" => any(&|t| {
+                t == "--force" || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('f'))
+            })
+            .then_some("`git checkout-index -f` overwrites files"),
+            "read-tree" => any(&|t| t == "--reset" || t == "-u")
+                .then_some("`git read-tree` would overwrite the index or files"),
             "rebase" | "filter-branch" | "filter-repo" => {
                 Some("it rewrites git history")
             }
@@ -1264,6 +1346,58 @@ mod tests {
             "FOO=1 make test",
             "for f in a b; do echo $f; done",
             "cat <<EOF\nhello rm -rf\nEOF",
+        ] {
+            assert!(!asks(c), "should not ask: {c:?}");
+        }
+    }
+
+    #[test]
+    fn deferred_commands_and_removals_by_other_tools_ask() {
+        for c in [
+            "trap 'rm -rf src' EXIT",
+            "coproc rm -rf src",
+            "coproc CLEAN { rm -rf src; }",
+            "git submodule foreach 'rm -rf .'",
+            "git bisect run rm -rf src",
+            "git commit --amend -m x",
+            "git pull --rebase",
+            "git checkout-index -f -a",
+            "git read-tree --reset -u HEAD",
+            "make clean",
+            "make -j4 dist-clean",
+            "npm run clean",
+            "npm run build:clean",
+            "cargo clean",
+            "docker rm x",
+            "docker volume rm data",
+            "docker compose down -v",
+            "podman system prune -af",
+            "kubectl delete ns prod",
+            "systemctl disable --now sshd",
+            "sudo systemctl stop nginx",
+            "pacman -Rns x",
+            "apt-get remove x",
+        ] {
+            assert!(asks(c), "should ask: {c:?}");
+        }
+        for c in [
+            "trap 'echo bye' EXIT",
+            "trap - EXIT",
+            "make test",
+            "make cleaner-docs",
+            "npm run build",
+            "cargo build",
+            "docker run --rm alpine ls",
+            "docker compose down",
+            "podman ps",
+            "kubectl get pods",
+            "systemctl status sshd",
+            "git commit -m 'amend the docs'",
+            "git pull",
+            "git pull --rebase=false",
+            "git bisect start",
+            "git submodule update --init",
+            "pacman -Qi x",
         ] {
             assert!(!asks(c), "should not ask: {c:?}");
         }

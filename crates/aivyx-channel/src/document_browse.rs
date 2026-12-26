@@ -189,7 +189,8 @@ fn temp_name() -> String {
 }
 
 /// Write `content` to `rel` under `root` (create or, with `overwrite`, replace).
-/// Atomic (temp-file + rename), 0644. Refuses to clobber an existing path unless
+/// Atomic (temp-file + rename); a new file is 0644, a replaced one keeps its
+/// permissions. Refuses to clobber an existing path unless
 /// `overwrite`, and never replaces a directory with a file.
 pub fn write_file(
     root: &Path,
@@ -210,11 +211,28 @@ pub fn write_file(
         .parent()
         .ok_or_else(|| BrowseError::Io("target has no parent".into()))?;
     let tmp = parent.join(temp_name());
-    std::fs::write(&tmp, content.as_bytes()).map_err(|e| BrowseError::Io(e.to_string()))?;
+    // A replaced file keeps its permissions.
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(&target).map_or(0o644, |m| m.permissions().mode() & 0o777)
+    };
+    std::fs::write(&tmp, "").map_err(|e| BrowseError::Io(e.to_string()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644));
+        // Write access for us until the content is in, even for a read-only file.
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode | 0o200));
+    }
+    let written = std::fs::write(&tmp, content.as_bytes());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode));
+    }
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(BrowseError::Io(e.to_string()));
     }
     std::fs::rename(&tmp, &target).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);

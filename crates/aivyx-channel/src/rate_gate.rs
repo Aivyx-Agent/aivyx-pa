@@ -46,8 +46,8 @@ impl ChannelRateGate {
 }
 
 impl RateGate for ChannelRateGate {
-    fn admit_tool_call(&self, tool: &str) -> Result<(), String> {
-        match self.limiter.check(tool, Instant::now()) {
+    fn admit_tool_call(&self, turn: aivyx_core::TurnId, tool: &str) -> Result<(), String> {
+        match self.limiter.check(&turn.to_string(), tool, Instant::now()) {
             RateVerdict::Ok => Ok(()),
             RateVerdict::Alert(reason) => {
                 eprintln!("aivyx-pa rate-limit: {reason} (alert — proceeding)");
@@ -55,10 +55,6 @@ impl RateGate for ChannelRateGate {
             }
             RateVerdict::Deny(reason) => Err(reason),
         }
-    }
-
-    fn begin_turn(&self) {
-        self.limiter.reset_turn();
     }
 }
 
@@ -84,19 +80,20 @@ mod tests {
     }
 
     #[test]
-    fn deny_blocks_after_cap_and_begin_turn_resets() {
+    fn deny_blocks_after_the_cap_and_each_turn_has_its_own() {
         let cfg = RateLimitConfig {
             default_per_turn_per_tool: Some(2),
             on_exceeded: RateAction::Deny,
             ..Default::default()
         };
         let gate = ChannelRateGate::new(cfg).unwrap();
-        assert!(gate.admit_tool_call("web.fetch").is_ok());
-        assert!(gate.admit_tool_call("web.fetch").is_ok());
-        assert!(gate.admit_tool_call("web.fetch").is_err(), "3rd over the cap of 2");
-        // a new turn resets the per-turn quota
-        gate.begin_turn();
-        assert!(gate.admit_tool_call("web.fetch").is_ok());
+        let (turn, other) = (aivyx_core::TurnId::new(), aivyx_core::TurnId::new());
+        assert!(gate.admit_tool_call(turn, "web.fetch").is_ok());
+        assert!(gate.admit_tool_call(turn, "web.fetch").is_ok());
+        assert!(gate.admit_tool_call(turn, "web.fetch").is_err(), "3rd over the cap of 2");
+        // another turn has its own quota, and starting one frees nothing here
+        assert!(gate.admit_tool_call(other, "web.fetch").is_ok());
+        assert!(gate.admit_tool_call(turn, "web.fetch").is_err());
     }
 
     #[test]
@@ -112,8 +109,9 @@ mod tests {
             ..Default::default()
         };
         let gate = ChannelRateGate::new(cfg).unwrap();
+        let turn = aivyx_core::TurnId::new();
         for _ in 0..5 {
-            assert!(gate.admit_tool_call("shell.exec").is_ok(), "alert never blocks");
+            assert!(gate.admit_tool_call(turn, "shell.exec").is_ok(), "alert never blocks");
         }
     }
 }

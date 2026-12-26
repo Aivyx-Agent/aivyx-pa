@@ -189,6 +189,8 @@ mod profile;
 mod role;
 #[path = "aivyx_modules/repl_daemon.rs"]
 mod repl_daemon;
+#[path = "aivyx_modules/context_window.rs"]
+mod context_window;
 #[path = "aivyx_modules/routing.rs"]
 mod routing;
 #[path = "aivyx_modules/skills.rs"]
@@ -8019,6 +8021,7 @@ async fn run_async(
         // `[agent] max_reply_tokens` — every turn's reply limit (was a fixed
         // 1024), and the budget gate's worst-case estimate.
         max_reply_tokens,
+        context_window: config_context_window,
         // `[agent] cycle_detection` — arm the small-cycle breaker; mapped to
         // an `Option<CycleConfig>` at each agent-construction site below.
         cycle_detection,
@@ -8295,23 +8298,6 @@ async fn run_async(
     let memory_topic_prefix: Option<String> = role.memory_topic_prefix.value;
 
     // ---- Provider -----------------------------------------------------
-    // Planner pruning budget = the REAL context, not the provider-class
-    // default. Vitrine chat testing (2026-07-05) caught the gap live:
-    // the Ollama default is a conservative 8k, so with `[ollama]
-    // num_ctx = 16384` the planner both pruned too early on normal
-    // turns AND let un-prunable fat turns sail past the actual window
-    // (Ollama truncates server-side — silently, from the front, where
-    // the system prompt lives). An explicit num_ctx is authoritative;
-    // auto-num_ctx (Chapter P) is negotiated per-request inside the
-    // provider where the binary can't see it, so the conservative
-    // default stands for that case.
-    let planner_context_window: usize = match provider_kind.value {
-        ProviderKind::Ollama => config_ollama_options
-            .num_ctx
-            .map(|n| n as usize)
-            .unwrap_or_else(|| provider_kind.value.default_context_window()),
-        _ => provider_kind.value.default_context_window(),
-    };
     // Track the Ollama base URL for tool registration (Phase 36).
     let mut ollama_base_url_for_tools: Option<String> = None;
     let mut llamacpp_base_url_for_kvcache: Option<String> = None;
@@ -8580,6 +8566,22 @@ async fn run_async(
             Arc::new(p)
         }
     };
+
+    // ---- Context window -----------------------------------------------
+    // What the planner trims the conversation to: a setting when there is
+    // one, else what the model server says it serves.
+    let configured_window = config_context_window.map(|n| n as usize).or(match provider_kind.value {
+        ProviderKind::Ollama => config_ollama_options.num_ctx.map(|n| n as usize),
+        ProviderKind::MistralRs => config_mistralrs_options.max_seq_len,
+        _ => None,
+    });
+    let planner_context_window = context_window::resolve(
+        configured_window,
+        provider_kind.value,
+        routing::backend_url(provider_kind.value, routing_base_url.as_deref()),
+        &model,
+    )
+    .await;
 
     // ---- kvcache (Task 5) — build the shared slot pool + slot store, ----
     // only when this run actually selected the LlamaCpp provider. The
@@ -11105,6 +11107,7 @@ async fn run_async(
     // clone of the fs root (a `move` closure can't borrow the outer one).
     let prompt_fs_root_cf = prompt_fs_root.clone();
     let child_confirm_all_areas = confirm_all_areas.clone();
+    let context_window_for_factory = planner_context_window.clone();
     let child_factory: Arc<ChildAgentFactory> = Arc::new(move |target: &str| {
         // Resolve the target role. `roles` is the same validated
         // map the parent was built against, so a missing key is a
@@ -11202,7 +11205,7 @@ async fn run_async(
             .with_system_prompt(child_system_prompt)
             .with_max_tokens(max_tokens_for_factory)
             .with_tool_allowlist(child_tool_allowlist.clone())
-            .with_context_window(planner_context_window)
+            .with_context_window(context_window_for_factory.clone())
             .with_prune_sink(Arc::new(aivyx_channel::prune_sink::MemoryPruneSink::new(
                 Arc::clone(&memory_for_factory),
             )))
@@ -11567,7 +11570,7 @@ async fn run_async(
             .with_system_prompt(system_prompt)
             .with_max_tokens(max_reply_tokens)
             .with_tool_allowlist(tool_allowlist)
-            .with_context_window(planner_context_window)
+            .with_context_window(planner_context_window.clone())
             .with_prune_sink(Arc::new(aivyx_channel::prune_sink::MemoryPruneSink::new(
                 Arc::clone(&memory),
             )))
@@ -12776,7 +12779,7 @@ async fn run_async(
                 memory_topic_prefix,
                 role_overrides: Some(shared_role_overrides),
                 prompt_refresher: Some(prompt_refresher),
-                context_window_tokens: Some(planner_context_window),
+                context_window_tokens: Some(planner_context_window.clone()),
                 prune_sink: Some(Arc::new(aivyx_channel::prune_sink::MemoryPruneSink::new(
                     Arc::clone(&memory),
                 ))),
@@ -13635,7 +13638,7 @@ async fn run_async(
                     memory_topic_prefix,
                     role_overrides: Some(shared_role_overrides.clone()),
                     prompt_refresher: Some(prompt_refresher),
-                    context_window_tokens: Some(planner_context_window),
+                    context_window_tokens: Some(planner_context_window.clone()),
                     prune_sink: Some(Arc::new(aivyx_channel::prune_sink::MemoryPruneSink::new(
                         Arc::clone(&memory),
                     ))),

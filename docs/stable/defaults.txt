@@ -132,6 +132,7 @@ turn_timeout_secs = None
 reasoning_effort = None
 model_entry = None
 max_reply_tokens = 4096
+context_window = None
 cycle_detection = None
 conversation_history_turns = 8
 voice_options.asr_engine = None (build-time feature)

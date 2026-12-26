@@ -3998,18 +3998,6 @@ fn provider_kind_display() {
 }
 
 #[test]
-fn provider_kind_default_context_window_groups_local_llm_providers() {
-    // Phase 133 audit — every local-LLM provider gets the same
-    // conservative 8000-token default. Models vary widely and
-    // operators routinely override via config.
-    assert_eq!(ProviderKind::Ollama.default_context_window(), 8_000);
-    assert_eq!(ProviderKind::LlamaCpp.default_context_window(), 8_000);
-    assert_eq!(ProviderKind::Jan.default_context_window(), 8_000);
-    // A local OpenAI-compatible server keeps its 1.x default.
-    assert_eq!(ProviderKind::OpenAi.default_context_window(), 128_000);
-}
-
-#[test]
 fn llamacpp_provider_from_env() {
     let env = EnvScope::new();
     env.set("AIVYX_PA_PROVIDER", "llamacpp");
@@ -4414,11 +4402,6 @@ fn provider_kind_mistralrs_is_in_process_and_not_openai_compat() {
 }
 
 #[test]
-fn mistralrs_default_context_window_matches_other_local_providers() {
-    assert_eq!(ProviderKind::MistralRs.default_context_window(), 8_000);
-}
-
-#[test]
 fn mistralrs_display_canonical_form() {
     assert_eq!(ProviderKind::MistralRs.to_string(), "mistralrs");
 }
@@ -4562,11 +4545,6 @@ fn provider_kind_broker_is_openai_compatible_and_not_in_process() {
 }
 
 #[test]
-fn broker_default_context_window_matches_other_local_providers() {
-    assert_eq!(ProviderKind::Broker.default_context_window(), 8_000);
-}
-
-#[test]
 fn broker_display_canonical_form() {
     assert_eq!(ProviderKind::Broker.to_string(), "broker");
 }
@@ -4643,7 +4621,6 @@ fn lemonade_validate_does_not_require_api_key() {
 fn provider_kind_lemonade_is_a_local_openai_compatible_provider() {
     assert!(ProviderKind::Lemonade.is_openai_compatible());
     assert!(!ProviderKind::Lemonade.is_in_process());
-    assert_eq!(ProviderKind::Lemonade.default_context_window(), 8_000);
     assert_eq!(ProviderKind::Lemonade.to_string(), "lemonade");
 }
 
@@ -14111,6 +14088,21 @@ fn max_reply_tokens_defaults_to_4096_and_takes_an_override() {
     ));
 }
 
+/// `[agent] context_window` is unset by default (the model server is asked)
+/// and refuses a size no agent prompt fits in.
+#[test]
+fn context_window_is_optional_and_has_a_floor() {
+    let _env = EnvScope::new();
+    assert_eq!(load_with_toml("\n[agent]\n", "ctx-default").context_window, None);
+    let set = load_with_toml("\n[agent]\ncontext_window = 32768\n", "ctx-set");
+    assert_eq!(set.context_window, Some(32768));
+    assert!(set.warnings.is_empty(), "{:?}", set.warnings);
+    assert!(matches!(
+        load_with_toml_result("\n[agent]\ncontext_window = 100\n", "ctx-small"),
+        Err(ConfigError::Invalid { field: "agent.context_window", .. })
+    ));
+}
+
 /// Task 5c re-review: a `[[schedule]]` / `[[webhook]]` / `[[file_watch]]`
 /// with no `role` runs as the active role, so a config whose only role
 /// isn't `default` loads without a `role` on each trigger; a named role is
@@ -14234,6 +14226,7 @@ const DEFAULT_FIELD_KEYS: &[(&str, &str)] = &[
     ("loop_config", "loop"),
     ("matrix", "matrix"),
     ("max_reply_tokens", "agent.max_reply_tokens"),
+    ("context_window", "agent.context_window"),
     ("mcp_servers", "mcp_server"),
     ("memory_canonicalize_topics", "memory.canonicalize_topics"),
     ("memory_max_per_topic", "memory.max_per_topic"),

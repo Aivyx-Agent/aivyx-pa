@@ -1,0 +1,45 @@
+# Amendment A29 — Stop, Failed Output and Approved Calls
+
+**Date:** 2026-12-26
+**Phase:** Core audit fixes (after aivyx-pa 2.6.0).
+**Amends:** **D1** (the turn loop contract): what Stop does to calls that have
+not started, how a failed call's text reaches the model, and which calls a
+rate limit counts. The rate gate's interface.
+**Leaves unchanged:** D2–D7, every capability check and its order, the audit
+event set, the outcome types, and the rest of the amendments.
+
+---
+
+## Why
+
+An audit of the core (2026-12-26) found that a stopped turn still ran the
+file changes waiting in its batch, and that a tool server could put
+instructions in an error message without passing the checks its normal output
+passes.
+
+## Stop
+
+- A call that has not started when the turn is stopped, or its deadline
+  passes, never starts. The model's record says it was not run. It leaves no
+  `ToolCall` audit entry, because nothing was done.
+- After a stop nobody is asked for approval, and the refusal is forgotten: the
+  operator's next message can't approve what they just stopped.
+- A running command (`shell.exec`, `git.*`) gets SIGTERM and, 1.5 seconds
+  later, SIGKILL, so git can remove its lock files. `git.*` has a limit of ten
+  minutes per command, hooks included.
+
+## Failed output
+
+The error text of a tool whose output is untrusted is scanned (Picket) and
+marked as data (Bulwark), like its normal output. A hit ends the turn for
+review. People see the tool's own words without the marking.
+
+## Approvals and limits
+
+- A call that waited for approval counts once against the rate limits, not
+  again when it runs. Steps of a playbook still count one by one.
+- Per-turn limits belong to the turn. `RateGate::admit_tool_call` takes the
+  turn's id and `begin_turn` is gone: with turns running side by side, one
+  starting used to clear the counts of the others.
+- If an approved call's output trips Picket, a playbook approved after it in
+  the same batch starts tainted (A28).

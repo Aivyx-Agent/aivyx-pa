@@ -133,17 +133,25 @@ impl RateVerdict {
 /// Mutable counters, behind one lock.
 #[derive(Default)]
 struct State {
-    /// Per-tool call count for the current turn.
-    turn_per_tool: HashMap<String, u32>,
-    /// Total tool calls in the current turn.
-    turn_total: u32,
+    /// The counts of the turns seen last, oldest first.
+    turns: VecDeque<(String, TurnCounts)>,
     /// Sliding-window call timestamps, per tool (only tools with a window).
     window: HashMap<String, VecDeque<Instant>>,
 }
 
+/// How many turns' counts are kept: far more than run at once.
+const TURNS_KEPT: usize = 1024;
+
+/// One turn's tool calls.
+#[derive(Debug, Default)]
+struct TurnCounts {
+    per_tool: HashMap<String, u32>,
+    total: u32,
+}
+
 /// Evaluates tool calls against [`RateLimitConfig`], holding the per-turn and
-/// sliding-window counters. One instance per daemon (shared across turns); the
-/// turn loop calls [`reset_turn`](RateLimiter::reset_turn) at each turn boundary.
+/// sliding-window counters. One instance per daemon, shared by turns that run
+/// side by side: each turn's quotas are its own.
 pub struct RateLimiter {
     config: RateLimitConfig,
     state: Mutex<State>,
@@ -161,14 +169,6 @@ impl RateLimiter {
         &self.config
     }
 
-    /// Clear the per-turn counters at a turn boundary. The sliding window
-    /// persists across turns (it bounds *sustained* rate, not per-turn bursts).
-    pub fn reset_turn(&self) {
-        let mut state = self.state.lock().expect("rate-limit lock");
-        state.turn_per_tool.clear();
-        state.turn_total = 0;
-    }
-
     /// The effective sliding-window length for a tool.
     fn window_len(tcfg: &ToolRateConfig) -> Duration {
         Duration::from_secs(tcfg.window_secs.unwrap_or(DEFAULT_WINDOW_SECS))
@@ -184,15 +184,15 @@ impl RateLimiter {
 
     /// Evaluate `tool` against every configured limit (does not mutate). The
     /// most severe verdict wins; the reason names the breached limit.
-    fn evaluate(&self, tool: &str, state: &State, now: Instant) -> RateVerdict {
+    fn evaluate(&self, tool: &str, turn: &TurnCounts, state: &State, now: Instant) -> RateVerdict {
         let mut verdict = RateVerdict::Ok;
 
         // 1. per-turn total
         if let Some(cap) = self.config.per_turn_total {
-            if state.turn_total >= cap {
+            if turn.total >= cap {
                 verdict = verdict.worse(self.exceeded(format!(
                     "per-turn tool-call cap reached: {} of {cap}",
-                    state.turn_total
+                    turn.total
                 )));
             }
         }
@@ -205,7 +205,7 @@ impl RateLimiter {
             .and_then(|t| t.per_turn)
             .or(self.config.default_per_turn_per_tool);
         if let Some(cap) = per_tool_cap {
-            let used = state.turn_per_tool.get(tool).copied().unwrap_or(0);
+            let used = turn.per_tool.get(tool).copied().unwrap_or(0);
             if used >= cap {
                 verdict = verdict.worse(self.exceeded(format!(
                     "per-turn cap for `{tool}` reached: {used} of {cap}"
@@ -234,13 +234,13 @@ impl RateLimiter {
         verdict
     }
 
-    /// Pre-call gate. Evaluates `tool` at `now` against the configured limits;
+    /// Pre-call gate for a call in `turn`. Evaluates `tool` at `now` against the configured limits;
     /// when the call may proceed (`Ok` or `Alert`) it is **recorded** so the
     /// next check sees it. A `Deny` blocks the call and records nothing.
     ///
     /// Mirrors [`BudgetEnforcer::reserve`]: the deny path is the enforcement
     /// boundary; `Alert` still proceeds (and still counts).
-    pub fn check(&self, tool: &str, now: Instant) -> RateVerdict {
+    pub fn check(&self, turn: &str, tool: &str, now: Instant) -> RateVerdict {
         let mut state = self.state.lock().expect("rate-limit lock");
 
         // Prune this tool's window to `now` so counts are current.
@@ -255,14 +255,23 @@ impl RateLimiter {
             }
         }
 
-        let verdict = self.evaluate(tool, &state, now);
+        if !state.turns.iter().any(|(t, _)| t == turn) {
+            if state.turns.len() >= TURNS_KEPT {
+                state.turns.pop_front();
+            }
+            state.turns.push_back((turn.to_string(), TurnCounts::default()));
+        }
+        // The turn is nearly always among the newest.
+        let at = state.turns.iter().rposition(|(t, _)| t == turn).expect("just added");
+        let verdict = self.evaluate(tool, &state.turns[at].1, &state, now);
         if verdict.is_denied() {
             return verdict; // blocked → do not record
         }
 
         // Ok or Alert: the call proceeds, so it counts.
-        *state.turn_per_tool.entry(tool.to_string()).or_insert(0) += 1;
-        state.turn_total += 1;
+        let counts = &mut state.turns[at].1;
+        *counts.per_tool.entry(tool.to_string()).or_insert(0) += 1;
+        counts.total += 1;
         if self
             .config
             .tools
@@ -296,7 +305,7 @@ mod tests {
         let rl = RateLimiter::new(RateLimitConfig::default());
         let t = Instant::now();
         for _ in 0..1000 {
-            assert_eq!(rl.check("web.fetch", t), RateVerdict::Ok);
+            assert_eq!(rl.check("t1", "web.fetch", t), RateVerdict::Ok);
         }
         assert!(!RateLimitConfig::default().is_active());
     }
@@ -308,13 +317,13 @@ mod tests {
         let rl = RateLimiter::new(cfg(None, Some(3), RateAction::Deny));
         let t = Instant::now();
         for i in 0..3 {
-            assert_eq!(rl.check("shell.exec", t), RateVerdict::Ok, "call {i} fits");
+            assert_eq!(rl.check("t1", "shell.exec", t), RateVerdict::Ok, "call {i} fits");
         }
-        let v = rl.check("shell.exec", t);
+        let v = rl.check("t1", "shell.exec", t);
         assert!(v.is_denied());
         assert!(v.reason().unwrap().contains("per-turn cap for `shell.exec`"));
         // A *different* tool is unaffected by shell.exec's count.
-        assert_eq!(rl.check("web.fetch", t), RateVerdict::Ok);
+        assert_eq!(rl.check("t1", "web.fetch", t), RateVerdict::Ok);
     }
 
     #[test]
@@ -326,14 +335,14 @@ mod tests {
         );
         let rl = RateLimiter::new(c);
         let t = Instant::now();
-        assert_eq!(rl.check("web.fetch", t), RateVerdict::Ok);
-        assert_eq!(rl.check("web.fetch", t), RateVerdict::Ok);
-        assert!(rl.check("web.fetch", t).is_denied(), "tighter override applies");
+        assert_eq!(rl.check("t1", "web.fetch", t), RateVerdict::Ok);
+        assert_eq!(rl.check("t1", "web.fetch", t), RateVerdict::Ok);
+        assert!(rl.check("t1", "web.fetch", t).is_denied(), "tighter override applies");
         // the default (10) still governs other tools
         for _ in 0..10 {
-            assert!(!rl.check("git.status", t).is_denied());
+            assert!(!rl.check("t1", "git.status", t).is_denied());
         }
-        assert!(rl.check("git.status", t).is_denied());
+        assert!(rl.check("t1", "git.status", t).is_denied());
     }
 
     // ---- per-turn total ----
@@ -342,19 +351,19 @@ mod tests {
     fn per_turn_total_caps_across_tools() {
         let rl = RateLimiter::new(cfg(Some(4), None, RateAction::Deny));
         let t = Instant::now();
-        assert!(!rl.check("a", t).is_denied());
-        assert!(!rl.check("b", t).is_denied());
-        assert!(!rl.check("c", t).is_denied());
-        assert!(!rl.check("d", t).is_denied());
-        let v = rl.check("e", t);
+        assert!(!rl.check("t1", "a", t).is_denied());
+        assert!(!rl.check("t1", "b", t).is_denied());
+        assert!(!rl.check("t1", "c", t).is_denied());
+        assert!(!rl.check("t1", "d", t).is_denied());
+        let v = rl.check("t1", "e", t);
         assert!(v.is_denied());
         assert!(v.reason().unwrap().contains("per-turn tool-call cap"));
     }
 
-    // ---- reset_turn ----
+    // ---- another turn ----
 
     #[test]
-    fn reset_turn_clears_per_turn_but_not_window() {
+    fn a_new_turn_has_its_own_quota_but_shares_the_window() {
         let mut c = cfg(Some(2), None, RateAction::Deny);
         c.tools.insert(
             "web.fetch".into(),
@@ -362,17 +371,18 @@ mod tests {
         );
         let rl = RateLimiter::new(c);
         let t = Instant::now();
-        assert!(!rl.check("web.fetch", t).is_denied());
-        assert!(!rl.check("web.fetch", t).is_denied());
-        assert!(rl.check("web.fetch", t).is_denied(), "per-turn total = 2 hit");
-        rl.reset_turn();
-        // per-turn total is cleared → fits again, but the window already holds
-        // 2 of its cap of 3, so only one more (the 3rd) fits …
-        assert!(!rl.check("web.fetch", t).is_denied());
-        // … and the 4th hits the sliding-window cap, not the (reset) per-turn one.
-        let v = rl.check("web.fetch", t);
+        assert!(!rl.check("t1", "web.fetch", t).is_denied());
+        assert!(!rl.check("t1", "web.fetch", t).is_denied());
+        assert!(rl.check("t1", "web.fetch", t).is_denied(), "per-turn total = 2 hit");
+        // another turn's total is its own → fits again, but the window already
+        // holds 2 of its cap of 3, so only one more (the 3rd) fits …
+        assert!(!rl.check("t2", "web.fetch", t).is_denied());
+        // … and the 4th hits the sliding-window cap, not a per-turn one.
+        let v = rl.check("t2", "web.fetch", t);
         assert!(v.is_denied());
         assert!(v.reason().unwrap().contains("sliding-window"));
+        // The first turn's count is untouched by the second.
+        assert!(rl.check("t1", "git.status", t).is_denied());
     }
 
     // ---- sliding window ----
@@ -386,12 +396,12 @@ mod tests {
         );
         let rl = RateLimiter::new(c);
         let t0 = Instant::now();
-        assert!(!rl.check("web.fetch", t0).is_denied());
-        assert!(!rl.check("web.fetch", t0 + Duration::from_secs(5)).is_denied());
+        assert!(!rl.check("t1", "web.fetch", t0).is_denied());
+        assert!(!rl.check("t1", "web.fetch", t0 + Duration::from_secs(5)).is_denied());
         // third within 30s → over the window cap of 2
-        assert!(rl.check("web.fetch", t0 + Duration::from_secs(10)).is_denied());
+        assert!(rl.check("t1", "web.fetch", t0 + Duration::from_secs(10)).is_denied());
         // once the first two age out (>30s past them) → fits again
-        assert!(!rl.check("web.fetch", t0 + Duration::from_secs(40)).is_denied());
+        assert!(!rl.check("t1", "web.fetch", t0 + Duration::from_secs(40)).is_denied());
     }
 
     // ---- alert action ----
@@ -400,11 +410,11 @@ mod tests {
     fn alert_action_never_denies_and_keeps_counting() {
         let rl = RateLimiter::new(cfg(Some(2), None, RateAction::Alert));
         let t = Instant::now();
-        assert_eq!(rl.check("x", t), RateVerdict::Ok);
-        assert_eq!(rl.check("x", t), RateVerdict::Ok);
+        assert_eq!(rl.check("t1", "x", t), RateVerdict::Ok);
+        assert_eq!(rl.check("t1", "x", t), RateVerdict::Ok);
         // over the cap, but action is Alert → warn + proceed, every time
         for _ in 0..5 {
-            match rl.check("x", t) {
+            match rl.check("t1", "x", t) {
                 RateVerdict::Alert(r) => assert!(r.contains("per-turn tool-call cap")),
                 other => panic!("alert action must not deny, got {other:?}"),
             }
@@ -422,13 +432,13 @@ mod tests {
         );
         let rl = RateLimiter::new(c);
         let t0 = Instant::now();
-        assert!(!rl.check("web.fetch", t0).is_denied());
+        assert!(!rl.check("t1", "web.fetch", t0).is_denied());
         // many denials in the window — none recorded
         for s in 1..5 {
-            assert!(rl.check("web.fetch", t0 + Duration::from_secs(s)).is_denied());
+            assert!(rl.check("t1", "web.fetch", t0 + Duration::from_secs(s)).is_denied());
         }
         // the single recorded call ages out at >10s → one slot frees, fits again
-        assert!(!rl.check("web.fetch", t0 + Duration::from_secs(11)).is_denied());
+        assert!(!rl.check("t1", "web.fetch", t0 + Duration::from_secs(11)).is_denied());
     }
 
     // ---- severity ordering ----
@@ -439,8 +449,8 @@ mod tests {
         // still yields deny; reason names a breached limit.
         let rl = RateLimiter::new(cfg(Some(1), Some(5), RateAction::Deny));
         let t = Instant::now();
-        assert!(!rl.check("a", t).is_denied());
-        let v = rl.check("a", t); // total cap 1 already hit
+        assert!(!rl.check("t1", "a", t).is_denied());
+        let v = rl.check("t1", "a", t); // total cap 1 already hit
         assert!(v.is_denied());
     }
 
@@ -490,10 +500,10 @@ mod tests {
         );
         let rl = RateLimiter::new(c);
         let t0 = Instant::now();
-        assert!(!rl.check("web.fetch", t0).is_denied());
+        assert!(!rl.check("t1", "web.fetch", t0).is_denied());
         // still inside the default 60s window → denied
-        assert!(rl.check("web.fetch", t0 + Duration::from_secs(30)).is_denied());
+        assert!(rl.check("t1", "web.fetch", t0 + Duration::from_secs(30)).is_denied());
         // past 60s → fits
-        assert!(!rl.check("web.fetch", t0 + Duration::from_secs(61)).is_denied());
+        assert!(!rl.check("t1", "web.fetch", t0 + Duration::from_secs(61)).is_denied());
     }
 }

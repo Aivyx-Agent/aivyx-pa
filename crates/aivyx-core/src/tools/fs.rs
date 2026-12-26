@@ -1073,12 +1073,23 @@ impl Tool for FsWriteTool {
         // Use OpenOptions with `create_new` so we fail loudly if a
         // temp file with our UUID already exists (which shouldn't
         // happen, but makes the invariant explicit).
+        //
+        // A replaced file keeps its permissions: a private file stays
+        // private and a script stays executable. The temp file is private
+        // until then, so its content is never readable by others.
+        let keep_mode = std::fs::symlink_metadata(&canonical_target)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.permissions());
         use std::io::Write as IoWrite;
-        let mut tmp_file = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-        {
+        let mut open = std::fs::OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(unix)]
+        if keep_mode.is_some() {
+            use std::os::unix::fs::OpenOptionsExt;
+            open.mode(0o600);
+        }
+        let mut tmp_file = match open.open(&tmp_path) {
             Ok(f) => f,
             Err(e) => {
                 return ToolOutcome::Failed(AivyxError::Tool {
@@ -1093,6 +1104,15 @@ impl Tool for FsWriteTool {
             return ToolOutcome::Failed(AivyxError::Tool {
                 tool: self.id,
                 detail: format!("write error on temp file {tmp_path:?}: {e}"),
+            });
+        }
+        if let Some(mode) = keep_mode
+            && let Err(e) = tmp_file.set_permissions(mode)
+        {
+            let _ = std::fs::remove_file(&tmp_path);
+            return ToolOutcome::Failed(AivyxError::Tool {
+                tool: self.id,
+                detail: format!("cannot keep the permissions of {canonical_target:?}: {e}"),
             });
         }
         // Drop the file handle before rename — on Windows rename
@@ -1927,6 +1947,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_overwritten_file_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut got = Vec::new();
+        for mode in [0o600u32, 0o755] {
+            let sb = SandboxDir::new();
+            let p = sb.write_file("x", b"old");
+            fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
+            let t = FsWriteToolConfig::new(sb.root.clone()).build().unwrap();
+            run_execute(&t, json!({"path":"x","content":"new"}));
+            got.push((format!("{mode:o}"), format!("{:o}", fs::metadata(&p).unwrap().permissions().mode() & 0o777)));
+        }
+        assert!(got.iter().all(|(a, b)| a == b), "{got:?}");
+    }
     fn build_tool(sandbox: &SandboxDir) -> FsReadTool {
         FsReadToolConfig::new(sandbox.root.clone())
             .build()

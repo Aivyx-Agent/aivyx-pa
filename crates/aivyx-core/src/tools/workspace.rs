@@ -358,7 +358,19 @@ impl Tool for WorkspaceReadTool {
             Ok(p) => p,
             Err(e) => return tool_fail(self.id, e),
         };
-        match std::fs::read(&abs) {
+        // A plain file only: opening a FIFO would wait for a writer.
+        match std::fs::metadata(&abs) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => return tool_fail(self.id, format!("{path:?} is not a file")),
+            Err(e) => return tool_fail(self.id, format!("cannot read {path:?}: {e}")),
+        }
+        let read = std::fs::File::open(&abs).and_then(|f| {
+            use std::io::Read as _;
+            let mut bytes = Vec::new();
+            f.take(MAX_WORKSPACE_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        });
+        match read {
             Ok(bytes) => {
                 let truncated = bytes.len() > MAX_WORKSPACE_BYTES;
                 let slice = &bytes[..bytes.len().min(MAX_WORKSPACE_BYTES)];
@@ -699,12 +711,30 @@ impl Tool for WorkspaceNoteTool {
 
 /// `(YYYY-MM-DD, unix_seconds)` from the system clock — dep-free civil date
 /// (Howard Hinnant's `civil_from_days`), good for any date after 1970.
+/// The computer's offset from UTC at `unix`, in seconds, so a note written in
+/// the evening is filed under the operator's own date.
+fn utc_offset_secs(unix: u64) -> i64 {
+    let Ok(t) = libc::time_t::try_from(unix) else {
+        return 0;
+    };
+    // SAFETY: `localtime_r` only writes the zeroed `tm` it is given; a null
+    // return (no usable time zone) is checked.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            return 0;
+        }
+        #[allow(clippy::useless_conversion)] // `c_long` is 32 bits on some targets
+        i64::from(tm.tm_gmtoff)
+    }
+}
+
 fn current_date_and_unix() -> (String, u64) {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let days = (secs / 86_400) as i64;
+    let days = (secs as i64 + utc_offset_secs(secs)).div_euclid(86_400);
     // civil_from_days: days since 1970-01-01 → (y, m, d).
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;

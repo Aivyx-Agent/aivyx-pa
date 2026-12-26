@@ -278,7 +278,13 @@ impl ReaderSandbox {
         final_path: &Path,
         tool: ToolId,
     ) -> Result<(), ToolOutcome> {
-        if let Err(e) = std::fs::rename(tmp_path, final_path) {
+        // A replaced file keeps its permissions.
+        let installed = std::fs::symlink_metadata(final_path)
+            .ok()
+            .filter(|m| m.is_file())
+            .map_or(Ok(()), |m| std::fs::set_permissions(tmp_path, m.permissions()))
+            .and_then(|()| std::fs::rename(tmp_path, final_path));
+        if let Err(e) = installed {
             let _ = std::fs::remove_file(tmp_path);
             return Err(fail(
                 tool,

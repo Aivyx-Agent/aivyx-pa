@@ -346,6 +346,10 @@ fn step_outcome(outcome: ToolOutcome, untrusted: bool) -> StepOutcome {
                 text,
             }
         }
+        // The run's report is fenced as a whole; a step's error isn't twice.
+        ToolOutcome::Failed(AivyxError::Tool { detail, .. }) if untrusted => {
+            fail(super::unfenced_error(&detail).to_string())
+        }
         ToolOutcome::Failed(AivyxError::Tool { detail, .. }) => fail(detail),
         ToolOutcome::Failed(e) => fail(e.to_string()),
         ToolOutcome::Denied { scope, .. } => {

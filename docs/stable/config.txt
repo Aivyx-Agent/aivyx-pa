@@ -5,6 +5,7 @@ access.confirm_destructive: bool?
 access.guard_sensitive_paths: bool?
 access.level: AccessLevel? (one of: sandbox | workspace | home | full | custom)
 access.root: str?
+agent.context_window: u32?
 agent.conversation_history_messages: u64?
 agent.conversation_history_turns: deprecated alias of agent.conversation_history_messages
 agent.cycle_detection: bool?

@@ -281,7 +281,7 @@ impl Tool for GitStatusTool {
         }
     }
 
-    async fn execute(&self, input: Value, _ctx: &ToolContext<'_>) -> ToolOutcome {
+    async fn execute(&self, input: Value, ctx: &ToolContext<'_>) -> ToolOutcome {
         let repo = match resolve_repo(&input, &self.repos) {
             Some(p) => p,
             None => {
@@ -310,7 +310,7 @@ impl Tool for GitStatusTool {
                 });
             }
         };
-        let output = match run_confined(confiner.as_ref(), command).await {
+        let output = match run_confined(confiner.as_ref(), command, ctx.cancellation).await {
             Ok(o) => o,
             Err(e) => {
                 return ToolOutcome::Failed(AivyxError::Tool {
@@ -407,7 +407,7 @@ impl Tool for GitDiffTool {
         }
     }
 
-    async fn execute(&self, input: Value, _ctx: &ToolContext<'_>) -> ToolOutcome {
+    async fn execute(&self, input: Value, ctx: &ToolContext<'_>) -> ToolOutcome {
         let repo = match resolve_repo(&input, &self.repos) {
             Some(p) => p,
             None => {
@@ -464,7 +464,7 @@ impl Tool for GitDiffTool {
                 });
             }
         };
-        let output = match run_confined(confiner.as_ref(), cmd).await {
+        let output = match run_confined(confiner.as_ref(), cmd, ctx.cancellation).await {
             Ok(o) => o,
             Err(e) => {
                 return ToolOutcome::Failed(AivyxError::Tool {
@@ -691,7 +691,7 @@ impl Tool for GitCommitTool {
         for p in &paths {
             add_cmd.arg(p);
         }
-        match run_confined(confiner.as_ref(), add_cmd).await {
+        match run_confined(confiner.as_ref(), add_cmd, ctx.cancellation).await {
             Ok(o) if o.status.success() => {}
             Ok(o) => {
                 let stderr = String::from_utf8_lossy(&o.stderr).to_string();
@@ -723,8 +723,15 @@ impl Tool for GitCommitTool {
             .arg(&repo)
             .arg("commit")
             .arg("-m")
-            .arg(message);
-        let commit_out = match run_confined(confiner.as_ref(), commit_cmd).await {
+            .arg(message)
+            // Only these paths: what the operator had already staged stays
+            // staged and out of this commit.
+            .arg("--only")
+            .arg("--");
+        for p in &paths {
+            commit_cmd.arg(p);
+        }
+        let commit_out = match run_confined(confiner.as_ref(), commit_cmd, ctx.cancellation).await {
             Ok(o) => o,
             Err(e) => {
                 return ToolOutcome::Failed(AivyxError::Tool {
@@ -762,7 +769,7 @@ impl Tool for GitCommitTool {
             .arg(&repo)
             .arg("rev-parse")
             .arg("HEAD");
-        let commit_hash = match run_confined(confiner.as_ref(), rev_parse_cmd).await {
+        let commit_hash = match run_confined(confiner.as_ref(), rev_parse_cmd, ctx.cancellation).await {
             Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
             // The commit succeeded; failing to read HEAD back is
             // non-fatal — report the commit without the hash rather
@@ -787,10 +794,13 @@ impl Tool for GitCommitTool {
 // Shared helpers
 // ---------------------------------------------------------------------------
 
+/// The longest one git command may run, hooks included.
+const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Confine `command` and run it to completion under the process-group
 /// contract (see `tools::process_group`): it leads its own group, which is
-/// killed as soon as git exits (before its pipes are drained) or this
-/// future is dropped, so a hook's background job can neither outlive the
+/// killed as soon as git exits (before its pipes are drained), the turn is
+/// stopped, [`GIT_TIMEOUT`] passes or this future is dropped, so a hook's background job can neither outlive the
 /// git call nor stall it by holding git's stderr. `process_group(0)` is
 /// set here too, not only by the confiner, so the kill is safe whatever
 /// confiner is in use. The environment is cleared to `shell.exec`'s
@@ -798,6 +808,7 @@ impl Tool for GitCommitTool {
 async fn run_confined(
     confiner: &dyn ExecutionConfiner,
     mut command: tokio::process::Command,
+    cancellation: &crate::CancellationToken,
 ) -> std::io::Result<std::process::Output> {
     command.process_group(0);
     // Same environment policy as `shell.exec`: hooks and git itself must
@@ -812,7 +823,7 @@ async fn run_confined(
     }
     // Field notes (A27): hooks run here too.
     command.env(crate::NO_FIELD_NOTES_ENV, "1");
-    confined_output(confiner.confine(command)).await
+    confined_output(confiner.confine(command), GIT_TIMEOUT, cancellation).await
 }
 
 /// Build the confiner for a git command about to run against `repo`,
@@ -1731,6 +1742,38 @@ mod git_tests {
             gone,
             "hook background job {pid} survived a cancelled git.commit"
         );
+    }
+
+    #[tokio::test]
+    async fn stop_ends_a_stuck_hook() {
+        let Some(repo) = init_temp_repo() else { return };
+        write_hook(&repo, "pre-commit", "sleep 20");
+        std::fs::write(repo.join("a.txt"), "hello").unwrap();
+        let tool = GitWriteToolConfig::new(vec![repo.clone()]).build().unwrap();
+        let channel = fresh_channel();
+        let audit = NullAuditHook;
+        let token = crate::CancellationToken::new();
+        let ctx = ToolContext { cancellation: &token, ..make_ctx(&channel, &audit) };
+        token.cancel();
+        let r = tokio::time::timeout(std::time::Duration::from_secs(5), tool.execute(
+            json!({ "repo": repo.display().to_string(), "message": "m", "paths": ["a.txt"] }), &ctx)).await;
+        std::fs::remove_dir_all(&repo).ok();
+        assert!(r.is_ok(), "still running 5 s after Stop");
+    }
+    #[tokio::test]
+    async fn a_commit_takes_only_the_named_paths() {
+        let Some(repo) = init_temp_repo() else { return };
+        std::fs::write(repo.join("a.txt"), "a").unwrap();
+        std::fs::write(repo.join("mine.txt"), "the operator's own staged work").unwrap();
+        assert!(std::process::Command::new("git").arg("-C").arg(&repo).args(["add", "mine.txt"]).status().unwrap().success());
+        let tool = GitWriteToolConfig::new(vec![repo.clone()]).build().unwrap();
+        let channel = fresh_channel();
+        let audit = NullAuditHook;
+        let ctx = make_ctx(&channel, &audit);
+        let out = tool.execute(json!({ "repo": repo.display().to_string(), "message": "m", "paths": ["a.txt"] }), &ctx).await;
+        let files = std::process::Command::new("git").arg("-C").arg(&repo).args(["show", "--name-only", "--format=", "HEAD"]).output().unwrap();
+        std::fs::remove_dir_all(&repo).ok();
+        assert_eq!(String::from_utf8_lossy(&files.stdout).trim(), "a.txt", "{out:?}");
     }
 
     #[tokio::test]
