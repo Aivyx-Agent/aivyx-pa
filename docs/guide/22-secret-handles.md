@@ -11,7 +11,7 @@ which is how the Studio runs anyway.
 
 ## Add a secret
 
-Open **Secrets** in the Studio sidebar and fill in **Add or replace a
+Open **Secrets** in the Studio, under **Settings**, and fill in **Add or replace a
 secret**:
 
 - **Name**: lowercase letters, digits, `.`, `_` and `-`, starting with a

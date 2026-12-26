@@ -1,19 +1,21 @@
 # Chatting and running missions
 
-Two screens cover the day-to-day work: **Chat** for a conversation, **Missions**
-for larger multi-step jobs.
+You work with your assistant on the **Line**, the page the Studio opens on:
+ask for something there, or hand it a larger job as a **mission**.
 
 ## Chat
 
-The **Chat** screen is a direct conversation with your assistant — type a
-message, get a reply. As it works it may use *tools* (reading a file, searching
-the web, writing to memory); you'll see each tool call as it happens.
+Write what should happen next in the box at the bottom and press Enter. Your
+message becomes a **strip**; open it to read the reply. As your assistant works
+it may use *tools* (reading a file, searching the web, writing to memory), and
+each step it takes is a strip of its own. The
+[screens page](09-screens-reference.md) explains how the Line is laid out.
 
 A few things worth knowing:
 
 - **It streams.** Replies appear as they're generated.
-- **You can cancel.** If a turn is taking too long or heading the wrong way,
-  cancel it and try again.
+- **You can stop it.** If a reply takes too long or heads the wrong way, press
+  **Stop** and try again.
 - **It remembers.** Within a conversation it keeps context; across conversations
   it draws on its long-term memory (see the Memory page).
 - **Risky steps pause.** If a reply requires something irreversible — sending a
@@ -25,9 +27,11 @@ Some actions can't be undone — deleting or overwriting one of your files,
 committing to a git repository, sending an email, placing an order. When the
 assistant wants to do one of these, it **pauses and asks you**:
 
-- **In the Studio**, an *Approval needed* card appears in Chat with what it wants
-  to do, why it's asking, and the exact details (under *Arguments*). Click
-  **Approve** or **Deny**.
+- **In the Studio**, the step is a yellow strip on the red line. It opens by
+  itself when you aren't reading another one, and shows what would happen, why
+  it's asking and the exact details. Click **Sign** to let it happen, **Send
+  back** to refuse, or **Send back with a note** to say what it should do
+  instead.
 - **In the terminal**, it shows the same thing and asks `Approve? [y/N]`. Type
   `y` to approve; Enter (or anything else) says no.
 
@@ -45,7 +49,9 @@ Enter to get back to the chat.
 ## Missions (orchestration)
 
 A **mission** is a larger goal you hand off — something that takes several steps,
-or several specialists working together. The Missions screen shows each mission's
+or several specialists working together. Write the goal in the box on the Line
+and press **Give to the team**. The mission is a strip on the Line, where you
+can pause or stop it and answer it when it waits; the Missions screen shows each mission's
 plan, progress, and any points where it's waiting on you.
 
 How a mission works:
@@ -65,5 +71,5 @@ its job needs. See the [Teams](07-teams.md) page for how that's set up.
 
 Gates are the heart of the safety model for autonomous work. The assistant can do
 all the analysis and preparation unattended, but it **stops at the consequential
-step** and waits for a human. You'll see gates both here and in Chat whenever an
-action crosses that line.
+step** and waits for a human. On the Line, **Sign** lets the mission go on, and
+**Turn down, which ends the mission** does what it says.

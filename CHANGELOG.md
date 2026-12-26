@@ -7,6 +7,16 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ### Added
 
+- The Studio opens on the **Line**: your conversation, what waits for you, what
+  is running, what was done and what comes next are strips around a red line
+  that means now. A step that waits opens by itself with everything it would
+  do, and you sign it, send it back, or send it back with a note. It replaces
+  the Command Center and the Chat screen.
+- The Studio has five places (Line, Memory, Team, Record, Settings) in place of
+  the sidebar, new colours in a dark and a light theme, and a new typeface. Old
+  addresses such as `#command` and `#chat` still work.
+- A mission started from the Studio that can't be planned puts your words back
+  in the box, so you can send them again.
 - `aivyx-pa tui` is new. Your conversation, what waits for you and what is
   next are strips around a line that means now. Replies stream in as they are
   written; what was done since your last visit, coming routines, reminders and
@@ -21,6 +31,8 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ### Fixed
 
+- The Studio connects again after the daemon restarts. Before, the page stayed
+  offline until it was loaded again.
 - Terminal UI: after a mission gate was approved, the mission's next reply was
   shown as the answer to your next message.
 

@@ -25,7 +25,7 @@ with an explicit local `base_url`, `model` and `dimensions`; until then recall i
 Browse everything your assistant has learned, organized by topic. Search by
 keyword or by meaning, and read individual entries. This is the plain,
 entry-by-entry view of its knowledge. It also carries the **Learning**
-section, which used to live on the Command Center: over its lookback window,
+section: over its lookback window,
 how many recalls were scored as helpful or not, how many entries were
 promoted (kept warm), how many personality proposals came from recall, and
 the most helpful topics.

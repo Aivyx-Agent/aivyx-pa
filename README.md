@@ -23,7 +23,7 @@ verifiable offline.
 > destination (local teams becoming a network of agents), and the
 > discipline every chapter is held against.
 
-![The Aivyx PA Studio's Command Center: readings, what needs you, what it did, and its routines coming up](docs/images/studio-command-center.png)
+![The Aivyx PA Studio: what is still to come, a step waiting for a signature on the red now line, and what was done](docs/images/studio-line.png)
 
 ## Status (v1.0.0 — source-available, BUSL-1.1, 2026-11-15)
 
@@ -81,8 +81,8 @@ aivyx-pa studio     # prints your sign-in link to the Studio (the web GUI)
 aivyx-pa doctor     # re-check the whole setup any time
 ```
 
-The **Studio** opens on the **Command Center**; **Chat** is where you
-talk to the agent, **Memory** shows what it has learned, **Documents**
+The **Studio** opens on the **Line**, where you talk to the agent, sign
+what needs you and see what it did; **Memory** shows what it has learned, **Documents**
 reads and edits files in scope, **Settings** adjusts access, autonomy
 and budgets, and **Audit** holds the HMAC-chained log (with offline
 **Verify chain**). The **Guide** screen is the in-app user guide.

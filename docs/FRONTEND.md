@@ -1,38 +1,29 @@
-# Frontend & Brand — the Stitch design system (Chapter R)
+# The Studio's design
 
-> **Status:** design contract + foundation. This is the spec Chapter R builds
-> from (mirrors `docs/ACCESS_LEVELS.md` / `docs/LOCAL_FIRST_RUN.md`).
->
-> Aivyx PA has a mature visual identity — **"Stitch"** (*The Neon Cartographer*) —
-> defined in the brand repo (`aivyx-brand/`: `brand-guidelines.md`,
-> `design-tokens.md`, 23 Stitch mockups). But the shipped web app
-> (`crates/aivyx-web`) was a minimal two-tab page with ad-hoc inline CSS. Chapter
-> R **locks Stitch into the Agent's frontend**: real tokens, self-hosted fonts, a
-> proper app-shell, a reusable component kit, and a reskin of the existing screens
-> to match the mockups — while keeping the data flow and local-first guarantees
-> untouched.
+> **Status:** sections 0 to 5 describe the Studio as it is. Sections 6 and
+> later are the contracts of the individual screens, written chapter by
+> chapter; where they name the sidebar, the Command Center, the status bar or
+> `stitch.css`, read the places, the Line and `studio.css`.
 
----
+## 0. The idea in one paragraph
 
-## 0. The brand in one paragraph
+Work is a set of paper strips on a dark desk, and a red line across it is
+*now*. What's to come is above the line, what's running or done is below, and
+what needs a person is pulled out to the right on the line itself, in yellow.
+Opening a strip shows the work. The same strips are drawn in the terminal UI,
+from the same crate (`aivyx-desk`).
 
-**Wick & Compass** (since 2026-09-12; it replaced the earlier Neon
-Cartographer look this document first described). Precision and
-instrument-grade trust: intelligence you read like a well-built gauge.
-Layered surfaces on a deep-navy (dark) or vellum (light) base, **brass**
-accents (`#c9a24b`) with a **rust** secondary (`#b5432b`), real 1px ruled
-borders rather than ghost edges, and shadows that read as cast light.
-Status colours (success / warning / error) stay separate from the brand
-accents, so a plain label is neutral and colour always means something.
-Type: **Fraunces** for headlines, **IBM Plex Sans** for body and titles,
-**IBM Plex Mono** for labels and data. The mark is **Wick**, a flame in a
-calibrated brass dial. Voice: warm, precise, direct; humour extremely dry.
+The rules that keep it so:
 
-The single source of truth for every value is `aivyx-brand/design-tokens.md`
-and `aivyx-brand/brand-guidelines.md`; `crates/aivyx-web/assets/stitch.css`
-transcribes them and never invents colours. (Sections below that name the
-older palette or fonts describe the Chapter R structure, which still
-holds; the values are Wick & Compass's.)
+- **Yellow means "needs you"**, and nothing else is yellow.
+- **Red is the now line.** A failure is a darker red, as text. There is no
+  colour for success: done is simply done.
+- **One shadow**, under the open strip.
+- **No text under 16 px**, except labels inside scaled drawings.
+- Below 720 px, a strip loses its kind field.
+
+Type is Barlow Semi Condensed, with IBM Plex Mono for code. Both are in the
+bundle.
 
 ---
 
@@ -58,30 +49,31 @@ later; it is not built here.
 
 ---
 
-## 2. App-shell layout
-
-The Studio is a classic command-center shell, driven by the layout tokens
-(`--sidebar-width: 220px`, `--status-height: 36px`, optional `--tray-width: 300px`):
+## 2. Layout
 
 ```
 ┌───────────────────────────────────────────────────────────┐
-│ Topbar:  ▌AIVYX   title / search        ● daemon   ☼ theme │
-├──────────┬────────────────────────────────────────────────┤
-│ Sidebar  │                                                 │
-│ (220px)  │   Main view                                     │
-│ logomark │   (Missions · Chat · …)                         │
-│  ▸ nav   │                                                 │
-│  items   │                          [optional context tray]│
-├──────────┴────────────────────────────────────────────────┤
-│ StatusBar (36px):  mono daemon/agent status · model · …    │
+│ mark  Saturday 26 December     Line Memory Team Record …  │
+│ Today  Missions  Board  …                    Search  Help │
+├───────────────────────────────────────────────────────────┤
+│  strips still to come                                     │
+│            ┌─ a strip that needs you ─────────────────────┤
+│━━ 09:41, now ━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 1 waiting ━━━━━━│
+│  strips running, then done                                │
+├───────────────────────────────────────────────────────────┤
+│ Write a strip  [                    ] Give to team  Send  │
 └───────────────────────────────────────────────────────────┘
 ```
 
-- **Sidebar** — logomark + nav. Items reflect *real* daemon capabilities; roadmap
-  items render **disabled ("soon")**, never as half-built panes.
-- **Topbar** — brand/title, connection status dot (`beacon` pulse when live),
-  light/dark toggle.
-- **StatusBar** — `label-tech` mono line: daemon connection, agent, model.
+- `places.rs`: the five places, which screens each holds, and the header.
+- `line_state.rs`: what the Line knows, and the messages it sends. No
+  rendering, so its tests run on the host.
+- `line_view.rs`: the Line's strips, pages, answers and the box.
+- `crates/aivyx-desk`: turns stream events and the briefing into strips; shared
+  with `aivyx-tui`. It must compile for wasm32.
+
+An answer button takes a click only once the whole step has been shown and
+0.6 s have passed, so a click meant for something else can't sign it.
 
 ---
 
@@ -89,8 +81,7 @@ The Studio is a classic command-center shell, driven by the layout tokens
 
 | Group | Nav item | Maps to | State |
 |---|---|---|---|
-| — | **Command** | dashboard: stat cards + active missions + live audit-trail feed + agent status | ✅ Live (Ch. S — the default landing view) |
-| Workspace | **Chat** | single-agent turn loop + streamed events + gate | ✅ Live, reskinned |
+| Line | **Today** | the briefing, the conversation, missions and approvals as strips | ✅ Live (the landing view; replaced Command and Chat) |
 | Workspace | **Missions** | `team.run` goal→plan→gated execution (Nonagon, Ch. L) | ✅ Live, reskinned |
 | Workspace | **Mission Control** | one active mission's live LEAD/specialist graph, click-to-drill-in (current step, capability scopes, NT-02 hint), and abort/pause/resume controls | ✅ Live (Ch. Mission Control) |
 | Workspace | **Schedules** | cron routines: config/operator/agent-created schedules, with create/toggle/delete + the agent-proposal approval flow | ✅ Live (Ch. Chime) |
@@ -102,7 +93,7 @@ The Studio is a classic command-center shell, driven by the layout tokens
 | Agent | **Skills** | the skill library: every skill (operator-taught / agent-authored / agent-refined) with its WH.2 effectiveness, provenance, `domain`, version, lineage + the procedure on demand; pending proposals link to Agents; read-only `GetSkills` IPC | ✅ Live (Ch. Repertoire) |
 | Agent | **Teams** | the Nonagon roster: team header + member cards (role / trust / scopes / tools / soul) — see §10 | ✅ Live (Ch. Y) |
 | System | **Documents** | file browser + **editor** over the agent workspace + the access-scoped fs_root — see §11, §14 | ✅ Live (Ch. Z + DW) |
-| System | **Audit** | the dedicated, paginated Audit screen — reuses the Command Center's `AuditFeed` row-renderer rather than a second copy of the same markup | ✅ Live (`/classic` retirement) |
+| System | **Audit** | the dedicated, paginated Audit screen — one page at a time | ✅ Live (`/classic` retirement) |
 | System | **Sessions** | every active daemon session (channel, trust tier, created/last-active), replacing `/classic`'s own sessions pane | ✅ Live (`/classic` retirement) |
 | System | **Gallery** | recent images generated via the configured `comfyui` `[[mcp_server]]`, read from ComfyUI's own `/history` API | ✅ Live (Studio Gallery) |
 | System | **Notifications** | configured notify targets (read-only) + dispatch history, for missions/schedules that notify outside the Studio | ✅ Live (Ch. Herald) |
@@ -115,48 +106,36 @@ The Studio is a classic command-center shell, driven by the layout tokens
 | System | **Guide** | the in-app end-user guide — the `docs/guide/*.md` pages rendered in the Studio (see `guide.rs`); pure static content, no daemon IPC | ✅ Live |
 
 \* **Create** only appears pre-genesis — before an agent Profile is
-declared. Once a Profile exists, the entry is hidden (`Sidebar`'s
-`genesis_done` conditional in `main.rs`); editing then lives in
+declared. Once a Profile exists, the entry is hidden (`Facts::not_set_up`
+in `places.rs`); editing then lives in
 Agents/Settings instead.
 
-The reference mockups for the locked look: `aivyx-brand/assets/stitch/`
-`aivyx_command_center`, `aivyx_missions_orchestration`, `the_terminal`.
+The "Group" column is the older grouping; `Place::views` in `places.rs` is
+where each screen is now.
 
 ---
 
-## 4. The mechanisms (how Stitch lands in the bundle)
+## 4. How it lands in the bundle
 
-1. **Token layer.** `crates/aivyx-web/assets/stitch.css` — the full token set as
-   `:root` custom properties (dark default) + `[data-theme="light"]` overrides,
-   transcribed verbatim from `design-tokens.md`, plus base styles: the `bg-depth`
-   gradient canvas, `.label-tech`, glass panel/card/header, ghost separators, and
-   the animation keyframes — all gated behind `prefers-reduced-motion`.
-2. **Self-hosted fonts.** `assets/fonts/*.woff2` (Space Grotesk, Inter, JetBrains
-   Mono — all OFL) with local `@font-face`. **No Google-Fonts CDN** (the mockups'
-   CDN `<link>`s are prototype-only and break offline use).
-3. **Brand icons + logos.** The `aivyx-brand/icons/` stroke SVG set + `icons.css`,
-   and the logomark/wordmark/favicon, bundled as assets. **No Material Symbols
-   CDN.**
-4. **Wiring.** Dioxus `asset!()` + `document::Stylesheet`/`Link` in the rsx head;
-   the inline `STYLE` const is deleted. `just build-web` (`dx bundle`) emits these
-   into `dist/`, `aivyx-channel/build.rs` embeds them, `web_ui.rs` serves them —
-   so everything is offline and local-first.
+1. **Tokens.** `crates/aivyx-web/assets/studio.css` starts with every colour as
+   a custom property, dark first, then `[data-theme="light"]`. Rules use the
+   properties, never a colour of their own.
+2. **Fonts.** `assets/fonts/*.woff2` with local `@font-face`. No font CDN.
+3. **Wiring.** `asset!()` in the rsx head. `just build-web` (`dx bundle`) emits
+   the files into `dist/`, `aivyx-channel/build.rs` embeds them and `web_ui.rs`
+   serves them.
 
 ---
 
 ## 5. Invariants
 
-- **Local-first / offline.** Fonts, icons, CSS are all self-hosted in the bundle;
-  the served app makes **zero external requests**.
-- **Stitch is the single source of truth.** Every color/space/shadow comes from
-  `design-tokens.md`; no ad-hoc values. The inline `STYLE` const is gone.
-- **Presentation-only.** The reskin never touches the `aivyx_ipc` data flow, the
-  WebSocket task, or daemon behavior. `/classic` stays intact.
-- **Studio only.** Creator, Nexus, marketing, the TUI reskin, and any
-  Tauri/desktop shell are out of scope; roadmap screens are disabled nav, not
-  stubs.
-- **No hard lines.** Section boundaries use surface-tier shifts or ghost borders,
-  never 100%-opaque 1px rules.
+- **Local-first / offline.** The served app makes **zero external requests**. A
+  reply's pictures aren't loaded, and its links open only when clicked.
+- **What a model wrote is shown as it is.** Hidden characters are made visible
+  on every strip and page.
+- **The page never says a step was signed before the daemon does.**
+- **One connection.** `ws_task` connects again by itself; screens don't open
+  sockets.
 
 ---
 

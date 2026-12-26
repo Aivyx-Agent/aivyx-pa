@@ -11,7 +11,7 @@ Studio runs anyway.
 
 ## Review what it suggests
 
-Open **Field notes** in the Studio sidebar. Suggested facts wait in a
+Open **Field notes** in the Studio, under **Memory**. Suggested facts wait in a
 queue. Each shows the target, the key, the value, the assistant's reason,
 and a mark:
 

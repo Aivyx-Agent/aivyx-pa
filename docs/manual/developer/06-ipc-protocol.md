@@ -36,7 +36,7 @@ machine. The same framing is used between the daemon and
   Every front end renders the same events.
 - **Queries** — a `Query` / `QueryResponse` pair for reading state without
   a turn: the audit log, missions, schedules, tool and MCP statistics,
-  routing state, the Command Center briefing and more.
+  routing state, the briefing (what needs the operator, what was done, what comes next) and more.
 - **Approvals** — opt-in per connection. A front end that sends
   `SetApprovals { enabled: true }` gets an `ApprovalRequest` stream event
   when a call needs the operator, and answers with

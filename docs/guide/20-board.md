@@ -10,7 +10,7 @@ runs anyway.
 
 ## Plan the work
 
-Open **Board** in the Studio sidebar (under Missions). The work is in three
+Open **Board** in the Studio, under **Line**. The work is in three
 levels:
 
 - a **goal**, such as "Grow the shop's mailing list";
@@ -38,8 +38,8 @@ Pick the owner in the task's panel and press **Set owner**.
 
 1. Press **Start**. The task moves to **Running**.
 2. When the work is done, the task moves to **Review**, and you get a
-   message: "Task '…' is ready for review". The **Board** entry in the
-   sidebar shows how many tasks are waiting.
+   message: "Task '…' is ready for review". A yellow
+   number beside **Board** shows how many tasks are waiting.
 3. Open the task and read the result in its thread.
 4. Press **Approve** if it's right. If not, press **Send back** and say
    what to change: your note goes into the next attempt. Then press

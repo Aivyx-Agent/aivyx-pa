@@ -91,10 +91,10 @@ aivyx-pa studio
 and open the link it prints (it looks like `http://127.0.0.1:7843/?token=…`).
 You only need it once per browser — after that the Studio remembers you.
 
-The first time, you'll land on the **Create your agent** screen if you haven't
-set up an identity yet; otherwise you arrive at the **Command Center** — your
-logbook of what needs you and what your assistant has done since you were
-last here.
+You arrive at the **Line**: what needs you, what your assistant is doing and
+has done, and a box to ask for something. If your assistant has no name yet,
+the page has a link to **create your agent**.
+
 Don't want the Studio at all? Set `enabled = false` under `[studio]` in
 `aivyx-pa.toml`.
 

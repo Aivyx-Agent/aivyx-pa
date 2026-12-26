@@ -66,11 +66,11 @@ commit, anything that would ask you in a conversation. The run carries on
 without it, knowing it didn't happen. Nothing new needs approval; steps
 just wait for you instead of being dropped.
 
-- **Where to review:** the Command Center lists each one under *Needs you*
+- **Where to review:** each one is a yellow strip on the **Line**
   — what it is, which run parked it, how long ago, and what it touches as
-  it is now (for a file, its current contents) — with **Approve** and
-  **Deny**. In a terminal: `aivyx-pa review`.
-- **Approve** runs the exact step once, as it was parked, under the
+  it is now (for a file, its current contents) — with **Sign** and
+  **Send back**. In a terminal: `aivyx-pa review`.
+- **Signing** runs the exact step once, as it was parked, under the
   assistant's current permissions. If it can't run any more — the tool is
   gone or the permission was removed — it is marked failed and nothing
   happens. **Deny** drops it.
@@ -166,7 +166,7 @@ sent; `aivyx-pa notify history` shows the same in the terminal.
 
 Ask in plain words — "remind me to call the plumber at 4pm" — and the
 assistant sets a one-off reminder. When it's due, it arrives through your
-notify targets and shows on the Command Center. Reminders you or it set are
+notify targets and is a strip on the Line. Reminders you or it set are
 on the **Reminders** screen. A reminder that fell due while the assistant
 was off arrives as soon as it's back.
 

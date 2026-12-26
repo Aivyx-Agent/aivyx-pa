@@ -30,7 +30,7 @@ the last 50 steps of each conversation, and forgets them when it restarts.
 
 ## Run one
 
-Open **Playbooks** in the Studio sidebar. Each playbook shows its
+Open **Playbooks** in the Studio, under **Team**. Each playbook shows its
 description and anything that stops it from running. **Show file** shows
 what it will do; fill in its params and choose **Run**. The report says
 which steps passed. One run at a time; closing the tab stops the run

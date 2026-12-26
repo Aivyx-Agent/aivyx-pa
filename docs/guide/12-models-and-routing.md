@@ -36,9 +36,9 @@ section) walks through every option. Restart the daemon after changing it.
 
 ## Seeing what it chose
 
-- **The Studio's status bar** shows the model routing last chose for this
-  conversation; hover over it for the reason.
-- **The Models screen** (in the sidebar, under System) lists every model routing
+- **The top of Settings and Record** in the Studio shows the model routing last
+  chose for this conversation; hover over it for the reason.
+- **The Models screen** (under **Settings**) lists every model routing
   can choose from: what each can do, how much it can read at once (context),
   and whether it's loaded or would need loading. It also shows which model this
   conversation is using and why.

@@ -408,8 +408,8 @@ aivyx-pa review deny <id>
 `list` shows what's waiting and what was resolved recently. `approve` shows
 the step and what it touches now, asks `[y/N]` (skip with `--yes`), then runs
 the exact call once; `deny` drops it. Unreviewed steps lapse after
-`[autonomy] review_expiry_days` (default 7). The Studio's Command Center
-lists the same steps under "Needs you". See
+`[autonomy] review_expiry_days` (default 7). The Studio shows
+the same steps as yellow strips on the Line. See
 [Autonomy and routines](../../guide/15-autonomy-and-routines.md#reviewing-parked-steps).
 
 ### `aivyx-pa secret`
