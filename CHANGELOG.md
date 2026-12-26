@@ -5,6 +5,8 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-26
+
 ### Added
 
 - The Studio opens on the **Line**: your conversation, what waits for you, what
