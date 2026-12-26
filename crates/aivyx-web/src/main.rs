@@ -11,24 +11,27 @@
 //! belong to four more places (`places`). See `docs/FRONTEND.md`.
 
 use aivyx_ipc::protocol::{
-    DaemonEnvelope, DiscordConfigView, DocEntry, DocFile, EffectivePersonaSummary,
+    DaemonEnvelope, DiscordConfigView, DocEntry, DocFile,
     EmailConfigView, EmbeddingConfigView, FrontendMessage,
     GalleryImage, McpServerCallStats, McpServerConfigView, McpServerStatusView,
     MemoryProfileConfigView,
-    NotificationHistoryEntry, NotifyTargetConfigView, NotifyTargetView, PersonaDeltaSummary,
-    PersonaProposalResolution,
-    PersonaProposalSummary, PersonaSeedWire, ProactiveConfigView, ProfileDraftWire, ProfileSummary, QueryPayload,
+    NotificationHistoryEntry, NotifyTargetConfigView, NotifyTargetView,
+    PersonaSeedWire, ProactiveConfigView, QueryPayload,
     QueryResponsePayload, ReflectionScheduleConfigView, ReminderView, RoutingStatusView, ScheduleView, SeedSkillWire, SessionSummary, SettingsSnapshot,
-    SkillAuthorOp, SkillView, SlackConfigView, StreamEventPayload, TelegramConfigView,
+    SlackConfigView, StreamEventPayload, TelegramConfigView,
     ToolCatalogEntry, VoiceSettingsSnapshot,
 };
 use aivyx_ipc::{
-    LoopRunState, ProposedPersonaDelta, TeamConfig, TeamMember, TeamMissionPhase, TeamMissionView,
+    LoopRunState, TeamConfig, TeamMissionPhase, TeamMissionView,
     TeamStepState, TeamStepView, TrustTier,
 };
 use std::collections::{HashMap, HashSet};
+use character_view::AgentsState;
+use skills_view::SkillsState;
+use teams_view::TeamsState;
 
 mod board_view;
+mod character_view;
 mod documents_view;
 mod field_notes_view;
 mod playbooks_view;
@@ -46,7 +49,9 @@ mod places;
 /// Settings, and the shared-consent card.
 mod routing;
 mod sessions;
+mod skills_view;
 mod slip;
+mod teams_view;
 mod tool_text;
 
 /// Chapter Herald — how many recent notification-history entries the
@@ -270,17 +275,6 @@ impl View {
     }
 }
 
-/// Chapter Repertoire — Skills library state: the skill inventory (each
-/// `SkillView` = a `LearnedSkill` + its WH.2 effectiveness) + the count of
-/// pending skill proposals (governed in Agents). Read-only snapshot fanned
-/// in by `ws_task`.
-#[derive(Clone, Default, PartialEq)]
-struct SkillsState {
-    skills: Vec<SkillView>,
-    pending_proposals: usize,
-    loaded: bool,
-}
-
 /// Chapter Lantern — MCP screen state: each configured server's last-start
 /// health + the snapshot's capture time. Read-only snapshot fanned in by
 /// `ws_task`. `loaded` flips on the first `GetMcpStatus` response so the
@@ -481,72 +475,6 @@ struct MissionControlUi {
     notice: Option<(bool, String)>,
 }
 
-/// Teams screen state — Chapters Y (read) + Roster (RO.3, edit). The active
-/// roster (re-read from disk after a save) plus the last write outcome + the
-/// load-time restart flag. The editor seeds a local draft from `roster`.
-#[derive(Clone, Default, PartialEq)]
-struct TeamsState {
-    /// The daemon's active team config. `None` until the first load.
-    roster: Option<TeamConfig>,
-    /// Last save outcome: `(ok, message)`. `None` until the first save.
-    notice: Option<(bool, String)>,
-    /// True after a successful save — the team file is written but the running
-    /// daemon won't adopt it until it restarts (the team service is boot-built).
-    restart_required: bool,
-    /// Chapter Nonagon Templates — true while a DraftTeamTemplate round
-    /// trip is in flight (drives the button's spinner/disabled state).
-    drafting: bool,
-    /// Chapter Nonagon Templates — the last draft outcome: `(ok, message)`.
-    /// Separate from `notice` (a save outcome) so the two don't clobber
-    /// each other on screen.
-    draft_notice: Option<(bool, String)>,
-    /// Chapter Nonagon Templates — the drafted roster, handed off to the
-    /// panel's local edit-draft signal via `draft_resp` (the same
-    /// tick-and-consume pattern the Onboarding seed/profile drafts use).
-    drafted_roster: Option<TeamConfig>,
-    /// Bumped once per `TeamTemplateDrafted` response so the panel's
-    /// effect fires exactly once per draft, even if the config is
-    /// identical to a previous one.
-    draft_resp: u64,
-}
-
-/// Agents screen state — Chapter V. The operator-declared Profile half (V.3)
-/// plus the self-learned Persona-governance half (V.4): the folded effective
-/// persona, the pending proposals the operator gates, and the approved delta
-/// chain the operator can revert.
-#[derive(Clone, Default, PartialEq)]
-struct AgentsState {
-    profile: Option<ProfileSummary>,
-    /// The folded effective persona (read-only viewer). `None` until first load.
-    persona: Option<EffectivePersonaSummary>,
-    /// Pending persona proposals awaiting the operator's gate.
-    proposals: Vec<PersonaProposalSummary>,
-    /// The approved persona delta chain (newest first), each revertable.
-    deltas: Vec<PersonaDeltaSummary>,
-    /// Last write/action outcome: `(ok, message)`. `None` until the first one.
-    notice: Option<(bool, String)>,
-    /// True after a successful **Profile** write — `aivyx-pa.toml` is updated but
-    /// the running daemon won't pick it up until restart (Profile is load-time).
-    /// Persona actions are live (the daemon recomputes runtime state), so they
-    /// never set this.
-    restart_required: bool,
-    /// Bumped on each persona resolve/revert ack so the panel re-queries the
-    /// proposals + deltas + effective persona (the live-refresh signal).
-    refresh_tick: u64,
-    /// X.3 — the latest LLM-drafted seed (the onboarding card fills its form
-    /// from this); `None` until a draft arrives or after a failed draft.
-    seed_draft: Option<PersonaSeedWire>,
-    /// X.3 — bumped on every `DraftPersonaSeed` response (success or failure) so
-    /// the onboarding card can clear its "Drafting…" state and re-seed its form.
-    seed_draft_resp: u64,
-    /// GE.3 — the latest LLM-drafted **Profile** (the onboarding flow's step 1
-    /// fills its six fields from this); `None` until a draft arrives or fails.
-    profile_draft: Option<ProfileDraftWire>,
-    /// GE.3 — bumped on every `DraftProfile` response (success or failure) so the
-    /// onboarding flow can clear its "Drafting…" state and re-fill its form.
-    profile_draft_resp: u64,
-}
-
 /// Voice config screen state — Chapter Voice. The on-disk `[voice]` snapshot
 /// (+ readiness) plus the last write outcome + the load-time restart flag.
 #[derive(Clone, Default, PartialEq)]
@@ -639,19 +567,6 @@ struct SchedulesUi {
     notice: Option<(bool, String)>,
     /// Two-step delete: the schedule_id awaiting its confirm click.
     confirm_delete: Option<String>,
-}
-
-/// Chapter Tutor — Skills screen "Teach a skill" form UI state. The form's
-/// own text fields (name/trigger/procedure) and open/closed toggle are
-/// local `use_signal`s inside `SkillsPanel` itself, not here — this only
-/// holds the cross-cutting mutation-ack outcome, exactly like
-/// `SchedulesUi.notice` above (the ack arrives in the shared `read_task`
-/// response dispatch, which doesn't have direct access to `SkillsPanel`'s
-/// own local component state).
-#[derive(Clone, Default, PartialEq)]
-struct SkillsUi {
-    /// `(ok, text)` outcome of the last `AuthorSkill` (Teach) attempt.
-    notice: Option<(bool, String)>,
 }
 
 /// POLISH_WAVES.md sub-project 7, item B — MCP config-write UI state
@@ -883,7 +798,6 @@ fn App() -> Element {
     let documents = use_signal(DocumentsState::default);
     let voice = use_signal(VoiceState::default);
     let skills = use_signal(SkillsState::default);
-    let skills_ui = use_signal(SkillsUi::default);
     let server_info = use_signal(ServerInfoUi::default);
     let mcp = use_signal(McpState::default);
     let mcp_config_ui = use_signal(McpConfigUi::default);
@@ -926,7 +840,7 @@ fn App() -> Element {
     let ws: Sender = use_coroutine(move |rx| {
         ws_task(
             rx, missions, running_overlay, dashboard, memory, wiki, lattice, settings, agents,
-            teams, documents, voice, skills, skills_ui, mcp, mcp_config_ui, tools, gallery, schedules_ui,
+            teams, documents, voice, skills, mcp, mcp_config_ui, tools, gallery, schedules_ui,
             notifications, loop_ui, reminders_ui, board_ui, secrets_ui, field_notes_ui, playbooks_ui, notify_config_ui, audit_page, sessions_page, connected, session,
             mission_ui, server_info, routing, line,
         )
@@ -944,7 +858,6 @@ fn App() -> Element {
     use_context_provider(|| documents);
     use_context_provider(|| voice);
     use_context_provider(|| skills);
-    use_context_provider(|| skills_ui);
     use_context_provider(|| mcp);
     use_context_provider(|| mcp_config_ui);
     use_context_provider(|| tools);
@@ -1228,7 +1141,7 @@ fn App() -> Element {
                         View::Memory => rsx! { memory_view::MemoryPanel {} },
                         View::Wiki => rsx! { memory_view::WikiPanel {} },
                         View::Lattice => rsx! { memory_view::GraphPanel {} },
-                        View::Skills => rsx! { SkillsPanel {} },
+                        View::Skills => rsx! { skills_view::SkillsPanel {} },
                         View::Loop => rsx! { LoopPanel {} },
                         View::Reminders => rsx! { RemindersPanel {} },
                         View::Board => rsx! { board_view::BoardPanel {} },
@@ -1236,8 +1149,8 @@ fn App() -> Element {
                         View::FieldNotes => rsx! { field_notes_view::FieldNotesPanel {} },
                         View::Playbooks => rsx! { playbooks_view::PlaybooksPanel {} },
                         View::Settings => rsx! { SettingsPanel {} },
-                        View::Agents => rsx! { AgentsPanel {} },
-                        View::Teams => rsx! { TeamsPanel {} },
+                        View::Agents => rsx! { character_view::AgentsPanel {} },
+                        View::Teams => rsx! { teams_view::TeamsPanel {} },
                         View::Documents => rsx! { documents_view::DocumentsPanel {} },
                         View::Gallery => rsx! { GalleryPanel {} },
                         View::Mcp => rsx! { McpPanel {} },
@@ -2879,248 +2792,6 @@ fn ConsentCard(info: ConsentInfo, state: ConsentState) -> Element {
 // effectiveness + provenance/lineage. Read-only; governance (approve/edit/
 // reject of skill proposals) stays in the Agents screen — this points there.
 // ---------------------------------------------------------------------------
-
-fn skills_query() -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-skills".to_string(),
-        payload: QueryPayload::GetSkills,
-    }
-}
-
-fn forget_skill_query(name: &str) -> FrontendMessage {
-    FrontendMessage::ForgetSkill {
-        id: format!("mc-skill-forget-{name}"),
-        name: name.to_string(),
-    }
-}
-
-/// Effectiveness bucket label + bar fraction from the WH.2 EWMA + samples.
-/// `samples == 0` ⇒ unmeasured.
-fn skill_effectiveness(view: &SkillView) -> (&'static str, &'static str, f32) {
-    if view.samples == 0 {
-        return ("unmeasured", "skill-eff-unmeasured", 0.0);
-    }
-    // Normalize the (unbounded) EWMA into a 0..1 bar via a soft squash.
-    let frac = (view.ewma_score / (view.ewma_score.abs() + 2.0) + 1.0) / 2.0;
-    if view.ewma_score < 0.0 {
-        ("underperforming", "skill-eff-bad", frac.clamp(0.0, 1.0))
-    } else if view.ewma_score > 0.0 {
-        ("helping", "skill-eff-good", frac.clamp(0.0, 1.0))
-    } else {
-        ("neutral", "skill-eff-neutral", 0.5)
-    }
-}
-
-#[component]
-fn SkillsPanel() -> Element {
-    let ws = use_context::<Sender>();
-    let skills = use_context::<Signal<SkillsState>>();
-    // Chapter Repertoire (approve-in-place) — reuse the shared persona-
-    // proposal feed + ProposalCard, filtered to skill proposals.
-    let agents = use_context::<Signal<AgentsState>>();
-    // Chapter Tutor — "Teach a skill" form. Local fields (same pattern
-    // SchedulesPanel's own "Create schedule" form uses: cron/prompt are
-    // local signals there too, only the ack notice is shared context).
-    let mut skills_ui = use_context::<Signal<SkillsUi>>();
-    let mut teach_open = use_signal(|| false);
-    let mut teach_name = use_signal(String::new);
-    let mut teach_trigger = use_signal(String::new);
-    let mut teach_procedure = use_signal(String::new);
-    let teach = move |_| {
-        let n = teach_name().trim().to_string();
-        let t = teach_trigger().trim().to_string();
-        let p = teach_procedure().trim().to_string();
-        if n.is_empty() || t.is_empty() || p.is_empty() {
-            skills_ui.write().notice =
-                Some((false, "name, trigger, and procedure are all required".into()));
-            return;
-        }
-        ws.send(FrontendMessage::AuthorSkill {
-            id: format!("mc-skill-teach-{n}"),
-            op: SkillAuthorOp::Teach,
-            name: n,
-            trigger: Some(t),
-            procedure: Some(p),
-        });
-        ws.send(skills_query());
-        teach_name.set(String::new());
-        teach_trigger.set(String::new());
-        teach_procedure.set(String::new());
-    };
-
-    // Load the inventory + the pending proposals each time the view opens,
-    // and re-load after any proposal-resolve/revert ack bumps the shared
-    // refresh tick — approving a LearnedSkill from this screen must show
-    // the landed skill without a manual reload (Vitrine §6 operator
-    // finding). Same memo-isolation as the Agents panel: the effect
-    // re-runs only on mount and on the tick, never on the state writes
-    // its own queries produce.
-    let tick = use_memo(move || agents().refresh_tick);
-    use_effect(move || {
-        let _ = tick();
-        ws.send(skills_query());
-        ws.send(list_proposals_query());
-    });
-
-    let s = skills();
-    // Pending skill proposals (Whetstone refinements + Praxis authored) —
-    // approve / edit / reject right here, via the existing ProposalCard.
-    let skill_proposals: Vec<PersonaProposalSummary> = agents()
-        .proposals
-        .into_iter()
-        .filter(|p| p.category == "LearnedSkill" && p.status == "Pending")
-        .collect();
-    // Effectiveness-descending, with unmeasured (samples 0) grouped last.
-    let mut rows = s.skills.clone();
-    rows.sort_by(|a, b| {
-        let am = a.samples == 0;
-        let bm = b.samples == 0;
-        am.cmp(&bm).then_with(|| {
-            b.ewma_score
-                .partial_cmp(&a.ewma_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-    });
-
-    rsx! {
-        div { class: "skills",
-            div { class: "panel-head",
-                h3 { "Skills" }
-                span { class: "label-tech", "{s.skills.len()}" }
-                button {
-                    class: "btn btn-secondary btn-xs",
-                    onclick: move |_| teach_open.set(!teach_open()),
-                    if teach_open() { "Cancel" } else { "+ Teach a skill" }
-                }
-            }
-            if let Some((ok, text)) = skills_ui().notice {
-                div {
-                    class: "glass-card",
-                    style: if ok {
-                        "border-left: 3px solid var(--ok, #16a34a); margin-bottom: 12px; padding: 8px 12px;"
-                    } else {
-                        "border-left: 3px solid var(--danger, #b91c1c); margin-bottom: 12px; padding: 8px 12px;"
-                    },
-                    p { class: "help", "{text}" }
-                }
-            }
-            if teach_open() {
-                div { class: "glass-card", style: "margin-bottom: 12px; padding: 12px;",
-                    label { class: "label-tech", "Name" }
-                    input {
-                        class: "input",
-                        placeholder: "summarize-document",
-                        value: "{teach_name}",
-                        oninput: move |e| teach_name.set(e.value()),
-                    }
-                    label { class: "field-label", "Trigger (when should the agent use this?)" }
-                    input {
-                        class: "input",
-                        placeholder: "When the operator asks for a summary of a document or file.",
-                        value: "{teach_trigger}",
-                        oninput: move |e| teach_trigger.set(e.value()),
-                    }
-                    label { class: "field-label", "Procedure (what should the agent do?)" }
-                    textarea {
-                        class: "input",
-                        rows: "4",
-                        placeholder: "1. Read the file. 2. Identify the key points. 3. Reply with a concise summary.",
-                        value: "{teach_procedure}",
-                        oninput: move |e| teach_procedure.set(e.value()),
-                    }
-                    button {
-                        class: "btn btn-primary btn-xs",
-                        onclick: teach,
-                        "Teach"
-                    }
-                }
-            }
-            if !skill_proposals.is_empty() {
-                div { class: "skills-proposals",
-                    div { class: "panel-head",
-                        h3 { class: "label-tech", "Pending proposals" }
-                        span { class: "chip warning", "{skill_proposals.len()}" }
-                    }
-                    for p in skill_proposals.iter() {
-                        { rsx! { ProposalCard { key: "{p.id}", p: p.clone() } } }
-                    }
-                }
-            }
-            if !s.loaded {
-                SkeletonCards { cards: 4 }
-            } else if s.skills.is_empty() {
-                div { class: "glass-card empty",
-                    p { class: "help",
-                        "No skills yet. Teach one in chat (\"learn this skill…\"), or enable [skill_authoring] so the agent writes specialized skills from what it knows."
-                    }
-                }
-            } else {
-                div { class: "skills-grid",
-                    for sv in rows.iter() {
-                        { rsx! { SkillCard { view: sv.clone() } } }
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[component]
-fn SkillCard(view: SkillView) -> Element {
-    let ws = use_context::<Sender>();
-    let mut confirming = use_signal(|| false);
-    let sk = &view.skill;
-    let (eff_label, eff_class, eff_frac) = skill_effectiveness(&view);
-    let agent = sk.provenance.author == aivyx_ipc::persona::SkillAuthor::Agent;
-    let forget_name = sk.name.clone();
-    rsx! {
-        div { class: "glass-card skill-card",
-            div { class: "skill-card-head",
-                h3 { "{sk.name}" }
-                div { class: "skill-badges",
-                    span {
-                        class: if agent { "chip skill-prov-agent" } else { "chip skill-prov-op" },
-                        if agent { "agent" } else { "operator" }
-                    }
-                    if let Some(d) = sk.domain.as_ref() {
-                        span { class: "chip", "{d}" }
-                    }
-                    span { class: "label-tech", "v{sk.version}" }
-                }
-            }
-            p { class: "skill-trigger", "{sk.trigger}" }
-            if let Some(from) = sk.refined_from.as_ref() {
-                p { class: "help", "refined from {from}" }
-            }
-            div { class: "skill-eff",
-                span { class: "chip {eff_class}", "{eff_label}" }
-                div { class: "skill-eff-bar",
-                    div { class: "skill-eff-fill {eff_class}", style: "width:{(eff_frac*100.0) as u32}%" }
-                }
-                span { class: "label-tech",
-                    if view.samples == 0 { "no data" } else { "score {view.ewma_score:.1} · {view.samples} sample(s)" }
-                }
-                span { class: "label-tech", "· invoked {view.invocations}×" }
-            }
-            details { class: "skill-proc",
-                summary { class: "label-tech", "procedure" }
-                p { class: "mem-body", style: "white-space:pre-wrap", "{sk.procedure}" }
-            }
-            div { class: "skill-actions",
-                if confirming() {
-                    span { class: "label-tech", "Forget this skill?" }
-                    button { class: "btn-danger",
-                        onclick: move |_| { ws.send(forget_skill_query(&forget_name)); confirming.set(false); },
-                        "Confirm"
-                    }
-                    button { class: "btn-ghost", onclick: move |_| confirming.set(false), "Cancel" }
-                } else {
-                    button { class: "btn-ghost", onclick: move |_| confirming.set(true), "Forget" }
-                }
-            }
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // MCP screen — Chapter Lantern (LN.3). The web port of `aivyx-pa mcp status`:
@@ -4937,248 +4608,6 @@ fn parse_opt_f32(s: &str) -> Option<f32> {
 // agent's self-learned *Persona* governance panel is V.4.
 // ---------------------------------------------------------------------------
 
-#[component]
-fn AgentsPanel() -> Element {
-    let ws = use_context::<Sender>();
-    let agents = use_context::<Signal<AgentsState>>();
-
-    // Editable form state, seeded from the on-disk Profile snapshot.
-    let mut name = use_signal(String::new);
-    let mut operator = use_signal(String::new);
-    let mut comm_style = use_signal(String::new);
-    let use_cases = use_signal(Vec::<String>::new);
-    let prefs = use_signal(Vec::<String>::new);
-    let constraints = use_signal(Vec::<String>::new);
-    // The snapshot the form was last seeded from — so a write *error* (snapshot
-    // unchanged) doesn't wipe the operator's in-progress edits.
-    let mut last_seed = use_signal(|| None::<ProfileSummary>);
-
-    // Load the current Profile when the view opens. (The Command-Center one-shot
-    // may already have populated it; re-asking is cheap and keeps this panel
-    // self-contained.)
-    use_future(move || async move {
-        ws.send(get_profile_query());
-    });
-
-    // Persona governance load + live-refresh. The memo isolates the refresh tick
-    // so this effect re-runs ONLY on mount (tick 0) and after a resolve/revert
-    // ack bumps it — not on every unrelated AgentsState write (which would loop,
-    // since the queries below feed AgentsState).
-    let tick = use_memo(move || agents().refresh_tick);
-    use_effect(move || {
-        let _ = tick();
-        ws.send(get_effective_persona_query());
-        ws.send(list_proposals_query());
-        ws.send(list_deltas_query());
-    });
-
-    // Seed the form whenever the snapshot content changes (first load + after a
-    // successful write), but not on a notice-only change.
-    let mut use_cases_s = use_cases;
-    let mut prefs_s = prefs;
-    let mut constraints_s = constraints;
-    use_effect(move || {
-        let snap = agents().profile.clone();
-        if snap != last_seed() {
-            if let Some(p) = snap.as_ref() {
-                // Only seed the name when it is operator-declared; a `default`
-                // source means "Aivyx" is the fallback, so leave the field blank
-                // (saving blank keeps it at the default rather than re-declaring).
-                name.set(if p.assistant_name_source == "toml" {
-                    p.assistant_name.clone()
-                } else {
-                    String::new()
-                });
-                operator.set(p.operator_profile.clone().unwrap_or_default());
-                comm_style.set(p.communication_style.clone().unwrap_or_default());
-                use_cases_s.set(p.primary_use_cases.clone());
-                prefs_s.set(p.behavioral_preferences.clone());
-                constraints_s.set(p.behavioral_constraints.clone());
-            }
-            last_seed.set(snap);
-        }
-    });
-
-    let st = agents();
-    let profile = match st.profile.clone() {
-        Some(p) => p,
-        None => {
-            return rsx! {
-                div { class: "settings agents",
-                    div { class: "glass-card empty",
-                        p { class: "help", "Loading profile…" }
-                    }
-                }
-            }
-        }
-    };
-
-    // X.3 — a *fresh* agent (the effective persona is loaded and empty, the
-    // delta chain is empty, and nothing is pending) gets the onboarding seed
-    // card instead of the (empty) governance view. Once seeded, the refresh
-    // re-query flips `is_non_empty` and the governance view takes over.
-    let is_fresh = st
-        .persona
-        .as_ref()
-        .map(|p| !p.is_non_empty)
-        .unwrap_or(false)
-        && st.deltas.is_empty()
-        && st.proposals.is_empty();
-
-    rsx! {
-        div { class: "settings agents",
-
-            if st.restart_required {
-                div { class: "glass-card restart-banner",
-                    strong { "Saved — restart the daemon to apply." }
-                    p { class: "help",
-                        "The Profile shapes every turn's system prompt at startup. Run  "
-                        code { "aivyx-pa daemon stop && aivyx-pa daemon run" }
-                    }
-                }
-            }
-
-            if let Some((ok, msg)) = st.notice.clone() {
-                div { class: if ok { "notice ok" } else { "notice err" }, "{msg}" }
-            }
-
-            // ── Declared identity (Profile scalars) ──
-            div { class: "glass-card settings-section",
-                div { class: "panel-head",
-                    h3 { "Declared identity" }
-                    span { class: if profile.injection_enabled { "chip" } else { "chip muted" },
-                        {if profile.injection_enabled { "shaping prompts" } else { "passthrough" }}
-                    }
-                }
-                p { class: "help",
-                    "What you declare about your assistant and yourself. The agent reads this at startup; leave a field blank to clear it."
-                }
-                div { class: "field-row",
-                    label { class: "label-tech", "Assistant name" }
-                    input {
-                        class: "input", placeholder: "Aivyx PA (default)",
-                        value: "{name}", oninput: move |e| name.set(e.value()),
-                    }
-                }
-                div { class: "field-row",
-                    label { class: "label-tech", "About you" }
-                    textarea {
-                        class: "input", rows: "2",
-                        placeholder: "e.g. Indie game developer; prefers concise, technical answers",
-                        value: "{operator}", oninput: move |e| operator.set(e.value()),
-                    }
-                }
-                div { class: "field-row",
-                    label { class: "label-tech", "Communication style" }
-                    textarea {
-                        class: "input", rows: "2",
-                        placeholder: "e.g. Terse, no preamble, code-first",
-                        value: "{comm_style}", oninput: move |e| comm_style.set(e.value()),
-                    }
-                }
-            }
-
-            // ── Declared lists ──
-            ListEditor {
-                title: "Primary use cases",
-                hint: "What you mostly use the agent for.",
-                items: use_cases,
-            }
-            ListEditor {
-                title: "Behavioral preferences",
-                hint: "How you'd like the agent to behave (soft guidance).",
-                items: prefs,
-            }
-            ListEditor {
-                title: "Behavioral constraints",
-                hint: "Lines the agent should not cross.",
-                items: constraints,
-            }
-
-            div { class: "actions sticky-save",
-                button {
-                    class: "btn btn-primary",
-                    onclick: move |_| ws.send(set_profile_query(
-                        opt_str(&name()),
-                        opt_str(&operator()),
-                        opt_str(&comm_style()),
-                        opt_list(&use_cases()),
-                        opt_list(&prefs()),
-                        opt_list(&constraints()),
-                    )),
-                    "Save profile"
-                }
-            }
-
-            // ── Self-learned persona (governance — never hand-edited) ──
-            div { class: "section-divider label-tech", "Self-learned persona" }
-            p { class: "help persona-blurb",
-                "The agent proposes these from reflection; you approve or revert. \
-                 Changes apply on the next turn — no restart needed."
-            }
-
-            if is_fresh {
-                SeedOnboardingCard {}
-            } else {
-
-            // Pending proposals — the operator's gate.
-            div { class: "glass-card settings-section",
-                div { class: "panel-head",
-                    h3 { "Pending proposals" }
-                    span { class: if st.proposals.is_empty() { "chip muted" } else { "chip warning" },
-                        "{st.proposals.len()}"
-                    }
-                }
-                if st.proposals.is_empty() {
-                    p { class: "help sub", "Nothing awaiting review." }
-                } else {
-                    div { class: "proposal-list",
-                        for p in st.proposals.clone() {
-                            ProposalCard { key: "{p.id}", p: p.clone() }
-                        }
-                    }
-                }
-            }
-
-            // Effective persona — the folded, read-only view.
-            div { class: "glass-card settings-section",
-                div { class: "panel-head", h3 { "Effective persona" } span { class: "chip", "read-only" } }
-                match st.persona.clone() {
-                    Some(p) if p.is_non_empty => rsx! {
-                        div { class: "persona-facets",
-                            PersonaFacet { label: "Learned context", items: p.learned_context }
-                            PersonaFacet { label: "Communication adaptations", items: p.communication_adaptations }
-                            PersonaFacet { label: "Character traits", items: p.character_traits }
-                            PersonaFacet { label: "Relationship milestones", items: p.relationship_milestones }
-                            PersonaFacet { label: "Behavioral preferences", items: p.behavioral_preferences }
-                            PersonaFacet { label: "Behavioral constraints", items: p.behavioral_constraints }
-                        }
-                    },
-                    _ => rsx! {
-                        p { class: "help sub", "The agent hasn't learned anything yet." }
-                    },
-                }
-            }
-
-            // Change history — the approved delta chain, each revertable.
-            div { class: "glass-card settings-section",
-                div { class: "panel-head", h3 { "Change history" } span { class: "chip", "{st.deltas.len()}" } }
-                if st.deltas.is_empty() {
-                    p { class: "help sub", "No approved changes yet." }
-                } else {
-                    div { class: "delta-list",
-                        for d in st.deltas.clone() {
-                            DeltaRow { key: "{d.delta_id}", d: d.clone() }
-                        }
-                    }
-                }
-            }
-
-            } // end else (governance vs. onboarding seed card)
-        }
-    }
-}
-
 /// Chapter Genesis (GE.3) — the guided agent-creation flow. Three sequenced
 /// steps over existing IPC: (1) Profile — the declared identity, optionally
 /// LLM-drafted via `DraftProfile`, persisted via `SetProfile`; (2) Persona seed
@@ -5575,181 +5004,6 @@ fn SeedOnboardingCard() -> Element {
     }
 }
 
-/// One folded persona facet — a labeled list, rendered only when non-empty.
-#[component]
-fn PersonaFacet(label: String, items: Vec<String>) -> Element {
-    if items.is_empty() {
-        return rsx! {};
-    }
-    rsx! {
-        div { class: "facet",
-            span { class: "label-tech", "{label}" }
-            ul { class: "facet-list",
-                for item in items {
-                    li { "{item}" }
-                }
-            }
-        }
-    }
-}
-
-/// The three review modes a proposal card can be in.
-#[derive(Clone, Copy, PartialEq)]
-enum ProposalMode {
-    View,
-    Editing,
-    Rejecting,
-}
-
-/// One pending persona proposal with the operator's gate actions: approve,
-/// approve-with-edit (reword the proposed value), or reject with a reason.
-/// Chapter V — the self-learning human gate, in the Studio.
-#[component]
-fn ProposalCard(p: PersonaProposalSummary) -> Element {
-    let ws = use_context::<Sender>();
-    let mut mode = use_signal(|| ProposalMode::View);
-    let mut draft = use_signal(String::new);
-
-    let op_desc = render_op(&p.category, &p.proposed_op);
-    let editable = op_value(&p.proposed_op);
-    let pid = p.id.clone();
-    let category = p.category.clone();
-    let op = p.proposed_op.clone();
-
-    rsx! {
-        div { class: "glass-card proposal-card",
-            div { class: "panel-head",
-                h4 { "{p.category}" }
-                span { class: "chip warning", "pending" }
-            }
-            p { class: "op-desc", "{op_desc}" }
-            if let Some(reason) = p.proposed_reason.clone() {
-                p { class: "help reason", "“{reason}”" }
-            }
-
-            match mode() {
-                ProposalMode::View => rsx! {
-                    div { class: "actions",
-                        {
-                            let pid_a = pid.clone();
-                            rsx! {
-                                button {
-                                    class: "btn btn-primary",
-                                    onclick: move |_| ws.send(resolve_proposal_query(
-                                        &pid_a, PersonaProposalResolution::Approve,
-                                    )),
-                                    "Approve"
-                                }
-                            }
-                        }
-                        if let Some(v) = editable.clone() {
-                            button {
-                                class: "btn btn-glass",
-                                onclick: move |_| { draft.set(v.clone()); mode.set(ProposalMode::Editing); },
-                                "Edit & approve"
-                            }
-                        }
-                        button {
-                            class: "btn btn-glass danger",
-                            onclick: move |_| { draft.set(String::new()); mode.set(ProposalMode::Rejecting); },
-                            "Reject"
-                        }
-                    }
-                },
-                ProposalMode::Editing => rsx! {
-                    div { class: "field-row",
-                        label { class: "label-tech", "Edited value" }
-                        input { class: "input", value: "{draft}", oninput: move |e| draft.set(e.value()) }
-                    }
-                    div { class: "actions",
-                        button { class: "btn btn-glass", onclick: move |_| mode.set(ProposalMode::View), "Cancel" }
-                        {
-                            let (pid_e, cat_e, op_e) = (pid.clone(), category.clone(), op.clone());
-                            rsx! {
-                                button {
-                                    class: "btn btn-primary",
-                                    onclick: move |_| {
-                                        if let Some(res) = approve_with_edited_value(&cat_e, &op_e, &draft()) {
-                                            ws.send(resolve_proposal_query(&pid_e, res));
-                                            mode.set(ProposalMode::View);
-                                        }
-                                    },
-                                    "Approve edit"
-                                }
-                            }
-                        }
-                    }
-                },
-                ProposalMode::Rejecting => rsx! {
-                    div { class: "field-row",
-                        label { class: "label-tech", "Reason (optional)" }
-                        input {
-                            class: "input", placeholder: "why you're rejecting…",
-                            value: "{draft}", oninput: move |e| draft.set(e.value()),
-                        }
-                    }
-                    div { class: "actions",
-                        button { class: "btn btn-glass", onclick: move |_| mode.set(ProposalMode::View), "Cancel" }
-                        {
-                            let pid_r = pid.clone();
-                            rsx! {
-                                button {
-                                    class: "btn btn-primary",
-                                    onclick: move |_| {
-                                        ws.send(resolve_proposal_query(
-                                            &pid_r,
-                                            PersonaProposalResolution::Reject { reason: opt_str(&draft()) },
-                                        ));
-                                        mode.set(ProposalMode::View);
-                                    },
-                                    "Confirm reject"
-                                }
-                            }
-                        }
-                    }
-                },
-            }
-        }
-    }
-}
-
-/// One approved persona delta with a two-click inline revert (reverting appends
-/// an inverse delta — the chain stays append-only). Chapter V.
-#[component]
-fn DeltaRow(d: PersonaDeltaSummary) -> Element {
-    let ws = use_context::<Sender>();
-    let mut confirming = use_signal(|| false);
-    let desc = render_op(&d.category, &d.op);
-    let did = d.delta_id.clone();
-
-    rsx! {
-        div { class: "delta-row",
-            div { class: "delta-main",
-                span { class: "chip", "#{d.seq}" }
-                // Mark deltas planted by the onboarding seed (W.2 sentinel) so
-                // they're visibly distinct from the agent's learned deltas.
-                if d.proposal_id == "genesis-seed" {
-                    span { class: "chip success", title: "Planted at first launch from [persona_seed]", "seed" }
-                }
-                span { class: "delta-cat label-tech", "{d.category}" }
-                span { class: "op-desc", "{desc}" }
-            }
-            if confirming() {
-                div { class: "actions",
-                    button { class: "btn btn-glass", onclick: move |_| confirming.set(false), "Cancel" }
-                    button {
-                        class: "btn btn-primary",
-                        onclick: move |_| { ws.send(revert_delta_query(&did)); confirming.set(false); },
-                        "Confirm revert"
-                    }
-                }
-            } else {
-                button { class: "btn btn-glass", onclick: move |_| confirming.set(true), "Revert" }
-            }
-        }
-    }
-}
-
 /// A small add/remove list editor over a shared `Signal<Vec<String>>`. Owns its
 /// own draft-entry input; mutations flow straight back to the parent's signal
 /// so the Save handler reads the live list. Chapter V.
@@ -5875,45 +5129,6 @@ fn opt_list(v: &[String]) -> Option<Vec<String>> {
 
 // ── Persona governance queries (Chapter V.4) — all over existing IPC. ──
 
-fn get_effective_persona_query() -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-agents-persona".to_string(),
-        payload: QueryPayload::GetEffectivePersona,
-    }
-}
-
-fn list_proposals_query() -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-agents-proposals".to_string(),
-        payload: QueryPayload::ListPersonaProposals { status_filter: "pending".to_string(), limit: 50 },
-    }
-}
-
-fn list_deltas_query() -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-agents-deltas".to_string(),
-        payload: QueryPayload::ListPersonaDeltas { from_seq: 0, limit: 50 },
-    }
-}
-
-fn resolve_proposal_query(
-    proposal_id: &str,
-    resolution: PersonaProposalResolution,
-) -> FrontendMessage {
-    FrontendMessage::ResolvePersonaProposal {
-        id: format!("mc-agents-resolve-{proposal_id}"),
-        proposal_id: proposal_id.to_string(),
-        resolution,
-    }
-}
-
-fn revert_delta_query(target_delta_id: &str) -> FrontendMessage {
-    FrontendMessage::RevertPersonaDelta {
-        id: format!("mc-agents-revert-{target_delta_id}"),
-        target_delta_id: target_delta_id.to_string(),
-    }
-}
-
 // ── GE.3 — Genesis onboarding: LLM-drafted Profile (step 1). ──
 
 fn draft_profile_query(
@@ -5985,58 +5200,6 @@ fn build_seed_wire(
         relationship_milestones: Vec::new(),
         skills,
     }
-}
-
-/// Render a persona delta `op` JSON (`{kind, value}`) into a human sentence for
-/// the proposal/delta cards. Mirrors `PersonaDeltaOp`'s serde repr.
-fn render_op(category: &str, op: &serde_json::Value) -> String {
-    let kind = op.get("kind").and_then(|k| k.as_str()).unwrap_or("?");
-    let value = op
-        .get("value")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    match kind {
-        "SetScalar" => format!("set {category} → “{value}”"),
-        "AppendList" => format!("add to {category}: “{value}”"),
-        "RemoveList" => format!("remove from {category}: “{value}”"),
-        "Revert" => format!("revert a prior {category} change"),
-        other => format!("{category}: {other}"),
-    }
-}
-
-/// The single editable string value of an op, for `SetScalar`/`AppendList`/
-/// `RemoveList` — the kinds the operator can reword on approve. `None` for ops
-/// with no editable string (so the "Edit & approve" affordance is hidden).
-fn op_value(op: &serde_json::Value) -> Option<String> {
-    match op.get("kind").and_then(|k| k.as_str()) {
-        Some("SetScalar") | Some("AppendList") | Some("RemoveList") => op
-            .get("value")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string()),
-        _ => None,
-    }
-}
-
-/// Build an `ApproveWithEdit` resolution from a proposal's category + op with
-/// the operator's reworded value. Reconstructs a typed `ProposedPersonaDelta`
-/// by deserialization (the summary's category label equals the serde repr; the
-/// op JSON is `PersonaDeltaOp`'s own serde shape), so the daemon re-validates
-/// and re-signs the edited op exactly as it would a fresh proposal. Returns
-/// `None` if the edited op fails to reconstruct (then the caller does nothing).
-fn approve_with_edited_value(
-    category: &str,
-    op: &serde_json::Value,
-    new_value: &str,
-) -> Option<PersonaProposalResolution> {
-    let mut edited_op = op.clone();
-    if let Some(obj) = edited_op.as_object_mut() {
-        obj.insert("value".to_string(), serde_json::Value::String(new_value.to_string()));
-    }
-    let pd_json = serde_json::json!({ "category": category, "op": edited_op });
-    serde_json::from_value::<ProposedPersonaDelta>(pd_json)
-        .ok()
-        .map(|edited_op| PersonaProposalResolution::ApproveWithEdit { edited_op })
 }
 
 // ---------------------------------------------------------------------------
@@ -6395,8 +5558,8 @@ mod mission_control_tests {
     /// matches the exact construction pattern already used elsewhere in
     /// this same file (`TeamsPanel`'s own "add specialist" button, which
     /// pushes a `TeamMember { .. }` literal with all 8 fields).
-    fn sample_member(name: &str) -> TeamMember {
-        TeamMember {
+    fn sample_member(name: &str) -> aivyx_ipc::TeamMember {
+        aivyx_ipc::TeamMember {
             name: name.to_string(),
             role: "Specialist".to_string(),
             soul: String::new(),
@@ -6825,293 +5988,10 @@ mod mission_control_tests {
 // scope the lead lacks is flagged inert, never granted.
 // ---------------------------------------------------------------------------
 
-#[component]
-fn TeamsPanel() -> Element {
-    let ws = use_context::<Sender>();
-    let connected = use_context::<Signal<bool>>();
-    let mut teams = use_context::<Signal<TeamsState>>();
-    let missions = use_context::<Signal<Vec<TeamMissionView>>>();
-
-    // The edit draft, seeded once from the loaded roster.
-    let mut draft = use_signal(|| None::<TeamConfig>);
-    use_future(move || async move {
-        ws.send(get_team_roster_query());
-    });
-    use_effect(move || {
-        if let Some(r) = teams().roster {
-            if draft.peek().is_none() {
-                draft.set(Some(r));
-            }
-        }
-    });
-
-    // Chapter Nonagon Templates — "Draft from my role" card state.
-    let mut show_draft_box = use_signal(|| false);
-    let mut draft_description = use_signal(String::new);
-    // A drafted roster REPLACES the edit draft (the operator reviews/edits
-    // it in the exact same form manual edits use — no separate preview
-    // UI). Fires once per response via the tick, not on every unrelated
-    // TeamsState write.
-    let draft_tick = use_memo(move || teams().draft_resp);
-    use_effect(move || {
-        let t = draft_tick();
-        if t > 0 {
-            if let Some(r) = teams().drafted_roster {
-                draft.set(Some(r));
-                show_draft_box.set(false);
-            }
-        }
-    });
-
-    let st = teams();
-    let Some(team) = draft() else {
-        return rsx! {
-            div { class: "teams",
-                div { class: "panel-head", h3 { "Team" } }
-                SkeletonList { rows: 4 }
-            }
-        };
-    };
-
-    // The lead's declared scopes — for the NT-02 "inert" hint on specialists.
-    let lead_scopes = lead_scopes(&team);
-    let specialist_count = team.members.iter().filter(|m| m.name != team.lead).count();
-    let active = missions()
-        .iter()
-        .filter(|m| !matches!(m.phase, TeamMissionPhase::Done | TeamMissionPhase::Rejected))
-        .count();
-    let member_names: Vec<String> = team.members.iter().map(|m| m.name.clone()).collect();
-    let dirty = st.roster.as_ref() != Some(&team);
-    // Chapter Nonagon Templates — the cap was specialists-only
-    // (lead + 9 = 10 total), one over the shape the name promises.
-    // 9 total = lead + 8 specialists.
-    let can_add = specialist_count < 8;
-
-    rsx! {
-        div { class: "teams",
-            if st.restart_required {
-                div { class: "glass-card restart-banner",
-                    strong { "Saved — restart the daemon to run the new team." }
-                    p { class: "help",
-                        "The team is assembled at startup. Run  "
-                        code { "aivyx-pa daemon stop && aivyx-pa daemon run" }
-                    }
-                }
-            }
-            if let Some((ok, msg)) = st.notice.clone() {
-                div { class: if ok { "notice ok" } else { "notice err" }, "{msg}" }
-            }
-            if let Some((ok, msg)) = st.draft_notice.clone() {
-                div { class: if ok { "notice ok" } else { "notice err" }, "{msg}" }
-            }
-
-            // Chapter Nonagon Templates — draft a role-tailored roster.
-            // The result REPLACES the edit draft below; nothing saves
-            // until the operator reviews it and clicks Save team, same
-            // as any manual edit.
-            div { class: "glass-card settings-section",
-                div { class: "panel-head",
-                    h3 { "Draft a team for my role" }
-                    span { class: "help",
-                        "Builds all eight specialists from your profile's role and use cases."
-                    }
-                }
-                if show_draft_box() {
-                    div { class: "field-row",
-                        label { class: "field-label", "Extra context (optional)" }
-                        textarea {
-                            class: "input",
-                            rows: "3",
-                            placeholder: "e.g. we run 15 kitchens and care most about food safety and cost control",
-                            value: "{draft_description}",
-                            oninput: move |e| draft_description.set(e.value()),
-                        }
-                    }
-                    div { style: "display:flex; gap:6px;",
-                        button {
-                            class: "btn btn-primary btn-xs",
-                            disabled: !connected() || st.drafting,
-                            onclick: move |_| {
-                                teams.write().drafting = true;
-                                ws.send(draft_team_template_query(draft_description()));
-                            },
-                            if st.drafting { "Drafting…" } else { "Generate" }
-                        }
-                        button {
-                            class: "btn btn-glass",
-                            disabled: st.drafting,
-                            onclick: move |_| show_draft_box.set(false),
-                            "Cancel"
-                        }
-                    }
-                } else {
-                    button {
-                        class: "btn btn-glass",
-                        disabled: !connected(),
-                        onclick: move |_| show_draft_box.set(true),
-                        "Draft from my role"
-                    }
-                }
-            }
-
-            // Team identity.
-            div { class: "glass-card settings-section",
-                div { class: "panel-head",
-                    h3 { "Team" }
-                    span { class: "chip", "{team.members.len()} members" }
-                    span { class: "chip", "{active} active" }
-                }
-                div { class: "field-row",
-                    label { class: "label-tech", "Name" }
-                    input { class: "input", value: "{team_display_name(&team.name)}",
-                        oninput: move |e| { if let Some(t) = draft.write().as_mut() { t.name = team_name_from_display(&e.value()); } } }
-                }
-                div { class: "field-row",
-                    label { class: "label-tech", "Description" }
-                    input { class: "input", value: "{team.description}",
-                        oninput: move |e| { if let Some(t) = draft.write().as_mut() { t.description = e.value(); } } }
-                }
-                div { class: "field-row",
-                    label { class: "label-tech", "Lead" }
-                    select { class: "input", value: "{team.lead}",
-                        onchange: move |e| { if let Some(t) = draft.write().as_mut() { t.lead = e.value(); } },
-                        for n in member_names.clone() {
-                            option { value: "{n}", "{n}" }
-                        }
-                    }
-                }
-            }
-
-            // Per-member editors.
-            div { class: "roster-grid",
-                {team.members.clone().into_iter().enumerate().map(|(i, m)| {
-                    let is_lead = m.name == team.lead;
-                    let scopes_text = m.capability_scopes.join("\n");
-                    let tools_text = m.tool_allowlist.join("\n");
-                    let widened: Vec<String> = if is_lead {
-                        Vec::new()
-                    } else {
-                        m.capability_scopes.iter().filter(|s| !lead_scopes.contains(*s)).cloned().collect()
-                    };
-                    let widened_text = widened.join(", ");
-                    rsx! {
-                        div { key: "{i}",
-                            class: if is_lead { "glass-card member-card lead" } else { "glass-card member-card" },
-                            div { class: "panel-head",
-                                if is_lead { span { class: "chip warning", "lead" } }
-                                span { class: "chip {trust_class(m.trust_ceiling)}", "{trust_label(m.trust_ceiling)}" }
-                                if !is_lead {
-                                    button { class: "btn btn-ghost-danger btn-xs",
-                                        onclick: move |_| { if let Some(t) = draft.write().as_mut() { t.members.remove(i); } },
-                                        "Remove" }
-                                }
-                            }
-                            div { class: "field-row",
-                                label { class: "label-tech", "Name" }
-                                input { class: "input", value: "{m.name}",
-                                    oninput: move |e| { if let Some(t) = draft.write().as_mut() { t.members[i].name = e.value(); } } }
-                            }
-                            div { class: "field-row",
-                                label { class: "label-tech", "Role" }
-                                input { class: "input", value: "{m.role}",
-                                    oninput: move |e| { if let Some(t) = draft.write().as_mut() { t.members[i].role = e.value(); } } }
-                            }
-                            div { class: "field-row",
-                                label { class: "label-tech", "Trust" }
-                                select { class: "input", value: "{trust_label(m.trust_ceiling)}",
-                                    onchange: move |e| {
-                                        if let Some(tt) = trust_from_label(&e.value()) {
-                                            if let Some(t) = draft.write().as_mut() { t.members[i].trust_ceiling = tt; }
-                                        }
-                                    },
-                                    for tt in [TrustTier::Untrusted, TrustTier::SemiTrusted, TrustTier::Trusted, TrustTier::Kernel] {
-                                        option { value: "{trust_label(tt)}", "{trust_label(tt)}" }
-                                    }
-                                }
-                            }
-                            div { class: "field-row",
-                                label { class: "label-tech", "Scopes" }
-                                textarea { class: "input", rows: "{textarea_rows(&scopes_text, 3, 10)}", placeholder: "fs.read\nmemory.write",
-                                    value: "{scopes_text}",
-                                    oninput: move |e| { if let Some(t) = draft.write().as_mut() { t.members[i].capability_scopes = parse_token_list(&e.value()); } } }
-                            }
-                            div { class: "field-row",
-                                label { class: "label-tech", "Tools" }
-                                textarea { class: "input", rows: "{textarea_rows(&tools_text, 3, 10)}", placeholder: "fs.read\nteam.message",
-                                    value: "{tools_text}",
-                                    oninput: move |e| { if let Some(t) = draft.write().as_mut() { t.members[i].tool_allowlist = parse_token_list(&e.value()); } } }
-                            }
-                            div { class: "field-row",
-                                label { class: "label-tech", "Soul" }
-                                textarea { class: "input soul-input", rows: "8", value: "{m.soul}",
-                                    oninput: move |e| { if let Some(t) = draft.write().as_mut() { t.members[i].soul = e.value(); } } }
-                            }
-                            if !widened_text.is_empty() {
-                                p { class: "help sub",
-                                    "Lead lacks {widened_text} — inert until the lead holds them (attenuated at spawn)." }
-                            }
-                        }
-                    }
-                })}
-            }
-
-            // Add specialist + Save / Discard.
-            div { class: "actions",
-                button { class: "btn btn-glass", disabled: !can_add,
-                    onclick: move |_| {
-                        if let Some(t) = draft.write().as_mut() {
-                            let n = t.members.len();
-                            t.members.push(TeamMember {
-                                name: format!("specialist-{n}"),
-                                role: "Specialist".to_string(),
-                                soul: String::new(),
-                                tool_allowlist: vec!["team.message".to_string()],
-                                capability_scopes: Vec::new(),
-                                trust_ceiling: TrustTier::SemiTrusted,
-                                // Chapter Ensemble — per-role model/endpoint
-                                // default to the team's shared backend.
-                                model: None,
-                                base_url: None,
-                            });
-                        }
-                    },
-                    {if can_add { "Add specialist" } else { "Team full (9 members)" }}
-                }
-                button { class: "btn btn-primary", disabled: !dirty || !connected(),
-                    onclick: move |_| { if let Some(t) = draft() { ws.send(set_team_roster_query(&t)); } },
-                    {if connected() { "Save team" } else { "reconnecting…" }} }
-                button { class: "btn btn-glass", disabled: !dirty,
-                    onclick: move |_| { draft.set(teams().roster); },
-                    "Discard changes" }
-            }
-        }
-    }
-}
-
 fn get_team_roster_query() -> FrontendMessage {
     FrontendMessage::Query {
         id: "mc-teams".to_string(),
         payload: QueryPayload::GetTeamRoster,
-    }
-}
-
-/// Chapter Roster (RO.3) — persist the edited roster. The id is prefixed
-/// `mc-teams` so a server-side validation `QueryError` routes to the Teams
-/// banner.
-fn set_team_roster_query(roster: &TeamConfig) -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-teams-set".to_string(),
-        payload: QueryPayload::SetTeamRoster { roster: roster.clone() },
-    }
-}
-
-/// Chapter Nonagon Templates — ask the daemon to draft a role-tailored
-/// Nonagon. `description` is optional extra context beyond the operator's
-/// declared Profile role/use-cases.
-fn draft_team_template_query(description: String) -> FrontendMessage {
-    FrontendMessage::DraftTeamTemplate {
-        id: "mc-teams-draft".to_string(),
-        description,
     }
 }
 
@@ -7141,13 +6021,6 @@ fn team_name_from_display(input: &str) -> String {
     }
 }
 
-/// Rows for a member editor textarea: one per line of content, at least
-/// `min`, at most `max`, so a member's scopes or soul are readable without
-/// scrolling a two-line box.
-fn textarea_rows(text: &str, min: usize, max: usize) -> usize {
-    (text.lines().count() + 1).clamp(min, max)
-}
-
 #[cfg(test)]
 mod team_name_tests {
     use super::*;
@@ -7165,23 +6038,6 @@ mod team_name_tests {
         assert_eq!(team_name_from_display("My crew"), "My crew");
         assert_eq!(team_name_from_display(&team_display_name("ops")), "ops");
     }
-
-    #[test]
-    fn member_textareas_grow_with_their_content() {
-        assert_eq!(textarea_rows("", 3, 10), 3);
-        assert_eq!(textarea_rows("a\nb\nc\nd", 3, 10), 5);
-        assert_eq!(textarea_rows(&"x\n".repeat(40), 3, 10), 10);
-    }
-}
-
-/// Parse a scopes/tools textarea (newline-, comma-, or space-separated) into a
-/// trimmed, non-empty token list.
-fn parse_token_list(raw: &str) -> Vec<String> {
-    raw.split(|c: char| c == '\n' || c == ',' || c.is_whitespace())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .collect()
 }
 
 /// Inverse of [`trust_label`] — parse a trust tier from the editor's `<select>`.
@@ -7201,15 +6057,6 @@ fn trust_label(t: TrustTier) -> &'static str {
         TrustTier::SemiTrusted => "semi-trusted",
         TrustTier::Trusted => "trusted",
         TrustTier::Kernel => "kernel",
-    }
-}
-
-/// Chip accent for a trust tier — higher trust reads success (calm), lower warning.
-fn trust_class(t: TrustTier) -> &'static str {
-    match t {
-        TrustTier::Trusted | TrustTier::Kernel => "success",
-        TrustTier::SemiTrusted => "warning",
-        TrustTier::Untrusted => "muted",
     }
 }
 
@@ -7399,7 +6246,6 @@ async fn ws_task(
     documents: Signal<DocumentsState>,
     voice: Signal<VoiceState>,
     skills: Signal<SkillsState>,
-    skills_ui: Signal<SkillsUi>,
     mcp: Signal<McpState>,
     mcp_config_ui: Signal<McpConfigUi>,
     tools: Signal<ToolsState>,
@@ -7459,7 +6305,7 @@ async fn ws_task(
 
         spawn(read_task(
             read, missions, running_overlay, dashboard, memory, wiki, lattice, settings, agents,
-            teams, documents, voice, skills, skills_ui, mcp, mcp_config_ui, tools, gallery, schedules_ui,
+            teams, documents, voice, skills, mcp, mcp_config_ui, tools, gallery, schedules_ui,
             notifications, loop_ui, reminders_ui, board_ui, secrets_ui, field_notes_ui, playbooks_ui, notify_config_ui, audit_page, sessions_page, connected, session,
             mission_ui, server_info, routing, line, closed,
         ));
@@ -7557,7 +6403,6 @@ async fn read_task(
     mut documents: Signal<DocumentsState>,
     mut voice: Signal<VoiceState>,
     mut skills: Signal<SkillsState>,
-    mut skills_ui: Signal<SkillsUi>,
     mut mcp: Signal<McpState>,
     mut mcp_config_ui: Signal<McpConfigUi>,
     mut tools: Signal<ToolsState>,
@@ -7617,6 +6462,9 @@ async fn read_task(
                 DaemonEnvelope::SessionStarted { session_id } => {
                     connected.set(true);
                     memory.write().connected();
+                    agents.write().connected();
+                    skills.write().connected();
+                    teams.write().connected();
                     line.write().session_started(session_id.clone());
                     let first = line.write().look(web_time::Instant::now());
                     for query in first {
@@ -7674,10 +6522,7 @@ async fn read_task(
                     payload: QueryResponsePayload::TeamRosterApplied { roster: cfg, restart_required },
                     ..
                 } => {
-                    let mut t = teams.write();
-                    t.roster = Some(cfg);
-                    t.restart_required = restart_required;
-                    t.notice = Some((true, "Team saved to the team config file.".to_string()));
+                    teams.write().saved(cfg, restart_required);
                 }
                 // Chapter Z — Documents browser: a directory listing arrived;
                 // the echoed `path` is authoritative. A *refresh* re-list (after
@@ -7834,12 +6679,11 @@ async fn read_task(
                     wiki.write().pages = pages;
                 }
                 DaemonEnvelope::QueryResponse {
-                    payload: QueryResponsePayload::GetSkills { skills: sk, pending_proposals },
+                    payload: QueryResponsePayload::GetSkills { skills: sk, .. },
                     ..
                 } => {
                     let mut s = skills.write();
                     s.skills = sk;
-                    s.pending_proposals = pending_proposals;
                     s.loaded = true;
                 }
                 DaemonEnvelope::QueryResponse {
@@ -8056,21 +6900,11 @@ async fn read_task(
                     t.tools = entries;
                     t.loaded = true;
                 }
-                DaemonEnvelope::SkillForgotten { ok, removed, name, .. } if ok && removed => {
-                    // Chapter Repertoire — drop the forgotten skill locally.
-                    skills.write().skills.retain(|s| s.skill.name != name);
+                DaemonEnvelope::SkillForgotten { ok, removed, name, error, .. } => {
+                    skills.write().forgotten(&name, if ok { Ok(removed) } else { Err(error.unwrap_or_else(|| "It couldn't be forgotten.".into())) });
                 }
                 DaemonEnvelope::SkillAuthored { ok, error, .. } => {
-                    // Chapter Tutor — Studio "Teach a skill" form ack.
-                    // Matches ScheduleMutated's own shape exactly: the
-                    // form already cleared its local fields optimistically
-                    // on submit (Step 6 below); this only ever updates the
-                    // notice banner.
-                    skills_ui.write().notice = Some(if ok {
-                        (true, "Skill taught.".to_string())
-                    } else {
-                        (false, error.unwrap_or_else(|| "teach failed".into()))
-                    });
+                    skills.write().taught(if ok { Ok(()) } else { Err(error.unwrap_or_else(|| "The skill couldn't be saved.".into())) });
                 }
                 DaemonEnvelope::QueryResponse {
                     payload: QueryResponsePayload::GetWikiPage { page },
@@ -8284,10 +7118,7 @@ async fn read_task(
                     payload: QueryResponsePayload::ProfileApplied { profile, restart_required },
                     ..
                 } => {
-                    let mut a = agents.write();
-                    a.profile = Some(profile);
-                    a.restart_required = restart_required;
-                    a.notice = Some((true, "Saved to aivyx-pa.toml.".to_string()));
+                    agents.write().profile_saved(profile, restart_required);
                 }
                 DaemonEnvelope::QueryResponse {
                     payload: QueryResponsePayload::GetEffectivePersona { persona },
@@ -8302,12 +7133,13 @@ async fn read_task(
                     agents.write().proposals = proposals;
                 }
                 DaemonEnvelope::QueryResponse {
-                    payload: QueryResponsePayload::ListPersonaDeltas { mut entries, .. },
-                    ..
+                    id,
+                    payload: QueryResponsePayload::ListPersonaDeltas { entries, total_len },
                 } => {
-                    // Newest first for the change-history view.
-                    entries.reverse();
-                    agents.write().deltas = entries;
+                    let next = character_view::on_history(&mut agents.write(), &id, entries, total_len);
+                    if let Some(query) = next {
+                        ws.send(query);
+                    }
                 }
                 // Persona governance acks (live — the daemon has already
                 // recomputed runtime state). Bump the refresh tick so the panel
@@ -8316,10 +7148,8 @@ async fn read_task(
                     let mut a = agents.write();
                     a.refresh_tick += 1;
                     a.notice = Some(if ok {
-                        let status = success
-                            .map(|s| s.proposal_status.to_lowercase())
-                            .unwrap_or_else(|| "resolved".to_string());
-                        (true, format!("Proposal {status} — effective next turn."))
+                        let approved = success.is_some_and(|s| s.proposal_status.eq_ignore_ascii_case("approved"));
+                        (true, if approved { "Approved. It holds from the next reply." } else { "Turned down." }.to_string())
                     } else {
                         (false, error.unwrap_or_else(|| "resolve failed".to_string()))
                     });
@@ -8328,7 +7158,7 @@ async fn read_task(
                     let mut a = agents.write();
                     a.refresh_tick += 1;
                     a.notice = Some(if ok {
-                        (true, "Delta reverted — effective next turn.".to_string())
+                        (true, "Taken back. It holds from the next reply.".to_string())
                     } else {
                         (false, error.unwrap_or_else(|| "revert failed".to_string()))
                     });
@@ -8341,19 +7171,7 @@ async fn read_task(
                 // draft_resp to pick up drafted_roster into its local edit
                 // state exactly once per response.
                 DaemonEnvelope::TeamTemplateDrafted { draft, error, .. } => {
-                    let mut t = teams.write();
-                    t.drafting = false;
-                    t.draft_resp = t.draft_resp.wrapping_add(1);
-                    if draft.is_some() {
-                        t.drafted_roster = draft;
-                        t.draft_notice = None;
-                    } else {
-                        t.drafted_roster = None;
-                        t.draft_notice = Some((
-                            false,
-                            error.unwrap_or_else(|| "couldn't draft a team".to_string()),
-                        ));
-                    }
+                    teams.write().written(draft.ok_or_else(|| error.unwrap_or_else(|| "The model couldn't write a team.".into())));
                 }
                 DaemonEnvelope::PersonaSeedDrafted { draft, error, .. } => {
                     let mut a = agents.write();
@@ -8408,7 +7226,7 @@ async fn read_task(
                     id,
                     payload: QueryResponsePayload::QueryError { message, .. },
                 } if id.starts_with("mc-agents") => {
-                    agents.write().notice = Some((false, message));
+                    agents.write().refused(message);
                 }
                 // And a [voice] write/read failure (ids prefixed `mc-voice`).
                 DaemonEnvelope::QueryResponse {
@@ -8424,7 +7242,7 @@ async fn read_task(
                     id,
                     payload: QueryResponsePayload::QueryError { message, .. },
                 } if id.starts_with("mc-teams") => {
-                    teams.write().notice = Some((false, message));
+                    teams.write().refused(message);
                 }
                 // Chapter Lantern — an MCP server config save/delete failure
                 // (e.g. `"stdio transport requires command"`). Ids are

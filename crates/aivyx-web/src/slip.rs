@@ -72,11 +72,16 @@ pub fn Pairs(pairs: Vec<(String, String)>) -> Element {
             for (i, (name, value)) in pairs.into_iter().enumerate() {
                 p { key: "{i}", class: "pair",
                     span { {sentence(&name)} }
-                    span { {visible(&value).into_owned()} }
+                    span { {shown(&value)} }
                 }
             }
         } }
     }
+}
+
+/// A text of several lines, with characters that hide or reorder it shown.
+pub fn shown(text: &str) -> String {
+    text.trim_end().lines().map(visible).collect::<Vec<_>>().join("\n")
 }
 
 /// The first letter as a capital.
@@ -130,6 +135,12 @@ pub fn by_day<T>(rows: impl IntoIterator<Item = (u64, T)>, now: DateTime<Local>)
 mod tests {
     use super::*;
     use chrono::Duration;
+
+    #[test]
+    fn a_text_keeps_its_lines_and_hides_nothing() {
+        assert_eq!(shown("one\ntwo\u{202e}\n"), format!("one\n{}", visible("two\u{202e}")));
+        assert!(!shown("a\u{202e}b").contains('\u{202e}'));
+    }
 
     #[test]
     fn days_are_named_and_kept_together() {

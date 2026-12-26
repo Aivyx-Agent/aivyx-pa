@@ -12,7 +12,7 @@ use chrono::Local;
 use dioxus::prelude::*;
 
 use crate::map_view::{Dot, Map, Tie};
-use crate::slip::{Slip, Tone, by_day, clock, day, in_sentence};
+use crate::slip::{Slip, Tone, by_day, clock, day, in_sentence, shown};
 use crate::{Dashboard, Sender, SettingsState, SetupHint, View, guide, memory_profile_config_query, rel_time_secs};
 
 /// How many entries are asked for at a time.
@@ -100,11 +100,6 @@ fn ask(id: &str, payload: QueryPayload) -> FrontendMessage {
 
 fn memories(n: u32) -> String {
     if n == 1 { "1 memory".into() } else { format!("{n} memories") }
-}
-
-/// The model's text, with characters that hide or reorder it shown.
-fn shown(text: &str) -> String {
-    text.trim_end().lines().map(visible).collect::<Vec<_>>().join("\n")
 }
 
 #[derive(Clone, PartialEq)]

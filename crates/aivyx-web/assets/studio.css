@@ -466,32 +466,11 @@ pre.setup-code code { background: none; padding: 0; font-size: inherit; }
 .panel-head h3 { font-size: 16px; }
 
 /* ── Memory view ───────────────────────────────────────────────────────────── */
-.mem-body { margin: 0; color: var(--color-text-primary); font-size: 16px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
 
 /* Chapter Repertoire — the Skills library. */
 .skills { display: flex; flex-direction: column; gap: 12px; }
-.skills-pending { align-self: flex-start; cursor: pointer; border: 1px solid var(--color-primary);
-  background: var(--color-bg-raised); color: var(--color-primary);
-  padding: 6px 12px; font-size: 16px; }
-.skills-proposals { display: flex; flex-direction: column; gap: 10px; }
-.skill-actions { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
 .btn-danger { cursor: pointer; border: 1px solid var(--color-error); background: var(--color-bg-raised);
   color: var(--color-error); padding: 4px 10px; font-size: 16px; }
-.skills-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; }
-.skill-card { display: flex; flex-direction: column; gap: 8px; }
-.skill-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
-.skill-card-head h3 { margin: 0; }
-.skill-badges { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.skill-prov-agent { background: var(--color-bg-raised); color: var(--color-primary); }
-.skill-prov-op { background: var(--color-bg-raised); }
-.skill-trigger { margin: 0; color: var(--color-text-primary); font-size: 16px; line-height: 1.5; }
-.skill-eff { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.skill-eff-bar { flex: 1; min-width: 80px; height: 6px;
-  background: var(--color-bg-raised); overflow: hidden; }
-.skill-eff-fill { height: 100%; }
-.skill-eff-good, .skill-eff-fill.skill-eff-good { background: var(--color-bg-raised); color: var(--color-text-primary); }
-.skill-eff-bad, .skill-eff-fill.skill-eff-bad { background: var(--color-bg-raised); color: var(--color-text-primary); }
-.skill-eff-neutral, .skill-eff-fill.skill-eff-neutral { background: var(--color-bg-raised); color: var(--color-text-primary); }
 
 /* Chapter Lantern — MCP screen. Mirrors the skills grid + cards. */
 .mcp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
@@ -504,9 +483,6 @@ pre.setup-code code { background: none; padding: 0; font-size: inherit; }
 .mcp-stderr pre { margin: 6px 0 0; padding: 8px;
   background: var(--color-bg-raised); overflow-x: auto; white-space: pre-wrap;
   font-size: 16px; line-height: 1.4; }
-.skill-eff-unmeasured { background: var(--color-bg-raised); }
-.skill-proc summary { cursor: pointer; }
-.skill-proc .mem-body { margin-top: 6px; }
 
 /* Chapter Almanac — Tools screen. Read-only catalog, grouped by domain. */
 .tools { display: flex; flex-direction: column; gap: 12px; }
@@ -584,10 +560,6 @@ select.input { appearance: none; cursor: pointer; overflow: hidden; text-overflo
 .modal p { margin: 0; color: var(--color-text-secondary); }
 .modal .actions { display: flex; justify-content: flex-end; gap: 10px; }
 
-/* ── Agents — the identity editor . Reuses the .settings layout. ── */
-.agents { max-width: 680px; }
-.agents .field-row { grid-template-columns: 150px 1fr; align-items: start; }
-.agents .field-row label { padding-top: 8px; }
 textarea.input { width: 100%; resize: vertical; line-height: 1.5; font-family: inherit; }
 .chip.muted { background: var(--color-border-subtle); color: var(--color-text-secondary); }
 
@@ -617,59 +589,24 @@ textarea.input { width: 100%; resize: vertical; line-height: 1.5; font-family: i
 .seed-card h4 { font-size: 16px; font-family: var(--font-mono); color: var(--color-text-secondary); }
 
 /* ── Persona governance (V.4) — proposals, effective viewer, change history. ── */
-.section-divider {
-  margin-top: 12px; padding-top: 16px;
-  border-top: 1px solid var(--color-border-ghost);
-  color: var(--color-primary);
-}
-.persona-blurb { margin: -4px 0 0; color: var(--color-text-secondary); }
 
-.proposal-list { display: flex; flex-direction: column; gap: 12px; }
-.proposal-card { display: flex; flex-direction: column; gap: 8px; padding: 14px; }
-.proposal-card h4 { font-size: 16px; font-family: var(--font-mono); }
-.op-desc { margin: 0; font-size: 16px; color: var(--color-text-primary); }
 .reason { margin: 0; color: var(--color-text-secondary); }
-.proposal-card .actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
-.proposal-card .field-row { grid-template-columns: 120px 1fr; }
 .btn-glass.danger { color: var(--color-error); }
 
 /* Effective-persona folded viewer. */
-.persona-facets { display: flex; flex-direction: column; gap: 14px; }
 .facet { display: flex; flex-direction: column; gap: 6px; }
-.facet-list { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
-.facet-list li { font-size: 16px; color: var(--color-text-primary); }
 
 /* Change-history delta rows. */
-.delta-list { display: flex; flex-direction: column; gap: 8px; }
-.delta-row {
-  display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  padding: 10px 12px;
-  background: var(--color-bg-raised); border: 1px solid var(--color-border-ghost);
-}
-.delta-main { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
-.delta-cat { color: var(--color-text-secondary); }
-.delta-row .op-desc { font-size: 16px; }
-.delta-row .actions { display: flex; gap: 8px; flex: none; }
 
 /* ── Teams — the Nonagon roster . ── */
 .teams { display: flex; flex-direction: column; gap: 16px; max-width: 860px; }
 /* One member per row: scopes, tools and soul get the full card width
    instead of two-line boxes in a narrow grid column. */
-.roster-grid { display: grid; grid-template-columns: 1fr; gap: 12px; }
-.member-card textarea.input { min-height: 4.8em; }
-.member-card textarea.soul-input { min-height: 9em; }
-.member-card textarea.input:focus { min-height: 14em; }
-.member-card { display: flex; flex-direction: column; gap: 8px; padding: 14px; }
-.member-card.lead { border-left: 4px solid var(--color-primary); }
-.member-card h4 { font-size: 16px; font-family: var(--font-mono); }
-.member-role { margin: 0; font-size: 16px; color: var(--color-text-secondary); }
-.member-meta { display: flex; flex-wrap: wrap; gap: 4px 14px; }
 .chip.muted { background: var(--color-border-subtle); color: var(--color-text-secondary); }
 .btn-xs { align-self: flex-start; padding: 3px 8px; font-size: 16px; }
 @media (max-width: 860px) {
   .btn-xs { min-height: 40px; display: inline-flex; align-items: center; }
 }
-.member-detail { display: flex; flex-direction: column; gap: 8px; }
 .tool-chips { display: flex; flex-wrap: wrap; gap: 4px; }
 .soul {
   margin: 0; padding: 10px 12px;
@@ -851,8 +788,7 @@ textarea.input { width: 100%; resize: vertical; line-height: 1.5; font-family: i
 /* ── Responsive content grids (stack the fixed two-column layouts) ───────── */
 @media (max-width: 600px) {
   .view { padding: 16px; }
-  
-  .field-row, .agents .field-row, .proposal-card .field-row {
+  .field-row {
     grid-template-columns: 1fr; align-items: start; gap: 6px;
   }
   .kv-grid { grid-template-columns: 1fr; }

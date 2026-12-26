@@ -18,6 +18,7 @@ use aivyx_ipc::protocol::{FrontendMessage, PlaybookEntryWire, PlaybookParamWire,
 use dioxus::prelude::*;
 
 use crate::Sender;
+use crate::slip::{Slip, Tone};
 
 const SHOW_PREFIX: &str = "playbook-show-";
 const RUN_PREFIX: &str = "playbook-run-";
@@ -209,154 +210,142 @@ pub fn display_text(text: &str) -> String {
 pub fn PlaybooksPanel() -> Element {
     let ws = use_context::<Sender>();
     let mut ui = use_context::<Signal<PlaybooksUi>>();
-
-    use_effect(move || {
+    let mut open = use_signal(|| None::<String>);
+    use_hook(|| {
+        ui.write().error = None;
         ws.send(list_query());
     });
 
-    let s = ui();
+    let s = ui.read().clone();
     rsx! {
-        div { class: "settings",
-            div { class: "panel-head",
-                h3 { "Playbooks" }
-                if s.loaded {
-                    span { class: "label-tech", "{s.playbooks.len()} playbooks" }
-                }
-                button { class: "btn-ghost", onclick: move |_| { ws.send(list_query()); }, "Refresh" }
-            }
-            p { class: "help",
-                "Frozen, checked tool-call sequences. Running one is your approval: every step still goes through the normal tool path (permissions, audit, secrets). Make a new one with `aivyx-pa playbook freeze`."
+        section { class: "place",
+            p { class: "place-note",
+                "Steps that were recorded once and run again the same way, without the model. Running one is your approval of all its steps; your access settings still hold. Record one with aivyx-pa playbook freeze."
             }
             if let Some(err) = s.error.clone() {
-                div { class: "notice err", role: "alert",
-                    "{err} "
-                    button { class: "btn-ghost", onclick: move |_| ui.write().error = None, "Dismiss" }
-                }
+                p { class: "notice err", role: "alert", "{err}" }
             }
             if let Some(name) = s.running.clone() {
-                div { class: "notice", role: "status",
-                    "Running {name}… Its report appears here when it ends. One run at a time; closing the tab cancels it between steps."
-                }
+                p { class: "notice", role: "status", "{neutralise(&name)} is running. Its report comes when it ends. Closing this tab stops it after the step it is at." }
             }
-            if s.loaded && s.playbooks.is_empty() {
-                div { class: "glass-card", style: "margin-top:16px;",
-                    p { class: "help", "No playbooks yet. Freeze one from a session with `aivyx-pa playbook freeze`." }
+            if !s.loaded {
+                if s.error.is_none() {
+                    p { class: "place-note", "Loading." }
                 }
+            } else if s.playbooks.is_empty() {
+                p { class: "place-note", "No playbooks yet." }
             }
-            for e in s.playbooks.iter() {
-                PlaybookCard { key: "{e.name}", entry: e.clone() }
+            ol { class: "strips", "aria-label": "Playbooks",
+                for entry in s.playbooks.clone() {
+                    PlaybookStrip {
+                        key: "{entry.name}", open: open.read().as_deref() == Some(entry.name.as_str()),
+                        press: { let name = entry.name.clone(); move |_| {
+                            let next = if open.peek().as_deref() == Some(name.as_str()) { None } else { Some(name.clone()) };
+                            open.set(next);
+                        } },
+                        entry: entry.clone(),
+                    }
+                }
             }
         }
     }
 }
 
+/// What a strip says: a run that goes on, then problems, then how the last run
+/// went.
+fn strip_status(e: &PlaybookEntryWire, ui: &PlaybooksUi) -> (String, Tone) {
+    if ui.running.as_deref() == Some(e.name.as_str()) {
+        return ("running".into(), Tone::There);
+    }
+    match ui.reports.get(&e.name) {
+        _ if !e.problems.is_empty() => (status_label(e), Tone::Failed),
+        Some(r) => {
+            let (label, class) = outcome_badge(&r.outcome);
+            (label, if class == "err" { Tone::Failed } else { Tone::There })
+        }
+        None => (status_label(e), Tone::There),
+    }
+}
+
 #[component]
-fn PlaybookCard(entry: PlaybookEntryWire) -> Element {
+fn PlaybookStrip(entry: PlaybookEntryWire, open: bool, press: EventHandler<()>) -> Element {
     let ws = use_context::<Sender>();
     let mut ui = use_context::<Signal<PlaybooksUi>>();
     let mut values = use_signal(BTreeMap::<String, String>::new);
-    let mut form_error = use_signal(|| Option::<String>::None);
+    let mut missing = use_signal(|| None::<String>);
 
-    let s = ui();
+    let s = ui.read().clone();
     let name = entry.name.clone();
-    let open = s.shown.as_ref().filter(|(n, _)| *n == name).map(|(_, t)| display_text(t));
+    let file = s.shown.as_ref().filter(|(n, _)| *n == name).map(|(_, text)| display_text(text));
     let report = s.reports.get(&name).cloned();
     let runnable = can_run(&entry, s.running.as_deref());
-    let rows = problem_rows(&entry.problems);
-    let status = status_label(&entry);
-    let title = neutralise(&entry.name);
+    let (status, tone) = strip_status(&entry, &s);
     let desc = neutralise(&entry.description);
-
+    let (run, show) = (name.clone(), name.clone());
+    let declared = entry.params.clone();
+    let file_open = file.is_some();
     rsx! {
-        div { class: "glass-card", style: "margin-top:16px;",
-            div { style: "display:flex; gap:8px; align-items:baseline; flex-wrap:wrap;",
-                h4 { style: "margin:0;", "{title}" }
-                span { class: "label-tech", "{status}" }
-                if entry.unattended {
-                    span { class: "label-tech", "unattended" }
+        Slip {
+            kind: "playbook", title: neutralise(&entry.name), amount: if entry.unattended { "may run alone" } else { "" }, status, tone, open, press,
+            div { class: "page", div { class: "page-main",
+                if !desc.is_empty() {
+                    p { "{desc}" }
                 }
-            }
-            if !desc.is_empty() {
-                p { class: "help", "{desc}" }
-            }
-            if !rows.is_empty() {
-                div { class: "notice err", role: "alert",
-                    for (i, r) in rows.iter().enumerate() {
-                        div { key: "{i}", "{r}" }
-                    }
+                for (i, problem) in problem_rows(&entry.problems).into_iter().enumerate() {
+                    p { key: "{i}", class: "trouble", "{problem}" }
                 }
-            }
-            if !entry.params.is_empty() {
-                div { style: "display:grid; gap:6px; margin-top:8px;",
-                    for p in entry.params.iter() {
-                        label { key: "{p.name}", class: "help",
-                            "{neutralise(&p.name)}"
-                            if let Some(pat) = p.pattern.clone() {
-                                span { class: "label-tech", " must match {neutralise(&pat)}" }
-                            }
-                            input {
-                                class: "input",
-                                "aria-label": "{p.name}",
-                                value: "{values().get(&p.name).cloned().unwrap_or_default()}",
-                                oninput: {
-                                    let key = p.name.clone();
-                                    move |e: FormEvent| { values.write().insert(key.clone(), e.value()); }
-                                },
+                if !entry.params.is_empty() {
+                    div { class: "form",
+                        for (i, p) in entry.params.clone().into_iter().enumerate() {
+                            div { key: "{p.name}", class: "field-row",
+                                label { r#for: "param-{name}-{i}", "{neutralise(&p.name)}" }
+                                input {
+                                    id: "param-{name}-{i}", class: "input",
+                                    placeholder: p.pattern.as_deref().map(|pattern| format!("Must match {}", neutralise(pattern))),
+                                    value: values.read().get(&p.name).cloned().unwrap_or_default(),
+                                    oninput: { let name = p.name.clone(); move |e: FormEvent| { values.write().insert(name.clone(), e.value()); } },
+                                }
                             }
                         }
                     }
                 }
-            }
-            if let Some(err) = form_error() {
-                div { class: "notice err", role: "alert", "{err}" }
-            }
-            div { style: "display:flex; gap:8px; margin-top:8px;",
-                button {
-                    class: "btn",
-                    disabled: !runnable,
-                    onclick: {
-                        let name = name.clone();
-                        let declared = entry.params.clone();
-                        move |_| match params_map(&declared, &values()) {
+                if let Some(r) = report {
+                    h3 { "The last run: {outcome_badge(&r.outcome).0.to_lowercase()}" }
+                    pre { class: "file-text", "{display_text(&r.text)}" }
+                }
+                if let Some(text) = file {
+                    h3 { "Its file" }
+                    pre { class: "file-text", "{text}" }
+                }
+            } }
+            div { class: "foot plain",
+                if let Some(why) = missing() {
+                    p { class: "warning", role: "alert", "{why}." }
+                }
+                div { class: "answers",
+                    button {
+                        class: "answer first", disabled: !runnable,
+                        onclick: move |_| match params_map(&declared, &values.peek()) {
                             Ok(params) => {
-                                form_error.set(None);
-                                ui.write().begin_run(&name);
-                                ws.send(run_query(&name, params));
+                                missing.set(None);
+                                ui.write().begin_run(&run);
+                                ws.send(run_query(&run, params));
                             }
-                            Err(e) => form_error.set(Some(e)),
-                        }
-                    },
-                    "Run"
-                }
-                button {
-                    class: "btn-ghost",
-                    onclick: {
-                        let name = name.clone();
-                        move |_| {
-                            if ui().shown.as_ref().is_some_and(|(n, _)| *n == name) {
+                            Err(why) => missing.set(Some(why)),
+                        },
+                        "Run it"
+                    }
+                    button {
+                        class: "answer",
+                        onclick: move |_| {
+                            if file_open {
                                 ui.write().shown = None;
                             } else {
                                 ui.write().begin_action();
-                                ws.send(show_query(&name));
+                                ws.send(show_query(&show));
                             }
-                        }
-                    },
-                    if open.is_some() { "Hide file" } else { "Show file" }
-                }
-            }
-            if let Some(text) = open {
-                pre { class: "help", style: "white-space:pre-wrap; margin-top:8px;", "{text}" }
-            }
-            if let Some(r) = report {
-                {
-                    let (label, class) = outcome_badge(&r.outcome);
-                    let body = display_text(&r.text);
-                    rsx! {
-                        div { style: "margin-top:12px;",
-                            strong { "Last run " }
-                            span { class: "notice {class}", style: "padding:2px 8px;", "{label}" }
-                            pre { class: "help", style: "white-space:pre-wrap;", "{body}" }
-                        }
+                        },
+                        if file_open { "Hide its file" } else { "Show its file" }
                     }
                 }
             }
@@ -528,5 +517,18 @@ mod tests {
         ui.on_list(vec![]);
         ui.on_list_error("down".into());
         assert!(ui.error.is_some());
+    }
+
+    #[test]
+    fn a_strip_says_the_most_pressing_thing() {
+        let mut ui = PlaybooksUi::default();
+        assert_eq!(strip_status(&entry("a", &[]), &ui), ("ready".into(), Tone::There));
+        ui.on_report("playbook-run-a", String::new(), "failed at step 2".into());
+        assert_eq!(strip_status(&entry("a", &[]), &ui), ("Failed at step 2".into(), Tone::Failed));
+        assert_eq!(strip_status(&entry("a", &["x"]), &ui), ("1 problem".into(), Tone::Failed));
+        ui.begin_run("a");
+        assert_eq!(strip_status(&entry("a", &["x"]), &ui).0, "running");
+        ui.on_report("playbook-run-a", String::new(), "cancelled at step 1".into());
+        assert_eq!(strip_status(&entry("a", &[]), &ui).1, Tone::There);
     }
 }
