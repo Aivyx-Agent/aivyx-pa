@@ -20,10 +20,8 @@ path = "src/lib.rs"
 # IPC types it renders. No new substrate concern.
 aivyx-channel = { path = "../aivyx-channel" }
 aivyx-ipc = { path = "../aivyx-ipc" }
-# Which paths run code later, for the warning on an approval.
-aivyx-core = { path = "../aivyx-core" }
-# How the daemon words the arguments of a call it asks about.
-aivyx-capability = { path = "../aivyx-capability" }
+# What becomes a strip, and the rules for answering one.
+aivyx-desk = { path = "../aivyx-desk" }
 # The strips, their colours and the widgets that draw them.
 aivyx-line = { path = "../../../aivyx-blocks/crates/line", features = ["tui"] }
 

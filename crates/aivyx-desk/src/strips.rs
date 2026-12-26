@@ -5,7 +5,7 @@ use serde_json::Value;
 
 /// The verb for a tool, from its name. `None` for a tool nobody named here
 /// (another program's, say); its strip then shows the tool's own name.
-pub(crate) fn kind_of(tool: &str) -> Option<Kind> {
+pub fn kind_of(tool: &str) -> Option<Kind> {
     let (area, verb) = tool.split_once('.').unwrap_or(("", tool));
     Some(match (area, verb) {
         ("memory" | "field_notes", "read") => Kind::Read,
@@ -49,7 +49,7 @@ pub(crate) fn kind_of(tool: &str) -> Option<Kind> {
 /// Whether a call to `tool` sends something out or reaches the network, as
 /// far as its name tells. The daemon decides what needs approval; this only
 /// says so on the strip.
-pub(crate) fn leaves_this_machine(tool: &str) -> bool {
+pub fn leaves_this_machine(tool: &str) -> bool {
     const SENDS: &[&str] = &[
         "gmail.", "proton.", "signal.", "calendar.", "contacts.", "drive.", "notion.", "n8n.",
         "web.", "net.", "notify.", "channel.", "federation.", "mcp.", "discord.", "slack.",
@@ -60,9 +60,9 @@ pub(crate) fn leaves_this_machine(tool: &str) -> bool {
 
 /// Where a call would put code that runs later (a start-up file, a hook, a
 /// service), if anywhere in its arguments.
-pub(crate) fn runs_later(input: &Value) -> Option<String> {
+pub fn runs_later(input: &Value) -> Option<String> {
     match input {
-        Value::String(s) => aivyx_core::sensitive_paths::persistence_target_in(s),
+        Value::String(s) => aivyx_capability::persistence::persistence_target_in(s),
         Value::Array(items) => items.iter().find_map(runs_later),
         Value::Object(map) => map.values().find_map(runs_later),
         _ => None,
@@ -70,14 +70,14 @@ pub(crate) fn runs_later(input: &Value) -> Option<String> {
 }
 
 /// The first line of `text`, with ` …` when there are more.
-pub(crate) fn first_line(text: &str) -> String {
+pub fn first_line(text: &str) -> String {
     let mut lines = text.trim().lines();
     let first = lines.next().unwrap_or_default().trim_end().to_string();
     if lines.next().is_some() { format!("{first} …") } else { first }
 }
 
 /// What a call touches, in one line.
-pub(crate) fn title(tool: &str, input: &Value) -> String {
+pub fn title(tool: &str, input: &Value) -> String {
     let text = |k: &str| input.get(k).and_then(Value::as_str).filter(|s| !s.trim().is_empty());
     let to = aivyx_capability::display::recipients(input).join(", ");
     let about = ["subject", "title", "summary"].iter().find_map(|k| text(k));
@@ -100,7 +100,7 @@ pub(crate) fn title(tool: &str, input: &Value) -> String {
 /// `text` with the characters the widgets let through but that still draw
 /// nothing of their own (variation selectors) written out as well. For text
 /// someone signs.
-pub(crate) fn written_out(text: &str) -> String {
+pub fn written_out(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -114,7 +114,7 @@ pub(crate) fn written_out(text: &str) -> String {
 /// Every argument of a call: short ones first, so who it goes to never sits
 /// behind a long body. A value of several lines is indented under its name,
 /// so nothing in it can pass for another argument.
-pub(crate) fn arguments(input: &Value) -> Vec<PageLine> {
+pub fn arguments(input: &Value) -> Vec<PageLine> {
     let flat = |v: &Value| match v {
         Value::String(s) => s.clone(),
         Value::Array(items) if items.iter().all(Value::is_string) => {
@@ -145,7 +145,7 @@ pub(crate) fn arguments(input: &Value) -> Vec<PageLine> {
 }
 
 /// What a call is about to do, for its page.
-pub(crate) fn call_page(tool: &str, input: &Value) -> Vec<PageLine> {
+pub fn call_page(tool: &str, input: &Value) -> Vec<PageLine> {
     let content = input.get("content").and_then(Value::as_str);
     let (true, Some(content)) = (tool == "fs.write", content) else {
         return arguments(input);
@@ -160,7 +160,7 @@ pub(crate) fn call_page(tool: &str, input: &Value) -> Vec<PageLine> {
 }
 
 /// Text the assistant wrote, with its headings and code kept apart.
-pub(crate) fn prose(text: &str) -> Vec<PageLine> {
+pub fn prose(text: &str) -> Vec<PageLine> {
     let mut out = Vec::new();
     let mut code = false;
     for line in text.trim().lines() {

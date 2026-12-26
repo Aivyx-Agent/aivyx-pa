@@ -6,7 +6,7 @@
 //! signed that isn't on screen; keys typed for something else don't answer;
 //! and whatever goes wrong is a no.
 
-use std::time::{Duration, Instant};
+use web_time::{Duration, Instant};
 
 use aivyx_line::{Action, Id};
 
@@ -19,7 +19,7 @@ use crate::news::Answer;
 const QUIET: Duration = Duration::from_millis(600);
 
 #[derive(Debug)]
-pub(crate) struct Approval {
+pub struct Approval {
     pub strip: Id,
     /// What is asked. When it changes on the same strip (a mission at its
     /// next gate), nobody has read it yet.
@@ -90,7 +90,7 @@ impl Approval {
 
 /// Whether anyone reads a note: the model does after a call, and a proposal
 /// keeps it. A mission that was turned down has ended.
-pub(crate) fn takes_a_note(ask: &Ask) -> bool {
+pub fn takes_a_note(ask: &Ask) -> bool {
     matches!(ask, Ask::Call { .. } | Ask::Other(Answer::Proposal { .. }))
 }
 

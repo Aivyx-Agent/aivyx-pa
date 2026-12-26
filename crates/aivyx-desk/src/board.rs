@@ -6,14 +6,14 @@
 //! up above, what was done below.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::time::{Duration, Instant};
 
 use aivyx_ipc::briefing::{Briefing, NeedsYouAction, NeedsYouItem};
-use aivyx_channel::team_mission::{TeamMissionPhase, TeamMissionRecord, TeamStepState};
-use aivyx_line::tui::Scroll;
+use aivyx_ipc::team_mission::ABORTED_BY_OPERATOR;
+use aivyx_ipc::{TeamMissionPhase, TeamMissionRecord, TeamStepState};
 use aivyx_line::{Id, Kind, Line, Note, PageLine, State, Strip};
 use chrono::{DateTime, Local, TimeZone};
 use serde_json::Value;
+use web_time::{Duration, Instant};
 
 use crate::news::{Answer, News};
 use crate::strips::{
@@ -26,14 +26,12 @@ const REPLY_LINES: usize = 3000;
 const OUTPUT_LINES: usize = 200;
 /// What was said before a call, at most this much of it, goes in the margin.
 const REASON_CHARS: usize = 240;
-/// Rows one press of an arrow key (or a third of a wheel notch) scrolls.
-const STEP: usize = 3;
 /// What finished before this session folds together under this name.
 const EARLIER: &str = "since you were last here";
 
 /// What an answer to a held strip goes to.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Ask {
+pub enum Ask {
     /// A call of this conversation. The reply waits for it, until `until`.
     Call { request_id: String, until: Instant },
     /// A mission waiting at a gate; answered on this connection.
@@ -44,7 +42,7 @@ pub(crate) enum Ask {
 
 /// A piece of a reply, in the order it arrived.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Part {
+pub enum Part {
     Said(String),
     /// A plain remark from the program.
     Note(String),
@@ -75,9 +73,20 @@ struct Call {
     dropped: usize,
 }
 
-pub(crate) struct Board {
+/// What an interface says about its own commands. Empty where it has a button
+/// instead.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Words {
+    /// After "12 earlier entries".
+    pub earlier: &'static str,
+    /// Under a reminder.
+    pub reminder: &'static str,
+    /// After the question whether a message may leave this machine.
+    pub shared: &'static str,
+}
+
+pub struct Board {
     pub line: Line,
-    pub scroll: Scroll,
     /// The time as shown on the now line.
     pub clock: String,
     /// One remark for the row above the input box.
@@ -101,13 +110,10 @@ pub(crate) struct Board {
     /// Open while nothing else was picked: the reply, or a call that waits.
     lead: Option<Id>,
     picked: bool,
-    /// The strip open at the last frame, to notice when it changes.
-    drawn: Option<Id>,
-    /// Keep the newest rows of the open page in view.
-    follow: bool,
+    words: Words,
 }
 
-pub(crate) fn duration(d: Duration) -> String {
+pub fn duration(d: Duration) -> String {
     match d.as_secs() {
         s @ 0..60 => format!("{s} s"),
         s @ 60..3600 => format!("{} min {} s", s / 60, s % 60),
@@ -199,10 +205,9 @@ fn asked(tool: &str, input: &Value, why: &str) -> Vec<PageLine> {
 }
 
 impl Board {
-    pub fn new() -> Self {
+    pub fn new(words: Words) -> Self {
         Self {
             line: Line::new(),
-            scroll: Scroll::default(),
             clock: String::new(),
             notice: None,
             turns: Vec::new(),
@@ -219,8 +224,7 @@ impl Board {
             reason_used: false,
             lead: None,
             picked: false,
-            drawn: None,
-            follow: true,
+            words,
         }
     }
 
@@ -265,7 +269,7 @@ impl Board {
             steps: 0,
         });
         self.reason.clear();
-        (self.lead, self.picked, self.follow) = (Some(id), false, true);
+        (self.lead, self.picked) = (Some(id), false);
     }
 
     /// Adds to the latest reply. Without one it is shown above the input box.
@@ -644,7 +648,7 @@ impl Board {
         if let Some(left) = news.backlog {
             let strip = Strip {
                 status: format!("{left} left"),
-                ..Strip::new(0, State::Running, Kind::Plan, "working through the backlog")
+                ..Strip::new(0, State::Running, Kind::Plan, "Working through the backlog")
             };
             self.keep("backlog", strip, None);
             seen.insert("backlog".into());
@@ -678,9 +682,10 @@ impl Board {
     fn log(&mut self, b: &Briefing, now: DateTime<Local>) {
         let first = self.logged.is_none();
         let mut logged = self.logged.take().unwrap_or_default();
+        let words = self.words;
         let missed = |b: &Briefing| match b.log_more {
             0 => None,
-            n => Some(format!("{n} earlier entries (/record shows them all)")),
+            n => Some(format!("{n} earlier entries{}", words.earlier)),
         };
         if let Some(title) = missed(b).filter(|_| first) {
             let id = self.id();
@@ -739,7 +744,8 @@ impl Board {
             TeamMissionPhase::Paused => (State::Planned, "paused".into()),
             TeamMissionPhase::Done => (State::Done, "done".into()),
             TeamMissionPhase::Rejected => (State::Failed, "turned down".into()),
-            TeamMissionPhase::Halted => (State::Failed, "stopped".into()),
+            TeamMissionPhase::Halted if m.halt_reason.as_deref() == Some(ABORTED_BY_OPERATOR) => (State::Done, "stopped".into()),
+            TeamMissionPhase::Halted => (State::Failed, String::new()),
         };
         let mut page = text(&m.goal);
         page.push(PageLine::Text(format!("led by {}", view.lead)));
@@ -863,7 +869,9 @@ impl Board {
             if let NeedsYouAction::Reminder { id } = &item.action {
                 let words = item.sentence.strip_prefix("Reminder: ").unwrap_or(&item.sentence);
                 let mut page = text(words);
-                page.push(PageLine::Text("/done ticks it off, /snooze puts it off for an hour.".into()));
+                if !self.words.reminder.is_empty() {
+                    page.push(PageLine::Text(self.words.reminder.into()));
+                }
                 let strip = Strip {
                     status: item.detail.clone().unwrap_or_default(),
                     page,
@@ -907,6 +915,16 @@ impl Board {
             }
             seen.insert(key);
         }
+    }
+
+    /// The reminder a strip stands for.
+    pub fn reminder_of(&self, id: Id) -> Option<&str> {
+        self.reminders.get(&id).map(String::as_str)
+    }
+
+    /// The team mission a strip stands for.
+    pub fn mission_of(&self, id: Id) -> Option<&str> {
+        self.known.iter().find(|(_, i)| **i == id)?.0.strip_prefix("team:")
     }
 
     /// The reminder that is open, if one is.
@@ -1018,60 +1036,32 @@ impl Board {
                 None => self.line.close(),
             }
         }
-        let open = self.open_id();
-        if open != self.drawn {
-            self.drawn = open;
-            self.follow = !self.picked && open.is_some() && open == self.turns.last().map(|t| t.id);
-            self.scroll.offset = 0;
-        }
-        if self.follow {
-            self.scroll.offset = usize::MAX;
-        }
     }
 
     pub fn open_id(&self) -> Option<Id> {
         self.line.listed().map(|f| f.id).or_else(|| self.line.open().map(|s| s.id))
     }
 
+    /// The strip of the latest reply.
+    pub fn reply(&self) -> Option<Id> {
+        self.turns.last().map(|t| t.id)
+    }
+
+    /// What a reply is made of, for an interface that can draw more than plain
+    /// lines. `None` when the strip isn't a reply.
+    pub fn parts_of(&self, id: Id) -> Option<&[Part]> {
+        self.turns.iter().find(|t| t.id == id).map(|t| t.parts.as_slice())
+    }
+
+    /// The strip of the call the reply waits for.
+    pub fn waiting_call(&self) -> Option<Id> {
+        let calls = self.asks.iter().filter(|(_, a)| matches!(a, Ask::Call { .. }));
+        calls.map(|(id, _)| *id).find(|id| self.ask_of(*id).is_some())
+    }
+
     /// Something was picked to read.
     pub fn is_picked(&self) -> bool {
         self.picked
-    }
-
-    /// Scrolls the open page. Reading back stops it following new text.
-    pub fn scroll_by(&mut self, rows: isize) {
-        self.follow = false;
-        let last = self.scroll.total.saturating_sub(self.scroll.shown);
-        let to = self.scroll.offset.min(last).saturating_add_signed(rows);
-        // The end is wherever it is once drawn: the page may have less room
-        // by then, and its last line must still be on screen.
-        self.scroll.offset = if rows > 0 && to >= last { usize::MAX } else { to };
-        if self.line.signable().is_none()
-            && let Some(id) = self.line.open().map(|s| s.id)
-        {
-            self.pick(id);
-        }
-    }
-
-    pub fn scroll_page(&mut self, down: bool) {
-        if self.open_id().is_none() {
-            return self.go(true);
-        }
-        let rows = self.scroll.shown.saturating_sub(1).max(1) as isize;
-        self.scroll_by(if down { rows } else { -rows });
-    }
-
-    /// An arrow key: scrolls the open page, and at its end opens the strip
-    /// after it.
-    pub fn arrow(&mut self, down: bool) {
-        let last = self.scroll.total.saturating_sub(self.scroll.shown);
-        let at = self.scroll.offset.min(last);
-        let more = if down { at < last } else { at > 0 };
-        if self.open_id().is_some() && more {
-            self.scroll_by(if down { STEP as isize } else { -(STEP as isize) });
-        } else {
-            self.go(down);
-        }
     }
 
     /// Opens the strip under (or above) the open one.
@@ -1097,7 +1087,6 @@ impl Board {
         if self.picked {
             self.picked = false;
             self.line.close();
-            self.drawn = None;
             return true;
         }
         if self.lead.is_some() && !self.is_running() && !self.line.held().is_empty() {

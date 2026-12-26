@@ -14,6 +14,7 @@
 //! This intersection happens **once per turn**, before any LLM call.
 
 pub mod display;
+pub mod persistence;
 
 use std::sync::LazyLock;
 

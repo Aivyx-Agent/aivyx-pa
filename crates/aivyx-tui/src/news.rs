@@ -5,22 +5,9 @@
 use std::path::PathBuf;
 
 use aivyx_channel::daemon_client as client;
-use aivyx_channel::daemon_ipc::{PersonaProposalResolution, PersonaProposalSummary};
-use aivyx_channel::team_mission::TeamMissionRecord;
-use aivyx_ipc::briefing::{Briefing, NeedsYouAction};
-use aivyx_ipc::parked::ParkedStep;
-
-/// One look at the daemon. A part that couldn't be read is `None`, and what
-/// the line already shows of it stays.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct News {
-    pub briefing: Option<Briefing>,
-    pub missions: Option<Vec<TeamMissionRecord>>,
-    pub parked: Vec<ParkedStep>,
-    pub proposals: Vec<PersonaProposalSummary>,
-    /// Runs left in the backlog, while it is being worked through.
-    pub backlog: Option<usize>,
-}
+use aivyx_channel::daemon_ipc::PersonaProposalResolution;
+use aivyx_desk::{Answer, News};
+use aivyx_ipc::briefing::NeedsYouAction;
 
 pub(crate) async fn fetch(socket: PathBuf) -> News {
     let (briefing, missions, status) = tokio::join!(
@@ -48,14 +35,6 @@ pub(crate) async fn fetch(socket: PathBuf) -> News {
         proposals,
         backlog: status.ok().filter(|s| s.0.active).map(|s| s.1),
     }
-}
-
-/// An answer to something that waits outside the conversation.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Answer {
-    Team { mission: String, step: String },
-    Parked { id: String },
-    Proposal { id: String },
 }
 
 /// Gives the answer. `Ok` holds a word or two for the strip when there is

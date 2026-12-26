@@ -60,6 +60,9 @@ impl TeamMissionPhase {
     }
 }
 
+/// The `halt_reason` of a mission the operator stopped, which is no failure.
+pub const ABORTED_BY_OPERATOR: &str = "aborted by operator";
+
 /// One persisted team mission: its plan, the checkpoint (completed-step
 /// outputs the runtime resumes from), the lifecycle phase, and — when
 /// `AwaitingApproval` — the gate step pending an operator decision.

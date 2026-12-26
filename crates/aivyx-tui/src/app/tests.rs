@@ -5,7 +5,8 @@ use super::*;
 use aivyx_channel::team_mission::{TeamMissionPhase, TeamMissionRecord};
 use aivyx_ipc::briefing::{Briefing, LogEntry, NeedsYouAction, NeedsYouItem, UpcomingItem};
 use aivyx_ipc::parked::{ParkedState, ParkedStep};
-use aivyx_line::Strip;
+use aivyx_ipc::protocol::StreamEventPayload;
+use aivyx_line::{State, Strip};
 use aivyx_team_types::{MissionPlan, Step};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -98,12 +99,12 @@ impl T {
     }
 
     fn news(&mut self, news: News) {
-        assert!(self.app.news(&news, self.app.changes));
+        assert!(self.app.desk.news(&news, self.app.desk.changes));
     }
 
     fn strips(&mut self) -> Vec<Strip> {
         self.app.tick(self.now);
-        let line = &self.app.board.line;
+        let line = &self.app.desk.board.line;
         line.ids().into_iter().filter_map(|id| line.get(id)).cloned().collect()
     }
 
@@ -113,7 +114,7 @@ impl T {
     }
 
     fn open(&self) -> String {
-        self.app.board.line.open().map(|s| s.title.clone()).unwrap_or_default()
+        self.app.desk.board.line.open().map(|s| s.title.clone()).unwrap_or_default()
     }
 
     /// A reply that waits for a delete to be signed.
@@ -387,8 +388,8 @@ fn a_parked_step_needs_tab_before_it_takes_a_key() {
     let [Do::Give { strip, answer: given, signed: true, note: None }] = &todo[..] else { panic!("{todo:?}") };
     assert_eq!(*given, answer);
     // A look from before the answer doesn't bring it back.
-    let changes = t.app.changes;
-    assert!(!t.app.news(&parked("p-1"), changes - 1));
+    let changes = t.app.desk.changes;
+    assert!(!t.app.desk.news(&parked("p-1"), changes - 1));
     t.news(parked("p-1"));
     assert_eq!(t.strip("Lunch").state, State::Running);
     t.app.came(Came::Gave { strip: *strip, answer, told: Ok(Some("Sent.".into())) });
@@ -501,6 +502,19 @@ fn a_mission_is_one_strip_that_asks_at_its_gate() {
 }
 
 #[test]
+fn a_mission_the_operator_stopped_did_not_fail() {
+    for (why, state) in [("aborted by operator", (State::Done, "stopped")), ("no budget left", (State::Failed, ""))] {
+        let mut t = T::new();
+        let mut m = gate_mission(TeamMissionPhase::Executing);
+        t.news(missions(m.clone()));
+        (m.phase, m.halt_reason) = (TeamMissionPhase::Halted, Some(why.into()));
+        t.news(missions(m.clone()));
+        let strip = t.strip(&m.goal);
+        assert_eq!((strip.state, strip.status.as_str()), state, "{why}");
+    }
+}
+
+#[test]
 fn a_mission_at_its_next_gate_has_to_be_picked_up_again() {
     let mut t = T::new();
     t.news(missions(gate_mission(TeamMissionPhase::AwaitingApproval)));
@@ -549,7 +563,7 @@ fn the_briefing_fills_the_line_and_the_soonest_is_nearest_now() {
     // A queued message comes before all of it.
     t.send("one");
     t.send("two");
-    assert_eq!(t.app.board.line.planned().last().map(|s| s.title.as_str()), Some("two"));
+    assert_eq!(t.app.desk.board.line.planned().last().map(|s| s.title.as_str()), Some("two"));
     t.press(KeyCode::Esc);
     t.app.set_input("");
     t.ended("completed: ok");
@@ -641,7 +655,7 @@ fn a_lost_connection_keeps_what_was_typed_and_says_so() {
     assert_eq!(t.send("hello?"), []);
     assert_eq!(t.app.input.lines(), ["hello?"]);
     assert!(t.screen().contains("not connected"));
-    t.app.back();
+    t.app.desk.back();
     assert_eq!(t.press(KeyCode::Enter), [Do::Submit("hello?".into())]);
 }
 

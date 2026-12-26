@@ -15,6 +15,13 @@ readme.workspace = true
 aivyx-ipc = { path = "../aivyx-ipc" }
 aivyx-capability = { path = "../aivyx-capability" }
 aivyx-fieldnotes = { workspace = true }
+# Strips, the now line, and the rules for answering: the same as the terminal's.
+aivyx-desk = { path = "../aivyx-desk" }
+aivyx-line = { path = "../../../aivyx-blocks/crates/line" }
+# The browser's clock, where `std::time::Instant` panics.
+web-time = "1.1"
+# `chrono::Local` in aivyx-desk reads the browser's time zone.
+chrono = { workspace = true, features = ["wasmbind"] }
 # Keep Dioxus's default features (macro / signals / hooks / launch) and add the
 # web renderer; the defaults are renderer-agnostic, so no native deps leak.
 dioxus = { version = "0.6", features = ["web"] }
@@ -23,18 +30,20 @@ gloo-net = { version = "0.6", default-features = false, features = ["websocket"]
 gloo-timers = { version = "0.3", features = ["futures"] }
 # `sink` brings SinkExt + StreamExt::split for the WebSocket halves.
 futures-util = { version = "0.3", features = ["sink"] }
+# Says when a connection closed.
+futures-channel = "0.3"
 serde_json = { workspace = true }
 # `MouseEvent`/`Event`/`UiEvent`/`EventTarget` back the Guide screen's
 # click-delegation: the rendered markdown is injected as raw HTML, so its
 # cross-page `<a>` links aren't Dioxus-managed — the panel catches clicks on the
 # container, finds the target anchor (`Element::closest`/`get_attribute`), and
 # switches page in-app.
-# `Storage` remembers which sidebar groups are open (`nav_state`).
+# `Storage` remembers the theme (`places`).
 # `HtmlHeadElement`/`HtmlScriptElement` back the mermaid.js loader in
 # `FileViewer`: it appends a real `<script>` element to `<head>` (a
 # `dangerous_inner_html`-injected `<script>` tag never executes per spec).
-web-sys = { version = "0.3", features = ["Location", "Window", "Document", "Element", "Event", "UiEvent", "MouseEvent", "KeyboardEvent", "EventTarget", "HtmlHeadElement", "HtmlScriptElement", "Storage"] }
-# `Date::now()` for relative timestamps in the Command Center audit feed.
+web-sys = { version = "0.3", features = ["Location", "Window", "Document", "DomRect", "Element", "Event", "UiEvent", "MouseEvent", "KeyboardEvent", "EventTarget", "HtmlHeadElement", "HtmlElement", "HtmlScriptElement", "Storage"] }
+# `Date` for the clock, the day, and relative times.
 js-sys = "0.3"
 # `JsCast` for casting the click target to an `Element` in the Guide screen's
 # link delegation. Already in the tree transitively; named directly for the

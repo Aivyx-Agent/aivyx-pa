@@ -1,0 +1,22 @@
+[package]
+name = "aivyx-desk"
+description = "What the daemon says as strips around a now line, and the rules for answering them: shared by the terminal UI and the Studio, wasm-clean"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[dependencies]
+aivyx-ipc = { path = "../aivyx-ipc" }
+aivyx-team-types = { path = "../aivyx-team-types" }
+# How the daemon words the arguments of a call, and which paths run later.
+aivyx-capability = { path = "../aivyx-capability" }
+aivyx-line = { path = "../../../aivyx-blocks/crates/line" }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+# `std::time` where there is a clock, the browser's where there isn't.
+web-time = "1.1"

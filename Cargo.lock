@@ -475,6 +475,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "aivyx-desk"
+version = "2.5.2"
+dependencies = [
+ "aivyx-capability",
+ "aivyx-ipc",
+ "aivyx-line",
+ "aivyx-team-types",
+ "chrono",
+ "serde_json",
+ "web-time",
+]
+
+[[package]]
 name = "aivyx-desktop"
 version = "2.5.2"
 dependencies = [
@@ -1096,9 +1109,8 @@ dependencies = [
 name = "aivyx-tui"
 version = "2.5.2"
 dependencies = [
- "aivyx-capability",
  "aivyx-channel",
- "aivyx-core",
+ "aivyx-desk",
  "aivyx-ipc",
  "aivyx-line",
  "aivyx-team-types",
@@ -1221,10 +1233,14 @@ name = "aivyx-web"
 version = "2.5.2"
 dependencies = [
  "aivyx-capability",
+ "aivyx-desk",
  "aivyx-fieldnotes",
  "aivyx-ipc",
+ "aivyx-line",
+ "chrono",
  "console_error_panic_hook",
  "dioxus",
+ "futures-channel",
  "futures-util",
  "gloo-net",
  "gloo-timers 0.3.0",
@@ -1233,6 +1249,7 @@ dependencies = [
  "serde_json",
  "wasm-bindgen",
  "web-sys",
+ "web-time",
 ]
 
 [[package]]

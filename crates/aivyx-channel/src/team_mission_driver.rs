@@ -2073,7 +2073,7 @@ impl MissionObserver for RegistryObserver {
         // the budget check.
         if let Some(flag) = &self.abort {
             if flag.load(std::sync::atomic::Ordering::SeqCst) {
-                return Some("aborted by operator".to_string());
+                return Some(aivyx_ipc::team_mission::ABORTED_BY_OPERATOR.to_string());
             }
         }
         // Chapter Mission Control — a pause request takes priority over

@@ -13,21 +13,17 @@
 //!
 //! ## Layout
 //!
-//! - [`strips`]: what a tool call is called, and what its page shows.
-//! - [`board`]: turns events and the briefing into strips.
-//! - [`approval`]: which strip the keys answer, and when they count.
-//! - [`news`]: what is asked of the daemon beside the conversation.
-//! - [`app`]: the run loop and drawing.
+//! What becomes a strip and how one is answered is in `aivyx-desk`, shared
+//! with the Studio. Here:
 //!
-//! Text on a strip that waits for an answer goes through
-//! [`strips::written_out`]; the widgets write out whatever else could hide.
+//! - [`news`]: what is asked of the daemon beside the conversation.
+//! - [`page`]: how far the open strip is scrolled.
+//! - [`app`]: the run loop, the keys and drawing.
 
 mod app;
-mod approval;
-mod board;
 mod input;
 mod news;
-mod strips;
+mod page;
 mod terminal;
 
 pub use aivyx_line::palette::Theme;
