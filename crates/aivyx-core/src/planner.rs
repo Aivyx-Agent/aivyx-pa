@@ -313,9 +313,14 @@ impl ToolRegistry {
         let before = guard.len();
         guard.retain(|t| !remove_ids.contains(&t.id()));
         let removed = before - guard.len();
-        let added = additions.len();
-        guard.extend(additions);
-        (removed, added)
+        let kept = guard.len();
+        for tool in additions {
+            // A refreshed server can't take the name of another tool.
+            if !guard.iter().any(|t| t.name() == tool.name()) {
+                guard.push(tool);
+            }
+        }
+        (removed, guard.len() - kept)
     }
 }
 
@@ -466,24 +471,21 @@ mod tool_surface_audit {
 
     #[test]
     fn replace_tools_hot_swaps_by_id() {
-        let keep = Arc::new(FsReadSkeleton::new("/sandbox"));
-        let drop_me = Arc::new(FsReadSkeleton::new("/sandbox"));
-        let keep_id = keep.id();
-        let drop_id = drop_me.id();
-        let registry = ToolRegistry::new(vec![keep as Arc<dyn Tool>, drop_me as Arc<dyn Tool>]);
-        assert_eq!(registry.snapshot().len(), 2);
+        let skeleton = || Arc::new(FsReadSkeleton::new("/sandbox")) as Arc<dyn Tool>;
+        let old = skeleton();
+        let old_id = old.id();
+        let registry = ToolRegistry::new(vec![old]);
 
-        // Swap out `drop_me`, add a fresh tool — atomically.
-        let added = Arc::new(FsReadSkeleton::new("/sandbox"));
-        let added_id = added.id();
-        let (removed, added_n) = registry.replace_tools(&[drop_id], vec![added as Arc<dyn Tool>]);
-        assert_eq!((removed, added_n), (1, 1));
+        // Swap `old` for a fresh tool of the same name, atomically.
+        let new = skeleton();
+        let new_id = new.id();
+        assert_eq!(registry.replace_tools(&[old_id], vec![new]), (1, 1));
+        assert!(registry.get(new_id).is_some());
+        assert!(registry.get(old_id).is_none());
 
-        // The kept + added tools resolve; the dropped one is gone.
-        assert!(registry.get(keep_id).is_some());
-        assert!(registry.get(added_id).is_some());
-        assert!(registry.get(drop_id).is_none());
-        assert_eq!(registry.snapshot().len(), 2);
+        // A name that is still in use can't be taken.
+        assert_eq!(registry.replace_tools(&[], vec![skeleton()]), (0, 0));
+        assert_eq!(registry.snapshot().len(), 1);
     }
 
     #[test]

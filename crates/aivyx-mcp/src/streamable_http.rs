@@ -99,7 +99,7 @@ fn extract_messages(content_type: Option<&str>, body: &str) -> Vec<String> {
 
 /// Collect the `data:` payload of each SSE frame in a complete body.
 /// Handles `\r\n`, comment/heartbeat lines (`:`), the optional leading
-/// space after `data:`, and the last `data:` line winning per frame.
+/// space after `data:`, and several `data:` lines in a frame (one value).
 /// Pure.
 fn sse_data_messages(body: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -111,7 +111,11 @@ fn sse_data_messages(body: &str) -> Vec<String> {
                 continue;
             }
             if let Some(v) = line.strip_prefix("data:") {
-                data = Some(v.strip_prefix(' ').unwrap_or(v).to_string());
+                let v = v.strip_prefix(' ').unwrap_or(v);
+                data = Some(match data.take() {
+                    Some(before) => format!("{before}\n{v}"),
+                    None => v.to_string(),
+                });
             }
         }
         if let Some(d) = data {

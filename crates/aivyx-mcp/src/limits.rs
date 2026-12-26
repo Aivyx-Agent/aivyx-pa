@@ -10,18 +10,24 @@ use tokio::io::AsyncBufRead;
 pub(crate) const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
 /// One `\n`-terminated line (newline included, as `read_line` gives it),
-/// refused once it passes `limit` bytes. `Ok("")` at end of input.
-pub(crate) async fn read_line_capped<R>(reader: &mut R, limit: usize) -> Result<String, String>
+/// refused once it passes `limit` bytes. `Ok("")` at end of input. `partial`
+/// keeps what was read when the caller stops waiting; pass it again.
+pub(crate) async fn read_line_capped<R>(
+    reader: &mut R,
+    partial: &mut Vec<u8>,
+    limit: usize,
+) -> Result<String, String>
 where
     R: AsyncBufRead + Unpin,
 {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt};
-    let mut line = String::new();
-    let n = reader.take(limit as u64 + 1).read_line(&mut line).await.map_err(|e| e.to_string())?;
-    if n > limit {
+    let room = (limit + 1).saturating_sub(partial.len()) as u64;
+    reader.take(room).read_until(b'\n', partial).await.map_err(|e| e.to_string())?;
+    let line = std::mem::take(partial);
+    if line.len() > limit {
         return Err(format!("message over {limit} bytes"));
     }
-    Ok(line)
+    String::from_utf8(line).map_err(|e| format!("message isn't UTF-8: {e}"))
 }
 
 /// A whole response body as text, refused once it passes `limit` bytes.
@@ -47,11 +53,11 @@ mod tests {
     #[tokio::test]
     async fn a_line_over_the_limit_is_refused_and_one_within_it_is_read() {
         let mut reader = tokio::io::BufReader::new(&b"{\"ok\":1}\n0123456789012345678901234567890123456789\n"[..]);
-        assert_eq!(read_line_capped(&mut reader, 32).await.unwrap(), "{\"ok\":1}\n");
-        let err = read_line_capped(&mut reader, 32).await.unwrap_err();
+        assert_eq!(read_line_capped(&mut reader, &mut Vec::new(), 32).await.unwrap(), "{\"ok\":1}\n");
+        let err = read_line_capped(&mut reader, &mut Vec::new(), 32).await.unwrap_err();
         assert!(err.contains("32"), "{err}");
         let mut empty = tokio::io::BufReader::new(&b""[..]);
-        assert_eq!(read_line_capped(&mut empty, 32).await.unwrap(), "");
+        assert_eq!(read_line_capped(&mut empty, &mut Vec::new(), 32).await.unwrap(), "");
     }
 
     #[tokio::test]

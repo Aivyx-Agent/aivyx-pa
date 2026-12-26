@@ -401,6 +401,30 @@ pub fn first_party_tool(command: &str) -> Option<&'static str> {
     FIRST_PARTY_TOOLS.iter().copied().find(|t| *t == name)
 }
 
+/// The folders a sandboxed tool process may write to: the one named after its
+/// config entry, and the one a first-party program uses whatever its entry is
+/// called (`aivyx-drive` keeps its sign-in in `tool-processes/drive`). Created
+/// here: the sandbox can't show a folder that doesn't exist.
+pub fn tool_data_dirs(entry: &str, command: &str) -> Vec<PathBuf> {
+    let Ok(paths) = InstancePaths::current() else {
+        return Vec::new();
+    };
+    let own = first_party_tool(command).and_then(|t| t.strip_prefix("aivyx-"));
+    let mut dirs: Vec<PathBuf> =
+        std::iter::once(entry).chain(own).filter_map(|n| paths.tool_process_dir(n)).collect();
+    dirs.dedup();
+    dirs.retain(|dir| private_dir(dir).is_ok());
+    dirs
+}
+
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
+}
+
 /// How to get a tool program: the shell installer and the `.deb` ship
 /// only `aivyx-pa`; the Docker image has them all.
 pub fn tool_binary_help(binary: &str) -> String {

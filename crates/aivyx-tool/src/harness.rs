@@ -162,6 +162,38 @@ fn outcome_to_wire(call_id: String, outcome: ToolOutcome) -> ToolToDaemon {
     }
 }
 
+/// Run the tool; one that panics fails its call, so the daemon gets an answer.
+pub(crate) async fn execute_caught(
+    tool: &dyn Tool,
+    input: serde_json::Value,
+    ctx: &ToolContext<'_>,
+) -> ToolOutcome {
+    use futures_util::FutureExt;
+    std::panic::AssertUnwindSafe(tool.execute(input, ctx))
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| {
+            ToolOutcome::Failed(aivyx_core::AivyxError::Internal("the tool crashed".into()))
+        })
+}
+
+/// Send `reply`, or say why it can't be sent: the daemon waits for an answer
+/// to every call, also when the output is over the frame limit.
+pub(crate) async fn write_reply<W: tokio::io::AsyncWrite + Unpin>(
+    out: &mut W,
+    call_id: &str,
+    reply: &ToolToDaemon,
+) {
+    if let Err(e @ crate::frame::FrameError::PayloadTooLarge(_)) = write_frame(out, reply).await {
+        let refusal = ToolToDaemon::ToolError {
+            call_id: call_id.to_string(),
+            code: "output_too_large".into(),
+            message: e.to_string(),
+        };
+        let _ = write_frame(out, &refusal).await;
+    }
+}
+
 /// Run an `aivyx_core::Tool` as a tool process.
 ///
 /// Reads `ToolHello`, sends `ToolRegister` for the tool, then
@@ -273,11 +305,11 @@ where
                         // like schedule.*'s (see schedule_tool.rs).
                         message_origin: aivyx_core::MessageOrigin::Operator,
                     };
-                    let outcome = tool.execute(input, &ctx).await;
+                    let outcome = crate::harness::execute_caught(tool.as_ref(), input, &ctx).await;
                     let reply = outcome_to_wire(call_id_for_task.clone(), outcome);
                     {
                         let mut guard = stdout_sink.lock().await;
-                        let _ = write_frame(&mut *guard, &reply).await;
+                        crate::harness::write_reply(&mut *guard, &call_id_for_task, &reply).await;
                     }
                     pending_cancels.lock().await.remove(&call_id_for_task);
                 });
@@ -304,6 +336,76 @@ pub enum HarnessError {
     UnexpectedEof(&'static str),
     #[error("decode error: {0}")]
     Decode(String),
+}
+
+#[cfg(test)]
+pub(crate) fn test_channel(cancellation: CancellationToken) -> impl ChannelContext {
+    HarnessChannel {
+        session: SessionId::new(),
+        cancellation,
+        call_id: "c".into(),
+        stdout_sink: Arc::new(Mutex::new(stdout())),
+    }
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_output_over_the_limit_is_answered_with_an_error() {
+        let reply = ToolToDaemon::ToolResult {
+            call_id: "c1".into(),
+            verified: WireVerification::NotApplicable,
+            output: "x".repeat(crate::frame::MAX_PAYLOAD_SIZE as usize).into(),
+        };
+        let mut out = Vec::new();
+        write_reply(&mut out, "c1", &reply).await;
+        let sent = String::from_utf8_lossy(&out[4..]).into_owned();
+        assert!(sent.contains("output_too_large") && sent.contains("c1"), "{sent:.200}");
+    }
+
+    struct Crashes(aivyx_core::ToolId, serde_json::Value);
+
+    #[async_trait]
+    impl Tool for Crashes {
+        fn id(&self) -> aivyx_core::ToolId {
+            self.0
+        }
+        fn name(&self) -> &str {
+            "crashes"
+        }
+        fn description(&self) -> &str {
+            ""
+        }
+        fn input_schema(&self) -> &serde_json::Value {
+            &self.1
+        }
+        fn required_scope(&self, _: &serde_json::Value) -> aivyx_capability::Scope {
+            aivyx_capability::Scope::parse("memory.read").unwrap()
+        }
+        async fn execute(&self, _: serde_json::Value, _: &ToolContext<'_>) -> ToolOutcome {
+            panic!("boom")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tool_that_panics_still_gives_an_answer() {
+        let cancellation = CancellationToken::new();
+        let channel = test_channel(cancellation.clone());
+        let ctx = ToolContext {
+            agent_id: AgentId::new(),
+            session_id: SessionId::new(),
+            turn_id: TurnId::new(),
+            channel: &channel,
+            audit: &NullAuditHook,
+            cancellation: &cancellation,
+            message_origin: aivyx_core::MessageOrigin::Operator,
+        };
+        let tool = Crashes(aivyx_core::ToolId::new(), serde_json::json!({}));
+        let out = execute_caught(&tool, serde_json::json!({}), &ctx).await;
+        assert!(matches!(out, ToolOutcome::Failed(_)));
+    }
 }
 
 #[cfg(test)]

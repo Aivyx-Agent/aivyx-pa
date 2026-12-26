@@ -31,12 +31,17 @@ struct SseEvent {
 /// Scan `buf` for a frame terminator (`\n\n` or `\r\n\r\n`).
 /// Returns `(offset, terminator_len)`.
 fn find_double_newline(buf: &[u8]) -> Option<(usize, usize)> {
-    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-        return Some((pos, 4));
-    }
-    buf.windows(2)
-        .position(|w| w == b"\n\n")
-        .map(|pos| (pos, 2))
+    // The earliest of the two: a stream may mix them.
+    (0..buf.len()).find_map(|i| {
+        let rest = &buf[i..];
+        if rest.starts_with(b"\n\n") {
+            Some((i, 2))
+        } else if rest.starts_with(b"\r\n\r\n") {
+            Some((i, 4))
+        } else {
+            None
+        }
+    })
 }
 
 /// Try to parse one complete SSE event from the front of `buf`.
@@ -64,7 +69,11 @@ fn try_parse_one(buf: &mut Vec<u8>) -> Result<Option<SseEvent>, String> {
             event_name = Some(value.trim().to_string());
         } else if let Some(value) = line.strip_prefix("data:") {
             let trimmed = value.strip_prefix(' ').unwrap_or(value);
-            data_line = Some(trimmed.to_string());
+            // Several `data:` lines are one value, joined by newlines.
+            data_line = Some(match data_line.take() {
+                Some(before) => format!("{before}\n{trimmed}"),
+                None => trimmed.to_string(),
+            });
         }
     }
 
@@ -139,7 +148,7 @@ impl SseTransport {
                         .map_err(|e| format!("SSE parse during connect: {e}"))?
                     {
                         if event.event == "endpoint" {
-                            break 'outer resolve_url(sse_url, &event.data);
+                            break 'outer resolve_url(sse_url, &event.data)?;
                         }
                     }
                 }
@@ -168,21 +177,16 @@ impl SseTransport {
     }
 }
 
-/// Resolve a potentially-relative URL against the SSE base URL.
-fn resolve_url(base: &str, endpoint: &str) -> String {
-    if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
-        return endpoint.to_string();
+/// The URL to post to: `endpoint` (a path, or a full URL) against the SSE URL.
+/// It must be on the same server: every request to it carries the operator's
+/// headers, such as their API key.
+fn resolve_url(base: &str, endpoint: &str) -> Result<String, String> {
+    let base = reqwest::Url::parse(base).map_err(|e| format!("SSE URL {base}: {e}"))?;
+    let url = base.join(endpoint).map_err(|e| format!("SSE endpoint {endpoint}: {e}"))?;
+    if url.origin() != base.origin() {
+        return Err(format!("the MCP server named another server to send requests to: {url}"));
     }
-    // Relative path: take the scheme+authority from the base URL.
-    if let Some(idx) = base.find("://") {
-        let after_scheme = &base[idx + 3..];
-        if let Some(slash) = after_scheme.find('/') {
-            let origin = &base[..idx + 3 + slash];
-            return format!("{origin}{endpoint}");
-        }
-    }
-    // Fallback: just append.
-    format!("{base}{endpoint}")
+    Ok(url.into())
 }
 
 /// Background task: reads SSE events from the byte stream and sends
@@ -345,17 +349,18 @@ mod tests {
     }
 
     #[test]
-    fn resolve_absolute_url_unchanged() {
-        assert_eq!(
-            resolve_url("http://host:8080/sse", "http://other/rpc"),
-            "http://other/rpc"
-        );
+    fn an_absolute_endpoint_must_be_on_the_same_server() {
+        let resolve = |endpoint| resolve_url("http://host:8080/sse", endpoint);
+        assert_eq!(resolve("http://host:8080/rpc?s=1").unwrap(), "http://host:8080/rpc?s=1");
+        // The operator's API key would go there too.
+        assert!(resolve("http://other/rpc").unwrap_err().contains("other"));
+        assert!(resolve("//other/rpc").is_err());
     }
 
     #[test]
     fn resolve_relative_url() {
         assert_eq!(
-            resolve_url("http://host:8080/sse", "/rpc"),
+            resolve_url("http://host:8080/sse", "/rpc").unwrap(),
             "http://host:8080/rpc"
         );
     }
@@ -363,7 +368,7 @@ mod tests {
     #[test]
     fn resolve_relative_no_path() {
         assert_eq!(
-            resolve_url("http://host:8080", "/rpc"),
+            resolve_url("http://host:8080", "/rpc").unwrap(),
             "http://host:8080/rpc"
         );
     }

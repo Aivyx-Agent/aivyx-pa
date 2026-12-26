@@ -57,6 +57,18 @@ All notable changes to Aivyx are recorded here. This project adheres to
 - Several large files read in one step are cut to fit the model's context.
 - Team missions know the size of the model's context, so a long step no longer
   outgrows it.
+- With bubblewrap installed, a `[[tool_process]]` set up by program name
+  (`command = "aivyx-gmail"`) or under another name than its own folder
+  (`name = "aivyx-drive"`) never started. Host names now also resolve in the
+  sandbox where systemd-resolved manages them.
+- An MCP server or tool process that never answers no longer keeps Aivyx PA from
+  starting, and Stop and the time limit work on its calls. A tool that crashes or
+  returns more than 16 MiB gives an error instead of no answer. A tool process
+  that stops at start says why in the log.
+- One MCP call that was stopped no longer makes every later call to that server
+  fail. All of a server's tools are found, also when it lists them in pages.
+- A knowledge wiki page for a topic like "meetings" can be opened. The same
+  topics can be read back from memory with `canonicalize_topics` on.
 - Two audit entries written at the same moment always reach the disk in order.
 
 ### Security
@@ -69,6 +81,11 @@ All notable changes to Aivyx are recorded here. This project adheres to
   gets your memories, profile, secret names or field notes, and can't add to
   your memory or change the persona. Set `chat_filter` (Telegram) or
   `channel_id` (Discord, Slack) to use your own bot fully.
+- MCP servers no longer inherit Aivyx PA's environment, which can hold your store
+  passphrase and bot tokens. They get `PATH`, `HOME`, the locale and the like. If
+  a server needs another variable, add it to its `env`.
+- An MCP server can't have your API key sent to another address (`sse`), and no
+  MCP server or tool process can offer a tool under the name of a built-in one.
 - A web permission for part of a site can't be left with `..` in the address.
 
 ## [2.6.0] - 2026-12-26

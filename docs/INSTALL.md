@@ -3358,7 +3358,9 @@ default_backend = "auto"   # auto | bubblewrap | firejail | none
   conservative-but-functional preset automatically: read-only
   system directories, a private `/tmp`, an isolated PID
   namespace, **`$HOME` hidden except a writable bind of the
-  tool's own `~/.aivyx-pa/tool-processes/<name>/` token dir**, and
+  tool's own `~/.aivyx-pa/tool-processes/<name>/` token dir** (and
+  the program's folder and any script given by full path in `args`,
+  read-only), and
   network left on (it is already capability-gated at the IPC
   boundary, and productivity tools need it). If neither backend
   is installed, `auto` warns at startup and falls back to no

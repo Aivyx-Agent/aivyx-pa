@@ -27,6 +27,9 @@ use aivyx_core::{
 use crate::bridge::{InvocationOutcome, ToolProcessBridge};
 use crate::wire::{ToolEventPayload, Verification as WireVerification};
 
+/// How long a cancelled tool gets to answer before PA stops waiting for it.
+const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Bridges one registered tool (one `ToolDescriptor`) onto the
 /// `aivyx_core::Tool` trait.
 pub struct ToolProxy {
@@ -219,14 +222,25 @@ impl Tool for ToolProxy {
         // happens when the spawned task completes and drops the
         // closure that owns ev_tx).
         let mut cancelled_flag = false;
+        let grace = tokio::time::sleep(CANCEL_GRACE);
+        tokio::pin!(grace);
         loop {
             tokio::select! {
                 _ = cancellation.cancelled(), if !cancelled_flag => {
                     cancelled_flag = true;
-                    let _ = bridge.cancel(&call_id).await;
+                    grace.as_mut().reset(tokio::time::Instant::now() + CANCEL_GRACE);
+                    // Its own task: a process that has stopped reading would
+                    // hold us here.
+                    let (bridge, call_id) = (Arc::clone(&bridge), call_id.clone());
+                    tokio::spawn(async move { bridge.cancel(&call_id).await });
                     // Don't return yet — keep draining so the tool's
                     // ToolError{code:"cancelled"} response gets through
                     // and the spawned task completes cleanly.
+                }
+                // Not every tool listens for a cancel; Stop must work anyway.
+                _ = &mut grace, if cancelled_flag => {
+                    bridge.forget(&call_id).await;
+                    return ToolOutcome::Failed(AivyxError::Cancelled);
                 }
                 ev_opt = ev_rx.recv() => {
                     match ev_opt {
@@ -374,8 +388,8 @@ write_frame({
         "required_scope": "memory.read"
     }]
 })
-# Block until the parent drops the pipe (test end), then exit quietly.
-read_frame()
+# Read calls without answering until the parent drops the pipe (test end).
+sys.stdin.buffer.read()
 "#;
 
     /// Build a `ToolProxy` whose `required_scope` is `scope_str`,
@@ -408,6 +422,35 @@ read_frame()
             )
             .expect("scope_str must parse"),
         )
+    }
+
+    #[tokio::test]
+    async fn stop_works_on_a_tool_that_ignores_it() {
+        // The script never answers a call.
+        let Some(proxy) = test_proxy_with_scope("email.read").await else {
+            return;
+        };
+        let cancellation = aivyx_core::CancellationToken::new();
+        let channel = crate::harness::test_channel(cancellation.clone());
+        let ctx = ToolContext {
+            agent_id: aivyx_core::AgentId::new(),
+            session_id: aivyx_core::SessionId::new(),
+            turn_id: aivyx_core::TurnId::new(),
+            channel: &channel,
+            audit: &aivyx_core::NullAuditHook,
+            cancellation: &cancellation,
+            message_origin: aivyx_core::MessageOrigin::Operator,
+        };
+        let stop = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            cancellation.cancel();
+        };
+        let call = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            proxy.execute(serde_json::json!({}), &ctx),
+        );
+        let (out, ()) = tokio::join!(call, stop);
+        assert!(matches!(out.expect("it hung"), ToolOutcome::Failed(AivyxError::Cancelled)));
     }
 
     #[tokio::test]

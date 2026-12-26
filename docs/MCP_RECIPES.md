@@ -93,6 +93,11 @@ snippet directly to stdout (handy for piping into `aivyx-pa.toml`).
 >   env = { GITHUB_PERSONAL_ACCESS_TOKEN = "${GITHUB_TOKEN}" }
 >   ```
 >
+>   A server gets only what a program needs from PA's own environment
+>   (`PATH`, `HOME`, the locale, `XDG_*`, proxy and desktop settings), so
+>   your passphrase and bot tokens stay out of it. Anything else it reads
+>   from the environment goes in `env`.
+>
 > - **`headers`** (sse/http servers) — HTTP headers on every request,
 >   e.g. bearer auth to a remote server (rejected on stdio):
 >

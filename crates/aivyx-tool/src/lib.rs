@@ -32,7 +32,7 @@ pub use bridge::{
     ToolProcessConfig,
 };
 pub use sandbox::{
-    detect_sandbox_backend, preset_for, resolve_sandbox,
+    detect_sandbox_backend, preset_for, readable_paths, resolve_sandbox,
     SandboxBackend, SandboxChoice,
 };
 pub use frame::{encode_frame, read_frame, write_frame, FrameError, MAX_PAYLOAD_SIZE};

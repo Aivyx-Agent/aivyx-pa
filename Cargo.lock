@@ -762,6 +762,7 @@ version = "2.6.0"
 dependencies = [
  "aivyx-capability",
  "aivyx-core",
+ "aivyx-instance",
  "aivyx-route",
  "async-trait",
  "bytes",
@@ -1079,6 +1080,7 @@ dependencies = [
  "aivyx-core",
  "aivyx-instance",
  "async-trait",
+ "futures-util",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

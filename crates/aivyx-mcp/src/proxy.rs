@@ -32,13 +32,18 @@ impl McpToolProxy {
     async fn call_remote(
         &self,
         arguments: serde_json::Value,
+        cancellation: &aivyx_core::CancellationToken,
     ) -> Result<ToolsCallResult, String> {
         let params = ToolsCallParams {
             name: self.def.name.clone(),
             arguments,
         };
         self.conn
-            .call("tools/call", Some(serde_json::to_value(&params).unwrap()))
+            .call_until_cancelled(
+                "tools/call",
+                Some(serde_json::to_value(&params).unwrap()),
+                cancellation,
+            )
             .await
     }
 }
@@ -86,9 +91,9 @@ impl Tool for McpToolProxy {
     async fn execute(
         &self,
         input: serde_json::Value,
-        _context: &ToolContext<'_>,
+        context: &ToolContext<'_>,
     ) -> ToolOutcome {
-        match self.call_remote(input).await {
+        match self.call_remote(input, context.cancellation).await {
             Ok(result) => {
                 if result.is_error {
                     let text = result
@@ -116,6 +121,9 @@ impl Tool for McpToolProxy {
                         verified: Verification::Unverified,
                     }
                 }
+            }
+            Err(_) if context.cancellation.is_cancelled() => {
+                ToolOutcome::Failed(AivyxError::Cancelled)
             }
             Err(e) => ToolOutcome::Failed(AivyxError::Tool {
                 tool: self.id,

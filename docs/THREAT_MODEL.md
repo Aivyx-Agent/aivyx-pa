@@ -1062,7 +1062,8 @@ while shell confinement holds:
   a command that can reach the port can drive it); MCP stdio servers that
   can run commands, which pa starts unconfined; and `[[tool_process]]`
   entries that can run commands and have no sandbox wrapper, which are
-  unconfined too. (That an MCP server also inherits `XDG_RUNTIME_DIR` is
+  unconfined too. (An MCP server doesn't inherit pa's secrets from the
+  environment, but it can read what you can. That it gets `XDG_RUNTIME_DIR` is
   incidental: being unconfined is what matters, and the socket path can
   be found without it.)
 

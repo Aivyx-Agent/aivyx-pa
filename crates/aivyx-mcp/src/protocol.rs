@@ -68,6 +68,9 @@ pub struct McpToolDef {
 #[derive(Debug, Deserialize)]
 pub struct ToolsListResult {
     pub tools: Vec<McpToolDef>,
+    /// Set when there are more; sent back as `cursor`.
+    #[serde(rename = "nextCursor", default)]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -109,6 +112,9 @@ pub struct McpResourceDef {
 pub struct ResourcesListResult {
     #[serde(default)]
     pub resources: Vec<McpResourceDef>,
+    /// Set when there are more; sent back as `cursor`.
+    #[serde(rename = "nextCursor", default)]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -161,6 +167,9 @@ pub struct McpPromptDef {
 pub struct PromptsListResult {
     #[serde(default)]
     pub prompts: Vec<McpPromptDef>,
+    /// Set when there are more; sent back as `cursor`.
+    #[serde(rename = "nextCursor", default)]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -191,4 +200,31 @@ pub struct PromptsGetResult {
     pub description: Option<String>,
     #[serde(default)]
     pub messages: Vec<PromptMessage>,
+}
+
+/// One page of a `*/list` answer.
+pub(crate) trait ListPage: serde::de::DeserializeOwned {
+    type Item;
+    fn into_parts(self) -> (Vec<Self::Item>, Option<String>);
+}
+
+impl ListPage for ToolsListResult {
+    type Item = McpToolDef;
+    fn into_parts(self) -> (Vec<McpToolDef>, Option<String>) {
+        (self.tools, self.next_cursor)
+    }
+}
+
+impl ListPage for ResourcesListResult {
+    type Item = McpResourceDef;
+    fn into_parts(self) -> (Vec<McpResourceDef>, Option<String>) {
+        (self.resources, self.next_cursor)
+    }
+}
+
+impl ListPage for PromptsListResult {
+    type Item = McpPromptDef;
+    fn into_parts(self) -> (Vec<McpPromptDef>, Option<String>) {
+        (self.prompts, self.next_cursor)
+    }
 }

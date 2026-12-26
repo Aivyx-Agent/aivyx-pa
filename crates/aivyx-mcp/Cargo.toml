@@ -14,8 +14,9 @@ readme.workspace = true
 aivyx-route = { workspace = true }
 aivyx-core = { path = "../aivyx-core" }
 aivyx-capability = { path = "../aivyx-capability" }
+aivyx-instance = { path = "../aivyx-instance" }
 async-trait = { workspace = true }
-tokio = { workspace = true, features = ["process", "io-util", "sync"] }
+tokio = { workspace = true, features = ["process", "io-util", "sync", "rt", "time", "macros"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 reqwest = { workspace = true }

@@ -271,7 +271,7 @@ pub async fn run_multi_tool_subprocess(
                                 // like schedule.*'s (see schedule_tool.rs).
                                 message_origin: aivyx_core::MessageOrigin::Operator,
                             };
-                            let outcome = tool.execute(input, &ctx).await;
+                            let outcome = crate::harness::execute_caught(tool.as_ref(), input, &ctx).await;
                             outcome_to_wire(call_id_for_task.clone(), outcome)
                         }
                         None => ToolToDaemon::ToolError {
@@ -284,7 +284,7 @@ pub async fn run_multi_tool_subprocess(
                     };
                     {
                         let mut guard = stdout_sink.lock().await;
-                        let _ = write_frame(&mut *guard, &reply).await;
+                        crate::harness::write_reply(&mut *guard, &call_id_for_task, &reply).await;
                     }
                     pending_cancels.lock().await.remove(&call_id_for_task);
                 });

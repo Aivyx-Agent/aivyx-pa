@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use aivyx_core::Tool;
+use aivyx_core::{CancellationToken, Tool};
 
 use crate::conn::McpConn;
 use crate::notifications::{list_changed_flag, ListKind};
@@ -183,15 +183,13 @@ impl McpServerBridge {
     }
 
     pub async fn list_tools(&self) -> Result<Vec<McpToolDef>, String> {
-        let result: ToolsListResult = self.conn.call("tools/list", None).await?;
-        Ok(result.tools)
+        self.conn.list_all::<ToolsListResult>("tools/list", &CancellationToken::new()).await
     }
 
     /// `resources/list` — the resources the server exposes. Only valid
     /// when [`Self::supports_resources`] is true.
     pub async fn list_resources(&self) -> Result<Vec<McpResourceDef>, String> {
-        let result: ResourcesListResult = self.conn.call("resources/list", None).await?;
-        Ok(result.resources)
+        self.conn.list_all::<ResourcesListResult>("resources/list", &CancellationToken::new()).await
     }
 
     /// `resources/read` — the contents of one resource by URI.
@@ -207,8 +205,7 @@ impl McpServerBridge {
     /// `prompts/list` — the prompt templates the server exposes. Only
     /// valid when [`Self::supports_prompts`] is true.
     pub async fn list_prompts(&self) -> Result<Vec<McpPromptDef>, String> {
-        let result: PromptsListResult = self.conn.call("prompts/list", None).await?;
-        Ok(result.prompts)
+        self.conn.list_all::<PromptsListResult>("prompts/list", &CancellationToken::new()).await
     }
 
     /// `prompts/get` — retrieve one prompt rendered with `arguments`.

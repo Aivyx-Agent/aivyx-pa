@@ -10205,6 +10205,10 @@ async fn run_async(
     // after the role assemble) so the system-prompt path could read
     // the startup snapshot. The apply-tool setters land just below.
 
+    const MCP_START_LIMIT: std::time::Duration = std::time::Duration::from_secs(90);
+    // Tools from MCP servers and tool processes, kept apart until every one of
+    // PA's own is registered: none of them may take the name of one of those.
+    let mut outside_tools: Vec<(String, Arc<dyn Tool>)> = Vec::new();
     let mut mcp_bridges: Vec<std::sync::Arc<aivyx_mcp::McpServerBridge>> = Vec::new();
     // Phase: live `tools/list_changed` hot-swap — the tool ids each MCP
     // server currently contributes, so the refresh coordinator can swap
@@ -10218,7 +10222,7 @@ async fn run_async(
         std::collections::HashMap::new();
     let mut mcp_status_entries: Vec<aivyx_channel::mcp_status::McpServerStatusView> = Vec::new();
     for mcp_cfg in &mcp_servers {
-        let bridge_result = match mcp_cfg.transport {
+        let connect = async { match mcp_cfg.transport {
             aivyx_config::McpTransportKind::Stdio => {
                 // Phase 46: resolve `bundled = true` to current binary path.
                 let resolved_cmd: String = if mcp_cfg.bundled {
@@ -10228,6 +10232,18 @@ async fn run_async(
                 } else {
                     mcp_cfg.command.clone().unwrap_or_default()
                 };
+                // PA's own server reads its search keys from the environment,
+                // which servers otherwise don't inherit.
+                let mut mcp_env = mcp_cfg.env.clone();
+                if mcp_cfg.bundled {
+                    for name in ["BRAVE_SEARCH_API_KEY", "SERPAPI_KEY"] {
+                        if let Ok(value) = std::env::var(name)
+                            && !mcp_env.iter().any(|(k, _)| k == name)
+                        {
+                            mcp_env.push((name.to_string(), value));
+                        }
+                    }
+                }
                 let args_ref: Vec<&str> = mcp_cfg.args.iter().map(|s| s.as_str()).collect();
                 // Phase 55 — translate the operator's
                 // [mcp_server.sandbox] config into the runtime
@@ -10245,7 +10261,7 @@ async fn run_async(
                 aivyx_mcp::McpServerBridge::start_with_sandbox(
                     &resolved_cmd,
                     &args_ref,
-                    &mcp_cfg.env,
+                    &mcp_env,
                     mcp_sandbox.as_ref(),
                     Some(&stderr_log),
                     &mcp_cfg.name,
@@ -10278,7 +10294,12 @@ async fn run_async(
                     Err(e) => Err(e),
                 }
             }
-        };
+        } };
+        // PA waits for each server at start: one that never answers must not
+        // keep it from starting. Long enough for a first `npx` download.
+        let bridge_result = tokio::time::timeout(MCP_START_LIMIT, connect)
+            .await
+            .unwrap_or_else(|_| Err(format!("no answer within {} s", MCP_START_LIMIT.as_secs())));
         let transport_label = match mcp_cfg.transport {
             aivyx_config::McpTransportKind::Stdio => "stdio",
             aivyx_config::McpTransportKind::Sse => "sse",
@@ -10292,14 +10313,19 @@ async fn run_async(
         };
         match bridge_result {
             Ok(bridge) => {
-                match bridge.discover_tools().await {
+                let discovered = tokio::time::timeout(MCP_START_LIMIT, bridge.discover_tools())
+                    .await
+                    .unwrap_or_else(|_| Err("no answer to the request for its tools".to_string()));
+                match discovered {
                     Ok(mcp_tools) => {
                         let count = mcp_tools.len();
                         mcp_server_tool_ids.insert(
                             mcp_cfg.name.clone(),
                             mcp_tools.iter().map(|t| t.id()).collect(),
                         );
-                        tool_list.extend(mcp_tools);
+                        outside_tools.extend(
+                            mcp_tools.into_iter().map(|t| (format!("MCP server {:?}", mcp_cfg.name), t)),
+                        );
                         if !io::stderr().is_terminal() {
                             eprintln!(
                                 "aivyx-pa: MCP server {:?} ({transport_label}) — {} tool(s) registered",
@@ -10445,16 +10471,15 @@ async fn run_async(
         // Phase 180 — read-only bind the command-binary dir (a
         // bundled tool may live outside /usr) and writable-bind the
         // per-tool data dir (where its OAuth token lives).
-        let ro_extra: Vec<std::path::PathBuf> = std::path::Path::new(&tp_cfg.command)
-            .parent()
-            .map(|p| vec![p.to_path_buf()])
-            .unwrap_or_default();
-        // Task 3: use InstancePaths for tool-processes directory
-        let writable: Vec<std::path::PathBuf> = aivyx_instance::InstancePaths::current()
-            .ok()
-            .and_then(|paths| paths.tool_process_dir(&tp_cfg.name))
-            .map(|p| vec![p])
-            .unwrap_or_default();
+        //
+        // Beside the daemon first: where `tool-programs install` puts them,
+        // and a background service's PATH may not include it.
+        let command = tools_install::resolve_command(
+            &tp_cfg.command,
+            tools_install::exe_dir().ok().as_deref(),
+        );
+        let ro_extra = aivyx_tool::readable_paths(&command, &tp_cfg.args);
+        let writable = connect::tool_data_dirs(&tp_cfg.name, &tp_cfg.command);
         let spawn_sandbox = aivyx_tool::resolve_sandbox(
             explicit,
             tp_cfg.disable_sandbox,
@@ -10476,12 +10501,7 @@ async fn run_async(
         }
         let spawn_cfg = aivyx_tool::ToolProcessConfig {
             name: tp_cfg.name.clone(),
-            // Beside the daemon first: where `tool-programs install` puts
-            // them, and a background service's PATH may not include it.
-            command: tools_install::resolve_command(
-                &tp_cfg.command,
-                tools_install::exe_dir().ok().as_deref(),
-            ),
+            command,
             args: tp_cfg.args.clone(),
             env: tp_cfg.env.clone(),
             sandbox: spawn_sandbox,
@@ -10565,7 +10585,10 @@ async fn run_async(
                 descriptor.input_schema.clone(),
                 effective_scope,
             );
-            tool_list.push(std::sync::Arc::new(proxy) as std::sync::Arc<dyn Tool>);
+            outside_tools.push((
+                format!("tool process {:?}", tp_cfg.name),
+                std::sync::Arc::new(proxy) as std::sync::Arc<dyn Tool>,
+            ));
             registered += 1;
         }
         if !io::stderr().is_terminal() {
@@ -10772,6 +10795,15 @@ async fn run_async(
         .map_err(|_| "notify.send dispatcher was set twice (programming error)")?;
     tool_list.push(Arc::clone(&notify_send_tool) as Arc<dyn Tool>);
 
+    for (source, tool) in outside_tools {
+        let name = tool.name();
+        if name == "tools.list" || tool_list.iter().any(|t| t.name() == name) {
+            eprintln!("aivyx-pa: {source} offers a tool named {name:?}, which is taken — skipped");
+        } else {
+            tool_list.push(tool);
+        }
+    }
+
     // Chapter Atlas (AT.2) — runtime tool introspection. Snapshot the now-complete
     // tool list's metadata (name/description/schema) + a self-entry, and register
     // `tools.list` so the agent can enumerate its own tools with ground truth
@@ -10887,7 +10919,10 @@ async fn run_async(
                         continue;
                     }
                     let name = bridge.server_name().to_string();
-                    match bridge.rediscover().await {
+                    let found = tokio::time::timeout(MCP_START_LIMIT, bridge.rediscover())
+                        .await
+                        .unwrap_or_else(|_| Err("no answer".to_string()));
+                    match found {
                         Ok(new_tools) => {
                             let new_ids: Vec<aivyx_core::ToolId> =
                                 new_tools.iter().map(|t| t.id()).collect();

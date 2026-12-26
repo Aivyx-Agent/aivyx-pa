@@ -96,7 +96,7 @@ pub use crate::tools::{
 /// that wants to canonicalize a topic before a lookup can
 /// share the single canonical implementation.
 pub mod canonical;
-pub use crate::canonical::canonicalize_topic;
+pub use crate::canonical::{canonicalize_topic, topic_forms};
 
 /// Phase 89 — `Memory` wrapper that canonicalizes the
 /// topic-string argument at every topic-keyed entry point

@@ -17,7 +17,7 @@
 //! canonicalizer) so a page keys identically to the memory entries it
 //! summarizes — `deploy` / `deploying` / `Deploy` share one page.
 
-use aivyx_memory::canonicalize_topic;
+use aivyx_memory::{canonicalize_topic, topic_forms};
 use aivyx_storage::DomainHandle;
 
 pub use aivyx_ipc::wiki::{WikiBacklink, WikiPage, WikiPageSummary};
@@ -47,11 +47,6 @@ impl PersistentWikiStore {
         Self { storage }
     }
 
-    /// Storage key for a topic: its canonical form, as bytes.
-    fn key(topic: &str) -> Vec<u8> {
-        canonicalize_topic(topic).into_bytes()
-    }
-
     /// Upsert a page. The `topic` field is canonicalized so the stored
     /// page keys consistently regardless of the caller's casing/inflection.
     pub async fn put_page(&self, page: &WikiPage) -> Result<(), WikiStoreError> {
@@ -62,32 +57,40 @@ impl PersistentWikiStore {
         self.storage
             .put(canonical.as_bytes(), &bytes)
             .await
-            .map_err(|e| WikiStoreError::Storage(e.to_string()))
+            .map_err(|e| WikiStoreError::Storage(e.to_string()))?;
+        // This page replaces one kept under an older form of the name.
+        self.delete_forms(&page.topic, Some(&canonical)).await
     }
 
     /// Fetch a topic's page, if one has been synthesized.
     pub async fn get_page(&self, topic: &str) -> Result<Option<WikiPage>, WikiStoreError> {
-        let raw = self
-            .storage
-            .get(&Self::key(topic))
-            .await
-            .map_err(|e| WikiStoreError::Storage(e.to_string()))?;
-        match raw {
-            Some(bytes) => {
-                let page = serde_json::from_slice(&bytes)
-                    .map_err(|e| WikiStoreError::Encode(e.to_string()))?;
-                Ok(Some(page))
+        for form in topic_forms(topic).iter().rev() {
+            let raw = self
+                .storage
+                .get(form.as_bytes())
+                .await
+                .map_err(|e| WikiStoreError::Storage(e.to_string()))?;
+            if let Some(bytes) = raw {
+                return serde_json::from_slice(&bytes)
+                    .map(Some)
+                    .map_err(|e| WikiStoreError::Encode(e.to_string()));
             }
-            None => Ok(None),
         }
+        Ok(None)
     }
 
     /// Delete a topic's page (e.g. after the topic is forgotten). Idempotent.
     pub async fn delete_page(&self, topic: &str) -> Result<(), WikiStoreError> {
-        self.storage
-            .delete(&Self::key(topic))
-            .await
-            .map_err(|e| WikiStoreError::Storage(e.to_string()))
+        self.delete_forms(topic, None).await
+    }
+
+    async fn delete_forms(&self, topic: &str, keep: Option<&str>) -> Result<(), WikiStoreError> {
+        let keys = topic_forms(topic)
+            .into_iter()
+            .filter(|form| Some(form.as_str()) != keep)
+            .map(String::into_bytes)
+            .collect();
+        self.storage.delete_many(keys).await.map_err(|e| WikiStoreError::Storage(e.to_string()))
     }
 
     /// All pages, full. Corrupt rows are skipped (best-effort) rather than
@@ -509,6 +512,19 @@ mod tests {
         let got = s.get_page("deploy").await.unwrap().expect("page present");
         assert_eq!(got.summary, "the deploy summary");
         assert_eq!(got.entry_count, 3);
+    }
+
+    #[tokio::test]
+    async fn every_listed_page_opens_and_an_older_one_is_replaced() {
+        let s = store().await;
+        // As 2.6.0 stored the page for "meetings".
+        let old = page("meeting", "old", vec![1], 1);
+        s.storage.put(b"meeting", &serde_json::to_vec(&old).unwrap()).await.unwrap();
+        assert_eq!(s.get_page("meeting").await.unwrap().unwrap().summary, "old");
+        s.put_page(&page("meetings", "new", vec![1, 2], 2)).await.unwrap();
+        let pages = s.all_pages().await.unwrap();
+        assert_eq!(pages.len(), 1);
+        assert_eq!(s.get_page(&pages[0].topic).await.unwrap().unwrap().summary, "new");
     }
 
     #[tokio::test]

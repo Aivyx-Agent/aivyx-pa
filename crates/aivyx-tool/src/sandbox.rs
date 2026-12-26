@@ -135,7 +135,7 @@ pub fn bubblewrap_preset(
     }
     // The command-binary dir (and any operator extras) read-only,
     // so a tool binary outside the system dirs is reachable.
-    for path in ro_extra {
+    for path in ro_extra.iter().filter(|p| !p.as_os_str().is_empty()) {
         let p = path_string(path);
         args.push("--ro-bind-try".into());
         args.push(p.clone());
@@ -160,6 +160,8 @@ pub fn bubblewrap_preset(
     // require it).
     args.push("--unshare-pid".into());
     args.push("--die-with-parent".into());
+    // No way back to the terminal PA was started from.
+    args.push("--new-session".into());
     args.push("--share-net".into());
     SandboxConfig {
         wrapper: SandboxBackend::Bubblewrap.program().to_string(),
@@ -230,6 +232,23 @@ pub fn resolve_sandbox(
         SandboxChoice::Auto => detected?,
     };
     Some(preset_for(backend, ro_extra, writable))
+}
+
+/// What the default sandbox must show a tool process beside the system
+/// folders, read-only: the folder of its program, script files named by full
+/// path in `args`, and the file `/etc/resolv.conf` links to (under
+/// systemd-resolved it is in `/run`; without it no host name resolves).
+/// `command` is the resolved one: a bare name found on `PATH` needs no folder.
+pub fn readable_paths(command: &str, args: &[String]) -> Vec<PathBuf> {
+    let folder = Path::new(command).parent().filter(|dir| dir.is_absolute());
+    let scripts = args.iter().map(Path::new).filter(|p| p.is_absolute() && p.is_file());
+    let mut paths: Vec<PathBuf> = folder.into_iter().chain(scripts).map(Path::to_path_buf).collect();
+    if let Ok(target) = std::fs::canonicalize("/etc/resolv.conf")
+        && !target.starts_with("/etc")
+    {
+        paths.push(target);
+    }
+    paths
 }
 
 fn path_string(p: &Path) -> String {

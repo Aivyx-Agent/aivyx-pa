@@ -146,12 +146,12 @@ impl Tool for McpResourceProxy {
         true
     }
 
-    async fn execute(&self, input: Value, _ctx: &ToolContext<'_>) -> ToolOutcome {
+    async fn execute(&self, input: Value, ctx: &ToolContext<'_>) -> ToolOutcome {
         match self.kind {
             ResourceTool::List => {
-                match self.conn.call::<ResourcesListResult>("resources/list", None).await {
+                match self.conn.list_all::<ResourcesListResult>("resources/list", ctx.cancellation).await {
                     Ok(r) => ToolOutcome::Completed {
-                        output: list_output(&r.resources),
+                        output: list_output(&r),
                         verified: Verification::Unverified,
                     },
                     Err(e) => self.failed(format!("resources/list on {} failed: {e}", self.server_name)),
@@ -164,7 +164,11 @@ impl Tool for McpResourceProxy {
                 };
                 match self
                     .conn
-                    .call::<ResourcesReadResult>("resources/read", Some(json!({ "uri": uri })))
+                    .call_until_cancelled::<ResourcesReadResult>(
+                        "resources/read",
+                        Some(json!({ "uri": uri })),
+                        ctx.cancellation,
+                    )
                     .await
                 {
                     Ok(r) => ToolOutcome::Completed {

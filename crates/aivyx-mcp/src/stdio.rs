@@ -60,6 +60,23 @@ impl StderrLog {
     }
 }
 
+/// Whether an MCP server gets this variable of PA's environment: what a
+/// program needs to run, find its files and reach the network or desktop.
+/// Anything else it needs is for its `env` setting.
+fn is_passed_to_servers(name: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "TZ", "TMPDIR", "DISPLAY",
+        "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "DOCKER_HOST",
+        "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+        aivyx_instance::ENV_INSTANCE,
+    ];
+    const PROXIES: &[&str] = &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"];
+    NAMES.contains(&name)
+        || PROXIES.iter().any(|p| p.eq_ignore_ascii_case(name))
+        || name.starts_with("LC_")
+        || name.starts_with("XDG_")
+}
+
 /// Owns a child process and implements `McpTransport` over its
 /// stdin/stdout pipes. The child is spawned with `kill_on_drop(true)`
 /// so it is cleaned up when the transport is dropped.
@@ -67,7 +84,9 @@ pub struct StdioTransport {
     #[allow(dead_code)]
     child: Mutex<Child>,
     writer: Arc<Mutex<tokio::process::ChildStdin>>,
-    reader: Arc<Mutex<BufReader<tokio::process::ChildStdout>>>,
+    /// The pipe, and the start of a line whose read was given up on: the
+    /// next read continues it.
+    reader: Mutex<(BufReader<tokio::process::ChildStdout>, Vec<u8>)>,
 }
 
 impl StdioTransport {
@@ -100,6 +119,12 @@ impl StdioTransport {
                 c
             }
         };
+        // Not PA's own environment: it can hold the store passphrase and bot
+        // tokens, and most servers are other people's packages.
+        cmd.env_clear();
+        cmd.envs(std::env::vars_os().filter(|(name, _)| {
+            name.to_str().is_some_and(is_passed_to_servers)
+        }));
         // Chapter Conduit (CD.1) — operator-supplied env vars (e.g. a
         // server's API token). Set on the spawned command; a sandbox
         // wrapper inherits and passes them to the wrapped child.
@@ -148,7 +173,7 @@ impl StdioTransport {
         Ok(StdioTransport {
             child: Mutex::new(child),
             writer: Arc::new(Mutex::new(stdin)),
-            reader: Arc::new(Mutex::new(BufReader::new(stdout))),
+            reader: Mutex::new((BufReader::new(stdout), Vec::new())),
         })
     }
 
@@ -162,19 +187,24 @@ impl StdioTransport {
 #[async_trait]
 impl McpTransport for StdioTransport {
     async fn send(&self, message: &str) -> Result<(), String> {
-        let mut w = self.writer.lock().await;
-        w.write_all(message.as_bytes())
-            .await
-            .map_err(|e| format!("write to MCP server: {e}"))?;
-        w.flush()
-            .await
-            .map_err(|e| format!("flush to MCP server: {e}"))?;
-        Ok(())
+        let mut w = Arc::clone(&self.writer).lock_owned().await;
+        let message = message.to_string();
+        // Its own task: a caller that gives up halfway must not leave half a
+        // message in the pipe.
+        tokio::spawn(async move {
+            w.write_all(message.as_bytes())
+                .await
+                .map_err(|e| format!("write to MCP server: {e}"))?;
+            w.flush().await.map_err(|e| format!("flush to MCP server: {e}"))
+        })
+        .await
+        .map_err(|e| format!("write to MCP server: {e}"))?
     }
 
     async fn receive(&self) -> Result<String, String> {
-        let mut r = self.reader.lock().await;
-        let mut line = crate::limits::read_line_capped(&mut *r, crate::limits::MAX_MESSAGE_BYTES)
+        let mut guard = self.reader.lock().await;
+        let (reader, partial) = &mut *guard;
+        let mut line = crate::limits::read_line_capped(reader, partial, crate::limits::MAX_MESSAGE_BYTES)
             .await
             .map_err(|e| format!("read from MCP server: {e}"))?;
 
@@ -194,6 +224,35 @@ impl McpTransport for StdioTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_gets_what_a_program_needs_and_none_of_pas_secrets() {
+        for name in ["PATH", "HOME", "LC_ALL", "XDG_CONFIG_HOME", "https_proxy"] {
+            assert!(is_passed_to_servers(name), "{name}");
+        }
+        for name in ["AIVYX_PA_PASSPHRASE", "TELEGRAM_BOT_TOKEN", "GITHUB_TOKEN"] {
+            assert!(!is_passed_to_servers(name), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_does_not_inherit_the_rest_of_the_environment() {
+        // Set by cargo for every test run, and not on the list.
+        assert!(std::env::var("CARGO_PKG_NAME").is_ok());
+        let script = "echo \"[$CARGO_PKG_NAME][$GIVEN]\"";
+        let env = [("GIVEN".to_string(), "yes".to_string())];
+        let t = StdioTransport::start("sh", &["-c", script], &env, None, None).await.unwrap();
+        assert_eq!(t.receive().await.unwrap(), "[][yes]");
+    }
+
+    #[tokio::test]
+    async fn a_read_that_was_given_up_on_is_continued_by_the_next() {
+        let script = "printf 'first '; sleep 0.5; echo half";
+        let t = StdioTransport::start("sh", &["-c", script], &[], None, None).await.unwrap();
+        let short = std::time::Duration::from_millis(200);
+        assert!(tokio::time::timeout(short, t.receive()).await.is_err());
+        assert_eq!(t.receive().await.unwrap(), "first half");
+    }
 
     /// Phase 55 — when a sandbox wrapper is supplied and the wrapper
     /// itself is missing (e.g., `bwrap` not on PATH), the

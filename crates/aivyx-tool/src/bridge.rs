@@ -49,8 +49,11 @@ pub enum ToolBridgeError {
         command: String,
         source: std::io::Error,
     },
-    #[error("tool process exited during handshake")]
-    HandshakeClosed,
+    #[error("tool process did not register its tools within {0:?}")]
+    HandshakeTimeout(std::time::Duration),
+    /// With the process's last words, if any: usually the reason.
+    #[error("tool process exited during handshake{}", said(.0))]
+    HandshakeClosed(Vec<String>),
     #[error("expected ToolRegister, got {0:?}")]
     HandshakeUnexpected(ToolToDaemon),
     #[error("framing error: {0}")]
@@ -63,6 +66,11 @@ pub enum ToolBridgeError {
     InvocationClosed,
     #[error("tool process produced an unparseable frame: {0}")]
     Decode(String),
+}
+
+fn said(stderr: &[String]) -> String {
+    let tail = &stderr[stderr.len().saturating_sub(5)..];
+    if tail.is_empty() { String::new() } else { format!(": {}", tail.join("\n")) }
 }
 
 /// Outcome of an `invoke` — distinguishes success and tool-side
@@ -98,6 +106,14 @@ enum BridgeMessage {
     Event(ToolEventPayload),
     Outcome(InvocationOutcome),
 }
+
+/// The calls waiting for an answer, by `call_id`; `None` once the reader has
+/// stopped, when no answer can come any more.
+type Pending = Arc<Mutex<Option<HashMap<String, mpsc::UnboundedSender<BridgeMessage>>>>>;
+
+/// How long a tool process may take to say which tools it has. PA waits for
+/// it at start.
+const HANDSHAKE_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Configuration for spawning a tool process.
 #[derive(Clone)]
@@ -168,7 +184,7 @@ pub struct ToolProcessBridge {
     config: ToolProcessConfig,
     descriptors: Vec<ToolDescriptor>,
     stdin: Arc<Mutex<ChildStdin>>,
-    pending: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<BridgeMessage>>>>,
+    pending: Pending,
     _child: Child,
     _reader_handle: tokio::task::JoinHandle<()>,
     /// The tool process's last stderr lines (audit P10: the pipe used to go
@@ -193,6 +209,20 @@ impl ToolProcessBridge {
     /// Spawn the configured tool process, perform the handshake,
     /// and return a bridge ready for `invoke`.
     pub async fn spawn(config: ToolProcessConfig) -> Result<Self, ToolBridgeError> {
+        Self::spawn_within(config, HANDSHAKE_LIMIT).await
+    }
+
+    async fn spawn_within(
+        config: ToolProcessConfig,
+        limit: std::time::Duration,
+    ) -> Result<Self, ToolBridgeError> {
+        // Giving up drops the child, which kills it.
+        tokio::time::timeout(limit, Self::spawn_and_register(config))
+            .await
+            .unwrap_or(Err(ToolBridgeError::HandshakeTimeout(limit)))
+    }
+
+    async fn spawn_and_register(config: ToolProcessConfig) -> Result<Self, ToolBridgeError> {
         // Phase 52 — when a sandbox wrapper is configured, the
         // effective spawn shape is
         // `wrapper wrapper_args... command command_args...`.
@@ -326,9 +356,10 @@ impl ToolProcessBridge {
         // full pipe, and its own diagnostics survive for debugging.
         let stderr_tail: Arc<std::sync::Mutex<std::collections::VecDeque<String>>> =
             Arc::default();
+        let mut stderr_reader = None;
         if let Some(stderr) = child.stderr.take() {
             let tail = Arc::clone(&stderr_tail);
-            tokio::spawn(async move {
+            stderr_reader = Some(tokio::spawn(async move {
                 use tokio::io::AsyncReadExt;
                 let mut stderr = stderr;
                 let mut chunk = [0u8; 4096];
@@ -362,32 +393,32 @@ impl ToolProcessBridge {
                 if !line.is_empty() {
                     push(&line);
                 }
-            });
+            }));
         }
 
         let stdin = Arc::new(Mutex::new(stdin));
-        let pending: Arc<
-            Mutex<HashMap<String, mpsc::UnboundedSender<BridgeMessage>>>,
-        > = Arc::new(Mutex::new(HashMap::new()));
+        let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
 
         // Send ToolHello.
-        {
-            let mut guard = stdin.lock().await;
-            write_frame(
-                &mut *guard,
-                &DaemonToTool::ToolHello {
-                    protocol_version: TOOL_PROTOCOL_VERSION.into(),
-                },
-            )
-            .await?;
-        }
+        let hello = DaemonToTool::ToolHello { protocol_version: TOOL_PROTOCOL_VERSION.into() };
+        let greeted = write_frame(&mut *stdin.lock().await, &hello).await;
 
         // Read ToolRegister. This blocks startup — first frame must
         // be ToolRegister; anything else is a protocol violation.
         let mut reader = BufReader::new(stdout);
-        let body = read_frame(&mut reader)
-            .await?
-            .ok_or(ToolBridgeError::HandshakeClosed)?;
+        let first = match greeted {
+            Ok(()) => read_frame(&mut reader).await?,
+            // It has already exited, so the pipe is gone.
+            Err(FrameError::Io(_)) => None,
+            Err(e) => return Err(e.into()),
+        };
+        let Some(body) = first else {
+            if let Some(reader) = stderr_reader {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), reader).await;
+            }
+            let said = stderr_tail.lock().unwrap().iter().cloned().collect();
+            return Err(ToolBridgeError::HandshakeClosed(said));
+        };
         let msg: ToolToDaemon = serde_json::from_str(&body)
             .map_err(|e| ToolBridgeError::Decode(format!("ToolRegister: {e}")))?;
         let descriptors = match msg {
@@ -400,7 +431,9 @@ impl ToolProcessBridge {
         let pending_for_reader = Arc::clone(&pending);
         let notification_sink = config.notification_sink.clone();
         let reader_handle = tokio::spawn(async move {
-            reader_loop(reader, pending_for_reader, notification_sink).await;
+            reader_loop(reader, &pending_for_reader, notification_sink).await;
+            // Wakes every waiting caller, and refuses later ones.
+            *pending_for_reader.lock().await = None;
         });
 
         Ok(ToolProcessBridge {
@@ -475,6 +508,9 @@ impl ToolProcessBridge {
         let (tx, mut rx) = mpsc::unbounded_channel::<BridgeMessage>();
         {
             let mut pending = self.pending.lock().await;
+            let Some(pending) = pending.as_mut() else {
+                return Err(ToolBridgeError::InvocationClosed);
+            };
             pending.insert(call_id.to_string(), tx);
         }
 
@@ -488,7 +524,7 @@ impl ToolProcessBridge {
                 turn_id: turn_id.into(),
             };
             if let Err(e) = write_frame(&mut *guard, &frame).await {
-                self.pending.lock().await.remove(call_id);
+                self.forget(call_id).await;
                 return Err(e.into());
             }
         }
@@ -499,6 +535,14 @@ impl ToolProcessBridge {
                 Some(BridgeMessage::Outcome(o)) => return Ok(o),
                 None => return Err(ToolBridgeError::InvocationClosed),
             }
+        }
+    }
+
+    /// Stop waiting for `call_id`: its `invoke` returns
+    /// [`ToolBridgeError::InvocationClosed`] and a later answer is dropped.
+    pub async fn forget(&self, call_id: &str) {
+        if let Some(pending) = self.pending.lock().await.as_mut() {
+            pending.remove(call_id);
         }
     }
 
@@ -536,22 +580,15 @@ impl ToolProcessBridge {
 /// follow-up `CancelInvocation` on that call_id is a no-op.
 async fn reader_loop(
     mut reader: BufReader<ChildStdout>,
-    pending: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<BridgeMessage>>>>,
+    pending: &Pending,
     notification_sink: Option<Arc<dyn NotificationSink>>,
 ) {
     loop {
         let body = match read_frame(&mut reader).await {
             Ok(Some(b)) => b,
-            Ok(None) => {
-                // Clean EOF — child closed stdout. Drop all
-                // pending so callers wake with InvocationClosed.
-                pending.lock().await.clear();
-                return;
-            }
-            Err(_) => {
-                pending.lock().await.clear();
-                return;
-            }
+            // The child closed stdout, or sent something that isn't a frame:
+            // nothing after it can be read.
+            Ok(None) | Err(_) => return,
         };
 
         // Decode permissively — unknown variants are skipped, not
@@ -559,7 +596,22 @@ async fn reader_loop(
         // § 7).
         let msg: ToolToDaemon = match serde_json::from_str(&body) {
             Ok(m) => m,
-            Err(_) => continue,
+            Err(e) => {
+                // An answer that can't be read still ends its call.
+                let call_id = serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .filter(|v| v["type"] != "ToolEvent")
+                    .and_then(|v| v.get("call_id")?.as_str().map(str::to_string));
+                if let Some(call_id) = call_id
+                    && let Some(tx) = take_pending(pending, &call_id).await
+                {
+                    let _ = tx.send(BridgeMessage::Outcome(InvocationOutcome::ToolError {
+                        code: "bad_answer".into(),
+                        message: format!("the tool process sent an answer PA can't read: {e}"),
+                    }));
+                }
+                continue;
+            }
         };
 
         match msg {
@@ -568,7 +620,7 @@ async fn reader_loop(
                 verified,
                 output,
             } => {
-                if let Some(tx) = pending.lock().await.remove(&call_id) {
+                if let Some(tx) = take_pending(pending, &call_id).await {
                     let _ = tx.send(BridgeMessage::Outcome(
                         InvocationOutcome::Completed { verified, output },
                     ));
@@ -579,14 +631,14 @@ async fn reader_loop(
                 code,
                 message,
             } => {
-                if let Some(tx) = pending.lock().await.remove(&call_id) {
+                if let Some(tx) = take_pending(pending, &call_id).await {
                     let _ = tx.send(BridgeMessage::Outcome(
                         InvocationOutcome::ToolError { code, message },
                     ));
                 }
             }
             ToolToDaemon::RequiresEscalation { call_id, reason } => {
-                if let Some(tx) = pending.lock().await.remove(&call_id) {
+                if let Some(tx) = take_pending(pending, &call_id).await {
                     let _ = tx.send(BridgeMessage::Outcome(
                         InvocationOutcome::RequiresEscalation { reason },
                     ));
@@ -600,7 +652,7 @@ async fn reader_loop(
                 // slot is gone (terminal already delivered, or the
                 // caller dropped), drop the event silently.
                 let pending = pending.lock().await;
-                if let Some(tx) = pending.get(&call_id) {
+                if let Some(tx) = pending.as_ref().and_then(|p| p.get(&call_id)) {
                     let _ = tx.send(BridgeMessage::Event(event));
                 }
             }
@@ -622,9 +674,111 @@ async fn reader_loop(
     }
 }
 
+async fn take_pending(
+    pending: &Pending,
+    call_id: &str,
+) -> Option<mpsc::UnboundedSender<BridgeMessage>> {
+    pending.lock().await.as_mut()?.remove(call_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tool process that registers `echo`, reads one call and then runs
+    /// `then` (Python, with `call`, `write_frame` and `sys` at hand).
+    fn after_one_call(then: &str) -> ToolProcessConfig {
+        let script = format!(
+            r#"
+import sys, json, struct, time
+
+def read_frame():
+    (n,) = struct.unpack(">I", sys.stdin.buffer.read(4))
+    return json.loads(sys.stdin.buffer.read(n))
+
+def write_frame(msg):
+    body = json.dumps(msg).encode()
+    sys.stdout.buffer.write(struct.pack(">I", len(body)) + body)
+    sys.stdout.buffer.flush()
+
+read_frame()
+write_frame({{"type": "ToolRegister", "tool_process_name": "t", "tools": [{{
+    "name": "echo", "description": "", "input_schema": {{}}, "required_scope": "memory.read"}}]}})
+call = read_frame()
+{then}
+time.sleep(30)
+"#
+        );
+        python(script)
+    }
+
+    fn python(script: String) -> ToolProcessConfig {
+        ToolProcessConfig {
+            name: "t".into(),
+            command: "python3".into(),
+            args: vec!["-c".into(), script],
+            env: vec![],
+            sandbox: None,
+            notification_sink: None,
+        }
+    }
+
+    /// `invoke`, which must end by itself.
+    async fn invoke_echo(bridge: &ToolProcessBridge) -> Result<InvocationOutcome, ToolBridgeError> {
+        let call = bridge.invoke("echo", serde_json::json!({}), "turn");
+        tokio::time::timeout(std::time::Duration::from_secs(10), call).await.expect("the call hung")
+    }
+
+    #[tokio::test]
+    async fn a_process_that_never_registers_does_not_hold_up_the_start() {
+        let limit = std::time::Duration::from_millis(300);
+        let config = python("import time; time.sleep(30)".into());
+        let err = ToolProcessBridge::spawn_within(config, limit).await.unwrap_err();
+        assert!(matches!(err, ToolBridgeError::HandshakeTimeout(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_process_that_exits_at_once_is_quoted() {
+        let config = python("import sys; sys.exit('config.toml not found')".into());
+        let err = ToolProcessBridge::spawn(config).await.unwrap_err();
+        assert!(err.to_string().contains("config.toml not found"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn once_the_process_sends_garbage_calls_fail_instead_of_waiting() {
+        // A frame header over the limit; the process lives on.
+        let then = "sys.stdout.buffer.write(b'\\xff\\xff\\xff\\xff'); sys.stdout.buffer.flush()";
+        let bridge = ToolProcessBridge::spawn(after_one_call(then)).await.unwrap();
+        for _ in 0..2 {
+            let err = invoke_echo(&bridge).await.unwrap_err();
+            assert!(matches!(err, ToolBridgeError::InvocationClosed), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_cannot_be_read_fails_its_call() {
+        let then = r#"write_frame({"type": "ToolResult", "call_id": call["call_id"], "verified": "sure"})"#;
+        let bridge = ToolProcessBridge::spawn(after_one_call(then)).await.unwrap();
+        let out = invoke_echo(&bridge).await.unwrap();
+        assert!(matches!(out, InvocationOutcome::ToolError { ref code, .. } if code == "bad_answer"), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn a_tool_starts_in_the_default_sandbox() {
+        let Some(backend) = crate::sandbox::detect_sandbox_backend() else {
+            eprintln!("skipping: no sandbox program");
+            return;
+        };
+        let mut config = after_one_call("");
+        let readable = crate::sandbox::readable_paths(&config.command, &config.args);
+        config.sandbox = Some(crate::sandbox::preset_for(backend, &readable, &[]));
+        match ToolProcessBridge::spawn(config).await {
+            Ok(bridge) => assert_eq!(bridge.descriptors()[0].name, "echo"),
+            // CI containers may not allow user namespaces.
+            Err(e) if std::env::var_os("CI").is_some() => eprintln!("skipping: {e}"),
+            Err(e) => panic!("{e}"),
+        }
+    }
 
     /// Spawn an `awk` one-liner that acts as a minimal tool
     /// process. Verifies the bridge can spawn, handshake, and

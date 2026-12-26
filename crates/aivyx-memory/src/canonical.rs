@@ -14,7 +14,7 @@
 //!      through unchanged to keep the stemmer scope-bounded).
 //!   2. Trim leading/trailing whitespace.
 //!   3. Collapse internal whitespace runs to a single space.
-//!   4. **One** suffix-strip rule fires (longest match wins),
+//!   4. Suffix-strip rules fire (longest match wins) until none does,
 //!      with min-length guards so degenerate short words stay
 //!      intact:
 //!        - `ies` → `y`   (`policies` → `policy`, len ≥ 4)
@@ -36,11 +36,30 @@
 //! downstream consumers can re-canonicalize defensively
 //! without changing anything.
 
-/// Canonicalize a topic string per the Phase 89 v1 rules.
-/// Pure (no allocations beyond the returned `String`); cheap
-/// enough to call on every `Memory::put` and matching
-/// topic-keyed read.
+/// Canonicalize a topic string per the Phase 89 v1 rules, repeated until
+/// nothing changes, so the result is its own canonical form: `meetings` and
+/// `meeting` are both `meet`.
 pub fn canonicalize_topic(s: &str) -> String {
+    topic_forms(s).pop().unwrap_or_default()
+}
+
+/// `s` tidied (lowercase, single spaces) and then each shorter form on the way
+/// to the canonical one, which is last: `meetings`, `meeting`, `meet`. Up to
+/// 2.6.0 the first shorter form was the stored one, so what is keyed by topic
+/// is looked up under all of them.
+pub fn topic_forms(s: &str) -> Vec<String> {
+    let mut forms = vec![tidy(s)];
+    loop {
+        let last = &forms[forms.len() - 1];
+        let next = strip_suffix(last.clone());
+        if next == *last {
+            return forms;
+        }
+        forms.push(next);
+    }
+}
+
+fn tidy(s: &str) -> String {
     // 1. Lowercase + trim + whitespace-collapse, in one pass
     //    over the input. We allocate one `String` of bounded
     //    size and avoid the extra `lower.trim()` copy.
@@ -64,10 +83,10 @@ pub fn canonicalize_topic(s: &str) -> String {
     if buf.ends_with(' ') {
         buf.pop();
     }
-    if buf.is_empty() {
-        return buf;
-    }
+    buf
+}
 
+fn strip_suffix(mut buf: String) -> String {
     // 2. Suffix strip — at most one rule fires. The order
     //    below is longest-suffix-first so a string ending in
     //    `ies` is folded by the `ies → y` rule, not by the
@@ -223,6 +242,9 @@ mod tests {
             "tests",
             "Deploy / Rollback",
             "process",
+            "meetings",
+            "settings",
+            "needs",
             "is",
             "",
         ] {

@@ -152,12 +152,12 @@ impl Tool for McpPromptProxy {
         true
     }
 
-    async fn execute(&self, input: Value, _ctx: &ToolContext<'_>) -> ToolOutcome {
+    async fn execute(&self, input: Value, ctx: &ToolContext<'_>) -> ToolOutcome {
         match self.kind {
             PromptTool::List => {
-                match self.conn.call::<PromptsListResult>("prompts/list", None).await {
+                match self.conn.list_all::<PromptsListResult>("prompts/list", ctx.cancellation).await {
                     Ok(r) => ToolOutcome::Completed {
-                        output: list_output(&r.prompts),
+                        output: list_output(&r),
                         verified: Verification::Unverified,
                     },
                     Err(e) => self.failed(format!("prompts/list on {} failed: {e}", self.server_name)),
@@ -174,9 +174,10 @@ impl Tool for McpPromptProxy {
                 };
                 match self
                     .conn
-                    .call::<PromptsGetResult>(
+                    .call_until_cancelled::<PromptsGetResult>(
                         "prompts/get",
                         Some(serde_json::to_value(&params).unwrap()),
+                        ctx.cancellation,
                     )
                     .await
                 {

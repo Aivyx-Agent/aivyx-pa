@@ -33,7 +33,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::{
-    canonicalize_topic, Memory, MemoryEntry, MemoryError,
+    canonicalize_topic, topic_forms, Memory, MemoryEntry, MemoryError,
     RetentionMatcher,
 };
 
@@ -76,8 +76,14 @@ impl Memory for CanonicalizingMemory {
         topic: &str,
         limit: usize,
     ) -> Result<Vec<MemoryEntry>, MemoryError> {
-        let canonical = canonicalize_topic(topic);
-        self.inner.get_recent(&canonical, limit).await
+        // Newest first across the forms, as within one topic.
+        let mut entries = Vec::new();
+        for form in topic_forms(topic) {
+            entries.extend(self.inner.get_recent(&form, limit).await?);
+        }
+        entries.sort_by_key(|e| std::cmp::Reverse(e.seq));
+        entries.truncate(limit);
+        Ok(entries)
     }
 
     async fn peek_recent(
@@ -85,16 +91,25 @@ impl Memory for CanonicalizingMemory {
         topic: &str,
         limit: usize,
     ) -> Result<Vec<MemoryEntry>, MemoryError> {
-        let canonical = canonicalize_topic(topic);
-        self.inner.peek_recent(&canonical, limit).await
+        // Newest first across the forms, as within one topic.
+        let mut entries = Vec::new();
+        for form in topic_forms(topic) {
+            entries.extend(self.inner.peek_recent(&form, limit).await?);
+        }
+        entries.sort_by_key(|e| std::cmp::Reverse(e.seq));
+        entries.truncate(limit);
+        Ok(entries)
     }
 
     async fn forget(
         &self,
         topic: &str,
     ) -> Result<usize, MemoryError> {
-        let canonical = canonicalize_topic(topic);
-        self.inner.forget(&canonical).await
+        let mut forgotten = 0;
+        for form in topic_forms(topic) {
+            forgotten += self.inner.forget(&form).await?;
+        }
+        Ok(forgotten)
     }
 
     async fn scan_prefix(
@@ -167,8 +182,15 @@ impl Memory for CanonicalizingMemory {
         seq: u64,
         vector: Vec<f32>,
     ) -> Result<(), MemoryError> {
-        let canonical = canonicalize_topic(topic);
-        self.inner.put_vector(&canonical, seq, vector).await
+        // Beside its entry, which may be under an older form.
+        let mut forms = topic_forms(topic);
+        let mut home = forms.pop().unwrap_or_default();
+        for form in forms {
+            if self.inner.peek_recent(&form, usize::MAX).await?.iter().any(|e| e.seq == seq) {
+                home = form;
+            }
+        }
+        self.inner.put_vector(&home, seq, vector).await
     }
 
     async fn load_all_vectors(
@@ -198,8 +220,12 @@ impl Memory for CanonicalizingMemory {
         topic: &str,
         seq: u64,
     ) -> Result<bool, MemoryError> {
-        let canonical = canonicalize_topic(topic);
-        self.inner.promote_recall_helpful(&canonical, seq).await
+        for form in topic_forms(topic) {
+            if self.inner.promote_recall_helpful(&form, seq).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -207,6 +233,25 @@ impl Memory for CanonicalizingMemory {
 mod tests {
     use super::*;
     use crate::InMemoryMemory;
+
+    /// The model lists the topics, then reads one of them.
+    #[tokio::test]
+    async fn a_listed_topic_can_be_read_and_so_can_an_older_name() {
+        let inner: Arc<dyn Memory> = Arc::new(InMemoryMemory::new());
+        // As 2.6.0 stored "meetings".
+        inner.put("meeting", "old").await.unwrap();
+        let mem = CanonicalizingMemory::new(Arc::clone(&inner));
+        let seq = mem.put("Meetings", "new").await.unwrap();
+        for topic in mem.list_topics().await.unwrap() {
+            assert!(!mem.get_recent(&topic, 10).await.unwrap().is_empty(), "{topic}");
+        }
+        let bodies: Vec<String> =
+            mem.peek_recent("meetings", 10).await.unwrap().into_iter().map(|e| e.body).collect();
+        assert_eq!(bodies, ["new", "old"]);
+        mem.put_vector("meetings", seq, vec![1.0]).await.unwrap();
+        assert_eq!(mem.semantic_search(&[1.0], 5).await.unwrap()[0].body, "new");
+        assert_eq!(mem.forget("meetings").await.unwrap(), 2);
+    }
 
     /// The seam contract: a write with morphological variant
     /// (`Deploys`) is found by a read with another variant
