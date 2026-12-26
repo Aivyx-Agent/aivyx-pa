@@ -8,6 +8,7 @@ pub mod approval;
 pub mod board;
 mod desk;
 mod news;
+pub mod record;
 pub mod strips;
 
 pub use board::{Ask, Board, Part, Words};

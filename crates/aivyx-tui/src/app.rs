@@ -794,37 +794,13 @@ fn record_line(event: &Value) -> String {
         None => return String::new(),
     };
     let noise = |k: &str| matches!(k, "kind" | "type" | "id") || k.ends_with("_id") || k.ends_with("_unix_ms");
-    let said = |(k, v): (&String, &Value)| Some(format!("{} {}", k.replace('_', " "), brief(v)?));
+    let said = |(k, v): (&String, &Value)| Some(format!("{} {}", k.replace('_', " "), aivyx_desk::record::brief(v)?));
     let all = fields.iter().filter(|(k, _)| !noise(k)).filter_map(said).collect::<Vec<_>>().join(", ");
     let mut cut: String = all.chars().take(300).collect();
     if cut.len() < all.len() {
         cut.push('…');
     }
     cut
-}
-
-/// A value in a few words, or nothing when it says nothing to a person.
-fn brief(value: &Value) -> Option<String> {
-    match value {
-        Value::Null | Value::Array(_) => None,
-        Value::String(s) => (!s.is_empty()).then(|| s.clone()),
-        Value::Number(n) => (n.as_f64() != Some(0.0)).then(|| n.to_string()),
-        Value::Bool(b) => Some(b.to_string()),
-        Value::Object(map) => {
-            if let (Some(secs), Some(nanos)) = (map.get("secs"), map.get("nanos")) {
-                let took = secs.as_f64()? + nanos.as_f64()? / 1e9;
-                return Some(format!("{took:.1} s"));
-            }
-            if let Some(kind) = map.get("kind").and_then(Value::as_str) {
-                return Some(kind.to_string());
-            }
-            if map.len() == 1 {
-                return map.keys().next().cloned();
-            }
-            let fields = map.iter().filter_map(|(k, v)| Some(format!("{} {}", k.replace('_', " "), brief(v)?)));
-            Some(fields.collect::<Vec<_>>().join(", ")).filter(|s| !s.is_empty())
-        }
-    }
 }
 
 #[cfg(test)]
