@@ -15,6 +15,12 @@ All notable changes to Aivyx are recorded here. This project adheres to
 - The Studio has five places (Line, Memory, Team, Record, Settings) in place of
   the sidebar, new colours in a dark and a light theme, and a new typeface. Old
   addresses such as `#command` and `#chat` still work.
+- The Studio's **Record** uses strips as well. An audit entry says what was
+  done, to what and how it ended, and opens to every field it has. What you
+  changed in Documents is marked as yours. Places it can notify you, their
+  accounts, sessions and files open where they are.
+- Documents keeps text you haven't saved: when you open something else it asks
+  first, and it is still there after a look at another page.
 - A mission started from the Studio that can't be planned puts your words back
   in the box, so you can send them again.
 - `aivyx-pa tui` is new. Your conversation, what waits for you and what is
@@ -31,6 +37,8 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ### Fixed
 
+- The Audit screen showed some entries by their internal name only, and none of
+  what they said.
 - The Studio connects again after the daemon restarts. Before, the page stayed
   offline until it was loaded again.
 - Terminal UI: after a mission gate was approved, the mission's next reply was

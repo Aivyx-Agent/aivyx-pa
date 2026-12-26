@@ -38,11 +38,11 @@ Some of these have their own page in this guide; this is the map.
 | **Agents** | Edit the Profile and approve the character changes your assistant proposes (see [Skills & personality](06-skills-and-persona.md)). |
 | **Skills** | The library of things your assistant has learned to do. |
 | **Teams** | View and edit your team of specialists (see [Teams](07-teams.md)). |
-| **Documents** | A file browser over the folders your assistant can access. |
+| **Documents** | The files your assistant can reach. Open one to read, change, rename or delete it (see below). |
 | **MCP** | The status of any external tool servers you've connected. |
 | **Tools** | A searchable catalog of every tool your assistant has, with the permission each one needs. Each card says in a sentence what the tool does; **Details** shows the full text the model reads. |
-| **Audit** | The tamper-evident log of everything the assistant did. |
-| **Sessions** | What is connected to your assistant right now — each Studio tab, terminal chat and chat app, with its trust level and when it last sent a message. A session leaves the list when its tab or app closes; ones quiet for 30 minutes fold under "idle". |
+| **Audit** | Everything the assistant did, in a log that shows if it was altered (see below). |
+| **Sessions** | What is connected to your assistant right now — each Studio tab, terminal chat and chat app, with its trust level and when it last sent a message. A session leaves the list when its tab or app closes; ones quiet for 30 minutes fold into one strip. |
 | **Gallery** | Browse images your assistant has generated through a connected ComfyUI server. |
 | **Models** | Which models routing can choose from, what's loaded, and which one this conversation uses — with a pin control (see [Models & routing](12-models-and-routing.md)). |
 | **Board** | Goals, projects and tasks for your assistant (see [Board](20-board.md)). |
@@ -102,6 +102,28 @@ things like a GitHub connector, a database, or a web-search service. You add
 servers in your config file; the **MCP** screen shows each one's status: whether
 it connected, how many tools it offers, and any errors. This is how you extend
 your assistant with capabilities beyond what ships in the box.
+
+## The record
+
+The pages under **Record** use strips too, without a now line. Press a strip to
+open it and again to close it.
+
+**Audit** lists what was done, newest first: when, what kind of step, what it
+touched and how it ended. A strip opens to every field of its entry, its number
+and its seal. Entries that only go with another one, such as a reply starting
+or tokens counted, are left out until you press **Show everything**; the page
+says how many. A step that failed or was refused is never left out. **Check
+again** goes over the seals of the whole log.
+
+**Notifications** starts with where your assistant can reach you and the
+accounts it sends from. Open one to change it. Below is what was sent, and what
+could not be sent and why.
+
+**Documents** shows one folder at a time, in the assistant's **Workspace** or
+in the **Files** you gave it access to. A file opens on its own strip.
+Markdown is shown as it reads until you press **Change the text**. If you press
+something else with unsaved changes, the page asks you to save or drop them
+first. A folder can be deleted once it is empty.
 
 ## Gallery
 

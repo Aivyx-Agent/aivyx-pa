@@ -69,6 +69,10 @@ later; it is not built here.
 - `line_state.rs`: what the Line knows, and the messages it sends. No
   rendering, so its tests run on the host.
 - `line_view.rs`: the Line's strips, pages, answers and the box.
+- `slip.rs`: the strip the other places use, and headings by day.
+- `record_view.rs`, `documents_view.rs`: the pages of Record. What an audit
+  entry says is in `aivyx-desk`'s `record.rs`; a new audit event needs words
+  there, and a test fails until it has them.
 - `crates/aivyx-desk`: turns stream events and the briefing into strips; shared
   with `aivyx-tui`. It must compile for wasm32.
 
@@ -92,11 +96,11 @@ An answer button takes a click only once the whole step has been shown and
 | Agent | **Agents** | persona / soul / profile editor: direct Profile write + persona-governance loop (proposals + revert) — see §9 | ✅ Live (Ch. V) |
 | Agent | **Skills** | the skill library: every skill (operator-taught / agent-authored / agent-refined) with its WH.2 effectiveness, provenance, `domain`, version, lineage + the procedure on demand; pending proposals link to Agents; read-only `GetSkills` IPC | ✅ Live (Ch. Repertoire) |
 | Agent | **Teams** | the Nonagon roster: team header + member cards (role / trust / scopes / tools / soul) — see §10 | ✅ Live (Ch. Y) |
-| System | **Documents** | file browser + **editor** over the agent workspace + the access-scoped fs_root — see §11, §14 | ✅ Live (Ch. Z + DW) |
-| System | **Audit** | the dedicated, paginated Audit screen — one page at a time | ✅ Live (`/classic` retirement) |
+| System | **Documents** | the agent workspace + the access-scoped fs_root as strips; a file opens, and is edited, on its own strip — see §11, §14 | ✅ Live (Ch. Z + DW) |
+| System | **Audit** | the audit trail as strips, newest first, 50 entries at a time; opens to every field; bookkeeping entries are counted and left out until asked for | ✅ Live (`/classic` retirement) |
 | System | **Sessions** | every active daemon session (channel, trust tier, created/last-active), replacing `/classic`'s own sessions pane | ✅ Live (`/classic` retirement) |
 | System | **Gallery** | recent images generated via the configured `comfyui` `[[mcp_server]]`, read from ComfyUI's own `/history` API | ✅ Live (Studio Gallery) |
-| System | **Notifications** | configured notify targets (read-only) + dispatch history, for missions/schedules that notify outside the Studio | ✅ Live (Ch. Herald) |
+| System | **Notifications** | notify targets and channel accounts (editable) + dispatch history, for missions/schedules that notify outside the Studio | ✅ Live (Ch. Herald) |
 | System | **Loop** | the daemon's autonomous loop control: start/stop/status/log/skip, backlog add/list — full read+write IPC (`QueryPayload::Loop*`) | ✅ Live |
 | System | **Reminders** | pending reminders list, soonest-first — read-only `GetReminders` IPC, shared with the TUI Dashboard | ✅ Live |
 | System | **MCP** | each configured MCP server's last-start health (connected + tool count, or failed + reason) | ✅ Live (Ch. Lantern) |
