@@ -1,8 +1,10 @@
 //! A Studio playbook run over the real daemon IPC server: the run doesn't
 //! hold up the connection (other queries are answered while it runs), one
-//! run at a time per connection, and closing the connection cancels it.
+//! run at a time per connection, and closing the connection cancels it. The
+//! checks for memories that contradict each other behave the same way.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,12 +18,43 @@ use aivyx_channel::daemon_ipc::{
     DaemonEnvelope, FrameError, FrontendMessage, QueryPayload, QueryResponsePayload, decode_frame,
     encode_frame,
 };
-use aivyx_channel::daemon_server::{ChannelFactory, DaemonConfig, run_daemon};
+use aivyx_channel::daemon_server::{ChannelFactory, DaemonConfig, SeedDraftLlm, run_daemon};
 use aivyx_channel::playbooks::PlaybookLibrary;
 use aivyx_core::{
     Agent, AgentId, CancellationToken, ChannelContext, Message, PlaybookReport, PlaybookRunBy,
     TurnOutcome,
 };
+use aivyx_llm::{LlmError, LlmProvider, LlmRequest, LlmStream};
+use aivyx_memory::{InMemoryMemory, Memory};
+
+/// A model that never answers. `asked` and `dropped` count its requests and
+/// the ones that were given up.
+#[derive(Default)]
+struct SilentModel {
+    asked: Arc<AtomicUsize>,
+    dropped: Arc<AtomicUsize>,
+}
+
+struct CountsDrop(Arc<AtomicUsize>);
+
+impl Drop for CountsDrop {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl LlmProvider for SilentModel {
+    async fn chat_stream(
+        &self,
+        _request: LlmRequest<'_>,
+        _cancellation: &CancellationToken,
+    ) -> Result<Box<dyn LlmStream>, LlmError> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let _given_up = CountsDrop(Arc::clone(&self.dropped));
+        std::future::pending().await
+    }
+}
 
 /// Each run waits until `release` is cancelled (then succeeds) or its own
 /// token is (then reports cancelled); it keeps every run's token.
@@ -112,6 +145,15 @@ fn run(name: &str) -> QueryPayload {
 
 /// A daemon with playbooks on, serving `agent`; returns its socket.
 async fn start(agent: Arc<WaitingAgent>, shutdown: CancellationToken) -> (PathBuf, PathBuf) {
+    start_with(agent, shutdown, None, None).await
+}
+
+async fn start_with(
+    agent: Arc<WaitingAgent>,
+    shutdown: CancellationToken,
+    memory: Option<Arc<dyn Memory>>,
+    seed_draft_llm: Option<SeedDraftLlm>,
+) -> (PathBuf, PathBuf) {
     let dir: PathBuf =
         std::env::temp_dir().join(format!("aivyx-playbook-run-e2e-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -139,7 +181,7 @@ async fn start(agent: Arc<WaitingAgent>, shutdown: CancellationToken) -> (PathBu
         web_ui_allowed_origins: Vec::new(),
         web_ui_auth_token: None,
         comfyui_base_url: None,
-        memory: None,
+        memory,
         memory_ttl_secs: None,
         audit_log: None,
         profile: Arc::new(aivyx_config::Profile::default()),
@@ -191,7 +233,7 @@ async fn start(agent: Arc<WaitingAgent>, shutdown: CancellationToken) -> (PathBu
         config_toml_path: None,
         role_override: None,
         team_config_write_path: None,
-        seed_draft_llm: None,
+        seed_draft_llm,
         document_roots: Default::default(),
         reminder_store: None,
         activity_store: None,
@@ -315,4 +357,41 @@ async fn closing_the_connection_cancels_the_run() {
 
     shutdown.cancel();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+async fn until(count: &AtomicUsize, n: usize) {
+    for _ in 0..250 {
+        if count.load(Ordering::SeqCst) >= n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("still {} after 5 s", count.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn a_conflict_check_does_not_hold_up_its_connection_and_ends_with_it() {
+    let memory = InMemoryMemory::new();
+    memory.put("family", "The birthday is 4 February.").await.unwrap();
+    memory.put("family", "The birthday is 14 March.").await.unwrap();
+    let model = SilentModel::default();
+    let (asked, dropped) = (Arc::clone(&model.asked), Arc::clone(&model.dropped));
+    let llm = SeedDraftLlm { provider: Arc::new(model), model: "m".into() };
+    let shutdown = CancellationToken::new();
+    let (dir, socket) =
+        start_with(waiting_agent(), shutdown.clone(), Some(Arc::new(memory)), Some(llm)).await;
+    let mut stream = UnixStream::connect(&socket).await.unwrap();
+    let mut buf = Vec::new();
+
+    send(&mut stream, "check", QueryPayload::GetMemoryConflicts).await;
+    until(&asked, 1).await;
+    send(&mut stream, "topics", QueryPayload::ListMemoryTopics).await;
+    let topics = answer(&mut stream, &mut buf, "topics").await;
+    assert!(matches!(topics, QueryResponsePayload::ListMemoryTopics { topics } if topics == ["family"]));
+    assert_eq!(dropped.load(Ordering::SeqCst), 0, "the check goes on meanwhile");
+
+    drop(stream);
+    until(&dropped, 1).await;
+    shutdown.cancel();
+    let _ = std::fs::remove_dir_all(dir);
 }

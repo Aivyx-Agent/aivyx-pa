@@ -259,7 +259,9 @@ impl ContradictionDetector {
         id_slot: None,
         slot_hint: None,
         route: None,
-        no_thinking: false,
+        // Thinking counts against `max_tokens`: the reply was cut off before the
+        // answer, which then read as "no contradictions".
+        no_thinking: true,
         };
         let token = CancellationToken::new();
         let Ok(mut stream) = self.provider.chat_stream(request, &token).await else {
@@ -452,5 +454,29 @@ mod tests {
         ) -> Result<Box<dyn aivyx_llm::LlmStream>, aivyx_llm::LlmError> {
             Err(aivyx_llm::LlmError::Transport("dummy".into()))
         }
+    }
+
+    /// Only checks how it is asked.
+    struct ChecksTheRequest;
+
+    #[async_trait::async_trait]
+    impl LlmProvider for ChecksTheRequest {
+        async fn chat_stream(
+            &self,
+            req: LlmRequest<'_>,
+            _cancel: &CancellationToken,
+        ) -> Result<Box<dyn aivyx_llm::LlmStream>, aivyx_llm::LlmError> {
+            assert!(req.no_thinking, "thinking would use up max_tokens");
+            Err(aivyx_llm::LlmError::Transport("asked".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_model_is_asked_not_to_think_first() {
+        let memory = InMemoryMemory::new();
+        memory.put("family", "The birthday is 4 February.").await.unwrap();
+        memory.put("family", "The birthday is 14 March.").await.unwrap();
+        let detector = ContradictionDetector::new(Arc::new(ChecksTheRequest), "m");
+        assert!(detector.detect(&memory).await.is_empty());
     }
 }

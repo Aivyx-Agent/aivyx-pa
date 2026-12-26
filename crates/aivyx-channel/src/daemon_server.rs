@@ -2407,6 +2407,84 @@ fn spawn_playbook_run(
     });
 }
 
+/// Memories that contradict each other, without the pairs the operator said
+/// are both right. Needs a memory and a model; without either there are none.
+async fn memory_conflicts(
+    memory: Option<&Arc<dyn aivyx_memory::Memory>>,
+    llm: Option<&SeedDraftLlm>,
+    dismissals: Option<&Arc<crate::conflict_dismissals::PersistentConflictDismissals>>,
+) -> QueryResponsePayload {
+    let (Some(memory), Some(llm)) = (memory, llm) else {
+        return QueryResponsePayload::MemoryConflicts { conflicts: Vec::new() };
+    };
+    let detector =
+        crate::contradiction::ContradictionDetector::new(Arc::clone(&llm.provider), llm.model.clone());
+    let conflicts = detector.detect(memory.as_ref()).await;
+    let conflicts = match dismissals {
+        Some(d) => d.retain_undismissed(conflicts).await,
+        None => conflicts,
+    };
+    QueryResponsePayload::MemoryConflicts { conflicts }
+}
+
+/// The same for the traits of the assistant's character.
+async fn soul_conflicts(
+    persona: &crate::persona::SharedEffectivePersona,
+    llm: Option<&SeedDraftLlm>,
+    dismissals: Option<&Arc<crate::conflict_dismissals::PersistentConflictDismissals>>,
+) -> QueryResponsePayload {
+    let snapshot = persona.read().ok().map(|p| p.clone());
+    let (Some(snapshot), Some(llm)) = (snapshot, llm) else {
+        return QueryResponsePayload::SoulConflicts { conflicts: Vec::new() };
+    };
+    let detector = crate::soul_contradiction::SoulContradictionDetector::new(
+        Arc::clone(&llm.provider),
+        llm.model.clone(),
+    );
+    let conflicts = detector.detect(&snapshot).await;
+    let conflicts = match dismissals {
+        Some(d) => d.retain_undismissed_soul(conflicts).await,
+        None => conflicts,
+    };
+    QueryResponsePayload::SoulConflicts { conflicts }
+}
+
+/// What a conflict check needs, owned by its task.
+struct ConflictCheck {
+    memory: Option<Arc<dyn aivyx_memory::Memory>>,
+    persona: crate::persona::SharedEffectivePersona,
+    llm: Option<SeedDraftLlm>,
+    dismissals: Option<Arc<crate::conflict_dismissals::PersistentConflictDismissals>>,
+    /// The connection that asked is gone, and with it the need for an answer.
+    gone: CancellationToken,
+}
+
+/// Runs a conflict check beside its connection, which goes on answering
+/// (an approval must not wait for the model to read the memories).
+fn spawn_conflict_check(
+    id: String,
+    of_memory: bool,
+    check: ConflictCheck,
+    done: tokio::sync::mpsc::UnboundedSender<(String, QueryResponsePayload)>,
+) {
+    tokio::spawn(async move {
+        let ConflictCheck { memory, persona, llm, dismissals, gone } = check;
+        let answer = async {
+            if of_memory {
+                memory_conflicts(memory.as_ref(), llm.as_ref(), dismissals.as_ref()).await
+            } else {
+                soul_conflicts(&persona, llm.as_ref(), dismissals.as_ref()).await
+            }
+        };
+        tokio::select! {
+            answer = answer => {
+                let _ = done.send((id, answer));
+            }
+            _ = gone.cancelled() => {}
+        }
+    });
+}
+
 async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
     let ConnectionContext {
         stream,
@@ -2559,6 +2637,9 @@ async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
     let (run_done_tx, mut run_done) =
         tokio::sync::mpsc::unbounded_channel::<(String, QueryResponsePayload)>();
     let mut playbook_running = false;
+    // Conflict checks come back the same way; see `spawn_conflict_check`.
+    let (check_done_tx, mut check_done) =
+        tokio::sync::mpsc::unbounded_channel::<(String, QueryResponsePayload)>();
     let _cancel_run_on_exit = connection_gone.clone().drop_guard();
 
     loop {
@@ -2571,6 +2652,11 @@ async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
                 },
                 Some((id, payload)) = run_done.recv() => {
                     playbook_running = false;
+                    let frame = encode_frame(&DaemonMessage::QueryResponse { id, payload })?;
+                    writer.write_all(&frame).await?;
+                    continue;
+                }
+                Some((id, payload)) = check_done.recv() => {
                     let frame = encode_frame(&DaemonMessage::QueryResponse { id, payload })?;
                     writer.write_all(&frame).await?;
                     continue;
@@ -3441,6 +3527,22 @@ async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
                             writer.write_all(&frame).await?;
                         }
                         FrontendMessage::Query { id, payload } => {
+                            let of_memory = matches!(payload, QueryPayload::GetMemoryConflicts);
+                            if of_memory || matches!(payload, QueryPayload::GetSoulConflicts) {
+                                spawn_conflict_check(
+                                    id,
+                                    of_memory,
+                                    ConflictCheck {
+                                        memory: memory.clone(),
+                                        persona: shared_persona.clone(),
+                                        llm: seed_draft_llm.clone(),
+                                        dismissals: conflict_dismissals.clone(),
+                                        gone: connection_gone.child_token(),
+                                    },
+                                    check_done_tx.clone(),
+                                );
+                                continue;
+                            }
                             // Playbooks (B5) — a run is answered from its
                             // own task, so this connection keeps answering;
                             // a second run while one goes is refused.
@@ -6390,57 +6492,13 @@ async fn handle_query(
                 },
             }
         }
+        // The connection loop answers these from their own task
+        // (`spawn_conflict_check`), as the model takes seconds over them.
         QueryPayload::GetMemoryConflicts => {
-            // Chapter Concord — on-demand contradiction detection. Needs
-            // both a memory substrate and an LLM; either missing ⇒ an
-            // empty set (not an error — nothing to resolve).
-            let (Some(mem), Some(llm)) = (memory, contradiction_llm) else {
-                return QueryResponsePayload::MemoryConflicts {
-                    conflicts: Vec::new(),
-                };
-            };
-            let detector = crate::contradiction::ContradictionDetector::new(
-                Arc::clone(&llm.provider),
-                llm.model.clone(),
-            );
-            let conflicts = detector.detect(mem.as_ref()).await;
-            // Chapter Concord — drop pairs the operator has dismissed
-            // ("keep both") so a false positive isn't re-flagged forever.
-            let conflicts = match conflict_dismissals {
-                Some(d) => d.retain_undismissed(conflicts).await,
-                None => conflicts,
-            };
-            QueryResponsePayload::MemoryConflicts { conflicts }
+            memory_conflicts(memory, contradiction_llm, conflict_dismissals).await
         }
         QueryPayload::GetSoulConflicts => {
-            // Chapter Accord — on-demand Persona contradiction detection over
-            // the current effective persona snapshot. Needs an LLM; missing ⇒
-            // an empty set (not an error).
-            let Some(llm) = contradiction_llm else {
-                return QueryResponsePayload::SoulConflicts {
-                    conflicts: Vec::new(),
-                };
-            };
-            let snapshot = match shared_persona.read() {
-                Ok(p) => p.clone(),
-                Err(_) => {
-                    return QueryResponsePayload::SoulConflicts {
-                        conflicts: Vec::new(),
-                    };
-                }
-            };
-            let detector = crate::soul_contradiction::SoulContradictionDetector::new(
-                Arc::clone(&llm.provider),
-                llm.model.clone(),
-            );
-            let conflicts = detector.detect(&snapshot).await;
-            // Chapter Accord — drop pairs the operator dismissed ("keep both"),
-            // so a false positive from the fuzzy detector isn't re-flagged.
-            let conflicts = match conflict_dismissals {
-                Some(d) => d.retain_undismissed_soul(conflicts).await,
-                None => conflicts,
-            };
-            QueryResponsePayload::SoulConflicts { conflicts }
+            soul_conflicts(shared_persona, contradiction_llm, conflict_dismissals).await
         }
         QueryPayload::GetSkills => {
             // Chapter Repertoire — the effective persona's learned skills

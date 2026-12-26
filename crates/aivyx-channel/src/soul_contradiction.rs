@@ -287,7 +287,9 @@ impl SoulContradictionDetector {
         id_slot: None,
         slot_hint: None,
         route: None,
-        no_thinking: false,
+        // Thinking counts against `max_tokens`: the reply was cut off before the
+        // answer, which then read as "no contradictions".
+        no_thinking: true,
         };
         let cancel = CancellationToken::new();
         let Ok(mut stream) = self.provider.chat_stream(request, &cancel).await else {
