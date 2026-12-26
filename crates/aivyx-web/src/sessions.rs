@@ -35,28 +35,12 @@ pub fn client_label(frontend: Option<FrontendType>, channel: WireChannelPlatform
     }
 }
 
-/// The row's title: the client, and "this tab" for the Studio tab showing
-/// the list.
-pub fn session_title(s: &SessionSummary, own_session: Option<&str>) -> String {
-    let client = client_label(s.frontend, s.channel);
-    if own_session == Some(s.session_id.as_str()) {
-        format!("{client} · this tab")
-    } else {
-        client.to_string()
-    }
-}
-
 /// The trust tier as a short lower-case tag ("trusted", "semi-trusted").
 pub fn trust_label(tier_debug: &str) -> String {
     match tier_debug {
         "SemiTrusted" => "semi-trusted".to_string(),
         other => other.to_lowercase(),
     }
-}
-
-/// The first block of a session id: enough to tell two rows apart.
-pub fn short_id(session_id: &str) -> &str {
-    session_id.split('-').next().unwrap_or(session_id)
 }
 
 /// Splits sessions into (recent, idle), each newest-active first. The tab
@@ -99,15 +83,7 @@ mod tests {
     }
 
     #[test]
-    fn the_viewing_tab_is_marked() {
-        let s = session("abc-1", Some(FrontendType::Web), 0);
-        assert_eq!(session_title(&s, Some("abc-1")), "Studio · this tab");
-        assert_eq!(session_title(&s, Some("other")), "Studio");
-    }
-
-    #[test]
-    fn ids_and_tiers_read_short() {
-        assert_eq!(short_id("fd294a83-744f-4e35-81bf-ac407fdd460e"), "fd294a83");
+    fn tiers_read_short() {
         assert_eq!(trust_label("SemiTrusted"), "semi-trusted");
         assert_eq!(trust_label("Trusted"), "trusted");
     }

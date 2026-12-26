@@ -85,7 +85,7 @@
 }
 
 /* The same names on paper: a card, a dialog, a notice. */
-.glass-card, .card, .modal, .palette, .shell-notice, .notice, .line-notice {
+.glass-card, .card, .modal, .palette, .shell-notice, .notice, .line-notice, .place .page {
   color-scheme: light;
   --color-bg-base: var(--page);
   --color-bg-raised: var(--strip-on-page);
@@ -364,6 +364,34 @@ pre { font-size: 16px; }
   .composer textarea { flex-basis: 100%; }
 }
 
+/* ── A place ──────────────────────────────────────────────────────────────────
+   Strips like the Line's, under headings, without a now line. */
+.place { max-width: 1240px; }
+.place .strips { margin: 0 0 22px; }
+.place-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; margin-bottom: 14px; }
+.place-head p { margin: 0; flex: 1 1 320px; color: var(--chalk); }
+.place-head .trouble { font-size: 20px; }
+.btn.on { background: var(--button); color: var(--on-button); border-color: var(--button); }
+.place-note { margin: 0 0 12px; font-size: 16px; }
+.place-day { margin: 0 0 10px; font-size: 18px; font-weight: 600; color: var(--chalk); }
+.spring { flex: 1; }
+.form .field-row { grid-template-columns: 150px minmax(0, 1fr); max-width: 720px; font-size: 16px; }
+@media (max-width: 719px) { .place-head .spring { display: none; } .form .field-row { grid-template-columns: 1fr; } }
+.crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 0 10px; margin-bottom: 10px; font-size: 16px; }
+.crumbs .quiet-btn { color: var(--chalk); }
+.name-form { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px 14px; margin-bottom: 10px; background: var(--strip); color: var(--ink); color-scheme: light; font-size: 16px; }
+.foot .name-form { padding: 0; margin: 0; background: none; }
+.name-form label { font-weight: 600; }
+.name-form .input { flex: 1 1 220px; }
+.name-form .input, .form .input { background: #ffffff; color: var(--ink); border: 2px solid var(--ink); }
+.form { display: flex; flex-direction: column; gap: 12px; }
+.form .field-row label { color: var(--ink); }
+.form .field-row input[type="checkbox"] { width: 22px; height: 22px; justify-self: start; accent-color: var(--ink); }
+.file-text {
+  display: block; width: 100%; padding: 10px 14px; resize: vertical; background: #ffffff; color: var(--ink);
+  border: 2px solid var(--ink); font-family: var(--font-mono); font-size: 16px; line-height: 1.45;
+}
+
 /* ── The other places ─────────────────────────────────────────────────────────
    Recoloured, not redesigned: each place gets its own turn. */
 
@@ -416,17 +444,6 @@ pre.setup-code code { background: none; padding: 0; font-size: inherit; }
 }
 .panel-head { display: flex; align-items: baseline; justify-content: space-between; }
 .panel-head h3 { font-size: 16px; }
-
-.audit-feed { display: flex; flex-direction: column; }
-.audit-feed .empty { padding: 8px 0; }
-.audit-row {
-  display: flex; align-items: center; gap: 12px;
-  padding: 9px 4px; border-bottom: 1px solid var(--color-border-ghost);
-}
-.audit-row:last-child { border-bottom: 0; }
-.audit-row .ev { flex: 1; font-family: var(--font-mono); font-size: 16px; color: var(--color-text-primary); }
-.audit-row .when { white-space: nowrap; }
-.audit-row .seq { white-space: nowrap; color: var(--color-tertiary); }
 
 /* ── Memory view ───────────────────────────────────────────────────────────── */
 .mem { display: grid; grid-template-columns: 220px 1fr; gap: 18px; align-items: start; }
@@ -684,49 +701,6 @@ textarea.input { width: 100%; resize: vertical; line-height: 1.5; font-family: i
 
 /* ── Documents — the read-only file browser . ── */
 .documents { display: flex; flex-direction: column; gap: 12px; max-width: 860px; }
-.doc-toolbar { display: flex; gap: 8px; }
-.breadcrumb { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; font-family: var(--font-mono); font-size: 16px; }
-.crumb {
-  border: 0; background: transparent; cursor: pointer; font: inherit;
-  color: var(--color-text-secondary); padding: 2px 4px;
-}
-.crumb:hover { background: var(--color-bg-raised); color: var(--color-primary); }
-.crumb-sep { color: var(--color-text-disabled); }
-.doc-listing { display: flex; flex-direction: column; gap: 2px; padding: 8px; }
-.doc-row {
-  display: flex; align-items: center; gap: 6px; width: 100%;
-}
-.doc-row:hover { background: var(--color-bg-raised); }
-.doc-open {
-  display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0;
-  padding: 7px 10px; border: 0; background: transparent;
-  font: inherit; text-align: left; cursor: pointer; color: var(--color-text-primary);
-}
-.doc-actions { display: flex; gap: 2px; flex: none; padding-right: 6px; opacity: 0; }
-.doc-row:hover .doc-actions { opacity: 1; }
-.doc-ico { flex: none; width: 18px; text-align: center; }
-.doc-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 16px; }
-.doc-size { flex: none; color: var(--color-tertiary); }
-.doc-edit {
-  width: 100%; min-height: 50vh; resize: vertical;
-  padding: 12px 14px;
-  background: var(--color-bg-code); border: 1px solid var(--color-border-ghost);
-  font-family: var(--font-mono); font-size: 16px; line-height: 1.55;
-  /* Vitrine §8: wrap long lines like the read view (.doc-text) — the
-     editor used to force single-line horizontal scrolling. */
-  color: var(--color-text-primary); white-space: pre-wrap;
-  word-break: break-word; overflow-y: auto;
-}
-.doc-edit:focus { outline: none; border-color: var(--color-border-active); }
-.doc-viewer { display: flex; flex-direction: column; gap: 10px; }
-.doc-viewer h4 { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: 16px; }
-.doc-text {
-  margin: 0; padding: 12px 14px;
-  background: var(--color-bg-code); border: 1px solid var(--color-border-ghost);
-  font-family: var(--font-mono); font-size: 16px; line-height: 1.55;
-  color: var(--color-text-primary); white-space: pre-wrap; word-break: break-word;
-  max-height: 60vh; overflow-y: auto;
-}
 
 /* ── Voice — the launch-command block . Reuses .settings. ── */
 .voice { max-width: 640px; }
@@ -905,7 +879,6 @@ textarea.input { width: 100%; resize: vertical; line-height: 1.5; font-family: i
 
 /* Documents preview reuses .guide-content's typography (POLISH_WAVES.md
    sub-project 6, item D) but not its Guide-specific max-width. */
-.doc-preview { max-width: none; padding: 12px 14px; }
 
 @media (max-width: 720px) {
   .guide { grid-template-columns: 1fr; }

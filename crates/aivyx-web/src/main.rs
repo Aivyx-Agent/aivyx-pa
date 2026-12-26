@@ -11,7 +11,7 @@
 //! belong to four more places (`places`). See `docs/FRONTEND.md`.
 
 use aivyx_ipc::protocol::{
-    AuditEntrySummary, DaemonEnvelope, DiscordConfigView, DocEntry, DocFile, EffectivePersonaSummary,
+    DaemonEnvelope, DiscordConfigView, DocEntry, DocFile, EffectivePersonaSummary,
     EmailConfigView, EmbeddingConfigView, FrontendMessage,
     GalleryImage, McpServerCallStats, McpServerConfigView, McpServerStatusView, MemoryEntrySummary, MemoryGraphNode,
     MemoryProfileConfigView,
@@ -31,8 +31,10 @@ use aivyx_ipc::graph::{GraphEntity, GraphTriple};
 use std::collections::{HashMap, HashSet};
 
 mod board_view;
+mod documents_view;
 mod field_notes_view;
 mod playbooks_view;
+mod record_view;
 mod secrets_view;
 mod cron_text;
 /// End-user guide content + markdown rendering for the Guide screen.
@@ -44,6 +46,7 @@ mod places;
 /// Settings, and the shared-consent card.
 mod routing;
 mod sessions;
+mod slip;
 mod tool_text;
 
 /// Chapter Herald — how many recent notification-history entries the
@@ -659,41 +662,6 @@ struct NotificationsState {
     slack: Option<SlackConfigView>,
 }
 
-/// `/classic` retirement — the dedicated Audit screen's state (distinct
-/// from `Dashboard.audit_entries`, the short auto-following tail the
-/// first-visit check reads — this one is explicitly paginated by the
-/// operator). Chain-verify reuses `Dashboard.chain_ok` directly rather
-/// than duplicating it; see the AuditPanel component below.
-#[derive(Clone, Default, PartialEq)]
-struct AuditState {
-    entries: Vec<AuditEntrySummary>,
-    total_len: u64,
-    /// The `from_seq` most recently *requested* (set at the request side —
-    /// mount, "Older", "Newer" — never inferred from a response), so the
-    /// UI's own notion of "what window am I looking at" can never drift
-    /// from what was actually asked for.
-    from_seq: u64,
-    /// `true` from the moment a request is sent whose `from_seq` was
-    /// computed from a stale/unknown `total_len` — i.e. `AuditPanel`'s own
-    /// mount-time guess, which cannot know the chain's true length before
-    /// its first response arrives. Cleared back to `false` by the very next
-    /// "audit-page" response, whether or not that response turns out to
-    /// need a correction. A deliberate operator action ("Older"/"Newer")
-    /// clears it to `false` itself at the moment it fires, so a guess
-    /// response that happens to land late can never override a deliberate
-    /// pagination click. Set back to `true` by *every* fresh `AuditPanel`
-    /// mount — this is what makes the self-correction available once per
-    /// mount, for the life of the session, rather than once ever.
-    pending_guess: bool,
-    /// Set by the "audit-page" response handler when it finds that a
-    /// `pending_guess` request guessed wrong (now that the response reveals
-    /// the real `total_len`): holds the corrected `from_seq` that needs to
-    /// be (re-)requested. Consumed (set back to `None`) by `App`'s effect,
-    /// which is the only place in scope with access to the outbound `ws`
-    /// sender needed to actually fire that follow-up query.
-    pending_correction: Option<u64>,
-}
-
 /// `/classic` retirement — the Sessions screen's state. Loaded fresh
 /// each time the view opens (sessions are short-lived and this isn't
 /// a background-poll surface like Missions/Notifications).
@@ -978,7 +946,7 @@ fn App() -> Element {
     let field_notes_ui = use_signal(field_notes_view::FieldNotesUi::default);
     let playbooks_ui = use_signal(playbooks_view::PlaybooksUi::default);
     let notify_config_ui = use_signal(NotifyConfigUi::default);
-    let mut audit_page = use_signal(AuditState::default);
+    let audit_page = use_signal(record_view::AuditState::default);
     let sessions_page = use_signal(SessionsState::default);
     let session = use_signal(|| None::<String>);
     // Chapter Mission Control — pure UI-navigation state (which mission's
@@ -1052,6 +1020,8 @@ fn App() -> Element {
     // switches the active view.
     use_context_provider(|| view);
     use_context_provider(|| missions);
+    // Out here so that a look at another page doesn't lose what was typed.
+    use_context_provider(|| Signal::new(documents_view::Draft::default()));
     use_context_provider(|| running_overlay);
     use_context_provider(|| session);
     use_context_provider(|| mission_ui);
@@ -1063,39 +1033,15 @@ fn App() -> Element {
     // Reflect the theme signal onto `<html data-theme>`.
     use_effect(move || apply_theme(light()));
 
-    // /classic retirement — the dedicated Audit screen's own mount query
-    // (in `AuditPanel`) can't know the chain's true `total_len` before its
-    // first response arrives, so on a chain longer than one page it
-    // necessarily asks for the OLDEST page first (from_seq=0), not the
-    // newest: `AuditPanel`'s query is a one-shot `use_future` with no
-    // ongoing poll.
-    //
-    // The actual "was the guess wrong, and by how much" check lives in the
-    // "audit-page" response handler below (it alone knows, atomically, both
-    // the just-requested `from_seq` and the freshly-arrived `total_len`,
-    // and it only ever runs when a response has genuinely arrived — so it
-    // can't fire on stale data the way a signal-watching effect could).
-    // This effect's only job is to actually *send* the corrected query once
-    // the handler asks for one, because `read_task` (where that handler
-    // lives) is a plain async fn with no `ws` sender of its own — see
-    // `AuditState.pending_correction`'s doc comment. Because the handler
-    // re-derives eligibility fresh from `AuditState.pending_guess` on every
-    // single "audit-page" response — and `AuditPanel`'s mount `use_future`
-    // sets `pending_guess = true` again on every mount — this corrects
-    // itself once per *mount*, not once ever for the whole session.
+    // What the audit trail's state wants asked, as it has no connection.
     use_effect(move || {
-        let a = audit_page();
-        if let Some(from_seq) = a.pending_correction {
-            {
-                let mut aw = audit_page.write();
-                aw.from_seq = from_seq;
-                aw.pending_correction = None;
-            }
-            ws.send(FrontendMessage::Query {
-                id: "audit-page".to_string(),
-                payload: QueryPayload::ListAuditEntries { from_seq, limit: AUDIT_PAGE_SIZE },
-            });
-        }
+        let Some((from_seq, limit)) = audit_page.read().ask else { return };
+        let mut audit_page = audit_page;
+        audit_page.write().ask = None;
+        ws.send(FrontendMessage::Query {
+            id: "audit-page".to_string(),
+            payload: QueryPayload::ListAuditEntries { from_seq, limit },
+        });
     });
 
     // Live poll: missions, routines and notifications, every interval.
@@ -1327,7 +1273,7 @@ fn App() -> Element {
                             MissionControlPanel { missions: missions(), selected_mission }
                         },
                         View::Schedules => rsx! { SchedulesPanel {} },
-                        View::Notifications => rsx! { NotificationsPanel {} },
+                        View::Notifications => rsx! { record_view::NotificationsPanel {} },
                         View::Memory => rsx! { MemoryPanel {} },
                         View::Wiki => rsx! { WikiPanel {} },
                         View::Lattice => rsx! { LatticePanel {} },
@@ -1341,7 +1287,7 @@ fn App() -> Element {
                         View::Settings => rsx! { SettingsPanel {} },
                         View::Agents => rsx! { AgentsPanel {} },
                         View::Teams => rsx! { TeamsPanel {} },
-                        View::Documents => rsx! { DocumentsPanel {} },
+                        View::Documents => rsx! { documents_view::DocumentsPanel {} },
                         View::Gallery => rsx! { GalleryPanel {} },
                         View::Mcp => rsx! { McpPanel {} },
                         View::Tools => rsx! { ToolsPanel {} },
@@ -1349,8 +1295,8 @@ fn App() -> Element {
                         View::Voice => rsx! { VoicePanel {} },
                         View::Guide => rsx! { GuidePanel { page: guide_page } },
                         View::Onboarding => rsx! { OnboardingPanel { view } },
-                        View::Audit => rsx! { AuditPanel {} },
-                        View::Sessions => rsx! { SessionsPanel {} },
+                        View::Audit => rsx! { record_view::AuditPanel {} },
+                        View::Sessions => rsx! { record_view::SessionsPanel {} },
                     }
                 }
             }
@@ -2039,464 +1985,6 @@ fn ScheduleAdminRow(schedule: ScheduleView) -> Element {
     }
 }
 
-/// A reader's name for an `AuditEvent` variant label (the feed showed
-/// "LlmCost", "ConversationTainted"). Unknown labels pass through, so a
-/// new variant still shows up — just by its code name.
-fn audit_event_label(event_type: &str) -> &str {
-    match event_type {
-        "ToolCall" => "Tool used",
-        "ScopeDenied" => "Permission denied",
-        "RateLimited" => "Rate limited",
-        "ApprovalRequested" => "Approval asked",
-        "ApprovalResolved" => "Approval answered",
-        "SecretUsed" => "Secret used",
-        "SecretRefused" => "Secret refused",
-        "SecretChanged" => "Secret changed",
-        "FieldNoteProposed" => "Field note proposed",
-        "FieldNoteRead" => "Field notes read",
-        "FieldNoteApproved" => "Field note approved",
-        "FieldNoteRejected" => "Field note rejected",
-        "FieldNoteChanged" => "Field notes changed",
-        "PlaybookRunStarted" => "Playbook started",
-        "PlaybookStep" => "Playbook step",
-        "PlaybookRunFinished" => "Playbook finished",
-        "PlaybookRun" => "Playbook run",
-        "TurnStarted" => "Reply started",
-        "TurnEnded" => "Reply finished",
-        "LlmCost" => "Model usage",
-        "ModelRouted" => "Model chosen",
-        "ConversationTainted" => "Kept local (sensitive data)",
-        "CloudEscalation" => "Less-trusted endpoint decision",
-        "CloudConsentGranted" => "Less-trusted endpoint allowed",
-        "EscalationArmed" => "Less-trusted fallback armed",
-        "MemoryAccess" => "Memory used",
-        "SkillInvocation" => "Skill used",
-        "AutoNotifyDispatched" => "Notification sent",
-        "SkillAutoProposal" => "Skill suggested",
-        "ProfileHintApplied" => "Profile updated",
-        "RoleDraftImported" => "Role imported",
-        "HeadlessRefusal" => "Declined while unattended",
-        "ConfigChanged" => "Settings changed",
-        "PersonaSeeded" => "Persona set up",
-        "DocumentMutated" => "Document changed",
-        "ScheduleMutated" => "Routine changed",
-        "TeamMissionChannelTriggered" => "Mission started from chat",
-        "TeamMissionChannelDenied" => "Mission from chat refused",
-        "StoreUnlocked" => "Store unlocked",
-        "FederationCrossing" => "Federation request",
-        "BoardChanged" => "Work board changed",
-        other => other,
-    }
-}
-
-#[cfg(test)]
-mod audit_event_label_tests {
-    use super::audit_event_label;
-
-    #[test]
-    fn every_audit_event_variant_has_a_readable_name() {
-        // Keep in step with `aivyx_audit::AuditEvent`.
-        for v in [
-            "ToolCall", "ScopeDenied", "RateLimited", "ApprovalRequested",
-            "ApprovalResolved", "SecretUsed", "SecretRefused", "SecretChanged", "FieldNoteProposed", "FieldNoteRead",
-            "FieldNoteApproved", "FieldNoteRejected", "FieldNoteChanged", "PlaybookRunStarted", "PlaybookStep",
-            "PlaybookRunFinished", "PlaybookRun", "TurnStarted", "TurnEnded",
-            "LlmCost", "ModelRouted", "ConversationTainted", "CloudEscalation",
-            "CloudConsentGranted", "EscalationArmed", "MemoryAccess", "SkillInvocation",
-            "AutoNotifyDispatched", "SkillAutoProposal", "ProfileHintApplied",
-            "RoleDraftImported", "HeadlessRefusal", "ConfigChanged", "PersonaSeeded",
-            "DocumentMutated", "ScheduleMutated", "TeamMissionChannelTriggered",
-            "TeamMissionChannelDenied", "StoreUnlocked", "FederationCrossing",
-            "BoardChanged",
-        ] {
-            assert_ne!(audit_event_label(v), v, "{v} has no readable name");
-        }
-        assert_eq!(audit_event_label("SomethingNew"), "SomethingNew");
-    }
-}
-
-#[component]
-fn AuditFeed(entries: Vec<AuditEntrySummary>) -> Element {
-    rsx! {
-        div { class: "audit-feed",
-            if entries.is_empty() {
-                p { class: "help empty", "No audit events yet." }
-            } else {
-                // entries arrive oldest→newest; show newest first.
-                for e in entries.iter().rev() {
-                    div { class: "audit-row",
-                        span { class: "ev", title: "{e.event_type}", "{audit_event_label(&e.event_type)}" }
-                        span { class: "when label-tech", "{rel_time(e.appended_at_unix_ms)}" }
-                        span { class: "seq label-tech", "#{e.seq}" }
-                    }
-                }
-            }
-        }
-    }
-}
-
-// ── Chapter Herald — the Notifications screen ───────────────────────────
-
-#[component]
-fn NotificationsPanel() -> Element {
-    let ws = use_context::<Sender>();
-    let n = use_context::<Signal<NotificationsState>>();
-    let notify_config_ui = use_context::<Signal<NotifyConfigUi>>();
-    let mut editing = use_signal(|| None::<NotifyTargetConfigView>);
-    let mut adding = use_signal(|| false);
-    let state = n();
-
-    // POLISH_WAVES.md sub-project 7 plan 2 — load the editable target list
-    // each time the screen opens, alongside the existing target-status
-    // query (the read-only "Targets" rail's data is otherwise refreshed
-    // by the App-level 5 s poll — see `GetNotifyTargets` above — but
-    // resending it here too, McpPanel-style, means this screen doesn't
-    // depend on the poll having already ticked once).
-    use_future(move || async move {
-        ws.send(FrontendMessage::Query {
-            id: "mc-notify-targets".to_string(),
-            payload: QueryPayload::GetNotifyTargets,
-        });
-        ws.send(notify_target_configs_query());
-        ws.send(get_email_config_query());
-        ws.send(get_telegram_config_query());
-        ws.send(get_discord_config_query());
-        ws.send(get_slack_config_query());
-    });
-
-    rsx! {
-        div { class: "dash-grid",
-            div { class: "dash-main",
-                section { class: "panel",
-                    div { class: "panel-head",
-                        h3 { "Notification history" }
-                        span { class: "label-tech", "{state.total_len} total" }
-                    }
-                    if state.history.is_empty() {
-                        div { class: "glass-card empty",
-                            p { class: "help",
-                                if state.targets.is_empty() {
-                                    "Nothing sent yet. Routines and reminders reach you through targets: add one below to get messages on Telegram, by email or through a webhook."
-                                } else {
-                                    "No notifications dispatched yet."
-                                }
-                            }
-                        }
-                    } else {
-                        div { class: "feed",
-                            // newest first (the query already returns the
-                            // newest window; oldest→newest within it).
-                            for e in state.history.iter().rev() {
-                                NotificationHistoryRow { entry: e.clone() }
-                            }
-                        }
-                    }
-                }
-                section { class: "panel",
-                    div { class: "panel-head",
-                        h3 { "Configure targets" }
-                        button { class: "btn btn-primary btn-xs", onclick: move |_| { editing.set(None); adding.set(true); }, "Add target" }
-                    }
-                    if let Some((ok, text)) = notify_config_ui().notice {
-                        div { class: if ok { "notice ok" } else { "notice err" }, "{text}" }
-                    }
-                    if adding() || editing().is_some() {
-                        NotifyTargetForm {
-                            // Plan 1's `McpServerForm` final-review fix,
-                            // applied from the start here: forces a fresh
-                            // component instance (rather than diffing
-                            // props onto the live one) whenever which
-                            // target is being edited changes, including
-                            // the "editing X" → "adding new" transition —
-                            // otherwise the form's `use_signal` seed
-                            // initializers (first-mount-only) would keep
-                            // showing the previous target's stale field
-                            // values, with Save overwriting the wrong entry.
-                            key: "{editing().map(|e| e.name.clone()).unwrap_or_else(|| \"new\".to_string())}",
-                            initial: editing(),
-                            on_cancel: move |_| { adding.set(false); editing.set(None); },
-                            on_save: move |entry: NotifyTargetConfigView| {
-                                ws.send(set_notify_target_query(entry));
-                                adding.set(false);
-                                editing.set(None);
-                            },
-                        }
-                    } else if state.configs.is_empty() {
-                        div { class: "glass-card empty",
-                            p { class: "help",
-                                "No targets set up yet. The Studio shows notifications while a tab is open; Add target also sends them to Telegram, email or a webhook."
-                            }
-                        }
-                    } else {
-                        div { class: "feed",
-                            for cfg in state.configs.iter() {
-                                {
-                                    let cfg2 = cfg.clone();
-                                    let name = cfg.name.clone();
-                                    rsx! {
-                                        div { key: "{cfg.name}", class: "glass-card routine-row",
-                                            div { class: "row1",
-                                                span { class: "dot live" }
-                                                span { class: "name", "{cfg.name}" }
-                                                span { class: "label-tech", "[{cfg.kind}]" }
-                                                if cfg.is_default {
-                                                    span { class: "label-tech", style: "color: var(--ok, #16a34a);", "default" }
-                                                }
-                                                span { class: if cfg.enabled { "chip success" } else { "chip" }, if cfg.enabled { "enabled" } else { "disabled" } }
-                                            }
-                                            div { style: "display:flex; gap:8px; margin-top:8px;",
-                                                button { class: "btn btn-glass btn-xs", onclick: move |_| { adding.set(false); editing.set(Some(cfg2.clone())); }, "Edit" }
-                                                button { class: "btn btn-glass btn-xs", onclick: move |_| ws.send(delete_notify_target_query(name.clone())), "Delete" }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                ChannelAdaptersSection { state: n() }
-            }
-            aside { class: "dash-rail",
-                section { class: "panel",
-                    div { class: "panel-head", h3 { "Targets" } }
-                    if state.targets.is_empty() {
-                        div { class: "glass-card empty",
-                            p { class: "help", "None configured." }
-                        }
-                    } else {
-                        div { class: "feed",
-                            for t in state.targets.iter() {
-                                div { class: "glass-card routine-row",
-                                    div { class: "row1",
-                                        span { class: "dot live" }
-                                        span { class: "name", "{t.name}" }
-                                        span { class: "label-tech", "[{t.kind}]" }
-                                        if t.is_default {
-                                            span { class: "label-tech", style: "color: var(--ok, #16a34a);", "default" }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                section { class: "panel",
-                    div { class: "panel-head", h3 { "About" } }
-                    div { class: "glass-card",
-                        p { class: "help",
-                            "Add or edit targets in the \"Configure targets\" section. Changes take effect on the next daemon restart. Any mission or schedule with no explicit notify target falls back to whichever target above is marked default."
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// POLISH_WAVES.md sub-project 7 plan 2 — the editable notify-target
-/// query builders, mirroring `mcp_server_configs_query`/`set_mcp_server_
-/// query`/`delete_mcp_server_query`'s own shape exactly.
-fn notify_target_configs_query() -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-notify-configs".to_string(),
-        payload: QueryPayload::GetNotifyTargetConfigs,
-    }
-}
-
-fn set_notify_target_query(target: NotifyTargetConfigView) -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-notify-set".to_string(),
-        payload: QueryPayload::SetNotifyTarget {
-            name: target.name,
-            kind: target.kind,
-            chat_id: target.chat_id,
-            url: target.url,
-            to: target.to,
-            enabled: target.enabled,
-            is_default: target.is_default,
-            retry_count: target.retry_count,
-            retry_backoff_ms_start: target.retry_backoff_ms_start,
-            rate_limit_max: target.rate_limit_max,
-            rate_limit_window_secs: target.rate_limit_window_secs,
-        },
-    }
-}
-
-fn delete_notify_target_query(name: String) -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-notify-delete".to_string(),
-        payload: QueryPayload::DeleteNotifyTarget { name },
-    }
-}
-
-/// POLISH_WAVES.md sub-project 7 plan 2 (Task 7) — the 4 channel-adapter
-/// query builders. All share the `"mc-notify-channels"` id, which the
-/// `id.starts_with("mc-notify")` `QueryError` routing arm already catches
-/// by prefix — a rejected save on any of these lands on the same
-/// `notify_config_ui` notice banner the notify-target form uses. These
-/// builders only expose the fields the Task 7 forms edit —
-/// `team_run_channel`/`team_trigger_rate_limit`/`team_command_allowed_
-/// senders` stay TOML-only for this pass; a future pass can extend the
-/// forms without changing the wire types, which already carry them.
-fn get_email_config_query() -> FrontendMessage {
-    FrontendMessage::Query { id: "mc-notify-channels".to_string(), payload: QueryPayload::GetEmailConfig }
-}
-fn set_email_config_query(
-    host: Option<String>,
-    port: Option<u16>,
-    tls_mode: Option<String>,
-    username: Option<String>,
-    password: Option<String>,
-    from: Option<String>,
-) -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-notify-channels".to_string(),
-        payload: QueryPayload::SetEmailConfig { host, port, tls_mode, username, password: password.map(Into::into), from },
-    }
-}
-fn get_telegram_config_query() -> FrontendMessage {
-    FrontendMessage::Query { id: "mc-notify-channels".to_string(), payload: QueryPayload::GetTelegramConfig }
-}
-fn set_telegram_config_query(token: Option<String>, chat_id: Option<i64>) -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-notify-channels".to_string(),
-        payload: QueryPayload::SetTelegramConfig {
-            token: token.map(Into::into),
-            chat_id,
-            team_run_channel: None,
-            team_trigger_rate_limit: None,
-            team_command_allowed_senders: None,
-        },
-    }
-}
-fn get_discord_config_query() -> FrontendMessage {
-    FrontendMessage::Query { id: "mc-notify-channels".to_string(), payload: QueryPayload::GetDiscordConfig }
-}
-fn set_discord_config_query(token: Option<String>, application_id: Option<u64>) -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-notify-channels".to_string(),
-        payload: QueryPayload::SetDiscordConfig {
-            token: token.map(Into::into),
-            application_id,
-            team_run_channel: None,
-            team_trigger_rate_limit: None,
-            team_command_allowed_senders: None,
-        },
-    }
-}
-fn get_slack_config_query() -> FrontendMessage {
-    FrontendMessage::Query { id: "mc-notify-channels".to_string(), payload: QueryPayload::GetSlackConfig }
-}
-fn set_slack_config_query(bot_token: Option<String>, app_token: Option<String>, team_id: Option<String>) -> FrontendMessage {
-    FrontendMessage::Query {
-        id: "mc-notify-channels".to_string(),
-        payload: QueryPayload::SetSlackConfig {
-            bot_token: bot_token.map(Into::into),
-            app_token: app_token.map(Into::into),
-            team_id,
-            team_run_channel: None,
-            team_trigger_rate_limit: None,
-            team_command_allowed_senders: None,
-        },
-    }
-}
-
-#[component]
-fn NotifyTargetForm(
-    initial: Option<NotifyTargetConfigView>,
-    on_cancel: EventHandler<()>,
-    on_save: EventHandler<NotifyTargetConfigView>,
-) -> Element {
-    let seed = initial.clone().unwrap_or(NotifyTargetConfigView {
-        name: String::new(),
-        kind: "telegram".to_string(),
-        chat_id: None,
-        url: None,
-        to: None,
-        enabled: true,
-        is_default: false,
-        retry_count: 0,
-        retry_backoff_ms_start: 500,
-        rate_limit_max: None,
-        rate_limit_window_secs: None,
-    });
-    let editing_existing = initial.is_some();
-    let mut name = use_signal(|| seed.name.clone());
-    let mut kind = use_signal(|| seed.kind.clone());
-    let mut chat_id = use_signal(|| seed.chat_id.clone().unwrap_or_default());
-    let mut url = use_signal(|| seed.url.clone().unwrap_or_default());
-    let mut to = use_signal(|| seed.to.clone().unwrap_or_default());
-    let mut enabled = use_signal(|| seed.enabled);
-    let mut is_default = use_signal(|| seed.is_default);
-
-    rsx! {
-        div { class: "glass-card",
-            div { class: "field-row",
-                label { "Name" }
-                input { class: "input", value: "{name}", disabled: editing_existing, oninput: move |e| name.set(e.value()) }
-            }
-            div { class: "field-row",
-                label { "Kind" }
-                select { class: "input", value: "{kind}", onchange: move |e| kind.set(e.value()),
-                    option { value: "telegram", "telegram" }
-                    option { value: "webhook", "webhook" }
-                    option { value: "email", "email" }
-                    option { value: "web-ui", "web-ui" }
-                }
-            }
-            if kind() == "telegram" {
-                div { class: "field-row",
-                    label { "Chat ID" }
-                    input { class: "input", value: "{chat_id}", oninput: move |e| chat_id.set(e.value()) }
-                }
-            } else if kind() == "webhook" {
-                div { class: "field-row",
-                    label { "URL" }
-                    input { class: "input", value: "{url}", oninput: move |e| url.set(e.value()) }
-                }
-            } else if kind() == "email" {
-                div { class: "field-row",
-                    label { "To" }
-                    input { class: "input", value: "{to}", oninput: move |e| to.set(e.value()) }
-                }
-            }
-            div { class: "field-row",
-                label { "Enabled" }
-                input { r#type: "checkbox", checked: enabled(), onchange: move |e| enabled.set(e.checked()) }
-            }
-            div { class: "field-row",
-                label { "Default target" }
-                input { r#type: "checkbox", checked: is_default(), onchange: move |e| is_default.set(e.checked()) }
-            }
-            div { style: "display:flex; gap:8px; margin-top:12px;",
-                button {
-                    class: "btn btn-primary btn-xs",
-                    onclick: move |_| {
-                        let k = kind();
-                        let entry = NotifyTargetConfigView {
-                            name: name().trim().to_string(),
-                            kind: k.clone(),
-                            chat_id: if k == "telegram" && !chat_id().trim().is_empty() { Some(chat_id().trim().to_string()) } else { None },
-                            url: if k == "webhook" && !url().trim().is_empty() { Some(url().trim().to_string()) } else { None },
-                            to: if k == "email" && !to().trim().is_empty() { Some(to().trim().to_string()) } else { None },
-                            enabled: enabled(),
-                            is_default: is_default(),
-                            retry_count: seed.retry_count,
-                            retry_backoff_ms_start: seed.retry_backoff_ms_start,
-                            rate_limit_max: seed.rate_limit_max,
-                            rate_limit_window_secs: seed.rate_limit_window_secs,
-                        };
-                        on_save.call(entry);
-                    },
-                    "Save"
-                }
-                button { class: "btn btn-glass btn-xs", onclick: move |_| on_cancel.call(()), "Cancel" }
-            }
-        }
-    }
-}
-
 /// POLISH_WAVES.md sub-project 7 plan 3 — add/edit form for one
 /// `[[reflection_schedule]]` entry. Duplicates (rather than extracting
 /// into a shared component) the freq/time/day cron builder
@@ -2668,124 +2156,6 @@ fn ReflectionScheduleForm(
                     "Save"
                 }
                 button { class: "btn btn-glass btn-xs", onclick: move |_| on_cancel.call(()), "Cancel" }
-            }
-        }
-    }
-}
-
-/// POLISH_WAVES.md sub-project 7 plan 2 (Task 7) — the "Channel adapters"
-/// section: one card per channel (email/telegram/discord/slack), each with
-/// a masked-secret field pattern. Every secret field shows only a
-/// "configured"/"not set" label sourced from `RedactedSecret.configured` —
-/// never a pre-filled or echoed real value — and a blank input on Save
-/// sends `None`, which the daemon treats as "don't change this token"
-/// rather than "clear it" (the same partial-update convention Tasks 1-2
-/// established server-side).
-/// The Email (SMTP) card, split out of [`ChannelAdaptersSection`] into its
-/// own component so its `host`/`username`/`from` `use_signal` seeds are
-/// correct on first mount.
-///
-/// `NotificationsState` is App-level context, so it can survive a full
-/// navigation away from and back to the Notifications screen. On a
-/// *return* visit, `state.email` may already hold `Some` stale value left
-/// over from the prior visit at the instant this component (re)mounts —
-/// the fresh `GetEmailConfig` response for *this* visit hasn't landed yet.
-/// Without a `key`, Dioxus reuses the existing component instance across
-/// that later state update, so the `use_signal` seeds latch onto the stale
-/// value at mount and never re-seed once the fresh response arrives
-/// (final-review finding #3). The call site below keys this component on
-/// the `Debug` representation of `email` itself (there's no natural
-/// unique id on a singleton config the way `NotifyTargetForm` keys on the
-/// target's `name`) so a genuinely new value — including the very first
-/// fresh response replacing a stale one — forces a fresh mount and correct
-/// seeds, matching the same "key on what identifies this state" precedent
-/// `NotifyTargetForm` already establishes for the array-entry case.
-///
-/// `host`/`port`/`username`/`from` are plain (non-secret) fields on
-/// `EmailConfigView`, so they're safe to pre-fill and edit as plain text —
-/// unlike `password`, which stays masked and always starts blank
-/// ("blank on Save" = "don't change this field", the established
-/// partial-update convention). `tls_mode` stays out of scope for this pass
-/// (final-review finding #1(b)) — the loader defaults it to `"starttls"`
-/// when absent, and exposing it isn't needed to fix the bricking bug.
-#[component]
-fn EmailAdapterCard(email: EmailConfigView) -> Element {
-    let ws = use_context::<Sender>();
-    let mut notify_config_ui = use_context::<Signal<NotifyConfigUi>>();
-    let mut host = use_signal(|| email.host.clone().unwrap_or_default());
-    let mut port = use_signal(|| email.port.map(|p| p.to_string()).unwrap_or_default());
-    let mut username = use_signal(|| email.username.clone().unwrap_or_default());
-    let mut from = use_signal(|| email.from.clone().unwrap_or_default());
-    let mut password = use_signal(String::new);
-
-    rsx! {
-        div { class: "glass-card",
-            h4 { "Email (SMTP)" }
-            div { class: "field-row",
-                label { "Host" }
-                input { class: "input", value: "{host}", oninput: move |e| host.set(e.value()) }
-            }
-            div { class: "field-row",
-                label { "Port" }
-                input { class: "input", value: "{port}", oninput: move |e| port.set(e.value()) }
-            }
-            div { class: "field-row",
-                label { "Username" }
-                input { class: "input", value: "{username}", oninput: move |e| username.set(e.value()) }
-            }
-            div { class: "field-row",
-                label { "From" }
-                input { class: "input", value: "{from}", oninput: move |e| from.set(e.value()) }
-            }
-            p { class: "help",
-                {if email.password.configured { "Password: configured" } else { "Password: not set" }}
-            }
-            input { class: "input", placeholder: "New password (leave blank to keep current)",
-                r#type: "password", value: "{password}",
-                oninput: move |e| password.set(e.value()) }
-            button {
-                class: "btn btn-primary btn-xs",
-                onclick: move |_| {
-                    let h = host();
-                    let p = port().trim().to_string();
-                    let u = username();
-                    let f = from();
-                    let pw = password();
-                    // final-review finding #4: `.parse::<u16>().ok()` turns
-                    // an unparseable or out-of-range port (e.g. "5877x",
-                    // "99999") into `None`, which the write path reads as
-                    // "don't touch this field" — Save then reports success
-                    // while the port the operator actually typed was
-                    // silently dropped. A non-empty field that fails to
-                    // parse is refused client-side, before the query is
-                    // even sent, rather than being treated as "unchanged".
-                    let port_value = if p.is_empty() {
-                        None
-                    } else {
-                        match p.parse::<u16>() {
-                            Ok(n) => Some(n),
-                            Err(_) => {
-                                notify_config_ui.write().notice = Some((
-                                    false,
-                                    format!(
-                                        "Port {p:?} is not a valid port number (expected 1-65535) — Save was not sent."
-                                    ),
-                                ));
-                                return;
-                            }
-                        }
-                    };
-                    ws.send(set_email_config_query(
-                        if h.trim().is_empty() { None } else { Some(h.trim().to_string()) },
-                        port_value,
-                        None,
-                        if u.trim().is_empty() { None } else { Some(u.trim().to_string()) },
-                        if pw.trim().is_empty() { None } else { Some(pw.trim().to_string()) },
-                        if f.trim().is_empty() { None } else { Some(f.trim().to_string()) },
-                    ));
-                    password.set(String::new());
-                },
-                "Save"
             }
         }
     }
@@ -2992,364 +2362,6 @@ fn ProactiveConfigCard(config: ProactiveConfigView, targets: Vec<NotifyTargetCon
                     ));
                 },
                 "Save"
-            }
-        }
-    }
-}
-
-#[component]
-fn ChannelAdaptersSection(state: NotificationsState) -> Element {
-    let ws = use_context::<Sender>();
-    let mut telegram_token = use_signal(String::new);
-    let mut discord_token = use_signal(String::new);
-    let mut slack_bot_token = use_signal(String::new);
-    let mut slack_app_token = use_signal(String::new);
-
-    rsx! {
-        section { class: "panel",
-            div { class: "panel-head", h3 { "Channel adapters" } }
-            if let Some(email) = &state.email {
-                EmailAdapterCard { key: "{email:?}", email: email.clone() }
-            }
-            if let Some(tg) = &state.telegram {
-                div { class: "glass-card",
-                    h4 { "Telegram" }
-                    p { class: "help",
-                        {if tg.token.configured { "Token: configured" } else { "Token: not set" }}
-                    }
-                    input { class: "input", placeholder: "New bot token (leave blank to keep current)",
-                        r#type: "password", value: "{telegram_token}",
-                        oninput: move |e| telegram_token.set(e.value()) }
-                    button {
-                        class: "btn btn-primary btn-xs",
-                        onclick: move |_| {
-                            let t = telegram_token();
-                            ws.send(set_telegram_config_query(
-                                if t.trim().is_empty() { None } else { Some(t.trim().to_string()) },
-                                None,
-                            ));
-                            telegram_token.set(String::new());
-                        },
-                        "Save"
-                    }
-                }
-            }
-            if let Some(d) = &state.discord {
-                div { class: "glass-card",
-                    h4 { "Discord" }
-                    p { class: "help",
-                        {if d.token.configured { "Token: configured" } else { "Token: not set" }}
-                    }
-                    input { class: "input", placeholder: "New bot token (leave blank to keep current)",
-                        r#type: "password", value: "{discord_token}",
-                        oninput: move |e| discord_token.set(e.value()) }
-                    button {
-                        class: "btn btn-primary btn-xs",
-                        onclick: move |_| {
-                            let t = discord_token();
-                            ws.send(set_discord_config_query(
-                                if t.trim().is_empty() { None } else { Some(t.trim().to_string()) },
-                                None,
-                            ));
-                            discord_token.set(String::new());
-                        },
-                        "Save"
-                    }
-                }
-            }
-            if let Some(s) = &state.slack {
-                div { class: "glass-card",
-                    h4 { "Slack" }
-                    p { class: "help",
-                        {if s.bot_token.configured { "Bot token: configured" } else { "Bot token: not set" }}
-                    }
-                    input { class: "input", placeholder: "New bot token (leave blank to keep current)",
-                        r#type: "password", value: "{slack_bot_token}",
-                        oninput: move |e| slack_bot_token.set(e.value()) }
-                    p { class: "help",
-                        {if s.app_token.configured { "App token: configured" } else { "App token: not set" }}
-                    }
-                    input { class: "input", placeholder: "New app token (leave blank to keep current)",
-                        r#type: "password", value: "{slack_app_token}",
-                        oninput: move |e| slack_app_token.set(e.value()) }
-                    button {
-                        class: "btn btn-primary btn-xs",
-                        onclick: move |_| {
-                            let bt = slack_bot_token();
-                            let at = slack_app_token();
-                            ws.send(set_slack_config_query(
-                                if bt.trim().is_empty() { None } else { Some(bt.trim().to_string()) },
-                                if at.trim().is_empty() { None } else { Some(at.trim().to_string()) },
-                                None,
-                            ));
-                            slack_bot_token.set(String::new());
-                            slack_app_token.set(String::new());
-                        },
-                        "Save"
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// One notification-history row: outcome-colored dot, target, trigger
-/// kind/id, relative time, and the outcome detail (error message /
-/// skip reason) when present.
-#[component]
-fn NotificationHistoryRow(entry: NotificationHistoryEntry) -> Element {
-    let tone = match entry.outcome_kind.as_str() {
-        "delivered" => "live",
-        "failed" => "off",
-        _ => "off",
-    };
-    rsx! {
-        div { class: "glass-card routine-row",
-            div { class: "row1",
-                span { class: if tone == "live" { "dot live" } else { "dot off" } }
-                span { class: "name", "{entry.target_name}" }
-                span { class: "label-tech ident", "[{entry.trigger_kind} · {entry.trigger_id}]" }
-                span { class: "label-tech", "{entry.outcome_kind}" }
-            }
-            div { class: "row2 help",
-                span { "{rel_time(entry.dispatched_at_unix_ms)}" }
-                if !entry.outcome_detail.is_empty() {
-                    span { "{entry.outcome_detail}" }
-                }
-            }
-        }
-    }
-}
-
-// ── /classic retirement — the Sessions screen ───────────────────────────
-
-/// One session: the client that opened it (and "this tab" for the Studio
-/// tab showing the list), its trust tier, a short id to tell rows apart,
-/// and when it opened and last sent a message.
-#[component]
-fn SessionRow(entry: SessionSummary, own: bool) -> Element {
-    let own_id = own.then_some(entry.session_id.as_str());
-    let title = sessions::session_title(&entry, own_id);
-    let tier = sessions::trust_label(&format!("{:?}", entry.trust_tier));
-    let short = sessions::short_id(&entry.session_id).to_string();
-    let last = if entry.last_active_at_ms <= entry.created_at_ms {
-        "no messages yet".to_string()
-    } else {
-        format!("last message {}", rel_time(entry.last_active_at_ms))
-    };
-    rsx! {
-        div { class: "glass-card routine-row",
-            div { class: "row1",
-                span { class: "dot live" }
-                span { class: "name", "{title}" }
-                span { class: "chip", "{tier}" }
-                span { class: "label-tech ident", title: "{entry.session_id}", "#{short}" }
-            }
-            div { class: "row2 help",
-                span { "Opened {rel_time(entry.created_at_ms)}" }
-                span { "{last}" }
-            }
-        }
-    }
-}
-
-#[component]
-fn SessionsPanel() -> Element {
-    let ws = use_context::<Sender>();
-    let sessions = use_context::<Signal<SessionsState>>();
-    // This tab's own session (set from `SessionStarted`).
-    let own_session = use_context::<Signal<Option<String>>>();
-
-    // Load the current session list each time the view opens.
-    use_future(move || async move {
-        ws.send(FrontendMessage::Query {
-            id: "sessions-page".to_string(),
-            payload: QueryPayload::ListSessions,
-        });
-    });
-
-    let state = sessions();
-    let own = own_session();
-    let (recent, idle) =
-        sessions::split_idle(&state.sessions, js_sys::Date::now() as u64, own.as_deref());
-    let total = recent.len() + idle.len();
-    let idle_n = idle.len();
-
-    rsx! {
-        div { class: "dash-grid",
-            div { class: "dash-main",
-                section { class: "panel",
-                    div { class: "panel-head",
-                        h3 { "Open sessions" }
-                        span { class: "label-tech", "{total} open" }
-                    }
-                    p { class: "help",
-                        "Every Studio tab, terminal chat and chat app connected to your assistant right now. \
-                         A session ends when its tab or app closes."
-                    }
-                    if total == 0 {
-                        div { class: "glass-card empty",
-                            p { class: "help", "Nothing is connected right now." }
-                        }
-                    } else {
-                        div { class: "feed",
-                            for s in recent.iter() {
-                                SessionRow {
-                                    key: "{s.session_id}",
-                                    entry: s.clone(),
-                                    own: own.as_deref() == Some(s.session_id.as_str()),
-                                }
-                            }
-                        }
-                        if idle_n > 0 {
-                            details { class: "sessions-idle",
-                                summary { class: "help", "{idle_n} idle · no message in the last 30 minutes" }
-                                div { class: "feed",
-                                    for s in idle.iter() {
-                                        SessionRow { key: "{s.session_id}", entry: s.clone(), own: false }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-// ── /classic retirement — the dedicated Audit screen ────────────────────
-
-/// `/classic` retirement — the dedicated, paginated Audit screen.
-/// Reuses the existing AuditFeed row-renderer (built for the Command
-/// Center's short tail) rather than a second copy of the same markup.
-const AUDIT_PAGE_SIZE: u32 = 50;
-
-#[component]
-fn AuditPanel() -> Element {
-    let ws = use_context::<Sender>();
-    let mut audit = use_context::<Signal<AuditState>>();
-    let dashboard = use_context::<Signal<Dashboard>>();
-
-    // Load the newest page on mount. This blind guess can't know the
-    // chain's true `total_len` before this first response arrives — it's
-    // computed from whatever `total_len` happens to be cached from a
-    // previous visit (or 0, on the very first visit ever), which on a
-    // chain longer than one page (or one that has grown since the last
-    // visit) is generally wrong. `pending_guess = true` marks this specific
-    // request as an unverified guess so the "audit-page" response handler
-    // (in `read_task`) can check it against the real `total_len` once the
-    // response lands, and — via `App`'s effect — fire exactly one
-    // corrective follow-up if needed. Setting `pending_guess = true` here,
-    // on every mount, is what makes that correction available every time
-    // this panel is (re-)opened, not just the first time ever.
-    use_future(move || async move {
-        let total = audit().total_len;
-        let from_seq = total.saturating_sub(AUDIT_PAGE_SIZE as u64);
-        // Request-side bookkeeping: `AuditState.from_seq` always reflects
-        // "what we last asked for" (set here, at mount, and again at each
-        // Older/Newer click below) — never inferred from the response.
-        {
-            let mut a = audit.write();
-            a.from_seq = from_seq;
-            a.pending_guess = true;
-        }
-        ws.send(FrontendMessage::Query {
-            id: "audit-page".to_string(),
-            payload: QueryPayload::ListAuditEntries { from_seq, limit: AUDIT_PAGE_SIZE },
-        });
-    });
-
-    let state = audit();
-    let chain_ok = dashboard().chain_ok;
-
-    let at_oldest = state.from_seq == 0;
-    let at_newest = state.from_seq + AUDIT_PAGE_SIZE as u64 >= state.total_len;
-    let window_end = (state.from_seq + AUDIT_PAGE_SIZE as u64).min(state.total_len);
-    let window_start_display = if state.total_len == 0 { 0 } else { state.from_seq + 1 };
-
-    rsx! {
-        div { class: "dash-grid",
-            div { class: "dash-main",
-                section { class: "panel",
-                    div { class: "panel-head",
-                        h3 { "Audit chain" }
-                        span { class: "label-tech", "{state.total_len} total events" }
-                    }
-                    div { class: "glass-card", style: "margin-bottom:12px;",
-                        button { class: "btn btn-glass btn-xs",
-                            onclick: move |_| ws.send(FrontendMessage::Query {
-                                id: "mc-verify".to_string(),
-                                payload: QueryPayload::VerifyAuditChain,
-                            }),
-                            "Verify chain"
-                        }
-                        match chain_ok {
-                            Some(true) => rsx! { span { style: "color: var(--ok, #16a34a); margin-left:8px;", span { class: "dial-glyph", style: "border-color: var(--ok, #16a34a);" } "chain intact" } },
-                            Some(false) => rsx! { span { style: "color: var(--danger, #b91c1c); margin-left:8px;", span { class: "dial-glyph", style: "border-color: var(--danger, #b91c1c);" } "chain verification failed" } },
-                            None => rsx! { span {} },
-                        }
-                    }
-                    div {
-                        class: "glass-card",
-                        style: "margin-bottom:12px; display:flex; align-items:center; gap:12px;",
-                        button {
-                            class: "btn btn-ghost",
-                            disabled: at_oldest,
-                            onclick: move |_| {
-                                let from_seq = audit().from_seq.saturating_sub(AUDIT_PAGE_SIZE as u64);
-                                {
-                                    let mut a = audit.write();
-                                    a.from_seq = from_seq;
-                                    // Deliberate operator action, not a
-                                    // guess — must never be overridden by a
-                                    // delayed auto-correction meant for an
-                                    // earlier, still-in-flight mount guess.
-                                    a.pending_guess = false;
-                                    a.pending_correction = None;
-                                }
-                                ws.send(FrontendMessage::Query {
-                                    id: "audit-page".to_string(),
-                                    payload: QueryPayload::ListAuditEntries { from_seq, limit: AUDIT_PAGE_SIZE },
-                                });
-                            },
-                            "← Older"
-                        }
-                        button {
-                            class: "btn btn-ghost",
-                            disabled: at_newest,
-                            onclick: move |_| {
-                                let a = audit();
-                                let newest_from_seq = a.total_len.saturating_sub(AUDIT_PAGE_SIZE as u64);
-                                let from_seq = (a.from_seq + AUDIT_PAGE_SIZE as u64).min(newest_from_seq);
-                                {
-                                    let mut a = audit.write();
-                                    a.from_seq = from_seq;
-                                    // Same reasoning as "← Older" above.
-                                    a.pending_guess = false;
-                                    a.pending_correction = None;
-                                }
-                                ws.send(FrontendMessage::Query {
-                                    id: "audit-page".to_string(),
-                                    payload: QueryPayload::ListAuditEntries { from_seq, limit: AUDIT_PAGE_SIZE },
-                                });
-                            },
-                            "Newer →"
-                        }
-                        span { class: "label-tech", "Showing {window_start_display}–{window_end} of {state.total_len}" }
-                    }
-                    AuditFeed { entries: state.entries.clone() }
-                }
-            }
-            aside { class: "dash-rail",
-                section { class: "panel",
-                    div { class: "panel-head", h3 { "About" } }
-                    div { class: "glass-card",
-                        p { class: "help",
-                            "Every allowed or denied action, HMAC-chained and offline-verifiable. This screen shows {AUDIT_PAGE_SIZE} events at a time — use Older/Newer to page through the chain."
-                        }
-                    }
-                }
             }
         }
     }
@@ -6311,7 +5323,7 @@ fn SettingsPanel() -> Element {
         ws.send(memory_profile_config_query());
         ws.send(embedding_config_query());
         ws.send(proactive_config_query());
-        ws.send(notify_target_configs_query());
+        ws.send(record_view::notify_target_configs_query());
     });
 
     // Seed the form whenever the snapshot content changes (first load + after a
@@ -9232,217 +8244,6 @@ fn trust_class(t: TrustTier) -> &'static str {
 // the access-scoped fs_root); list + read, escape-guarded daemon-side.
 // ---------------------------------------------------------------------------
 
-#[component]
-fn DocumentsPanel() -> Element {
-    let ws = use_context::<Sender>();
-    let mut documents = use_context::<Signal<DocumentsState>>();
-
-    // Toolbar create state: Some(true)=new file, Some(false)=new folder.
-    let mut new_kind = use_signal(|| None::<bool>);
-    let mut new_name = use_signal(String::new);
-    // Per-entry rename (the entry name being renamed) + the pending value.
-    let mut rename_of = use_signal(|| None::<String>);
-    let mut rename_to = use_signal(String::new);
-    // The entry path pending a delete confirmation (→ modal).
-    let mut delete_of = use_signal(|| None::<String>);
-
-    // First entry → default to the workspace root.
-    use_future(move || async move {
-        if documents.read().root.is_empty() {
-            documents.write().root = "workspace".to_string();
-            ws.send(list_dir_query("workspace", ""));
-        }
-    });
-
-    let d = documents();
-    let root = if d.root.is_empty() { "workspace".to_string() } else { d.root.clone() };
-    let cur = d.path.clone();
-    let viewing = d.file.is_some();
-
-    rsx! {
-        div { class: "documents",
-            // Toolbar: root switcher + New file / New folder.
-            div { class: "doc-toolbar",
-                button {
-                    class: if root == "workspace" { "btn btn-primary btn-xs" } else { "btn btn-glass btn-xs" },
-                    onclick: move |_| switch_doc_root(documents, ws, "workspace"),
-                    "Workspace"
-                }
-                button {
-                    class: if root == "fs" { "btn btn-primary btn-xs" } else { "btn btn-glass btn-xs" },
-                    onclick: move |_| switch_doc_root(documents, ws, "fs"),
-                    "Files"
-                }
-                if !viewing {
-                    div { style: "flex:1" }
-                    button { class: "btn btn-glass btn-xs", onclick: move |_| { new_name.set(String::new()); new_kind.set(Some(true)); }, "New file" }
-                    button { class: "btn btn-glass btn-xs", onclick: move |_| { new_name.set(String::new()); new_kind.set(Some(false)); }, "New folder" }
-                }
-            }
-
-            // New file/folder name input (inline).
-            if let Some(is_file) = new_kind() {
-                div { class: "add-row",
-                    input { class: "input", placeholder: if is_file { "new-file.md" } else { "new-folder" },
-                        value: "{new_name}", oninput: move |e| new_name.set(e.value()) }
-                    {
-                        let (r, base) = (root.clone(), cur.clone());
-                        rsx! {
-                            button {
-                                class: "btn btn-primary btn-xs",
-                                onclick: move |_| {
-                                    let nm = new_name();
-                                    if !nm.trim().is_empty() {
-                                        let target = join_doc_path(&base, nm.trim());
-                                        if is_file {
-                                            ws.send(write_file_query(&r, &target, String::new(), false));
-                                        } else {
-                                            ws.send(make_dir_query(&r, &target));
-                                        }
-                                        ws.send(list_dir_refresh_query(&r, &base));
-                                    }
-                                    new_kind.set(None);
-                                },
-                                "Create"
-                            }
-                        }
-                    }
-                    button { class: "btn btn-glass btn-xs", onclick: move |_| new_kind.set(None), "Cancel" }
-                }
-            }
-
-            // Breadcrumb: root + each ancestor segment, clickable to ascend.
-            div { class: "breadcrumb",
-                {
-                    let r = root.clone();
-                    rsx! {
-                        button { class: "crumb", onclick: move |_| ws.send(list_dir_query(&r, "")),
-                            {if root == "fs" { "fs_root" } else { "workspace" }} }
-                    }
-                }
-                for (label, prefix) in breadcrumb_segments(&d.path) {
-                    {
-                        let (r, p) = (root.clone(), prefix.clone());
-                        rsx! {
-                            span { class: "crumb-sep", "/" }
-                            button { class: "crumb", onclick: move |_| ws.send(list_dir_query(&r, &p)), "{label}" }
-                        }
-                    }
-                }
-            }
-
-            if let Some((ok, msg)) = d.notice.clone() {
-                div { class: if ok { "notice ok" } else { "notice err" }, "{msg}" }
-            }
-
-            // File viewer/editor (when one is open) else the directory listing.
-            if let Some(file) = d.file.clone() {
-                FileViewer { key: "{file.path}", file: file.clone(), root: root.clone() }
-            } else if !d.loaded {
-                SkeletonList { rows: 5 }
-            } else {
-                div { class: "glass-card doc-listing",
-                    if d.entries.is_empty() {
-                        p { class: "help sub", "Empty directory." }
-                    } else {
-                        for e in d.entries.clone() {
-                            {
-                                let target = join_doc_path(&d.path, &e.name);
-                                let (r, base) = (root.clone(), cur.clone());
-                                let is_dir = e.kind == "dir";
-                                let renaming = rename_of() == Some(e.name.clone());
-                                rsx! {
-                                    div { class: "doc-row",
-                                        if renaming {
-                                            input { class: "input", value: "{rename_to}", oninput: move |ev| rename_to.set(ev.value()) }
-                                            {
-                                                let (r2, base2, tgt2) = (r.clone(), base.clone(), target.clone());
-                                                rsx! {
-                                                    button { class: "btn btn-primary btn-xs",
-                                                        onclick: move |_| {
-                                                            let nm = rename_to();
-                                                            if !nm.trim().is_empty() {
-                                                                let new_target = join_doc_path(&base2, nm.trim());
-                                                                ws.send(rename_path_query(&r2, &tgt2, &new_target));
-                                                                ws.send(list_dir_refresh_query(&r2, &base2));
-                                                            }
-                                                            rename_of.set(None);
-                                                        },
-                                                        "Save"
-                                                    }
-                                                }
-                                            }
-                                            button { class: "btn btn-glass btn-xs", onclick: move |_| rename_of.set(None), "Cancel" }
-                                        } else {
-                                            {
-                                                let (r3, tgt3) = (r.clone(), target.clone());
-                                                rsx! {
-                                                    button { class: "doc-open",
-                                                        onclick: move |_| {
-                                                            if is_dir { ws.send(list_dir_query(&r3, &tgt3)); }
-                                                            else { ws.send(read_file_query(&r3, &tgt3)); }
-                                                        },
-                                                        span { class: "doc-ico", {kind_glyph(&e.kind)} }
-                                                        span { class: "doc-name", "{e.name}" }
-                                                        span { class: "doc-size label-tech",
-                                                            {if e.kind == "file" { fmt_size(e.size_bytes) } else { String::new() }} }
-                                                    }
-                                                }
-                                            }
-                                            div { class: "doc-actions",
-                                                {
-                                                    let nm = e.name.clone();
-                                                    rsx! {
-                                                        button { class: "btn btn-glass btn-xs", title: "Rename", "aria-label": "Rename",
-                                                            onclick: move |_| { rename_to.set(nm.clone()); rename_of.set(Some(nm.clone())); }, "✎" }
-                                                    }
-                                                }
-                                                {
-                                                    let tgt4 = target.clone();
-                                                    rsx! {
-                                                        button { class: "btn btn-glass btn-xs danger", title: "Delete", "aria-label": "Delete",
-                                                            onclick: move |_| delete_of.set(Some(tgt4.clone())), "🗑" }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Delete confirm modal (the one hard-gated, no-undo action).
-        if let Some(path) = delete_of() {
-            div { class: "modal-scrim",
-                div { class: "glass-card modal",
-                    h3 { "Delete?" }
-                    p { "Permanently delete  " code { "{path}" } "  from {root}? This cannot be undone." }
-                    div { class: "actions",
-                        button { class: "btn btn-glass", onclick: move |_| delete_of.set(None), "Cancel" }
-                        {
-                            let (r, base, p) = (root.clone(), cur.clone(), path.clone());
-                            rsx! {
-                                button { class: "btn btn-primary",
-                                    onclick: move |_| {
-                                        ws.send(delete_file_query(&r, &p));
-                                        ws.send(list_dir_refresh_query(&r, &base));
-                                        delete_of.set(None);
-                                    },
-                                    "Delete"
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 #[wasm_bindgen::prelude::wasm_bindgen(inline_js = "
 export function mermaid_run() {
     if (window.mermaid) {
@@ -9481,116 +8282,6 @@ fn ensure_mermaid_loaded_then_run() {
     onload.forget();
     if let Some(head) = document.head() {
         let _ = head.append_child(&script);
-    }
-}
-
-/// The file content pane — an editor for text files (textarea + Save), or a
-/// "not shown" note for binary / over-cap files.
-#[component]
-fn FileViewer(file: DocFile, root: String) -> Element {
-    let ws = use_context::<Sender>();
-    let mut documents = use_context::<Signal<DocumentsState>>();
-    // Seeded once per file (the panel keys this component by path, so it
-    // remounts — and re-seeds — when a different file is opened).
-    let mut edited = use_signal(|| file.content.clone().unwrap_or_default());
-    let editable = file.content.is_some() && !file.binary;
-    // POLISH_WAVES.md sub-project 6, item D — a non-truncated .md file
-    // with content defaults to a rendered Preview instead of the plain
-    // editable textarea every other file type gets; any file can still be
-    // flipped to Source (which is exactly today's textarea/pre behavior,
-    // unchanged) to see or edit the raw text.
-    let is_md = guide::is_markdown_path(&file.path) && file.content.is_some() && !file.truncated;
-    let mut preview = use_signal(move || is_md);
-
-    // Computed once per render (not inside the `use_effect` below) so the
-    // rendered HTML is reused rather than rebuilt twice; only actually
-    // rendering markdown when there's a chance it's shown avoids paying for
-    // it in Source mode.
-    let mut preview_html: Option<String> = None;
-    let mut has_mermaid = false;
-    if is_md && preview() {
-        let content = file.content.as_deref().unwrap_or_default();
-        let html = guide::render_untrusted_markdown(content);
-        has_mermaid = html.contains("class=\"mermaid\"");
-        preview_html = Some(html);
-    }
-
-    // Hoisted unconditional (not inside `if has_mermaid { ... }`, which
-    // would violate the rules of hooks) so it's called on every render, and
-    // reads `preview()` inside its own body so it re-subscribes and re-runs
-    // whenever Source <-> Preview is toggled — not just on the component's
-    // first render. Toggling back into Preview re-inserts fresh, unprocessed
-    // `<pre class="mermaid">` markup via `dangerous_inner_html`, which needs
-    // mermaid.js to run again to typeset it.
-    use_effect(move || {
-        if preview() && is_md && has_mermaid {
-            ensure_mermaid_loaded_then_run();
-        }
-    });
-
-    rsx! {
-        div { class: "glass-card doc-viewer",
-            div { class: "panel-head",
-                h4 { "{file.path}" }
-                span { class: "chip", {fmt_size(file.size_bytes)} }
-                if is_md {
-                    button {
-                        class: "btn btn-glass btn-xs",
-                        onclick: move |_| preview.set(!preview()),
-                        {if preview() { "Source" } else { "Preview" }}
-                    }
-                }
-                if editable && !(is_md && preview()) {
-                    {
-                        let (r, p) = (root.clone(), file.path.clone());
-                        rsx! {
-                            button { class: "btn btn-primary btn-xs",
-                                onclick: move |_| {
-                                    ws.send(write_file_query(&r, &p, edited(), true));
-                                    // Vitrine §8 — the bridge handles frames in
-                                    // order, so this re-read returns the
-                                    // post-write content and refreshes the open
-                                    // file in place (no screen reload needed).
-                                    ws.send(read_file_query(&r, &p));
-                                },
-                                "Save"
-                            }
-                        }
-                    }
-                }
-                button { class: "btn btn-glass btn-xs", onclick: move |_| documents.write().file = None, "Close" }
-            }
-            if file.truncated {
-                div { class: "notice err", "Showing the first 256 KB of a larger file — editing is disabled to avoid truncating it." }
-            }
-            if is_md && preview() {
-                {
-                    let html = preview_html.clone().unwrap_or_default();
-                    rsx! {
-                        div {
-                            class: "guide-content doc-preview",
-                            dangerous_inner_html: html,
-                        }
-                    }
-                }
-            } else if editable && !file.truncated {
-                textarea { class: "doc-edit", spellcheck: "false",
-                    value: "{edited}", oninput: move |e| edited.set(e.value()) }
-            } else {
-                match &file.content {
-                    Some(text) => rsx! { pre { class: "doc-text", "{text}" } },
-                    None => rsx! {
-                        p { class: "help sub",
-                            {if file.binary {
-                                format!("Binary file — {} not shown.", fmt_size(file.size_bytes))
-                            } else {
-                                "File too large to display.".to_string()
-                            }}
-                        }
-                    },
-                }
-            }
-        }
     }
 }
 
@@ -9667,8 +8358,17 @@ fn make_dir_query(root: &str, path: &str) -> FrontendMessage {
 }
 
 fn read_file_query(root: &str, path: &str) -> FrontendMessage {
+    read_file_as("mc-docs-read", root, path)
+}
+
+/// Reads a file that was just saved, and leaves what was said about the save.
+fn read_saved_query(root: &str, path: &str) -> FrontendMessage {
+    read_file_as("mc-docs-saved", root, path)
+}
+
+fn read_file_as(id: &str, root: &str, path: &str) -> FrontendMessage {
     FrontendMessage::Query {
-        id: "mc-docs-read".to_string(),
+        id: id.to_string(),
         payload: QueryPayload::ReadFile { root: root.to_string(), path: path.to_string() },
     }
 }
@@ -9695,15 +8395,6 @@ fn breadcrumb_segments(path: &str) -> Vec<(String, String)> {
         out.push((seg.to_string(), prefix.clone()));
     }
     out
-}
-
-fn kind_glyph(kind: &str) -> &'static str {
-    match kind {
-        "dir" => "📁",
-        "symlink" => "🔗",
-        "file" => "📄",
-        _ => "•",
-    }
 }
 
 /// Human-readable byte size (B / KB / MB).
@@ -9749,7 +8440,7 @@ async fn ws_task(
     field_notes_ui: Signal<field_notes_view::FieldNotesUi>,
     mut playbooks_ui: Signal<playbooks_view::PlaybooksUi>,
     notify_config_ui: Signal<NotifyConfigUi>,
-    audit_page: Signal<AuditState>,
+    audit_page: Signal<record_view::AuditState>,
     sessions_page: Signal<SessionsState>,
     mut connected: Signal<bool>,
     session: Signal<Option<String>>,
@@ -9908,7 +8599,7 @@ async fn read_task(
     mut field_notes_ui: Signal<field_notes_view::FieldNotesUi>,
     mut playbooks_ui: Signal<playbooks_view::PlaybooksUi>,
     mut notify_config_ui: Signal<NotifyConfigUi>,
-    mut audit_page: Signal<AuditState>,
+    mut audit_page: Signal<record_view::AuditState>,
     mut sessions_page: Signal<SessionsState>,
     mut connected: Signal<bool>,
     mut session: Signal<Option<String>>,
@@ -10037,12 +8728,15 @@ async fn read_task(
                     }
                 }
                 DaemonEnvelope::QueryResponse {
+                    id,
                     payload: QueryResponsePayload::ReadFile { file },
-                    ..
                 } => {
                     let mut d = documents.write();
                     d.file = Some(file);
-                    d.notice = None;
+                    // Read again after a save: how the save went stays.
+                    if id != "mc-docs-saved" {
+                        d.notice = None;
+                    }
                 }
                 // DW — a write mutation acked: set the outcome notice + bump the
                 // refresh tick so the panel re-lists the directory.
@@ -10077,41 +8771,7 @@ async fn read_task(
                 DaemonEnvelope::QueryResponse {
                     id,
                     payload: QueryResponsePayload::ListAuditEntries { entries, total_len },
-                } if id == "audit-page" => {
-                    // `from_seq` is deliberately NOT set here from the
-                    // response's own data — it's set at each request site
-                    // (mount / Older / Newer, in `AuditPanel`; the
-                    // correction follow-up, in `App`'s effect) right before
-                    // the query is sent, so `AuditState.from_seq` always
-                    // reflects "what we last asked for" rather than
-                    // something inferred (unreliably) from the response.
-                    //
-                    // What this response's own `total_len` DOES let us
-                    // check: whether the request that produced it was an
-                    // unverified mount-time guess (`pending_guess`), and if
-                    // so, whether that guess was wrong now that the real
-                    // `total_len` is known. This check is per-response, not
-                    // a one-shot-per-session latch — `pending_guess` is
-                    // reset to `true` by every fresh `AuditPanel` mount, so
-                    // a chain that grew while the operator was on another
-                    // screen gets corrected again on every later visit, not
-                    // just the first one ever.
-                    let mut a = audit_page.write();
-                    let was_pending_guess = a.pending_guess;
-                    a.entries = entries;
-                    a.total_len = total_len;
-                    a.pending_guess = false;
-                    if was_pending_guess {
-                        let newest_from_seq = total_len.saturating_sub(AUDIT_PAGE_SIZE as u64);
-                        if a.from_seq != newest_from_seq {
-                            // Hand off to `App`'s effect, which alone holds
-                            // the `ws` sender needed to actually fire the
-                            // follow-up query — see `pending_correction`'s
-                            // doc comment.
-                            a.pending_correction = Some(newest_from_seq);
-                        }
-                    }
-                }
+                } if id == "audit-page" => audit_page.write().came(entries, total_len),
                 // `/classic` retirement — the Sessions screen: no id-guard
                 // needed, `ListSessions` has no other consumer today.
                 DaemonEnvelope::QueryResponse {

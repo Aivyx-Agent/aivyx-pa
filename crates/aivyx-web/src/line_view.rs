@@ -7,6 +7,7 @@ use aivyx_line::{Id, Note, PageLine, Row, State, Strip, visible};
 use dioxus::prelude::*;
 use gloo_timers::future::TimeoutFuture;
 
+use crate::slip::sentence;
 use crate::line_state::{Control, LineUi};
 use crate::{ConsentCard, Dashboard, RoutingUi, Sender, View};
 
@@ -233,11 +234,6 @@ fn show_now() {
     if at.top() < scroll.top() || at.bottom() + below > scroll.bottom() {
         target.scroll_into_view_with_bool(true);
     }
-}
-
-fn sentence(word: &str) -> String {
-    let mut letters = word.chars();
-    letters.next().map(|c| c.to_uppercase().chain(letters).collect()).unwrap_or_default()
 }
 
 #[component]
