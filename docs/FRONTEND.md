@@ -73,6 +73,10 @@ later; it is not built here.
 - `record_view.rs`, `documents_view.rs`: the pages of Record. What an audit
   entry says is in `aivyx-desk`'s `record.rs`; a new audit event needs words
   there, and a test fails until it has them.
+- `memory_view.rs`, `field_notes_view.rs`: the pages of Memory. The check for
+  memories that disagree asks the model, so the daemon answers it beside the
+  connection (`spawn_conflict_check`) and the page works on meanwhile.
+- `map_view.rs`: the map of dots and lines that Memory and Graph draw.
 - `crates/aivyx-desk`: turns stream events and the briefing into strips; shared
   with `aivyx-tui`. It must compile for wasm32.
 
@@ -89,9 +93,9 @@ An answer button takes a click only once the whole step has been shown and
 | Workspace | **Missions** | `team.run` goal→plan→gated execution (Nonagon, Ch. L) | ✅ Live, reskinned |
 | Workspace | **Mission Control** | one active mission's live LEAD/specialist graph, click-to-drill-in (current step, capability scopes, NT-02 hint), and abort/pause/resume controls | ✅ Live (Ch. Mission Control) |
 | Workspace | **Schedules** | cron routines: config/operator/agent-created schedules, with create/toggle/delete + the agent-proposal approval flow | ✅ Live (Ch. Chime) |
-| Knowledge | **Memory** | self-learning memory browser: topics + entries + search (T) **+ knowledge graph** — see §13 | ✅ Live (Ch. T + MG) |
-| Knowledge | **Wiki** | knowledge-wiki browser: synthesized per-topic pages (LLM summary + co-occurrence backlinks + source-entry count) over read-only IPC | ✅ Live (Ch. Codex) |
-| Knowledge | **Graph** | typed knowledge-graph view: entity nodes + directed, predicate-labeled relation edges (force-laid-out) over read-only IPC; distinct from the Memory co-occurrence graph | ✅ Live (Ch. Lattice) |
+| Knowledge | **Memory** | topics and the newest entries as strips, search, contradicting memories to decide on, and a map of topics — see §13 | ✅ Live (Ch. T + MG) |
+| Knowledge | **Wiki** | synthesized per-topic pages, each a strip (LLM summary + co-occurrence backlinks + source-entry count) over read-only IPC | ✅ Live (Ch. Codex) |
+| Knowledge | **Graph** | typed knowledge-graph view, with every entity as a strip under it: entity nodes + directed, predicate-labeled relation edges (force-laid-out) over read-only IPC; distinct from the Memory co-occurrence graph | ✅ Live (Ch. Lattice) |
 | Agent | **Create**\* | the guided agent-creation flow (Profile → Persona seed → access); first-run lands here when the Profile isn't yet declared | ✅ Live (Ch. Genesis) |
 | Agent | **Agents** | persona / soul / profile editor: direct Profile write + persona-governance loop (proposals + revert) — see §9 | ✅ Live (Ch. V) |
 | Agent | **Skills** | the skill library: every skill (operator-taught / agent-authored / agent-refined) with its WH.2 effectiveness, provenance, `domain`, version, lineage + the procedure on demand; pending proposals link to Agents; read-only `GetSkills` IPC | ✅ Live (Ch. Repertoire) |
@@ -602,7 +606,8 @@ in which case the graph degrades to nodes only). **No new daemon threading.**
 
 ### 13.3 Web
 
-The Memory screen gains a **List ⇄ Graph** toggle. The graph view renders an SVG
+The Memory screen gains a **List ⇄ Graph** toggle (since the strips: **Map**,
+drawn by `map_view.rs`). The graph view renders an SVG
 force-directed layout computed in-WASM (a small deterministic Fruchterman–
 Reingold sim run for a fixed number of iterations in a `use_memo`, seeded from a
 stable topic hash so it doesn't jitter on re-render): **nodes** as circles sized

@@ -11,17 +11,20 @@ Studio runs anyway.
 
 ## Review what it suggests
 
-Open **Field notes** in the Studio, under **Memory**. Suggested facts wait in a
-queue. Each shows the target, the key, the value, the assistant's reason,
-and a mark:
+Open **Field notes** in the Studio, under **Memory**. Suggested facts are the
+yellow strips at the top. A strip opens to the assistant's reason, the value
+the fact has now, and whether the value was **seen**:
 
-- **Cited**: the value appeared in a recent tool result in that chat.
-- **Uncited**: it didn't, so the assistant may have guessed.
-- **Flagged**: the text looks like a prompt injection.
+- **Yes**, with the tool: the value appeared in what that tool gave back in
+  that chat. In the terminal this is called *cited*.
+- **Not confirmed**: it didn't, so the assistant may have guessed. In the
+  terminal this is called *uncited*.
 
-Cited doesn't mean true, and uncited doesn't mean false. A cited value can
-come from something an attacker wrote, such as a web page. Read the value,
-edit it if needed, then approve or reject.
+A warning is added when the text looks like a prompt injection.
+
+Seen doesn't mean true, and not confirmed doesn't mean false. A value that was
+seen can come from something an attacker wrote, such as a web page. Read the
+value, then choose **Approve**, **Change it** or **Turn down**.
 
 If the assistant suggests a fact's current value again and it is cited,
 the fact's check date is refreshed without asking you. That is a best
@@ -34,10 +37,12 @@ Check the current value, then choose **Approve anyway** if you still want it.
 
 ## Add and expire facts yourself
 
-Add a target (a name, a kind such as `host` or `service`, a description),
-then set facts on it. A fact expires after 90 days, or after the target's
+Under **What you approved**, open **Add a machine, service or repository** and
+give it a name, a kind such as `host` or `service`, and a description. Then open
+its strip and choose **Add a fact**. A fact expires after 90 days, or after the target's
 own limit. An expired fact is still shown to the assistant, marked STALE.
-You can set a fact's expiry in days, or to never.
+**Change** next to a fact sets its value and
+its expiry, in days or never.
 
 Don't put a password or token in a note. Such a value is refused. Use a
 [secret handle](22-secret-handles.md) such as `{{secret:proxmox_token}}` instead.

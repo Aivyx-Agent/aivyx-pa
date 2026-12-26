@@ -4,8 +4,9 @@ Your assistant has a long-term memory that grows as you work together. It's
 stored encrypted on your machine and is the reason it gets more useful over time
 instead of starting fresh every conversation.
 
-Three Studio screens give you a window into it: **Memory**, **Wiki**, and
-**Graph**.
+In the Studio, the place **Memory** gives you a window into it, with the pages
+**Memory**, **Wiki** and **Graph**. ([Field notes](21-field-notes.md) are there
+too.)
 
 ## What it remembers
 
@@ -22,13 +23,22 @@ with an explicit local `base_url`, `model` and `dimensions`; until then recall i
 
 ## The Memory screen
 
-Browse everything your assistant has learned, organized by topic. Search by
-keyword or by meaning, and read individual entries. This is the plain,
-entry-by-entry view of its knowledge. It also carries the **Learning**
-section: over its lookback window,
-how many recalls were scored as helpful or not, how many entries were
-promoted (kept warm), how many personality proposals came from recall, and
-the most helpful topics.
+Everything your assistant has learned is here: its topics first, then the
+newest memories by day. Open a strip to read it. Search by word, or switch on
+**By meaning**. **Map** shows the topics as dots, with a line between topics
+that are often recalled together; press a dot to open that topic.
+
+At the end it says how recall has gone lately: how often it helped, what was
+kept for longer because of it, and which topics helped most.
+
+### When two memories don't agree
+
+Each time you open the page, the model looks for memories that contradict each
+other, such as two dates for one birthday. This can take a few seconds, and you
+can go on meanwhile. What it finds is a yellow strip at the top. Open it to
+read both and the reason, then keep the newer one, keep the older one, or say
+that both are right. The one you don't keep is deleted. A pair you called right
+isn't shown again.
 
 ## The Wiki screen
 
@@ -41,8 +51,9 @@ it as the encyclopedia your assistant writes about your world.
 
 The **Graph** is your assistant's knowledge as a map of things and how they
 relate: people, projects and places are the points, and each line is a
-named relationship — *works on*, *lives in*, *depends on*. Click a point to
-focus on it. It's a good way to see the shape of what your assistant
+named relationship — *works on*, *lives in*, *depends on*. Press a point to
+open its strip below the map, which says the same in sentences. On a narrow
+screen only the strips are shown. It's a good way to see the shape of what your assistant
 understands.
 
 ## Turning on the full memory

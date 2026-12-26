@@ -30,8 +30,8 @@ Some of these have their own page in this guide; this is the map.
 | **Notifications** | Where your assistant can reach you outside the Studio, and what it has sent. |
 | **Loop** | The autonomous backlog: stories the assistant works through on its own, and each run's progress. |
 | **Reminders** | Reminders you or the assistant have set. |
-| **Memory** | Browse and search everything your assistant has learned, including its Learning digest. |
-| **Field notes** | Facts about your machines and services that you have approved (see [Field notes](21-field-notes.md)). |
+| **Memory** | Everything your assistant has learned, by topic and by day, with search, a map, and the memories that don't agree with each other (see [Memory](05-memory.md)). |
+| **Field notes** | Facts about your machines and services: the ones suggested to you and the ones you approved (see [Field notes](21-field-notes.md)). |
 | **Wiki** | Your assistant's knowledge as readable per-topic pages (needs the smart memory profile). |
 | **Graph** | Your assistant's knowledge as a map of things and the named relationships between them (needs the smart memory profile — see [Memory](05-memory.md)). |
 | **Settings** | Access level, autonomy and token budgets (see [Access & settings](08-access-and-settings.md)). |

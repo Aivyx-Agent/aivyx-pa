@@ -19,6 +19,11 @@ All notable changes to Aivyx are recorded here. This project adheres to
   done, to what and how it ended, and opens to every field it has. What you
   changed in Documents is marked as yours. Places it can notify you, their
   accounts, sessions and files open where they are.
+- The Studio's **Memory** uses strips too. Memories that contradict each other,
+  and field notes your assistant suggests, are yellow strips that open to
+  the reason and your choices. A field note says if a tool was seen giving back
+  its value. The map and the graph list everything on them below, in sentences,
+  so nothing needs a mouse.
 - Documents keeps text you haven't saved: when you open something else it asks
   first, and it is still there after a look at another page.
 - A mission started from the Studio that can't be planned puts your words back
@@ -37,6 +42,15 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ### Fixed
 
+- Opening Memory asks the model which memories contradict each other. While it
+  read them, the same Studio tab got no answer to anything else, an approval
+  included. The daemon now does the check on the side. The same goes for the
+  check of the assistant's character.
+- That check often found nothing where there was something: a model that thinks
+  first ran out of its allowance before it answered. It now answers directly,
+  and much sooner.
+- A suggested field note whose value came from a tool result that looks like a
+  prompt injection says so in the Studio.
 - The Audit screen showed some entries by their internal name only, and none of
   what they said.
 - The Studio connects again after the daemon restarts. Before, the page stayed
