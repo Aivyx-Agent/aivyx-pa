@@ -15,7 +15,7 @@ aivyx-ipc = { path = "../aivyx-ipc" }
 aivyx-team-types = { path = "../aivyx-team-types" }
 # How the daemon words the arguments of a call, and which paths run later.
 aivyx-capability = { path = "../aivyx-capability" }
-aivyx-line = { path = "../../../aivyx-blocks/crates/line" }
+aivyx-line = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
 # `std::time` where there is a clock, the browser's where there isn't.

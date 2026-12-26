@@ -17,7 +17,7 @@ aivyx-capability = { path = "../aivyx-capability" }
 aivyx-fieldnotes = { workspace = true }
 # Strips, the now line, and the rules for answering: the same as the terminal's.
 aivyx-desk = { path = "../aivyx-desk" }
-aivyx-line = { path = "../../../aivyx-blocks/crates/line" }
+aivyx-line = { workspace = true }
 # The browser's clock, where `std::time::Instant` panics.
 web-time = "1.1"
 # `chrono::Local` in aivyx-desk reads the browser's time zone.

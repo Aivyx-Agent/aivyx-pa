@@ -23,7 +23,7 @@ aivyx-ipc = { path = "../aivyx-ipc" }
 # What becomes a strip, and the rules for answering one.
 aivyx-desk = { path = "../aivyx-desk" }
 # The strips, their colours and the widgets that draw them.
-aivyx-line = { path = "../../../aivyx-blocks/crates/line", features = ["tui"] }
+aivyx-line = { workspace = true, features = ["tui"] }
 
 # Phase 185 — the deliberate dependency break, quarantined here.
 # `ratatui` is the terminal-UI library; `crossterm` is its event
