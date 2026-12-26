@@ -1992,7 +1992,8 @@ fn run() -> Result<(), String> {
             _ => None,
         };
 
-        run_async(
+        let audit_log = std::sync::OnceLock::new();
+        let result = run_async(
             config,
             storage,
             audit_chain_key,
@@ -2011,10 +2012,23 @@ fn run() -> Result<(), String> {
             card_unlock,
             unlock_method,
             federation_start,
+            &audit_log,
         )
-        .await
+        .await;
+        // The runtime ends with this block and takes the log's writer along.
+        if let Some(log) = audit_log.get() {
+            match tokio::time::timeout(AUDIT_FLUSH_LIMIT, log.flush()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => eprintln!("aivyx-pa: the last audit entries were not saved: {e}"),
+                Err(_) => eprintln!("aivyx-pa: gave up saving the last audit entries"),
+            }
+        }
+        result
     })
 }
+
+/// How long exiting waits for the last audit entries to reach the disk.
+const AUDIT_FLUSH_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 async fn run_daemon_management(mode: CliMode) -> Result<(), String> {
     let socket_path = default_socket_path()?;
@@ -7696,6 +7710,7 @@ async fn run_async(
     // A19 — `[federation]`'s identity, transport key and verified peers;
     // `Some` iff the section is configured.
     federation_start: Option<federation_peer::FederationStart>,
+    audit_log: &std::sync::OnceLock<Arc<PersistentAuditLog>>,
 ) -> Result<(), String> {
     // First-run coherence A1 (F14) — computed before the destructure below
     // moves `config.routing`; printed when the REPL runs in-process.
@@ -8663,6 +8678,7 @@ async fn run_async(
         .map_err(|e| format!("failed to open persistent audit log: {e}"))?;
     let verified_event_count = persistent_audit.len();
     let persistent_audit = Arc::new(persistent_audit);
+    let _ = audit_log.set(Arc::clone(&persistent_audit));
     let audit_log_for_tool: Arc<dyn aivyx_audit::AuditLog + Send + Sync> =
         Arc::clone(&persistent_audit) as _;
     // A18 — the daemon's first entry records how the store was unlocked.

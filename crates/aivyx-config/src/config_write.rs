@@ -178,6 +178,14 @@ pub fn write_access_section(
             }
         }
     }
+    // `[fs] root`, which `aivyx-pa init` writes, wins over both: left in
+    // place, the level chosen here would change nothing.
+    if let Some(fs) = doc.get_mut("fs").and_then(|f| f.as_table_mut()) {
+        fs.remove("root");
+        if fs.is_empty() {
+            doc.remove("fs");
+        }
+    }
     // Whether deletes and overwrites ask is the autonomy level's call, not the
     // access level's. Drop any `confirm_destructive` here — including one an
     // older version wrote (`false` for sandbox silently switched confirmation
@@ -186,7 +194,7 @@ pub fn write_access_section(
         t.remove("confirm_destructive");
     }
 
-    write_toml_0600(path, &doc.to_string())
+    save(path, doc)
 }
 
 /// Rewrite the `[autonomy] level` key of the TOML file at `path`, preserving
@@ -202,7 +210,7 @@ pub fn write_access_section(
 pub fn write_autonomy_section(path: &Path, level: AutonomyLevel) -> Result<(), ConfigWriteError> {
     let mut doc = load_document(path)?;
     doc["autonomy"]["level"] = value(level.as_str());
-    write_toml_0600(path, &doc.to_string())
+    save(path, doc)
 }
 
 /// Rewrite the `[budget]` section of the TOML file at `path`, preserving every
@@ -235,7 +243,7 @@ pub fn write_budget_section(path: &Path, budget: &BudgetConfig) -> Result<(), Co
     doc["budget"]["on_exceeded"] = value(budget_action_str(budget.on_exceeded));
     set_or_clear_f64(&mut doc, "alert_at", budget.alert_at);
 
-    write_toml_0600(path, &doc.to_string())
+    save(path, doc)
 }
 
 /// Rewrite `[agent] cycle_detection` — the small-cycle breaker switch
@@ -247,7 +255,7 @@ pub fn write_budget_section(path: &Path, budget: &BudgetConfig) -> Result<(), Co
 pub fn write_agent_cycle_detection(path: &Path, enabled: bool) -> Result<(), ConfigWriteError> {
     let mut doc = load_document(path)?;
     doc["agent"]["cycle_detection"] = value(enabled);
-    write_toml_0600(path, &doc.to_string())
+    save(path, doc)
 }
 
 /// The six operator-declared `[profile]` fields, in the carrier the daemon's
@@ -301,7 +309,7 @@ pub fn write_profile_section(path: &Path, profile: &ProfileWrite) -> Result<(), 
         profile.behavioral_constraints.as_deref(),
     );
 
-    write_toml_0600(path, &doc.to_string())
+    save(path, doc)
 }
 
 /// Set `[profile].<key>` to the trimmed scalar, or remove the key when the
@@ -388,7 +396,7 @@ pub fn write_voice_section(path: &Path, voice: &VoiceWrite) -> Result<(), Config
     set_or_clear_voice_str(&mut doc, "input_device", voice.input_device.as_deref());
     set_or_clear_voice_str(&mut doc, "output_device", voice.output_device.as_deref());
 
-    write_toml_0600(path, &doc.to_string())
+    save(path, doc)
 }
 
 /// Set `[voice].<key>` to the trimmed string, or remove the key when the value
@@ -554,7 +562,7 @@ pub fn write_mcp_server_section(
         }
     }
 
-    write_toml_0600(path, &doc.to_string())
+    save(path, doc)
 }
 
 /// Remove one `[[mcp_server]]` entry by `name`. A no-op (not an error) when
@@ -567,7 +575,7 @@ pub fn remove_mcp_server_section(path: &Path, name: &str) -> Result<(), ConfigWr
     if let Some(i) = idx {
         arr.remove(i);
     }
-    write_toml_0600(path, &doc.to_string())
+    save(path, doc)
 }
 
 /// Read every `[[mcp_server]]` entry **as literally written on disk** —
@@ -738,7 +746,7 @@ pub fn write_federation_peer(path: &Path, peer: &FederationPeerWrite) -> Result<
         Some(i) => *arr.get_mut(i).expect("index from position") = t,
         None => arr.push(t),
     }
-    write_toml_0600(path, &doc.to_string())
+    save(path, doc)
 }
 
 /// Set `[federation] id` (this instance's own federation id), creating the
@@ -764,7 +772,7 @@ pub fn set_federation_id(path: &Path, id: &str) -> Result<(), ConfigWriteError> 
         return Err(bad(format!("`{id}` is already a peer's id")));
     }
     fed["id"] = toml_edit::value(id);
-    write_toml_0600(path, &doc.to_string())
+    save(path, doc)
 }
 
 /// Remove one `[[federation.peers]]` entry by `id`. A no-op when absent.
@@ -785,7 +793,7 @@ pub fn remove_federation_peer(path: &Path, id: &str) -> Result<(), ConfigWriteEr
         return Ok(());
     };
     arr.remove(i);
-    write_toml_0600(path, &doc.to_string())
+    save(path, doc)
 }
 
 /// Read every `[[federation.peers]]` entry as written on disk, without
@@ -1066,7 +1074,7 @@ pub fn write_notify_target_section(
         None => arr.push(table),
     }
 
-    write_toml_0600(path, &doc.to_string())
+    save(path, doc)
 }
 
 /// Remove one `[[notify_target]]` entry by `name`. A no-op (not an error)
@@ -1078,7 +1086,7 @@ pub fn remove_notify_target_section(path: &Path, name: &str) -> Result<(), Confi
     if let Some(i) = idx {
         arr.remove(i);
     }
-    write_toml_0600(path, &doc.to_string())
+    save(path, doc)
 }
 
 /// Read every `[[notify_target]]` entry as literally written on disk — no
@@ -1278,7 +1286,7 @@ pub fn write_email_section(path: &Path, entry: &EmailEntryWrite) -> Result<(), C
     if let Some(v) = &entry.from {
         doc["email"]["from"] = value(v.as_str());
     }
-    write_toml_0600(path, &doc.to_string())
+    save(path, doc)
 }
 
 /// Read the `[email]` section as literally written on disk — no
@@ -1340,7 +1348,7 @@ pub fn write_telegram_section(path: &Path, entry: &TelegramEntryWrite) -> Result
         }
         doc["telegram"]["team_command_allowed_senders"] = toml_edit::Item::Value(arr.into());
     }
-    write_toml_0600(path, &doc.to_string())
+    save(path, doc)
 }
 
 pub fn read_telegram_section(path: &Path) -> Result<TelegramEntryWrite, ConfigWriteError> {
@@ -1402,7 +1410,7 @@ pub fn write_discord_section(path: &Path, entry: &DiscordEntryWrite) -> Result<(
         }
         doc["discord"]["team_command_allowed_senders"] = toml_edit::Item::Value(arr.into());
     }
-    write_toml_0600(path, &doc.to_string())
+    save(path, doc)
 }
 
 pub fn read_discord_section(path: &Path) -> Result<DiscordEntryWrite, ConfigWriteError> {
@@ -1473,7 +1481,7 @@ pub fn write_slack_section(path: &Path, entry: &SlackEntryWrite) -> Result<(), C
         }
         doc["slack"]["team_command_allowed_senders"] = toml_edit::Item::Value(arr.into());
     }
-    write_toml_0600(path, &doc.to_string())
+    save(path, doc)
 }
 
 pub fn read_slack_section(path: &Path) -> Result<SlackEntryWrite, ConfigWriteError> {
@@ -1539,29 +1547,115 @@ fn load_document(path: &Path) -> Result<DocumentMut, ConfigWriteError> {
     } else {
         String::new()
     };
-    original
+    let mut doc = original
         .parse::<DocumentMut>()
         .map_err(|e| ConfigWriteError::Parse {
             reason: format!("{} is not valid TOML: {e}", path.display()),
-        })
+        })?;
+    spell_out_sections(doc.as_table_mut());
+    Ok(doc)
 }
 
-/// Write `contents` to `path` and pin it to `0600` (the file may carry secrets
-/// in other sections — same posture every config writer uses). Public so other
+fn save(path: &Path, mut doc: DocumentMut) -> Result<(), ConfigWriteError> {
+    spell_out_sections(doc.as_table_mut());
+    write_toml_0600(path, &doc.to_string())
+}
+
+/// `voice = { … }` becomes `[voice]`, and `mcp_server = [{ … }]` becomes
+/// `[[mcp_server]]`: the same settings in the one form the writers here edit,
+/// and the only one a `[[autonomy.override]]` can be added below. `toml_edit`
+/// itself creates a missing section in the inline form.
+fn spell_out_sections(table: &mut toml_edit::Table) {
+    use toml_edit::Item;
+    for (mut key, item) in table.iter_mut() {
+        let Item::Value(v) = &*item else {
+            if key.get() == "federation" {
+                if let Some(federation) = item.as_table_mut() {
+                    spell_out_sections(federation);
+                }
+            }
+            continue;
+        };
+        let above = key.leaf_decor().prefix().cloned();
+        let beside = v.decor().suffix().cloned();
+        let taken = std::mem::take(item);
+        *item = if taken.is_inline_table() {
+            taken.into_table().map(Item::Table)
+        } else {
+            taken.into_array_of_tables().map(Item::ArrayOfTables)
+        }
+        .unwrap_or_else(|unchanged| unchanged);
+        let first = match item {
+            Item::Table(t) => Some(t),
+            Item::ArrayOfTables(a) => a.get_mut(0),
+            _ => None,
+        };
+        // The comments above and beside it stay with it.
+        if let Some(t) = first {
+            key.leaf_decor_mut().clear();
+            if let Some(above) = above {
+                t.decor_mut().set_prefix(above);
+            }
+            if let Some(beside) = beside {
+                t.decor_mut().set_suffix(beside);
+            }
+        }
+    }
+}
+
+/// Write `contents` to `path` at `0600` (the file may carry secrets in other
+/// sections — same posture every config writer uses). The old file is replaced
+/// whole, so a crash or a full disk never leaves half a config. Public so other
 /// native config writers that own a whole file (Chapter Roster's team-config
 /// writer) reuse the one permission-pinning path.
 pub fn write_toml_0600(path: &Path, contents: &str) -> Result<(), ConfigWriteError> {
-    std::fs::write(path, contents).map_err(|e| ConfigWriteError::Io {
-        reason: format!("failed to write {}: {e}", path.display()),
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o600);
-        std::fs::set_permissions(path, perms).map_err(|e| ConfigWriteError::Io {
-            reason: format!("failed to set permissions on {}: {e}", path.display()),
-        })?;
+    use std::io::ErrorKind;
+    // A config that links elsewhere (a dotfiles repo) stays a link.
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    match replace_file(&target, contents) {
+        // A file mounted on its own into a container, or a folder that can't
+        // be written: only the file itself can be.
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::PermissionDenied
+                    | ErrorKind::ReadOnlyFilesystem
+                    | ErrorKind::ResourceBusy
+                    | ErrorKind::CrossesDevices
+            ) && target.exists() =>
+        {
+            std::fs::write(&target, contents).and_then(|()| only_owner(&target))
+        }
+        done => done,
     }
+    .map_err(|e| ConfigWriteError::Io { reason: format!("failed to write {}: {e}", path.display()) })
+}
+
+fn replace_file(target: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = target.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()));
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    let mut file = open.open(&tmp)?;
+    file.write_all(contents.as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| only_owner(&tmp))
+        .and_then(|()| std::fs::rename(&tmp, target))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+}
+
+fn only_owner(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 
@@ -1666,7 +1760,7 @@ pub fn write_reflection_schedule_section(
         None => arr.push(table),
     }
 
-    write_toml_0600(path, &doc.to_string())
+    save(path, doc)
 }
 
 /// Remove one `[[reflection_schedule]]` entry by `name`. A no-op (not an
@@ -1678,7 +1772,7 @@ pub fn remove_reflection_schedule_section(path: &Path, name: &str) -> Result<(),
     if let Some(i) = idx {
         arr.remove(i);
     }
-    write_toml_0600(path, &doc.to_string())
+    save(path, doc)
 }
 
 /// Read every `[[reflection_schedule]]` entry as literally written on
@@ -1741,7 +1835,7 @@ pub fn write_memory_profile(path: &Path, profile: Option<&str>) -> Result<(), Co
     };
     let mut doc = load_document(path)?;
     doc["memory"]["profile"] = value(normalized);
-    write_toml_0600(path, &doc.to_string())
+    save(path, doc)
 }
 
 /// Raw read of `[memory] profile` — `None` when the section or key is
@@ -1863,7 +1957,7 @@ pub fn write_embedding_section_with(
                 .to_string(),
         });
     }
-    write_toml_0600(path, &doc.to_string())
+    save(path, doc)
 }
 
 /// Read the `[embedding]` section as literally written on disk — no
@@ -2005,7 +2099,7 @@ pub fn write_proactive_section(path: &Path, entry: &ProactiveEntryWrite) -> Resu
         doc["proactive"]["window_secs"] = value(v as i64);
     }
 
-    write_toml_0600(path, &doc.to_string())
+    save(path, doc)
 }
 
 /// Read the `[proactive]` section as literally written on disk — no
@@ -2027,6 +2121,71 @@ pub fn read_proactive_section(path: &Path) -> Result<ProactiveEntryWrite, Config
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `aivyx-pa init` writes the root this way.
+    #[test]
+    fn choosing_a_level_takes_effect_after_init() {
+        let path = temp_toml("after-init");
+        std::fs::write(&path, "[agent]\nmodel = \"m\"\n\n[fs]\nroot = \"/wide\"\n").unwrap();
+        write_access_section(&path, AccessLevel::Workspace, Some("/srv/x")).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("/srv/x") && !text.contains("/wide") && !text.contains("[fs]"), "{text}");
+    }
+
+    #[test]
+    fn a_section_this_module_created_can_be_changed_again() {
+        let path = temp_toml("again");
+        write_access_section(&path, AccessLevel::Workspace, Some("/srv/x")).unwrap();
+        write_access_section(&path, AccessLevel::Home, None).unwrap();
+        let voice = |v: Option<&str>| VoiceWrite { tts_voice_name: v.map(Into::into), ..Default::default() };
+        write_voice_section(&path, &voice(Some("amy"))).unwrap();
+        write_voice_section(&path, &voice(None)).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("/srv/x") && !text.contains("amy"), "{text}");
+    }
+
+    #[test]
+    fn comments_stay_with_a_section_that_is_spelled_out() {
+        let path = temp_toml("comments");
+        std::fs::write(&path, "# mine\nvoice = { tts_speed = 1.5 } # fast\n\n[agent]\nmodel = \"m\"\n").unwrap();
+        write_autonomy_section(&path, AutonomyLevel::Manual).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# mine\n[voice] # fast\ntts_speed = 1.5"), "{text}");
+        assert!(text.contains("[autonomy]\nlevel = \"manual\""), "{text}");
+        text.parse::<toml::Table>().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_config_stays_a_link_and_nothing_is_left_beside_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_toml("linked-dir");
+        std::fs::create_dir(&dir).unwrap();
+        let (real, link) = (dir.join("real.toml"), dir.join("link.toml"));
+        std::fs::write(&real, "").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_autonomy_section(&link, AutonomyLevel::Manual).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert!(std::fs::read_to_string(&real).unwrap().contains("manual"));
+        assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        // The folder can't be written, the file can.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let wrote = write_autonomy_section(&link, AutonomyLevel::Assisted);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        wrote.unwrap();
+        assert!(std::fs::read_to_string(&real).unwrap().contains("assisted"));
+    }
+
+    #[test]
+    fn servers_written_as_an_inline_list_are_kept() {
+        let path = temp_toml("inline-list");
+        std::fs::write(&path, "mcp_server = [{ name = \"a\", command = \"x\" }]\n").unwrap();
+        assert_eq!(read_mcp_server_entries(&path).unwrap().len(), 1);
+        remove_mcp_server_section(&path, "other").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(read_mcp_server_entries(&path).unwrap().len(), 1, "{text}");
+    }
 
     /// A unique temp file path for one test (no external tempdir dep).
     fn temp_toml(tag: &str) -> std::path::PathBuf {

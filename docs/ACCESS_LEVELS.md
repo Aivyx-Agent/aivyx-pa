@@ -83,6 +83,7 @@ confirm_destructive = true
 - `level` selects the default `fs_root`: `sandbox`→`~/aivyx-pa-sandbox`,
   `home`→`$HOME`, `full`→`/`, `workspace`/`custom`→the declared `root`.
 - An explicit `[fs] root` (or `[access] root`) overrides the derived default.
+  Choosing a level (`aivyx-pa access set`, the Studio) removes `[fs] root`.
 - **No `[access]` section ⇒ `sandbox`** ⇒ existing configs unchanged.
 - `confirm_destructive` defaults on at every level, `sandbox` included (the operator's own files live there), unless the autonomy level is `unleashed`; an explicit `[access] confirm_destructive` wins. The confirmation always comes from the operator: in the terminal chat and the Studio the turn pauses on an approval prompt; in chat apps the turn ends and the operator's next message approves once. The model can't set `confirmed` itself.
 

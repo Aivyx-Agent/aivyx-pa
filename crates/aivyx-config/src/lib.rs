@@ -5361,7 +5361,7 @@ struct RawAgent {
 
 #[derive(Debug, Default, Deserialize)]
 struct RawFs {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "home_path")]
     root: Option<PathBuf>,
 }
 
@@ -5373,7 +5373,7 @@ struct RawFs {
 struct RawAccess {
     #[serde(default)]
     level: Option<AccessLevel>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "home_path")]
     root: Option<PathBuf>,
     #[serde(default)]
     confirm_destructive: Option<bool>,
@@ -5438,7 +5438,7 @@ struct RawAutoApprove {
 struct RawWorkspace {
     #[serde(default)]
     enabled: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "home_path")]
     path: Option<PathBuf>,
     #[serde(default)]
     journaling: RawWorkspaceJournaling,
@@ -5455,7 +5455,7 @@ struct RawWorkspaceJournaling {
 
 #[derive(Debug, Default, Deserialize)]
 struct RawStorage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "home_path")]
     path: Option<PathBuf>,
     /// The store passphrase in plain text. Avoid this outside throwaway
     /// setups: prefer the OS keyring (`aivyx-pa keyring set`) or
@@ -5468,7 +5468,7 @@ struct RawStorage {
 
 #[derive(Debug, Default, Deserialize)]
 struct RawKvcache {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "home_path")]
     store_path: Option<PathBuf>,
 }
 
@@ -6198,11 +6198,11 @@ fn build_skill_defaults_config(raw: &RawSkillDefaults) -> Option<SkillDefaultsCo
         project_dir: raw
             .project_dir
             .as_ref()
-            .map(|s| Sourced::new(std::path::PathBuf::from(s), FieldSource::Toml)),
+            .map(|s| Sourced::new(expand_home(PathBuf::from(s)), FieldSource::Toml)),
         user_dir: raw
             .user_dir
             .as_ref()
-            .map(|s| Sourced::new(std::path::PathBuf::from(s), FieldSource::Toml)),
+            .map(|s| Sourced::new(expand_home(PathBuf::from(s)), FieldSource::Toml)),
     })
 }
 
@@ -6525,7 +6525,7 @@ pub struct VoiceOptions {
     pub tts_engine: Option<String>,
     /// Absolute path to the Whisper `.bin` model.
     /// Required when `--channel voice`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "home_path")]
     pub asr_model_path: Option<PathBuf>,
     /// ASR language code (`"en"`, `"auto"`, etc.).
     #[serde(default)]
@@ -6537,7 +6537,7 @@ pub struct VoiceOptions {
     /// Chapter Timbre — Kokoro model directory (holds the
     /// `.onnx` model + `voices-*.bin` + optional
     /// `config.json`). Required when `--channel voice`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "home_path")]
     pub tts_model_dir: Option<PathBuf>,
     /// Chapter Timbre — Kokoro voice name (e.g. `af_heart`).
     /// Optional; defaults to the engine's default voice.
@@ -6564,7 +6564,7 @@ pub struct MistralRsOptions {
     /// Absolute path to either a directory containing GGUF
     /// file(s) or a single GGUF file. Required when
     /// `provider = "mistralrs"`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "home_path")]
     pub model_path: Option<PathBuf>,
     /// When `model_path` is a directory, names the specific
     /// GGUF file to load. Ignored when `model_path` is a file.
@@ -6573,7 +6573,7 @@ pub struct MistralRsOptions {
     /// Optional path to a chat-template JSON file. When `None`,
     /// mistralrs uses the chat template embedded in the GGUF
     /// (which most modern quantizations ship).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "home_path")]
     pub chat_template_path: Option<PathBuf>,
     /// Optional maximum sequence length. When `None`, defers to
     /// the model's declared `max_seq_len`.
@@ -7212,13 +7212,7 @@ impl AivyxConfig {
             .allow_sensitive_paths
             .iter()
             .map(|s| {
-                let expanded = match s.strip_prefix("~/") {
-                    Some(rest) => match env_path(ENV_HOME) {
-                        Some(h) => h.join(rest),
-                        None => PathBuf::from(s),
-                    },
-                    None => PathBuf::from(s),
-                };
+                let expanded = expand_home(PathBuf::from(s));
                 std::fs::canonicalize(&expanded).unwrap_or(expanded)
             })
             .collect();
@@ -8021,7 +8015,7 @@ impl AivyxConfig {
                     .git
                     .repos
                     .iter()
-                    .map(|s| Sourced::new(std::path::PathBuf::from(s), FieldSource::Toml))
+                    .map(|s| Sourced::new(expand_home(PathBuf::from(s)), FieldSource::Toml))
                     .collect(),
             })
         } else {
@@ -8330,6 +8324,18 @@ impl AivyxConfig {
         // with the nearest known key (R8). The legacy `[aivyx]` table is
         // captured by a field, so it is not reported here twice.
         warnings.extend(unknown.iter().map(ToString::to_string));
+
+        if let Some(raw_roles) = toml.roles.as_ref() {
+            let mut seen = std::collections::BTreeSet::new();
+            for r in raw_roles {
+                if !seen.insert(r.name.as_str()) {
+                    warnings.push(format!(
+                        "more than one `[[role]]` is named `{}`: the last one is used",
+                        r.name
+                    ));
+                }
+            }
+        }
 
         let mut roles: BTreeMap<String, Role> = BTreeMap::new();
 
@@ -8985,7 +8991,7 @@ impl AivyxConfig {
                 )?;
             file_watches.push(FileWatchConfig {
                 name: r.name,
-                path: r.path,
+                path: expand_home(PathBuf::from(r.path)).to_string_lossy().into_owned(),
                 role: trigger_role(r.role, &active_role.value),
                 prompt: r.prompt,
                 enabled: true,
@@ -9463,7 +9469,7 @@ impl AivyxConfig {
             // silently read as "auth on" while trivially guessable.
             Some(t) if t.trim().is_empty() => {
                 return Err(ConfigError::Invalid {
-                    field: "daemon.web_ui_auth_token",
+                    field: "studio.auth_token",
                     reason: "must be a non-empty token; remove the field to \
                              leave the web UI unauthenticated"
                         .to_string(),
@@ -9478,7 +9484,7 @@ impl AivyxConfig {
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~')) =>
             {
                 return Err(ConfigError::Invalid {
-                    field: "daemon.web_ui_auth_token",
+                    field: "studio.auth_token",
                     reason: "must contain only URL-safe characters \
                              (A-Z a-z 0-9 - _ . ~); use an opaque token like \
                              `openssl rand -hex 32`"
@@ -9674,7 +9680,7 @@ impl AivyxConfig {
             // Chapter Roster — the operator's team-config file pointer. Stored
             // as-given (relative paths are resolved against the loaded
             // `aivyx-pa.toml`'s directory at the daemon's team build site).
-            team_config_path: toml.team.roster_path.map(PathBuf::from),
+            team_config_path: toml.team.roster_path.map(|p| expand_home(PathBuf::from(p))),
             pack_trusted_publishers: {
                 let entries = toml.pack.trusted_publishers.unwrap_or_default();
                 for e in &entries {
@@ -10042,7 +10048,21 @@ fn env_secret_file(var: &str, field: &'static str) -> Result<Option<SecretString
 
 /// Read an env var as a `PathBuf`, same empty-is-unset rule.
 fn env_path(var: &str) -> Option<PathBuf> {
-    env_string(var).map(PathBuf::from)
+    env_string(var).map(|p| expand_home(PathBuf::from(p)))
+}
+
+/// `~` and `~/…` mean the home folder, as in a shell; nothing else expands
+/// them, so `~/notes` would be a folder called `~` in the current one.
+fn expand_home(path: PathBuf) -> PathBuf {
+    match (path.strip_prefix("~"), env_string(ENV_HOME)) {
+        (Ok(rest), Some(home)) if rest.as_os_str().is_empty() => PathBuf::from(home),
+        (Ok(rest), Some(home)) => Path::new(&home).join(rest),
+        _ => path,
+    }
+}
+
+fn home_path<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<PathBuf>, D::Error> {
+    Ok(<Option<PathBuf> as serde::Deserialize>::deserialize(d)?.map(expand_home))
 }
 
 /// Phase 13 Task 1 — validate the `parent_role` graph.

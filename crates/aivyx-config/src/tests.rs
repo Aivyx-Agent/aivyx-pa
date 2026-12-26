@@ -15091,3 +15091,28 @@ fn reasoning_effort_comes_from_the_environment() {
     assert_eq!(cfg.reasoning_effort.as_deref(), Some("high"));
     drop(env);
 }
+
+#[test]
+fn folders_can_start_with_the_home_sign() {
+    let env = EnvScope::new();
+    let home = PathBuf::from(std::env::var("HOME").unwrap());
+    let cfg = load_with_toml(
+        "[fs]\nroot = \"~\"\n[workspace]\npath = \"~/w\"\n[storage]\npath = \"/a/~/s.redb\"\n\
+         [git]\nrepos = [\"~/r\"]\n",
+        "home-sign",
+    );
+    assert_eq!(cfg.fs_root.value, home);
+    assert_eq!(cfg.workspace_path.value, home.join("w"));
+    assert_eq!(cfg.storage_path.value, PathBuf::from("/a/~/s.redb"));
+    assert_eq!(cfg.git.unwrap().repos[0].value, home.join("r"));
+    drop(env);
+}
+
+#[test]
+fn a_second_role_with_the_same_name_is_mentioned() {
+    let env = EnvScope::new();
+    let role = "[[role]]\nname = \"default\"\n";
+    let cfg = load_with_toml(&format!("{role}{role}"), "two-roles");
+    assert!(cfg.warnings.iter().any(|w| w.contains("named `default`")), "{:?}", cfg.warnings);
+    drop(env);
+}

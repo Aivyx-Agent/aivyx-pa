@@ -70,6 +70,17 @@ All notable changes to Aivyx are recorded here. This project adheres to
 - A knowledge wiki page for a topic like "meetings" can be opened. The same
   topics can be read back from memory with `canonicalize_topics` on.
 - Two audit entries written at the same moment always reach the disk in order.
+- Changing the access level, in the Studio or with `aivyx-pa access set`, takes
+  effect after a default setup: `aivyx-pa init` wrote `[fs] root`, which won
+  over every level. Choosing a level now removes that setting.
+- Folders in `aivyx-pa.toml` and the environment can start with `~/`.
+- Two `[[role]]` entries with one name give a warning.
+- Stopping PA waits (up to 5 seconds) for the last audit entries to be saved.
+- Changing a setting replaces `aivyx-pa.toml` whole, so a crash or a full disk
+  can't leave half of it, and a new one is never readable by others.
+- Settings in a section PA created can be cleared again: going from access
+  level `workspace` to `home` kept the old folder. Servers, targets, schedules
+  and peers written as an inline list (`mcp_server = [{ … }]`) are kept.
 
 ### Security
 

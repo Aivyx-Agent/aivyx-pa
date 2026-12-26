@@ -8,10 +8,8 @@
 //! start (access level is load-time, same as roles).
 
 use std::io::{BufRead, Write};
-use std::path::Path;
 
 use aivyx_config::{AccessLevel, AivyxConfig, FieldSource, LoadOptions, write_access_section};
-use toml_edit::DocumentMut;
 
 /// Module-local copy of the default config path (mirrors
 /// [`crate::DEFAULT_TOML_PATH`] without coupling to it, same as the other
@@ -79,12 +77,10 @@ pub fn run_access_set(level: AccessLevel, root: Option<String>, yes: bool) -> Re
     let path = &config_path();
     write_access_section(path, level, root.as_deref()).map_err(|e| e.to_string())?;
 
-    // A stray `[fs] root` would override the level-derived reach — warn so
-    // the operator isn't surprised that `set home` didn't widen anything.
-    if level.is_expanded() && has_explicit_fs_root(path) {
+    if let Some(root) = std::env::var_os("AIVYX_PA_FS_ROOT").filter(|r| !r.is_empty()) {
         eprintln!(
-            "  \u{26a0} note: an explicit `[fs] root` is still present and \
-             overrides the `{level}` level — remove it to use the derived root."
+            "  \u{26a0} note: AIVYX_PA_FS_ROOT is set to {} and overrides the level.",
+            root.to_string_lossy()
         );
     }
 
@@ -168,18 +164,6 @@ fn load_config_for_inspection() -> Result<AivyxConfig, String> {
     };
     AivyxConfig::load_from_env_and_toml(&opts)
         .map_err(|e| format!("failed to load {}: {e}", config_path().display()))
-}
-
-/// Whether the file at `path` carries an explicit `[fs] root` — which would
-/// shadow a level-derived reach. Best-effort: a missing or unparseable file is
-/// treated as "no explicit root" (the rewrite already succeeded; this only
-/// gates a courtesy warning).
-fn has_explicit_fs_root(path: &Path) -> bool {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| s.parse::<DocumentMut>().ok())
-        .map(|doc| doc.get("fs").and_then(|f| f.get("root")).is_some())
-        .unwrap_or(false)
 }
 
 #[cfg(test)]

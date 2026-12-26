@@ -125,6 +125,8 @@ pub struct PersistentAuditLog {
     health: Arc<AtomicBool>,
     first_error: Arc<StdMutex<Option<String>>>,
     on_error: Arc<dyn Fn(AuditError) + Send + Sync>,
+    /// How many entries are on disk; its sender ends with the drain task.
+    written: tokio::sync::watch::Receiver<u64>,
     /// Held so `Drop` can abort the drain task. Optioned only to allow
     /// `take()` inside `Drop`; always `Some` after construction.
     drain_handle: Option<JoinHandle<()>>,
@@ -394,9 +396,11 @@ impl PersistentAuditLog {
             Arc::new(StdMutex::new(None));
         let on_error: Arc<dyn Fn(AuditError) + Send + Sync> = Arc::from(on_error);
 
+        let (written_tx, written) = tokio::sync::watch::channel(chain.len() as u64);
         let drain_handle = spawn_drain_task(
             Arc::clone(&storage),
             receiver,
+            written_tx,
             Arc::clone(&health),
             Arc::clone(&first_error),
             Arc::clone(&on_error),
@@ -409,6 +413,7 @@ impl PersistentAuditLog {
             health,
             first_error,
             on_error,
+            written,
             drain_handle: Some(drain_handle),
         })
     }
@@ -418,6 +423,18 @@ impl PersistentAuditLog {
     /// failure and stays there — there is no automatic recovery path.
     pub fn is_healthy(&self) -> bool {
         self.health.load(Ordering::SeqCst)
+    }
+
+    /// Wait until every entry appended so far is on disk, for a process about
+    /// to exit that still shares the log. `Err` when writing has failed.
+    pub async fn flush(&self) -> Result<(), AuditError> {
+        let want = self.chain.len() as u64;
+        let mut written = self.written.clone();
+        if written.wait_for(|n| *n >= want).await.is_ok() {
+            return Ok(());
+        }
+        let why = self.first_error.lock().ok().and_then(|e| e.clone());
+        Err(AuditError::Storage(why.unwrap_or_else(|| "the audit writer has stopped".into())))
     }
 
     /// Close the log and wait until every entry appended so far is on
@@ -847,6 +864,7 @@ fn verify_entries_external(
 fn spawn_drain_task(
     storage: Arc<dyn Storage>,
     mut receiver: mpsc::Receiver<SignedEntry>,
+    written: tokio::sync::watch::Sender<u64>,
     health: Arc<AtomicBool>,
     first_error: Arc<StdMutex<Option<String>>>,
     on_error: Arc<dyn Fn(AuditError) + Send + Sync>,
@@ -854,11 +872,11 @@ fn spawn_drain_task(
     tokio::spawn(async move {
         let handle = storage.domain(KeyDomain::Audit);
         while let Some(entry) = receiver.recv().await {
-            // Once unhealthy, drop the rest on the floor — the on_event
-            // path is already short-circuiting new events, so any
+            // Once unhealthy, stop and drop the rest on the floor (`flush`
+            // then reports it instead of waiting) — the on_event path is already short-circuiting new events, so any
             // stragglers here were already in flight before the flip.
             if !health.load(Ordering::SeqCst) {
-                continue;
+                break;
             }
 
             let key = audit_key(entry.seq);
@@ -871,7 +889,7 @@ fn spawn_drain_task(
                         seq: entry.seq,
                         reason: msg,
                     });
-                    continue;
+                    break;
                 }
             };
 
@@ -888,7 +906,7 @@ fn spawn_drain_task(
                 let msg = format!("storage.put seq={}: {e}", entry.seq);
                 mark_unhealthy(&health, &first_error, &msg);
                 (on_error)(AuditError::Storage(msg));
-                continue;
+                break;
             }
 
             // Invariant 6: only now — after the entry itself is
@@ -908,6 +926,7 @@ fn spawn_drain_task(
                     entry.seq
                 )));
             }
+            written.send_replace(entry.seq + 1);
         }
     })
 }
@@ -1101,6 +1120,24 @@ mod tests {
     }
 
     // ---- A18 — key_opens_store ----
+
+    /// The daemon's exit: the log is still shared, so it can't be closed.
+    #[tokio::test]
+    async fn flush_waits_for_every_entry() {
+        let dir = StoreDir::new();
+        let config = StorageConfig::new(dir.path());
+        let storage: Arc<dyn Storage> =
+            RedbStorage::open(config, MasterKey::from_raw([3u8; 32])).await.unwrap();
+        let log = PersistentAuditLog::open(Arc::clone(&storage), [4u8; 32]).await.unwrap();
+        log.flush().await.unwrap();
+        for _ in 0..50 {
+            log.append(sample_turn_started()).unwrap();
+        }
+        log.flush().await.unwrap();
+        drop(log);
+        let report = PersistentAuditLog::verify_from_disk(storage, [4u8; 32]).await.unwrap();
+        assert_eq!(report.entries_verified, 50);
+    }
 
     #[tokio::test]
     async fn key_opens_store_tells_the_right_key_from_a_wrong_one() {
