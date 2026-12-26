@@ -762,13 +762,10 @@ fn App() -> Element {
                 id: "mc-notify-targets".to_string(),
                 payload: QueryPayload::GetNotifyTargets,
             });
-            let notify_from_seq = notifications()
-                .total_len
-                .saturating_sub(NOTIFICATION_FEED_N as u64);
             ws.send(FrontendMessage::Query {
                 id: "mc-notify-history".to_string(),
                 payload: QueryPayload::ListNotificationHistory {
-                    from_seq: notify_from_seq,
+                    from_seq: 0,
                     limit: NOTIFICATION_FEED_N,
                     target_filter: None,
                 },

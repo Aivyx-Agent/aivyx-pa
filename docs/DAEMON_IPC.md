@@ -87,7 +87,7 @@ JSON object with a `"type"` discriminator field.
 | `Error`           | `code: String`, `message: String`     | Protocol-level or session-level error.                       |
 | `MissionCreated`  | `mission_id: String`                  | Acknowledges mission creation.                               |
 | `MissionStateChanged` | `mission_id: String`, `state: String` | Mission transitioned to a new state.                      |
-| `GateResolved`    | `mission_id: String`, `gate_id: String`, `approved: bool` | Gate resolution confirmed.                    |
+| `GateResolved`    | `mission_id: String`, `gate_id: String`, `approved: bool` | Gate resolution confirmed. When `approved`, the mission goes on with a turn: `StreamEvent`s and a `TurnComplete` follow. |
 
 #### `DaemonLifecycleEvent` (daemon → frontend, separate from `DaemonMessage`)
 
@@ -137,6 +137,11 @@ terminal frame (`SessionStarted`, `TurnComplete`, or `Error`) plus
 zero or more intermediate `StreamEvent` frames between
 `SubmitInput` and `TurnComplete`. A frontend that receives `Error`
 in response to `StartSession` knows the session was not created.
+
+While a turn runs the daemon also reads `CancelTurn`, `ResolveApproval` and
+`Query`, and answers a query at once (so between two `StreamEvent`s) unless a
+change sent before it is still waiting. Every other message waits for the end
+of the turn, in order.
 
 Error codes are short string tags, not numeric. Phase 16 defines:
 

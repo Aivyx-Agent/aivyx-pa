@@ -281,7 +281,8 @@ impl PersistentPersonaLog {
     pub async fn append(&self, delta: PersonaDelta) -> Result<u64, PersonaChainError> {
         let seq = self.chain.append(delta)?;
         let entries = self.chain.entries();
-        let last = entries.last().expect("just appended");
+        // By number: another append may have landed since.
+        let last = entries.iter().rfind(|e| e.seq == seq).expect("just appended");
         let key = seq.to_be_bytes();
         let value = serde_json::to_vec(last)
             .map_err(|e| PersonaChainError::Serialize(e.to_string()))?;

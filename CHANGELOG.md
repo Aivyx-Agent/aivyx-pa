@@ -97,6 +97,23 @@ All notable changes to Aivyx are recorded here. This project adheres to
   in pieces is read whole.
 - `webhook.create` and `webhook.list` give the address with your `webhook_port`.
 - `file_watch.create` refuses a path that could never fire.
+- The Studio's other pages no longer wait for PA to finish its reply, nor for an
+  approved step to end.
+- After a mission's gate was approved in a chat or the terminal session, every
+  later message got the answer to the one before it. What the mission did next is
+  now shown.
+- One error from the daemon no longer comes back for every message after it.
+- Notifications in the Studio and `aivyx-pa notify history` show the newest; they
+  showed the oldest.
+- A persona proposal you had already approved or rejected could still be applied
+  again.
+- After a crash PA says which sessions and turns were cut off; the list was
+  always empty. The first command after one no longer reports a failure for
+  something that worked, `aivyx-pa daemon stop` among them.
+- What PA learns about which tools and skills help comes from the turn itself,
+  not from routines or chats that ran at the same time.
+- Memory search leaves out internal records when it falls back to keywords.
+- PA no longer grows a little with every command and Studio page opened.
 
 ### Security
 

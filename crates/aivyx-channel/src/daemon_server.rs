@@ -977,13 +977,16 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
     let _studio_status_guard = StudioStatusGuard(socket_path.to_path_buf());
 
     // Crash-recovery detection (Phase 41 Task 4).
-    let state_path = socket_path.with_extension("state");
+    let state_path: Arc<Path> = socket_path.with_extension("state").into();
     let recovery_notice = detect_crash_recovery(&state_path);
     if let Some(ref stale) = recovery_notice {
         eprintln!(
             "aivyx-pa daemon: detected unclean shutdown (pid {}, started at {}). \
              Lost sessions: {:?}, lost turns: {:?}",
-            stale.pid, stale.started_at, stale.sessions, stale.in_flight_turns,
+            stale.pid,
+            stale.started_at,
+            stale.sessions.iter().map(|s| s.session_id.as_str()).collect::<Vec<_>>(),
+            stale.in_flight_turns,
         );
     }
     let _state_guard = StateGuard::write(&state_path)?;
@@ -1854,7 +1857,9 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
     let notify_targets = Arc::new(notify_targets);
     let pending_recovery: Arc<std::sync::Mutex<Option<DaemonState>>> =
         Arc::new(std::sync::Mutex::new(recovery_notice));
-    let mut handles = Vec::new();
+    // A finished connection is let go at the next one: keeping every handle
+    // until shutdown grew the daemon with each `aivyx-pa` command.
+    let mut connections = tokio::task::JoinSet::new();
 
     // Piece C (2026-08-23) — build the daemon's own per-channel-type
     // `/team run` authorization once at startup, re-reading the same
@@ -1924,6 +1929,9 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
                     Ok(conn) => conn,
                     Err(e) => {
                         eprintln!("aivyx-pa daemon: accept error: {e}");
+                        // Out of file descriptors, say: accepting again at
+                        // once would spin until one is free.
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                         continue;
                     }
                 }
@@ -1943,6 +1951,7 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
             notify_targets: Arc::clone(&notify_targets),
             pending_recovery: Arc::clone(&pending_recovery),
             daemon_state: Arc::clone(&daemon_state),
+            state_path: Some(Arc::clone(&state_path)),
             audit_log: audit_log.clone(),
             profile: Arc::clone(&profile),
             persona_log: persona_log.clone(),
@@ -2002,7 +2011,8 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
             card_unlock: card_unlock.clone(),
         };
 
-        let handle = tokio::spawn(async move {
+        while connections.try_join_next().is_some() {}
+        connections.spawn(async move {
             if let Err(e) = handle_connection(ctx).await {
                 // Backlog #4: a clean client hang-up (CLI query finishing
                 // and dropping the socket) is an expected lifecycle event,
@@ -2012,12 +2022,9 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
                 }
             }
         });
-        handles.push(handle);
     }
 
-    for h in handles {
-        let _ = h.await;
-    }
+    while connections.join_next().await.is_some() {}
 
     Ok(())
 }
@@ -2173,6 +2180,8 @@ struct ConnectionContext {
     notify_targets: Arc<Vec<aivyx_config::NotifyTargetConfig>>,
     pending_recovery: Arc<std::sync::Mutex<Option<DaemonState>>>,
     daemon_state: Arc<std::sync::Mutex<DaemonState>>,
+    /// Where `daemon_state` is kept for the next start to find after a crash.
+    state_path: Option<Arc<Path>>,
     audit_log: Option<Arc<PersistentAuditLog>>,
     /// Phase 58 — operator-declared Profile snapshot for
     /// `Query::GetProfile`. Cloned-per-connection so the handler
@@ -2349,6 +2358,7 @@ struct ConnectionContext {
 
 /// A playbook run answered on its own task, so its connection keeps
 /// answering chat, queries and approvals while it runs (B5).
+#[derive(Clone)]
 struct PlaybookRunTask {
     library: Option<Arc<crate::playbooks::PlaybookLibrary>>,
     tool_descriptors: Arc<[ToolDescriptor]>,
@@ -2373,6 +2383,7 @@ fn spawn_playbook_run(
     id: String,
     payload: QueryPayload,
     task: PlaybookRunTask,
+    running: Arc<std::sync::atomic::AtomicBool>,
     done: tokio::sync::mpsc::UnboundedSender<(String, QueryResponsePayload)>,
 ) {
     let run = tokio::spawn(async move {
@@ -2409,6 +2420,7 @@ fn spawn_playbook_run(
                 message: "the playbook run stopped unexpectedly".into(),
             },
         };
+        running.store(false, std::sync::atomic::Ordering::SeqCst);
         let _ = done.send((id, answer));
     });
 }
@@ -2455,7 +2467,36 @@ async fn soul_conflicts(
     QueryResponsePayload::SoulConflicts { conflicts }
 }
 
+/// The entries of the turns `session` ran. Turns of other sessions (a
+/// routine, a chat) land in the same stretch of the log, and what they did
+/// says nothing about this one.
+fn entries_of_session(
+    entries: Vec<aivyx_audit::SignedEntry>,
+    session: aivyx_core::SessionId,
+) -> Vec<aivyx_audit::SignedEntry> {
+    use aivyx_audit::AuditEvent;
+    let turns: std::collections::HashSet<aivyx_core::TurnId> = entries
+        .iter()
+        .filter_map(|e| match &e.event {
+            AuditEvent::TurnStarted { turn_id, session_id, .. } if *session_id == session => {
+                Some(*turn_id)
+            }
+            _ => None,
+        })
+        .collect();
+    entries
+        .into_iter()
+        .filter(|e| match &e.event {
+            AuditEvent::ToolCall { turn_id, .. } | AuditEvent::SkillInvocation { turn_id, .. } => {
+                turns.contains(turn_id)
+            }
+            _ => false,
+        })
+        .collect()
+}
+
 /// What a conflict check needs, owned by its task.
+#[derive(Clone)]
 struct ConflictCheck {
     memory: Option<Arc<dyn aivyx_memory::Memory>>,
     persona: crate::persona::SharedEffectivePersona,
@@ -2491,7 +2532,109 @@ fn spawn_conflict_check(
     });
 }
 
+type QueryAnswer<'a> = futures_util::future::BoxFuture<'a, QueryResponsePayload>;
+
+/// How one connection's queries are answered: most in place, by `answer`; the
+/// ones that can take minutes on tasks of their own, whose answers come back
+/// on `done`.
+struct Queries<'a> {
+    answer: Box<dyn Fn(QueryPayload) -> QueryAnswer<'a> + Send + Sync + 'a>,
+    done: tokio::sync::mpsc::UnboundedReceiver<(String, QueryResponsePayload)>,
+    done_tx: tokio::sync::mpsc::UnboundedSender<(String, QueryResponsePayload)>,
+    /// One playbook run at a time per connection.
+    playbook_running: Arc<std::sync::atomic::AtomicBool>,
+    /// Approved parked steps being carried out. `handle_connection` waits for
+    /// them: stopping PA must not cut one off.
+    steps: &'a std::sync::Mutex<tokio::task::JoinSet<()>>,
+    playbook: PlaybookRunTask,
+    check: ConflictCheck,
+    parker: Option<Arc<crate::parked_steps::StepParker>>,
+}
+
+impl Queries<'_> {
+    /// Starts a query that has a task of its own; any other comes back, for
+    /// `answer`.
+    fn start(&self, id: String, payload: QueryPayload) -> Option<(String, QueryPayload)> {
+        use std::sync::atomic::Ordering;
+        match &payload {
+            QueryPayload::GetMemoryConflicts | QueryPayload::GetSoulConflicts => {
+                let of_memory = matches!(payload, QueryPayload::GetMemoryConflicts);
+                spawn_conflict_check(id, of_memory, self.check.clone(), self.done_tx.clone());
+                None
+            }
+            // A second run while one goes is refused.
+            QueryPayload::PlaybookRun { .. } => {
+                if self.playbook_running.swap(true, Ordering::SeqCst) {
+                    let busy = QueryResponsePayload::QueryError {
+                        code: PLAYBOOK_RUN_BUSY.into(),
+                        message: "a playbook is already running on this connection; wait for \
+                                  its report"
+                            .into(),
+                    };
+                    let _ = self.done_tx.send((id, busy));
+                } else {
+                    spawn_playbook_run(
+                        id,
+                        payload,
+                        self.playbook.clone(),
+                        Arc::clone(&self.playbook_running),
+                        self.done_tx.clone(),
+                    );
+                }
+                None
+            }
+            // Approving one carries it out, for as long as its command takes.
+            QueryPayload::ResolveParkedStep { .. } => {
+                let parker = self.parker.clone();
+                let agent = Arc::clone(&self.playbook.agent);
+                let channel_factory = Arc::clone(&self.playbook.channel_factory);
+                let done = self.done_tx.clone();
+                let mut steps = self.steps.lock().unwrap_or_else(|e| e.into_inner());
+                while steps.try_join_next().is_some() {}
+                steps.spawn(async move {
+                    if let Some(answer) = crate::parked_steps::handle_parked_query(
+                        &payload,
+                        parker.as_deref(),
+                        &agent,
+                        &channel_factory,
+                    )
+                    .await
+                    {
+                        let _ = done.send((id, answer));
+                    }
+                });
+                None
+            }
+            _ => Some((id, payload)),
+        }
+    }
+}
+
+/// Whether a query that arrives while a turn runs is answered at once. Not
+/// one that sets something for the turns after this one, and not one behind a
+/// change that is itself waiting: its answer would miss that change.
+fn answered_mid_turn(
+    payload: &QueryPayload,
+    waiting: &std::collections::VecDeque<FrontendMessage>,
+) -> bool {
+    !matches!(
+        payload,
+        QueryPayload::SetRoutingPin { .. } | QueryPayload::AllowSharedEscalation { .. }
+    ) && waiting.iter().all(|m| matches!(m, FrontendMessage::SubmitInput { .. }))
+}
+
 async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
+    let steps = std::sync::Mutex::new(tokio::task::JoinSet::new());
+    let result = serve_connection(ctx, &steps).await;
+    let mut steps = steps.into_inner().unwrap_or_else(|e| e.into_inner());
+    while steps.join_next().await.is_some() {}
+    result
+}
+
+async fn serve_connection(
+    ctx: ConnectionContext,
+    steps: &std::sync::Mutex<tokio::task::JoinSet<()>>,
+) -> Result<(), DaemonError> {
     let ConnectionContext {
         stream,
         agent,
@@ -2502,6 +2645,7 @@ async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
         notify_targets,
         pending_recovery,
         daemon_state,
+        state_path,
         audit_log,
         profile,
         persona_log,
@@ -2589,7 +2733,7 @@ async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
     let mut channel: Option<Arc<dyn ChannelContext + Send + Sync>> = None;
     // Sessions screen — every session this connection starts is listed
     // until the connection ends (see `SessionRegistration`).
-    let mut registration = SessionRegistration::new(Arc::clone(&daemon_state));
+    let mut registration = SessionRegistration::new(Arc::clone(&daemon_state), state_path.clone());
 
     // Chat approvals — frames are decoded by a reader task, so a running
     // turn can still see `CancelTurn` / `ResolveApproval` (`drive_turn`);
@@ -2636,17 +2780,180 @@ async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
     });
     let mut deferred: std::collections::VecDeque<FrontendMessage> = Default::default();
     let mut approvals_enabled = false;
-    // Playbooks (B5) — a `PlaybookRun` runs on its own task (see
-    // `spawn_playbook_run`) and its answer comes back here to be written;
-    // one run at a time per connection. Any way out of this function also
-    // cancels a run still going.
-    let (run_done_tx, mut run_done) =
-        tokio::sync::mpsc::unbounded_channel::<(String, QueryResponsePayload)>();
-    let mut playbook_running = false;
-    // Conflict checks come back the same way; see `spawn_conflict_check`.
-    let (check_done_tx, mut check_done) =
-        tokio::sync::mpsc::unbounded_channel::<(String, QueryResponsePayload)>();
     let _cancel_run_on_exit = connection_gone.clone().drop_guard();
+    // Answers one query. Shared by the loop below and by a running turn
+    // (`drive_turn`), so the Studio's other pages don't wait for the reply.
+    let answer_query = |payload: QueryPayload| -> QueryAnswer<'_> {
+        Box::pin(async {
+            let payload = payload;
+            if matches!(payload, QueryPayload::GetBriefing) {
+                // Command Center — answered here, not by
+                // `handle_query`, because only the
+                // connection loop holds the activity clock.
+                let now = crate::activity::now_unix();
+                let sources = crate::briefing::BriefingSources {
+                    mission_store: mission_store.as_deref(),
+                    schedule_store: schedule_store.as_deref(),
+                    audit_log: audit_log.as_deref(),
+                    persona_proposals: persona_proposal_log.as_deref(),
+                    team_missions: team_missions.as_ref(),
+                    parked: step_parker.as_deref(),
+                    reminders: reminder_store.as_ref(),
+                    memory: memory.as_ref(),
+                    pricing: &pricing,
+                    audit_cache: Some(&audit_facts_cache),
+                };
+                let facts = crate::briefing::gather(
+                    &sources,
+                    activity.snapshot().last_here(now),
+                    now,
+                )
+                .await;
+                QueryResponsePayload::Briefing {
+                    briefing: crate::briefing::compose(&facts, now),
+                }
+            } else if let Some(r) = crate::parked_steps::handle_parked_query(
+                &payload,
+                step_parker.as_deref(),
+                &agent,
+                &channel_factory,
+            )
+            .await
+            {
+                r
+            } else if let Some(r) =
+                crate::board::ipc::handle_board_query(
+                    &payload,
+                    board.as_deref(),
+                    board_heartbeat.as_ref(),
+                )
+                    .await
+            {
+                r
+            } else if let Some(r) =
+                crate::user_secrets::ipc::handle_secret_query(
+                    &payload,
+                    user_secrets.as_ref(),
+                    &secret_catalog,
+                    audit_log.as_deref(),
+                )
+                .await
+            {
+                r
+            } else if let Some(r) =
+                crate::field_notes::ipc::handle_notes_query(
+                    &payload,
+                    field_notes_store.as_ref(),
+                    user_secrets.as_ref(),
+                    &notes_catalog,
+                    audit_log.as_deref(),
+                )
+                .await
+            {
+                r
+            } else if let Some(r) =
+                crate::playbooks::ipc::handle_playbook_query(
+                    &payload,
+                    crate::playbooks::ipc::PlaybookQueryCtx {
+                        library: playbooks.as_deref(),
+                        known_tool: &|t: &str| {
+                            tool_descriptors.iter().any(|d| d.name == t)
+                        },
+                        agent: &agent,
+                        channel_factory: &channel_factory,
+                        audit: audit_log.as_deref(),
+                        call_log: playbook_calls.as_deref(),
+                        secrets: user_secrets.as_ref(),
+                        // A run never gets here (`spawn_playbook_run`).
+                        cancel: connection_gone.child_token(),
+                    },
+                )
+                .await
+            {
+                r
+            } else {
+                handle_query(
+                    payload,
+                    &daemon_state,
+                    mission_store.as_deref(),
+                    schedule_store.as_deref(),
+                    notify_targets.as_slice(),
+                    audit_log.as_deref(),
+                    &profile,
+                    persona_log.as_deref(),
+                    &shared_persona,
+                    persona_proposal_log.as_deref(),
+                    memory.as_ref(),
+                    embedding_provider.as_ref(),
+                    recall_log.as_ref(),
+                    helpfulness_ledger.as_ref(),
+                    cooccurrence_ledger.as_ref(),
+                    wiki_store.as_ref(),
+                    graph_store.as_ref(),
+                    conflict_dismissals.as_ref(),
+                    skill_effectiveness_ledger.as_ref(),
+                    correction_ledger.as_ref(),
+                    persona_selection_stat.as_ref(),
+                    recall_cluster_stat.as_ref(),
+                    proactive_stat.as_ref(),
+                    persona_lifecycle_stat.as_ref(),
+                    persona_consolidation_stat.as_ref(),
+                    correction_consolidation_stat.as_ref(),
+                    correction_judgment_stat.as_ref(),
+                    recall_judgment_stat.as_ref(),
+                    recall_feedback_config.as_ref(),
+                    &cadence_stats,
+                    &tool_descriptors,
+                    tool_relevance_ledger.as_ref(),
+                    loop_backlog.as_ref(),
+                    loop_state.as_ref(),
+                    loop_config.as_ref(),
+                    team_missions.as_ref(),
+                    config_toml_path.as_deref(),
+                    role_override.as_deref(),
+                    team_config_write_path.as_deref(),
+                    &document_roots,
+                    seed_draft_llm.as_ref(),
+                    comfyui_base_url.as_deref(),
+                    reminder_store.as_ref(),
+                    routing_guard.as_deref(),
+                    routed.as_deref(),
+                    audit_log.as_deref(),
+                )
+                .await
+            }
+        })
+    };
+    // Playbooks (B5) — a run, a conflict check and an approved parked step
+    // each go on a task of their own, and their answers come back here to be
+    // written. Any way out of this function also cancels a playbook run.
+    let (done_tx, done) =
+        tokio::sync::mpsc::unbounded_channel::<(String, QueryResponsePayload)>();
+    let mut queries = Queries {
+        answer: Box::new(answer_query),
+        done,
+        done_tx,
+        playbook_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        steps,
+        playbook: PlaybookRunTask {
+            library: playbooks.clone(),
+            tool_descriptors: Arc::clone(&tool_descriptors),
+            agent: Arc::clone(&agent),
+            channel_factory: Arc::clone(&channel_factory),
+            audit_log: audit_log.clone(),
+            call_log: playbook_calls.clone(),
+            user_secrets: user_secrets.clone(),
+            cancel: connection_gone.clone(),
+        },
+        check: ConflictCheck {
+            memory: memory.clone(),
+            persona: shared_persona.clone(),
+            llm: seed_draft_llm.clone(),
+            dismissals: conflict_dismissals.clone(),
+            gone: connection_gone.clone(),
+        },
+        parker: step_parker.clone(),
+    };
 
     loop {
         let next = match deferred.pop_front() {
@@ -2656,13 +2963,7 @@ async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
                     Some(f) => f,
                     None => break, // Frontend disconnected.
                 },
-                Some((id, payload)) = run_done.recv() => {
-                    playbook_running = false;
-                    let frame = encode_frame(&DaemonMessage::QueryResponse { id, payload })?;
-                    writer.write_all(&frame).await?;
-                    continue;
-                }
-                Some((id, payload)) = check_done.recv() => {
+                Some((id, payload)) = queries.done.recv() => {
                     let frame = encode_frame(&DaemonMessage::QueryResponse { id, payload })?;
                     writer.write_all(&frame).await?;
                     continue;
@@ -2878,9 +3179,9 @@ async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
 
                             // Track in-flight turn in daemon state.
                             let turn_key = format!("{sid}:turn");
-                            if let Ok(mut st) = daemon_state.lock() {
+                            update_state(&daemon_state, state_path.as_deref(), |st| {
                                 st.in_flight_turns.push(turn_key.clone());
-                            }
+                            });
 
                             // Someone the operator didn't vouch for must not
                             // shape the persona.
@@ -2910,21 +3211,28 @@ async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
                             // (via `entries_range(pre_len, len -
                             // pre_len)`) without locking.
                             let audit_pre_turn_len = audit_log.as_ref().map(|l| l.len());
+                            let turn_session = bridge.session_id();
 
                             let desk = bridge.approvals.clone();
+                            let turn_writer = Arc::clone(&bridge.writer);
                             let outcome = drive_turn(
                                 agent.turn(msg, &bridge),
                                 &mut frames,
                                 &mut deferred,
                                 channel.as_ref(),
                                 desk.as_deref(),
+                                &mut queries,
+                                &turn_writer,
                             )
                             .await;
+                            drop(turn_writer);
+
+                            let audit_post_turn_len = audit_log.as_ref().map_or(0, |l| l.len());
 
                             // Turn completed — remove from in-flight.
-                            if let Ok(mut st) = daemon_state.lock() {
+                            update_state(&daemon_state, state_path.as_deref(), |st| {
                                 st.in_flight_turns.retain(|t| t != &turn_key);
-                            }
+                            });
 
                             // Phase 86 — record the completed turn
                             // (user input → assistant final) into the
@@ -2966,15 +3274,14 @@ async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
                                     let ledger_clone = Arc::clone(ledger);
                                     let audit_clone = Arc::clone(audit);
                                     tokio::spawn(async move {
-                                        let head = audit_clone.len();
-                                        let limit = head.saturating_sub(pre_len);
+                                        let limit = audit_post_turn_len.saturating_sub(pre_len);
                                         if limit == 0 {
                                             return;
                                         }
                                         let entries = match audit_clone
                                             .entries_range(pre_len as u64, limit)
                                         {
-                                            Ok(e) => e,
+                                            Ok(e) => entries_of_session(e, turn_session),
                                             Err(e) => {
                                                 eprintln!(
                                                     "aivyx-pa tool-relevance: \
@@ -3017,14 +3324,13 @@ async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
                                 let ledger_clone = Arc::clone(skill_ledger);
                                 let audit_clone = Arc::clone(audit);
                                 tokio::spawn(async move {
-                                    let head = audit_clone.len();
-                                    let limit = head.saturating_sub(pre_len);
+                                    let limit = audit_post_turn_len.saturating_sub(pre_len);
                                     if limit == 0 {
                                         return;
                                     }
                                     let entries =
                                         match audit_clone.entries_range(pre_len as u64, limit) {
-                                            Ok(e) => e,
+                                            Ok(e) => entries_of_session(e, turn_session),
                                             Err(_) => return,
                                         };
                                     let now_secs = std::time::SystemTime::now()
@@ -3269,12 +3575,19 @@ async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
                                         writer.write_all(&frame).await?;
                                     }
                                     Err(e) => {
-                                        let err = DaemonMessage::Error {
-                                            code: "gate_create_failed".into(),
-                                            message: format!("failed to create gate: {e}"),
+                                        // A line of the turn, not an `Error`:
+                                        // that is an answer of its own, and the
+                                        // `TurnComplete` below would be taken
+                                        // for the answer to the next message.
+                                        let note = DaemonMessage::StreamEvent {
+                                            session_id: sid.clone(),
+                                            event: StreamEventPayload::Status {
+                                                status: format!(
+                                                    "couldn't ask for approval of the mission: {e}"
+                                                ),
+                                            },
                                         };
-                                        let frame = encode_frame(&err).unwrap_or_default();
-                                        let _ = writer.write_all(&frame).await;
+                                        writer.write_all(&encode_frame(&note)?).await?;
                                     }
                                 }
                             }
@@ -3418,11 +3731,14 @@ async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
                                             let resume_text = format!(
                                                 "Gate {gate_id} approved — continue mission {mission_id}"
                                             );
-                                            let msg = Message::text(
-                                                aivyx_core::SessionId::new(),
-                                                resume_text,
-                                            );
                                             let sid = session_id.clone().unwrap_or_default();
+                                            // The conversation's own session, as
+                                            // the bridge reports it.
+                                            let session = sid
+                                                .parse::<uuid::Uuid>()
+                                                .map(aivyx_core::SessionId)
+                                                .unwrap_or_else(|_| ch.session_id());
+                                            let msg = Message::text(session, resume_text);
                                             // Routing visibility B1 — as a
                                             // SubmitInput turn does.
                                             let routing_key =
@@ -3450,14 +3766,18 @@ async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
                                             bridge.reset_cancellation();
 
                                             let desk = bridge.approvals.clone();
+                                            let turn_writer = Arc::clone(&bridge.writer);
                                             let resume_outcome = drive_turn(
                                                 agent.turn(msg, &bridge),
                                                 &mut frames,
                                                 &mut deferred,
                                                 channel.as_ref(),
                                                 desk.as_deref(),
+                                                &mut queries,
+                                                &turn_writer,
                                             )
                                             .await;
+                                            drop(turn_writer);
 
                                             writer = Arc::try_unwrap(bridge.writer)
                                                 .map_err(|_| {
@@ -3537,202 +3857,14 @@ async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
                             writer.write_all(&frame).await?;
                         }
                         FrontendMessage::Query { id, payload } => {
-                            let of_memory = matches!(payload, QueryPayload::GetMemoryConflicts);
-                            if of_memory || matches!(payload, QueryPayload::GetSoulConflicts) {
-                                spawn_conflict_check(
-                                    id,
-                                    of_memory,
-                                    ConflictCheck {
-                                        memory: memory.clone(),
-                                        persona: shared_persona.clone(),
-                                        llm: seed_draft_llm.clone(),
-                                        dismissals: conflict_dismissals.clone(),
-                                        gone: connection_gone.child_token(),
-                                    },
-                                    check_done_tx.clone(),
-                                );
-                                continue;
-                            }
-                            // Playbooks (B5) — a run is answered from its
-                            // own task, so this connection keeps answering;
-                            // a second run while one goes is refused.
-                            if matches!(payload, QueryPayload::PlaybookRun { .. }) {
-                                if playbook_running {
-                                    let resp = DaemonMessage::QueryResponse {
-                                        id,
-                                        payload: QueryResponsePayload::QueryError {
-                                            code: PLAYBOOK_RUN_BUSY.into(),
-                                            message: "a playbook is already running on this \
-                                                      connection; wait for its report"
-                                                .into(),
-                                        },
-                                    };
-                                    writer.write_all(&encode_frame(&resp)?).await?;
-                                } else {
-                                    playbook_running = true;
-                                    spawn_playbook_run(
-                                        id,
-                                        payload,
-                                        PlaybookRunTask {
-                                            library: playbooks.clone(),
-                                            tool_descriptors: Arc::clone(&tool_descriptors),
-                                            agent: Arc::clone(&agent),
-                                            channel_factory: Arc::clone(&channel_factory),
-                                            audit_log: audit_log.clone(),
-                                            call_log: playbook_calls.clone(),
-                                            user_secrets: user_secrets.clone(),
-                                            cancel: connection_gone.child_token(),
-                                        },
-                                        run_done_tx.clone(),
-                                    );
-                                }
-                                continue;
-                            }
                             // Phase 47 — inspection queries. Read-only; no
                             // capability check (IPC socket auth is the
                             // authorization boundary, per Q2).
-                            let response_payload = if matches!(payload, QueryPayload::GetBriefing) {
-                                // Command Center — answered here, not by
-                                // `handle_query`, because only the
-                                // connection loop holds the activity clock.
-                                let now = crate::activity::now_unix();
-                                let sources = crate::briefing::BriefingSources {
-                                    mission_store: mission_store.as_deref(),
-                                    schedule_store: schedule_store.as_deref(),
-                                    audit_log: audit_log.as_deref(),
-                                    persona_proposals: persona_proposal_log.as_deref(),
-                                    team_missions: team_missions.as_ref(),
-                                    parked: step_parker.as_deref(),
-                                    reminders: reminder_store.as_ref(),
-                                    memory: memory.as_ref(),
-                                    pricing: &pricing,
-                                    audit_cache: Some(&audit_facts_cache),
-                                };
-                                let facts = crate::briefing::gather(
-                                    &sources,
-                                    activity.snapshot().last_here(now),
-                                    now,
-                                )
-                                .await;
-                                QueryResponsePayload::Briefing {
-                                    briefing: crate::briefing::compose(&facts, now),
-                                }
-                            } else if let Some(r) = crate::parked_steps::handle_parked_query(
-                                &payload,
-                                step_parker.as_deref(),
-                                &agent,
-                                &channel_factory,
-                            )
-                            .await
-                            {
-                                r
-                            } else if let Some(r) =
-                                crate::board::ipc::handle_board_query(
-                                    &payload,
-                                    board.as_deref(),
-                                    board_heartbeat.as_ref(),
-                                )
-                                    .await
-                            {
-                                r
-                            } else if let Some(r) =
-                                crate::user_secrets::ipc::handle_secret_query(
-                                    &payload,
-                                    user_secrets.as_ref(),
-                                    &secret_catalog,
-                                    audit_log.as_deref(),
-                                )
-                                .await
-                            {
-                                r
-                            } else if let Some(r) =
-                                crate::field_notes::ipc::handle_notes_query(
-                                    &payload,
-                                    field_notes_store.as_ref(),
-                                    user_secrets.as_ref(),
-                                    &notes_catalog,
-                                    audit_log.as_deref(),
-                                )
-                                .await
-                            {
-                                r
-                            } else if let Some(r) =
-                                crate::playbooks::ipc::handle_playbook_query(
-                                    &payload,
-                                    crate::playbooks::ipc::PlaybookQueryCtx {
-                                        library: playbooks.as_deref(),
-                                        known_tool: &|t: &str| {
-                                            tool_descriptors.iter().any(|d| d.name == t)
-                                        },
-                                        agent: &agent,
-                                        channel_factory: &channel_factory,
-                                        audit: audit_log.as_deref(),
-                                        call_log: playbook_calls.as_deref(),
-                                        secrets: user_secrets.as_ref(),
-                                        // A run never gets here (`spawn_playbook_run`).
-                                        cancel: connection_gone.child_token(),
-                                    },
-                                )
-                                .await
-                            {
-                                r
-                            } else {
-                                handle_query(
-                                    payload,
-                                    &daemon_state,
-                                    mission_store.as_deref(),
-                                    schedule_store.as_deref(),
-                                    notify_targets.as_slice(),
-                                    audit_log.as_deref(),
-                                    &profile,
-                                    persona_log.as_deref(),
-                                    &shared_persona,
-                                    persona_proposal_log.as_deref(),
-                                    memory.as_ref(),
-                                    embedding_provider.as_ref(),
-                                    recall_log.as_ref(),
-                                    helpfulness_ledger.as_ref(),
-                                    cooccurrence_ledger.as_ref(),
-                                    wiki_store.as_ref(),
-                                    graph_store.as_ref(),
-                                    conflict_dismissals.as_ref(),
-                                    skill_effectiveness_ledger.as_ref(),
-                                    correction_ledger.as_ref(),
-                                    persona_selection_stat.as_ref(),
-                                    recall_cluster_stat.as_ref(),
-                                    proactive_stat.as_ref(),
-                                    persona_lifecycle_stat.as_ref(),
-                                    persona_consolidation_stat.as_ref(),
-                                    correction_consolidation_stat.as_ref(),
-                                    correction_judgment_stat.as_ref(),
-                                    recall_judgment_stat.as_ref(),
-                                    recall_feedback_config.as_ref(),
-                                    &cadence_stats,
-                                    &tool_descriptors,
-                                    tool_relevance_ledger.as_ref(),
-                                    loop_backlog.as_ref(),
-                                    loop_state.as_ref(),
-                                    loop_config.as_ref(),
-                                    team_missions.as_ref(),
-                                    config_toml_path.as_deref(),
-                                    role_override.as_deref(),
-                                    team_config_write_path.as_deref(),
-                                    &document_roots,
-                                    seed_draft_llm.as_ref(),
-                                    comfyui_base_url.as_deref(),
-                                    reminder_store.as_ref(),
-                                    routing_guard.as_deref(),
-                                    routed.as_deref(),
-                                    audit_log.as_deref(),
-                                )
-                                .await
-                            };
-                            let resp = DaemonMessage::QueryResponse {
-                                id,
-                                payload: response_payload,
-                            };
-                            let frame = encode_frame(&resp)?;
-                            writer.write_all(&frame).await?;
+                            if let Some((id, payload)) = queries.start(id, payload) {
+                                let payload = (queries.answer)(payload).await;
+                                let resp = DaemonMessage::QueryResponse { id, payload };
+                                writer.write_all(&encode_frame(&resp)?).await?;
+                            }
                         }
                         FrontendMessage::RevertPersonaDelta {
                             id,
@@ -4713,6 +4845,7 @@ async fn run_single_connection_daemon(
         notify_targets: Arc::new(Vec::new()),
         pending_recovery: no_recovery,
         daemon_state: empty_state,
+        state_path: None,
         audit_log: None,
         profile: Arc::new(aivyx_config::Profile::default()),
         persona_log: None,
@@ -5110,19 +5243,18 @@ pub struct SessionRecord {
 /// closed Studio tab stayed listed), `Shutdown`, or an I/O error.
 struct SessionRegistration {
     state: Arc<std::sync::Mutex<DaemonState>>,
+    state_path: Option<Arc<Path>>,
     session_ids: Vec<String>,
 }
 
 impl SessionRegistration {
-    fn new(state: Arc<std::sync::Mutex<DaemonState>>) -> Self {
-        Self { state, session_ids: Vec::new() }
+    fn new(state: Arc<std::sync::Mutex<DaemonState>>, state_path: Option<Arc<Path>>) -> Self {
+        Self { state, state_path, session_ids: Vec::new() }
     }
 
     fn register(&mut self, record: SessionRecord) {
         self.session_ids.push(record.session_id.clone());
-        if let Ok(mut st) = self.state.lock() {
-            st.sessions.push(record);
-        }
+        update_state(&self.state, self.state_path.as_deref(), |st| st.sessions.push(record));
     }
 }
 
@@ -5131,9 +5263,9 @@ impl Drop for SessionRegistration {
         if self.session_ids.is_empty() {
             return;
         }
-        if let Ok(mut st) = self.state.lock() {
+        update_state(&self.state, self.state_path.as_deref(), |st| {
             st.sessions.retain(|s| !self.session_ids.contains(&s.session_id));
-        }
+        });
     }
 }
 
@@ -5210,10 +5342,31 @@ impl StateGuard {
     fn persist(path: &Path, state: &DaemonState) -> Result<(), DaemonError> {
         let json = serde_json::to_string_pretty(state)
             .map_err(|e| DaemonError::Internal(format!("serialize state: {e}")))?;
-        std::fs::write(path, json).map_err(|source| DaemonError::PidFile {
-            path: path.display().to_string(),
-            source,
-        })
+        // Beside it, then renamed: a crash during the write leaves the last
+        // whole one.
+        let staging = path.with_extension("state.tmp");
+        std::fs::write(&staging, json)
+            .and_then(|()| std::fs::rename(&staging, path))
+            .map_err(|source| DaemonError::PidFile {
+                path: path.display().to_string(),
+                source,
+            })
+    }
+}
+
+/// Changes the live state and, when there is a file for it, writes it there,
+/// so what a crash leaves behind names the sessions and turns it cut off.
+fn update_state(
+    state: &std::sync::Mutex<DaemonState>,
+    path: Option<&Path>,
+    change: impl FnOnce(&mut DaemonState),
+) {
+    let Ok(mut st) = state.lock() else { return };
+    change(&mut st);
+    if let Some(path) = path
+        && let Err(e) = StateGuard::persist(path, &st)
+    {
+        eprintln!("aivyx-pa daemon: couldn't record its sessions: {e}");
     }
 }
 
@@ -6370,13 +6523,8 @@ async fn handle_query(
             let total_len = matches.len() as u64;
             const HISTORY_QUERY_MAX_LIMIT: u32 = 500;
             let capped = (limit.min(HISTORY_QUERY_MAX_LIMIT)) as usize;
-            let page: Vec<NotificationHistoryEntry> = matches
-                .into_iter()
-                .filter(|e| e.seq >= from_seq)
-                .take(capped)
-                .collect();
             QueryResponsePayload::ListNotificationHistory {
-                entries: page,
+                entries: newest_page(matches, from_seq, capped),
                 total_len,
             }
         }
@@ -6638,11 +6786,12 @@ async fn handle_query(
                     .map(|v| !v.is_empty())
                     .unwrap_or(false);
                 if let (Some(qvec), true) = (qvec, has_vectors) {
-                    return match mem.semantic_search(&qvec, capped).await {
+                    return match mem.semantic_search(&qvec, MEMORY_QUERY_MAX_LIMIT as usize).await {
                         Ok(matches) => QueryResponsePayload::SearchMemory {
                             matches: matches
                                 .into_iter()
                                 .filter(|m| !crate::prune_sink::is_internal_topic(&m.topic))
+                                .take(capped)
                                 .map(memory_entry_summary)
                                 .collect(),
                             fell_back_to_keyword: false,
@@ -6654,9 +6803,14 @@ async fn handle_query(
                     };
                 }
                 // Fallback to keyword, flagged.
-                return match mem.search(&query, capped).await {
+                return match mem.search(&query, MEMORY_QUERY_MAX_LIMIT as usize).await {
                     Ok(matches) => QueryResponsePayload::SearchMemory {
-                        matches: matches.into_iter().map(memory_entry_summary).collect(),
+                        matches: matches
+                            .into_iter()
+                            .filter(|m| !crate::prune_sink::is_internal_topic(&m.topic))
+                            .take(capped)
+                            .map(memory_entry_summary)
+                            .collect(),
                         fell_back_to_keyword: true,
                     },
                     Err(e) => QueryResponsePayload::QueryError {
@@ -6667,11 +6821,12 @@ async fn handle_query(
             }
 
             // Keyword path (default; no behavior change).
-            match mem.search(&query, capped).await {
+            match mem.search(&query, MEMORY_QUERY_MAX_LIMIT as usize).await {
                 Ok(matches) => QueryResponsePayload::SearchMemory {
                     matches: matches
                         .into_iter()
                         .filter(|m| !crate::prune_sink::is_internal_topic(&m.topic))
+                        .take(capped)
                         .map(memory_entry_summary)
                         .collect(),
                     fell_back_to_keyword: false,
@@ -8417,6 +8572,17 @@ async fn build_memory_graph(
     Ok((nodes, edges))
 }
 
+/// The newest `limit` notifications from audit entry `from_seq` on, oldest
+/// first.
+fn newest_page(
+    mut matches: Vec<NotificationHistoryEntry>,
+    from_seq: u64,
+    limit: usize,
+) -> Vec<NotificationHistoryEntry> {
+    matches.retain(|e| e.seq >= from_seq);
+    matches.split_off(matches.len().saturating_sub(limit))
+}
+
 /// Phase 73 — render an `AutoNotifyOutcomeSummary` into
 /// (kind, detail) pair for the wire-format history entry. `kind`
 /// is the stable lowercase label; `detail` carries variant-
@@ -9382,9 +9548,22 @@ async fn resolve_persona_proposal(
 ) -> Result<crate::daemon_ipc::PersonaProposalResolveSuccess, String> {
     let proposal_log = persona_proposal_log
         .ok_or_else(|| "daemon has no persona proposal log configured".to_string())?;
+    // One at a time, and only a pending one: the delta is applied before the
+    // proposal is marked, so a second yes (another window, or a yes after a
+    // no) would change the persona and only then be refused.
+    let _resolving = proposal_log.resolving().await;
     let view = proposal_log
         .get(&proposal_id)
         .ok_or_else(|| format!("unknown proposal id `{proposal_id}`"))?;
+    let already = match view.status {
+        crate::persona_proposal::ProposalStatus::Pending => None,
+        crate::persona_proposal::ProposalStatus::Approved { .. } => Some("approved"),
+        crate::persona_proposal::ProposalStatus::Rejected { .. } => Some("rejected"),
+        crate::persona_proposal::ProposalStatus::Superseded { .. } => Some("superseded"),
+    };
+    if let Some(already) = already {
+        return Err(format!("proposal `{proposal_id}` is already {already}"));
+    }
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -9634,21 +9813,49 @@ fn mission_detail_from_record(record: mission::MissionRecord) -> MissionDetail {
 // ---------------------------------------------------------------------------
 
 /// Run a turn while still serving the connection: `CancelTurn` cancels it,
-/// `ResolveApproval` answers its prompt, a closed connection denies any open
+/// `ResolveApproval` answers its prompt, a query is answered (one at a time,
+/// in order; see `answered_mid_turn`), a closed connection denies any open
 /// prompt (and cancels the turn); every other frame is kept, in order, for
 /// after the turn.
-async fn drive_turn<F: std::future::Future<Output = TurnOutcome>>(
+async fn drive_turn<F, W>(
     turn: F,
     frames: &mut tokio::sync::mpsc::UnboundedReceiver<Result<FrontendMessage, FrameError>>,
     deferred: &mut std::collections::VecDeque<FrontendMessage>,
     channel: Option<&Arc<dyn ChannelContext + Send + Sync>>,
     desk: Option<&crate::approval_desk::ApprovalDesk>,
-) -> TurnOutcome {
+    queries: &mut Queries<'_>,
+    writer: &tokio::sync::Mutex<W>,
+) -> TurnOutcome
+where
+    F: std::future::Future<Output = TurnOutcome>,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    // A client that is gone shows as a closed connection below.
+    let send = |id: String, payload: QueryResponsePayload| async move {
+        if let Ok(frame) = encode_frame(&DaemonMessage::QueryResponse { id, payload }) {
+            let _ = writer.lock().await.write_all(&frame).await;
+        }
+    };
     tokio::pin!(turn);
     let mut open = true;
-    loop {
+    let mut asked: std::collections::VecDeque<(String, QueryPayload)> = Default::default();
+    let mut answering: Option<(String, QueryAnswer<'_>)> = None;
+    let outcome = loop {
+        if answering.is_none()
+            && let Some((id, payload)) = asked.pop_front()
+        {
+            answering = Some((id, (queries.answer)(payload)));
+        }
         tokio::select! {
-            outcome = &mut turn => return outcome,
+            outcome = &mut turn => break outcome,
+            payload = async { answering.as_mut().expect("checked").1.as_mut().await },
+                if answering.is_some() =>
+            {
+                if let Some((id, _)) = answering.take() {
+                    send(id, payload).await;
+                }
+            }
+            Some((id, payload)) = queries.done.recv() => send(id, payload).await,
             f = frames.recv(), if open => match f {
                 Some(Ok(FrontendMessage::CancelTurn { .. })) => {
                     if let Some(ch) = channel {
@@ -9659,6 +9866,11 @@ async fn drive_turn<F: std::future::Future<Output = TurnOutcome>>(
                     if let Some(d) = desk {
                         d.resolve(&request_id, approved, note);
                     }
+                }
+                Some(Ok(FrontendMessage::Query { id, payload }))
+                    if answered_mid_turn(&payload, deferred) =>
+                {
+                    asked.extend(queries.start(id, payload));
                 }
                 Some(Ok(other)) => deferred.push_back(other),
                 Some(Err(_)) | None => {
@@ -9672,7 +9884,15 @@ async fn drive_turn<F: std::future::Future<Output = TurnOutcome>>(
                 }
             },
         }
+    };
+    // The one under way is finished; the rest go first after the turn.
+    if let Some((id, answer)) = answering {
+        send(id, answer.await).await;
     }
+    for (id, payload) in asked.into_iter().rev() {
+        deferred.push_front(FrontendMessage::Query { id, payload });
+    }
+    outcome
 }
 
 struct IpcChannelBridge {
@@ -10665,6 +10885,197 @@ system_prompt = "You are a custom role."
         .await
         .expect_err("must error");
         assert!(err.contains("pp-MISSING"), "{err}");
+    }
+
+    // A second yes, or a yes after a no, used to reach the persona before the
+    // proposal chain refused it.
+    #[tokio::test]
+    async fn a_resolved_proposal_cannot_change_the_persona_again() {
+        use crate::daemon_ipc::PersonaProposalResolution as R;
+        let (persona_log, proposal_log, shared) = open_phase_70_test_logs("twice").await;
+        for id in ["pp-yes", "pp-no"] {
+            proposal_log
+                .append_pending(id.into(), 1_000, "ses-1".into(), pending_op_fixture())
+                .await
+                .unwrap();
+        }
+        let resolve = |id: &str, r: R| {
+            resolve_persona_proposal(
+                Some(proposal_log.as_ref()),
+                Some(persona_log.as_ref()),
+                &shared,
+                "req",
+                id.to_string(),
+                r,
+            )
+        };
+        let (a, b) = tokio::join!(resolve("pp-yes", R::Approve), resolve("pp-yes", R::Approve));
+        assert!(a.is_ok() != b.is_ok(), "one yes counts: {a:?} {b:?}");
+        resolve("pp-no", R::Reject { reason: None }).await.unwrap();
+        let err = resolve("pp-no", R::Approve).await.unwrap_err();
+        assert!(err.contains("already rejected"), "{err}");
+        assert_eq!(persona_log.len(), 1);
+    }
+
+    #[test]
+    fn notification_history_is_the_newest_page_oldest_first() {
+        let entry = |seq| NotificationHistoryEntry {
+            seq,
+            dispatched_at_unix_ms: 0,
+            session_id: String::new(),
+            trigger_kind: String::new(),
+            trigger_id: String::new(),
+            target_name: String::new(),
+            outcome_kind: String::new(),
+            outcome_detail: String::new(),
+        };
+        // Audit numbers run far ahead of the count of notifications.
+        let all: Vec<_> = [10, 500, 900, 40_000].map(entry).into();
+        let seqs = |from, limit| -> Vec<u64> {
+            newest_page(all.clone(), from, limit).iter().map(|e| e.seq).collect()
+        };
+        assert_eq!(seqs(0, 2), [900, 40_000]);
+        assert_eq!(seqs(0, 50), [10, 500, 900, 40_000]);
+        assert_eq!(seqs(501, 50), [900, 40_000]);
+        assert!(seqs(0, 0).is_empty());
+    }
+
+    #[test]
+    fn a_turn_is_credited_with_its_own_sessions_calls_only() {
+        use aivyx_audit::{AuditEvent, SignedEntry, TrustTierSummary};
+        use aivyx_core::{SessionId, TurnId};
+        let entry = |seq, event| SignedEntry {
+            seq,
+            appended_at: std::time::SystemTime::now(),
+            event,
+            mac: [0u8; 32],
+            prev_mac: [0u8; 32],
+        };
+        let (mine, other) = ((SessionId::new(), TurnId::new()), (SessionId::new(), TurnId::new()));
+        let started = |(session_id, turn_id): (SessionId, TurnId)| AuditEvent::TurnStarted {
+            turn_id,
+            session_id,
+            channel: aivyx_core::ChannelPlatform::Local,
+            trust_tier: TrustTierSummary::Trusted,
+            effective_capabilities: aivyx_capability::CapabilitySet::empty(),
+        };
+        let used = |(session_id, turn_id): (SessionId, TurnId), name: &str| {
+            AuditEvent::SkillInvocation { turn_id, session_id, skill_name: name.into() }
+        };
+        let entries = vec![
+            entry(0, started(mine)),
+            entry(1, started(other)),
+            entry(2, used(other, "theirs")),
+            entry(3, used(mine, "mine")),
+        ];
+        let left = entries_of_session(entries, mine.0);
+        assert_eq!(left.iter().map(|e| e.seq).collect::<Vec<_>>(), [3]);
+    }
+
+    struct SlowStepAgent {
+        caps: aivyx_capability::CapabilitySet,
+        go: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl Agent for SlowStepAgent {
+        fn id(&self) -> aivyx_core::AgentId {
+            aivyx_core::AgentId::new()
+        }
+        fn capabilities(&self) -> &aivyx_capability::CapabilitySet {
+            &self.caps
+        }
+        async fn turn(&self, _m: Message, _c: &dyn ChannelContext) -> TurnOutcome {
+            unreachable!("no turn in this test")
+        }
+        async fn run_approved_call(
+            &self,
+            _tool: &str,
+            _input: serde_json::Value,
+            _channel: &dyn ChannelContext,
+        ) -> Result<String, String> {
+            self.go.notified().await;
+            Ok("done".into())
+        }
+    }
+
+    // An approved step runs as long as its command does; the connection must
+    // go on answering meanwhile.
+    #[tokio::test]
+    async fn approving_a_parked_step_does_not_hold_up_the_connection() {
+        use aivyx_crypto::MasterKey;
+        use aivyx_storage::{KeyDomain, RedbStorage, Storage, StorageConfig};
+        let dir = test_dir(&format!("slow-step-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn Storage> = RedbStorage::open(
+            StorageConfig::new(dir.join("store.redb")),
+            MasterKey::from_raw([71u8; 32]),
+        )
+        .await
+        .unwrap();
+        let parker = Arc::new(crate::parked_steps::StepParker::new(
+            store.domain(KeyDomain::ParkedSteps),
+            aivyx_core::AreaFlags::everywhere(true),
+            7,
+        ));
+        let request = aivyx_core::ApprovalRequest {
+            tool: "shell.exec".into(),
+            scope_base: "shell.exec".into(),
+            summary: "run it".into(),
+            input: serde_json::json!({"command": "make"}),
+            reason: "asks first".into(),
+            trust_tier: aivyx_capability::TrustTier::Trusted,
+            no_park: false,
+        };
+        parker.park(&request, "routine build").await;
+        let id = parker.list().await.unwrap()[0].id.clone();
+
+        let go = Arc::new(tokio::sync::Notify::new());
+        let agent: Arc<dyn Agent> = Arc::new(SlowStepAgent {
+            caps: aivyx_capability::CapabilitySet::empty(),
+            go: Arc::clone(&go),
+        });
+        let channel_factory: ChannelFactory =
+            Arc::new(|_| Arc::new(crate::local::LocalChannel::new("t", Vec::<u8>::new())));
+        let steps = std::sync::Mutex::new(tokio::task::JoinSet::new());
+        let (done_tx, done) = tokio::sync::mpsc::unbounded_channel();
+        let mut queries = Queries {
+            answer: Box::new(|_| unreachable!("answered on a task")),
+            done,
+            done_tx,
+            playbook_running: Default::default(),
+            steps: &steps,
+            playbook: PlaybookRunTask {
+                library: None,
+                tool_descriptors: Arc::from(Vec::new()),
+                agent,
+                channel_factory,
+                audit_log: None,
+                call_log: None,
+                user_secrets: None,
+                cancel: CancellationToken::new(),
+            },
+            check: ConflictCheck {
+                memory: None,
+                persona: crate::persona::shared_effective_persona(Default::default()),
+                llm: None,
+                dismissals: None,
+                gone: CancellationToken::new(),
+            },
+            parker: Some(parker),
+        };
+        let approve = QueryPayload::ResolveParkedStep { id, approve: true };
+        assert!(queries.start("q1".into(), approve).is_none());
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(queries.done.try_recv().is_err(), "still running");
+        go.notify_one();
+        let (id, answer) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), queries.done.recv())
+                .await
+                .expect("answers")
+                .unwrap();
+        assert_eq!(id, "q1");
+        assert!(matches!(answer, QueryResponsePayload::ParkedStepResolved { .. }), "{answer:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

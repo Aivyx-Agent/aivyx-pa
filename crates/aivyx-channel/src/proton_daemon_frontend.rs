@@ -164,7 +164,7 @@ impl TurnRunner for DaemonRunner {
             .flatten();
         if let Some(gate) = gate {
             let session = self.session_for(&root).await.map_err(|e| e.to_string())?;
-            let reply = match session
+            let mut reply = match session
                 .resolve_gate(gate.mission_id, gate.gate_id, gate.approved)
                 .await
             {
@@ -174,6 +174,17 @@ impl TurnRunner for DaemonRunner {
                 ),
                 Err(e) => format!("✗ Gate resolve failed: {e}"),
             };
+            // One mail answers one mail, so what came of it goes in the same.
+            if let Some((events, outcome)) =
+                session.resumed_turn().await.map_err(|e| e.to_string())?
+            {
+                reply.push_str("\n\n");
+                reply.push_str(&crate::daemon_ipc::chat_reply(
+                    crate::discord_daemon_frontend::render_events_for_discord(&events),
+                    &events,
+                    &outcome,
+                ));
+            }
             return Ok(Some(reply));
         }
         let session = self.session_for(&root).await.map_err(|e| e.to_string())?;

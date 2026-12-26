@@ -74,7 +74,7 @@ fn render_history(
     }
     if total_len as usize > entries.len() {
         out.push_str(&format!(
-            "\n(showing first {} of {} matching events)\n",
+            "\n(showing the latest {} of {} matching events)\n",
             entries.len(),
             total_len,
         ));
@@ -149,6 +149,6 @@ mod tests {
     #[test]
     fn render_pagination_note_appears_when_total_exceeds_returned() {
         let s = render_history(None, &[fixture_delivered()], 5);
-        assert!(s.contains("showing first 1 of 5 matching events"));
+        assert!(s.contains("showing the latest 1 of 5 matching events"));
     }
 }

@@ -218,6 +218,15 @@ pub async fn run_matrix_daemon_session<T: MatrixTransport + 'static>(
             };
             let r = send(m.room_id.clone(), reply).await;
             session = settle(session, "send", r).await?;
+            if let Some((events, outcome)) = session.resumed_turn().await? {
+                let reply = crate::daemon_ipc::chat_reply(
+                    crate::discord_daemon_frontend::render_events_for_discord(&events),
+                    &events,
+                    &outcome,
+                );
+                let r = send(m.room_id.clone(), reply).await;
+                session = settle(session, "send", r).await?;
+            }
             continue;
         }
         let (events, outcome) = session.submit_input(m.text).await?;

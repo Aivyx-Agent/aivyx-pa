@@ -578,6 +578,15 @@ async fn run_telegram_daemon_chat_task(
                 .map_err(|e| DaemonError::Internal(format!(
                     "send_message to chat {chat_id}: {e}"
                 )))?;
+            if let Some((events, outcome)) = session.resumed_turn().await? {
+                let text = build_telegram_reply(&events, &outcome);
+                transport
+                    .send_message(OutgoingMessage { chat_id, text })
+                    .await
+                    .map_err(|e| DaemonError::Internal(format!(
+                        "send_message to chat {chat_id}: {e}"
+                    )))?;
+            }
             continue;
         }
 

@@ -556,6 +556,7 @@ fn compute_mac(key: &[u8], prev_mac: &[u8; 32], body: &[u8]) -> [u8; 32] {
 pub struct PersistentPersonaProposalLog {
     chain: ProposalChainLog,
     storage: DomainHandle,
+    resolving: tokio::sync::Mutex<()>,
 }
 
 impl PersistentPersonaProposalLog {
@@ -583,7 +584,14 @@ impl PersistentPersonaProposalLog {
         Ok(PersistentPersonaProposalLog {
             chain: ProposalChainLog::from_verified_entries(key, entries),
             storage,
+            resolving: tokio::sync::Mutex::new(()),
         })
+    }
+
+    /// Held from the look at a proposal's status to the entry that changes
+    /// it, so two answers to one proposal can't both be carried out.
+    pub(crate) async fn resolving(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.resolving.lock().await
     }
 
     /// Append a `Pending` entry + persist it.
@@ -632,7 +640,8 @@ impl PersistentPersonaProposalLog {
 
     async fn persist_last(&self, seq: u64) -> Result<u64, ProposalChainError> {
         let entries = self.chain.entries();
-        let last = entries.last().expect("just appended");
+        // By number: another append may have landed since.
+        let last = entries.iter().rfind(|e| e.seq == seq).expect("just appended");
         let key = seq.to_be_bytes();
         let value = serde_json::to_vec(last)
             .map_err(|e| ProposalChainError::Serialize(e.to_string()))?;

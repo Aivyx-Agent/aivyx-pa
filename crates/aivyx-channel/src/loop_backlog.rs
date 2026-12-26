@@ -550,7 +550,8 @@ impl PersistentLoopBacklog {
 
     async fn persist_last(&self, seq: u64) -> Result<u64, BacklogError> {
         let entries = self.chain.entries();
-        let last = entries.last().expect("just appended");
+        // By number: another append may have landed since.
+        let last = entries.iter().rfind(|e| e.seq == seq).expect("just appended");
         let key = seq.to_be_bytes();
         let value = serde_json::to_vec(last)
             .map_err(|e| BacklogError::Serialize(e.to_string()))?;

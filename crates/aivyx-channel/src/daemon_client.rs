@@ -51,6 +51,9 @@ pub struct DaemonSession {
     pub daemon_version: Option<String>,
     /// Set by [`Self::enable_approvals`]; answers `ApprovalRequest`s.
     approver: Option<Approver>,
+    /// An approved gate's mission goes on with a turn of its own; its answer
+    /// hasn't been read yet (see [`DaemonSession::resumed_turn`]).
+    resuming: bool,
 }
 
 impl DaemonSession {
@@ -158,6 +161,7 @@ impl DaemonSession {
             session_id,
             daemon_version,
             approver: None,
+            resuming: false,
         })
     }
 
@@ -238,12 +242,28 @@ impl DaemonSession {
         &mut self,
         msg: FrontendMessage,
     ) -> Result<(Vec<StreamEventPayload>, String), DaemonError> {
+        // Left unread, it would be taken for the answer to this message.
+        self.resumed_turn().await?;
         let frame = encode_frame(&msg)?;
         {
             let mut w = self.writer.lock().await;
             w.write_all(&frame).await?;
         }
+        self.collect_turn().await
+    }
 
+    /// The turn an approved gate's mission went on with, once it is over;
+    /// `None` when the last thing done wasn't approving a gate.
+    pub async fn resumed_turn(
+        &mut self,
+    ) -> Result<Option<(Vec<StreamEventPayload>, String)>, DaemonError> {
+        if !std::mem::take(&mut self.resuming) {
+            return Ok(None);
+        }
+        self.collect_turn().await.map(Some)
+    }
+
+    async fn collect_turn(&mut self) -> Result<(Vec<StreamEventPayload>, String), DaemonError> {
         let mut events = Vec::new();
         loop {
             match decode_frame::<DaemonEnvelope>(&self.buf) {
@@ -282,7 +302,8 @@ impl DaemonSession {
                     self.buf.drain(..consumed);
                     return Ok((events, outcome));
                 }
-                Ok((DaemonEnvelope::Error { code, message }, _)) => {
+                Ok((DaemonEnvelope::Error { code, message }, consumed)) => {
+                    self.buf.drain(..consumed);
                     return Err(DaemonError::Protocol(format!(
                         "daemon error ({code}): {message}"
                     )));
@@ -317,13 +338,16 @@ impl DaemonSession {
         Ok(())
     }
 
-    /// Send `ResolveGate` and wait for `GateResolved` (or `Error`).
+    /// Send `ResolveGate` and wait for `GateResolved` (or `Error`). After an
+    /// approval the mission goes on: read what came of it with
+    /// [`DaemonSession::resumed_turn`].
     pub async fn resolve_gate(
         &mut self,
         mission_id: String,
         gate_id: String,
         approved: bool,
     ) -> Result<(), DaemonError> {
+        self.resumed_turn().await?;
         let msg = FrontendMessage::ResolveGate {
             mission_id,
             gate_id,
@@ -337,11 +361,13 @@ impl DaemonSession {
 
         loop {
             match decode_frame::<DaemonEnvelope>(&self.buf) {
-                Ok((DaemonEnvelope::GateResolved { .. }, consumed)) => {
+                Ok((DaemonEnvelope::GateResolved { approved, .. }, consumed)) => {
                     self.buf.drain(..consumed);
+                    self.resuming = approved;
                     return Ok(());
                 }
-                Ok((DaemonEnvelope::Error { code, message }, _)) => {
+                Ok((DaemonEnvelope::Error { code, message }, consumed)) => {
+                    self.buf.drain(..consumed);
                     return Err(DaemonError::Protocol(format!(
                         "gate resolve error ({code}): {message}"
                     )));
@@ -549,45 +575,9 @@ pub async fn daemon_status(socket_path: &Path) -> DaemonStatusInfo {
 /// Send `Shutdown` to a running daemon and wait for the `ShuttingDown`
 /// lifecycle event. Returns the shutdown reason on success.
 pub async fn daemon_stop(socket_path: &Path) -> Result<String, DaemonError> {
-    let stream = UnixStream::connect(socket_path).await?;
-    let (mut reader, mut writer) = stream.into_split();
-    let mut buf = Vec::with_capacity(4096);
-
-    // Read DaemonReady.
-    read_more(&mut reader, &mut buf).await?;
-    match decode_frame::<DaemonEnvelope>(&buf) {
-        Ok((DaemonEnvelope::DaemonReady { .. }, consumed)) => {
-            buf.drain(..consumed);
-        }
-        Ok((other, _)) => {
-            return Err(DaemonError::Protocol(format!(
-                "expected DaemonReady, got {other:?}"
-            )));
-        }
-        Err(e) => return Err(e.into()),
-    }
-
-    // Send Shutdown.
-    let frame = encode_frame(&FrontendMessage::Shutdown)?;
-    writer.write_all(&frame).await?;
-
-    // Wait for ShuttingDown.
-    loop {
-        match decode_frame::<DaemonEnvelope>(&buf) {
-            Ok((DaemonEnvelope::ShuttingDown { reason }, _)) => {
-                return Ok(reason);
-            }
-            Ok((other, consumed)) => {
-                buf.drain(..consumed);
-                return Err(DaemonError::Protocol(format!(
-                    "expected ShuttingDown, got {other:?}"
-                )));
-            }
-            Err(FrameError::IncompleteBuf) => {
-                read_more(&mut reader, &mut buf).await?;
-            }
-            Err(e) => return Err(e.into()),
-        }
+    match one_shot(socket_path, &FrontendMessage::Shutdown).await? {
+        DaemonEnvelope::ShuttingDown { reason } => Ok(reason),
+        other => Err(unexpected("ShuttingDown", other)),
     }
 }
 
@@ -613,7 +603,7 @@ impl UnlockRefused {
 }
 
 /// Connect, read `DaemonReady`, send one request and return the first reply
-/// (skipping a take-once `RecoveryNotice`). Shaped like [`daemon_stop`].
+/// (skipping a take-once `RecoveryNotice`).
 async fn one_shot(
     socket_path: &Path,
     request: &FrontendMessage,
@@ -648,6 +638,26 @@ async fn one_shot(
             Err(e) => return Err(e.into()),
         }
     }
+}
+
+/// A reply other than the one a request is answered with.
+fn unexpected(wanted: &str, reply: DaemonEnvelope) -> DaemonError {
+    match reply {
+        DaemonEnvelope::Locked { message } => DaemonError::Locked(message),
+        DaemonEnvelope::Error { code, message } => {
+            DaemonError::Protocol(format!("{code}: {message}"))
+        }
+        other => DaemonError::Protocol(format!("expected {wanted}, got {other:?}")),
+    }
+}
+
+/// The daemon said no: its reason, or `otherwise` when it gave none.
+fn refused(error: Option<String>, otherwise: &str) -> DaemonError {
+    DaemonError::Protocol(error.unwrap_or_else(|| otherwise.into()))
+}
+
+fn missing(message: &str, field: &str) -> DaemonError {
+    DaemonError::Protocol(format!("{message} ok=true but {field} is None"))
 }
 
 fn refusal_from(reply: DaemonEnvelope) -> UnlockRefused {
@@ -907,51 +917,15 @@ pub async fn resolve_soul_conflict(
     category: &str,
     value: &str,
 ) -> Result<u64, DaemonError> {
-    let stream = UnixStream::connect(socket_path).await?;
-    let (mut reader, mut writer) = stream.into_split();
-    let mut buf = Vec::with_capacity(1024);
-    read_more(&mut reader, &mut buf).await?;
-    match decode_frame::<DaemonEnvelope>(&buf) {
-        Ok((DaemonEnvelope::DaemonReady { .. }, consumed)) => buf.drain(..consumed),
-        Ok((other, _)) => {
-            return Err(DaemonError::Protocol(format!(
-                "expected DaemonReady, got {other:?}"
-            )))
-        }
-        Err(e) => return Err(e.into()),
-    };
-    let req = FrontendMessage::ResolveSoulConflict {
+    let request = FrontendMessage::ResolveSoulConflict {
         id: "soul-resolve".into(),
         category: category.to_string(),
         value: value.to_string(),
     };
-    writer.write_all(&encode_frame(&req)?).await?;
-    loop {
-        match decode_frame::<DaemonEnvelope>(&buf) {
-            Ok((
-                DaemonEnvelope::SoulConflictResolved { ok, seq, error, .. },
-                _,
-            )) => {
-                return if ok {
-                    Ok(seq.unwrap_or(0))
-                } else {
-                    Err(DaemonError::Protocol(
-                        error.unwrap_or_else(|| "resolve failed".into()),
-                    ))
-                };
-            }
-            Ok((DaemonEnvelope::RecoveryNotice { .. }, consumed)) => {
-                buf.drain(..consumed);
-            }
-            Ok((other, consumed)) => {
-                buf.drain(..consumed);
-                return Err(DaemonError::Protocol(format!(
-                    "expected SoulConflictResolved, got {other:?}"
-                )));
-            }
-            Err(FrameError::IncompleteBuf) => read_more(&mut reader, &mut buf).await?,
-            Err(e) => return Err(e.into()),
-        }
+    match one_shot(socket_path, &request).await? {
+        DaemonEnvelope::SoulConflictResolved { ok: true, seq, .. } => Ok(seq.unwrap_or(0)),
+        DaemonEnvelope::SoulConflictResolved { error, .. } => Err(refused(error, "resolve failed")),
+        other => Err(unexpected("SoulConflictResolved", other)),
     }
 }
 
@@ -960,53 +934,15 @@ pub async fn resolve_memory_conflict(
     topic: &str,
     archive_seq: u64,
 ) -> Result<bool, DaemonError> {
-    let stream = UnixStream::connect(socket_path).await?;
-    let (mut reader, mut writer) = stream.into_split();
-    let mut buf = Vec::with_capacity(1024);
-    read_more(&mut reader, &mut buf).await?;
-    match decode_frame::<DaemonEnvelope>(&buf) {
-        Ok((DaemonEnvelope::DaemonReady { .. }, consumed)) => buf.drain(..consumed),
-        Ok((other, _)) => {
-            return Err(DaemonError::Protocol(format!(
-                "expected DaemonReady, got {other:?}"
-            )))
-        }
-        Err(e) => return Err(e.into()),
-    };
-    let req = FrontendMessage::ResolveMemoryConflict {
+    let request = FrontendMessage::ResolveMemoryConflict {
         id: "m-resolve".into(),
         topic: topic.to_string(),
         archive_seq,
     };
-    writer.write_all(&encode_frame(&req)?).await?;
-    loop {
-        match decode_frame::<DaemonEnvelope>(&buf) {
-            Ok((
-                DaemonEnvelope::MemoryConflictResolved {
-                    ok, removed, error, ..
-                },
-                _,
-            )) => {
-                return if ok {
-                    Ok(removed)
-                } else {
-                    Err(DaemonError::Protocol(
-                        error.unwrap_or_else(|| "resolve failed".into()),
-                    ))
-                };
-            }
-            Ok((DaemonEnvelope::RecoveryNotice { .. }, consumed)) => {
-                buf.drain(..consumed);
-            }
-            Ok((other, consumed)) => {
-                buf.drain(..consumed);
-                return Err(DaemonError::Protocol(format!(
-                    "expected MemoryConflictResolved, got {other:?}"
-                )));
-            }
-            Err(FrameError::IncompleteBuf) => read_more(&mut reader, &mut buf).await?,
-            Err(e) => return Err(e.into()),
-        }
+    match one_shot(socket_path, &request).await? {
+        DaemonEnvelope::MemoryConflictResolved { ok: true, removed, .. } => Ok(removed),
+        DaemonEnvelope::MemoryConflictResolved { error, .. } => Err(refused(error, "resolve failed")),
+        other => Err(unexpected("MemoryConflictResolved", other)),
     }
 }
 
@@ -1018,47 +954,14 @@ pub async fn dismiss_soul_conflict(
     socket_path: &Path,
     conflict_id: &str,
 ) -> Result<(), DaemonError> {
-    let stream = UnixStream::connect(socket_path).await?;
-    let (mut reader, mut writer) = stream.into_split();
-    let mut buf = Vec::with_capacity(1024);
-    read_more(&mut reader, &mut buf).await?;
-    match decode_frame::<DaemonEnvelope>(&buf) {
-        Ok((DaemonEnvelope::DaemonReady { .. }, consumed)) => buf.drain(..consumed),
-        Ok((other, _)) => {
-            return Err(DaemonError::Protocol(format!(
-                "expected DaemonReady, got {other:?}"
-            )))
-        }
-        Err(e) => return Err(e.into()),
-    };
-    let req = FrontendMessage::DismissSoulConflict {
+    let request = FrontendMessage::DismissSoulConflict {
         id: "soul-dismiss".into(),
         conflict_id: conflict_id.to_string(),
     };
-    writer.write_all(&encode_frame(&req)?).await?;
-    loop {
-        match decode_frame::<DaemonEnvelope>(&buf) {
-            Ok((DaemonEnvelope::SoulConflictDismissed { ok, error, .. }, _)) => {
-                return if ok {
-                    Ok(())
-                } else {
-                    Err(DaemonError::Protocol(
-                        error.unwrap_or_else(|| "dismiss failed".into()),
-                    ))
-                };
-            }
-            Ok((DaemonEnvelope::RecoveryNotice { .. }, consumed)) => {
-                buf.drain(..consumed);
-            }
-            Ok((other, consumed)) => {
-                buf.drain(..consumed);
-                return Err(DaemonError::Protocol(format!(
-                    "expected SoulConflictDismissed, got {other:?}"
-                )));
-            }
-            Err(FrameError::IncompleteBuf) => read_more(&mut reader, &mut buf).await?,
-            Err(e) => return Err(e.into()),
-        }
+    match one_shot(socket_path, &request).await? {
+        DaemonEnvelope::SoulConflictDismissed { ok: true, .. } => Ok(()),
+        DaemonEnvelope::SoulConflictDismissed { error, .. } => Err(refused(error, "dismiss failed")),
+        other => Err(unexpected("SoulConflictDismissed", other)),
     }
 }
 
@@ -1066,50 +969,14 @@ pub async fn dismiss_memory_conflict(
     socket_path: &Path,
     conflict_id: &str,
 ) -> Result<(), DaemonError> {
-    let stream = UnixStream::connect(socket_path).await?;
-    let (mut reader, mut writer) = stream.into_split();
-    let mut buf = Vec::with_capacity(1024);
-    read_more(&mut reader, &mut buf).await?;
-    match decode_frame::<DaemonEnvelope>(&buf) {
-        Ok((DaemonEnvelope::DaemonReady { .. }, consumed)) => buf.drain(..consumed),
-        Ok((other, _)) => {
-            return Err(DaemonError::Protocol(format!(
-                "expected DaemonReady, got {other:?}"
-            )))
-        }
-        Err(e) => return Err(e.into()),
-    };
-    let req = FrontendMessage::DismissMemoryConflict {
+    let request = FrontendMessage::DismissMemoryConflict {
         id: "m-dismiss".into(),
         conflict_id: conflict_id.to_string(),
     };
-    writer.write_all(&encode_frame(&req)?).await?;
-    loop {
-        match decode_frame::<DaemonEnvelope>(&buf) {
-            Ok((
-                DaemonEnvelope::MemoryConflictDismissed { ok, error, .. },
-                _,
-            )) => {
-                return if ok {
-                    Ok(())
-                } else {
-                    Err(DaemonError::Protocol(
-                        error.unwrap_or_else(|| "dismiss failed".into()),
-                    ))
-                };
-            }
-            Ok((DaemonEnvelope::RecoveryNotice { .. }, consumed)) => {
-                buf.drain(..consumed);
-            }
-            Ok((other, consumed)) => {
-                buf.drain(..consumed);
-                return Err(DaemonError::Protocol(format!(
-                    "expected MemoryConflictDismissed, got {other:?}"
-                )));
-            }
-            Err(FrameError::IncompleteBuf) => read_more(&mut reader, &mut buf).await?,
-            Err(e) => return Err(e.into()),
-        }
+    match one_shot(socket_path, &request).await? {
+        DaemonEnvelope::MemoryConflictDismissed { ok: true, .. } => Ok(()),
+        DaemonEnvelope::MemoryConflictDismissed { error, .. } => Err(refused(error, "dismiss failed")),
+        other => Err(unexpected("MemoryConflictDismissed", other)),
     }
 }
 
@@ -2130,58 +1997,14 @@ pub async fn evict_memory_topic(
     socket_path: &Path,
     topic: &str,
 ) -> Result<u64, DaemonError> {
-    let stream = UnixStream::connect(socket_path).await?;
-    let (mut reader, mut writer) = stream.into_split();
-    let mut buf = Vec::with_capacity(4096);
-    read_more(&mut reader, &mut buf).await?;
-    match decode_frame::<DaemonEnvelope>(&buf) {
-        Ok((DaemonEnvelope::DaemonReady { .. }, consumed)) => {
-            buf.drain(..consumed);
-        }
-        Ok((other, _)) => {
-            return Err(DaemonError::Protocol(format!(
-                "expected DaemonReady, got {other:?}"
-            )))
-        }
-        Err(e) => return Err(e.into()),
-    }
-    let req = FrontendMessage::EvictMemoryTopic {
+    let request = FrontendMessage::EvictMemoryTopic {
         id: "ev-cli".into(),
         topic: topic.to_string(),
     };
-    let frame = encode_frame(&req)?;
-    writer.write_all(&frame).await?;
-    loop {
-        match decode_frame::<DaemonEnvelope>(&buf) {
-            Ok((
-                DaemonEnvelope::MemoryEvictResolved {
-                    ok, deleted, error, ..
-                },
-                _,
-            )) => {
-                if ok {
-                    return deleted.ok_or_else(|| {
-                        DaemonError::Protocol(
-                            "MemoryEvictResolved ok=true but deleted is None"
-                                .into(),
-                        )
-                    });
-                }
-                return Err(DaemonError::Protocol(
-                    error.unwrap_or_else(|| "memory evict failed".into()),
-                ));
-            }
-            Ok((other, consumed)) => {
-                buf.drain(..consumed);
-                return Err(DaemonError::Protocol(format!(
-                    "expected MemoryEvictResolved, got {other:?}"
-                )));
-            }
-            Err(FrameError::IncompleteBuf) => {
-                read_more(&mut reader, &mut buf).await?;
-            }
-            Err(e) => return Err(e.into()),
-        }
+    match one_shot(socket_path, &request).await? {
+        DaemonEnvelope::MemoryEvictResolved { ok: true, deleted, .. } => deleted.ok_or_else(|| missing("MemoryEvictResolved", "deleted")),
+        DaemonEnvelope::MemoryEvictResolved { error, .. } => Err(refused(error, "memory evict failed")),
+        other => Err(unexpected("MemoryEvictResolved", other)),
     }
 }
 
@@ -2199,53 +2022,16 @@ pub async fn apply_profile_hint(
     field: &str,
     applied_value: &str,
 ) -> Result<(), DaemonError> {
-    let stream = UnixStream::connect(socket_path).await?;
-    let (mut reader, mut writer) = stream.into_split();
-    let mut buf = Vec::with_capacity(4096);
-    read_more(&mut reader, &mut buf).await?;
-    match decode_frame::<DaemonEnvelope>(&buf) {
-        Ok((DaemonEnvelope::DaemonReady { .. }, consumed)) => {
-            buf.drain(..consumed);
-        }
-        Ok((other, _)) => {
-            return Err(DaemonError::Protocol(format!(
-                "expected DaemonReady, got {other:?}"
-            )))
-        }
-        Err(e) => return Err(e.into()),
-    }
-    let req = FrontendMessage::ApplyProfileHint {
+    let request = FrontendMessage::ApplyProfileHint {
         id: "ah-cli".into(),
         proposal_id: proposal_id.to_string(),
         field: field.to_string(),
         applied_value: applied_value.to_string(),
     };
-    let frame = encode_frame(&req)?;
-    writer.write_all(&frame).await?;
-    loop {
-        match decode_frame::<DaemonEnvelope>(&buf) {
-            Ok((
-                DaemonEnvelope::ProfileHintApplyAcked { ok, error, .. },
-                _,
-            )) => {
-                if ok {
-                    return Ok(());
-                }
-                return Err(DaemonError::Protocol(
-                    error.unwrap_or_else(|| "apply-profile-hint failed".into()),
-                ));
-            }
-            Ok((other, consumed)) => {
-                buf.drain(..consumed);
-                return Err(DaemonError::Protocol(format!(
-                    "expected ProfileHintApplyAcked, got {other:?}"
-                )));
-            }
-            Err(FrameError::IncompleteBuf) => {
-                read_more(&mut reader, &mut buf).await?;
-            }
-            Err(e) => return Err(e.into()),
-        }
+    match one_shot(socket_path, &request).await? {
+        DaemonEnvelope::ProfileHintApplyAcked { ok: true, .. } => Ok(()),
+        DaemonEnvelope::ProfileHintApplyAcked { error, .. } => Err(refused(error, "apply-profile-hint failed")),
+        other => Err(unexpected("ProfileHintApplyAcked", other)),
     }
 }
 
@@ -2284,53 +2070,16 @@ pub async fn import_role_draft(
     role_name: &str,
     parent: Option<&str>,
 ) -> Result<(), DaemonError> {
-    let stream = UnixStream::connect(socket_path).await?;
-    let (mut reader, mut writer) = stream.into_split();
-    let mut buf = Vec::with_capacity(4096);
-    read_more(&mut reader, &mut buf).await?;
-    match decode_frame::<DaemonEnvelope>(&buf) {
-        Ok((DaemonEnvelope::DaemonReady { .. }, consumed)) => {
-            buf.drain(..consumed);
-        }
-        Ok((other, _)) => {
-            return Err(DaemonError::Protocol(format!(
-                "expected DaemonReady, got {other:?}"
-            )))
-        }
-        Err(e) => return Err(e.into()),
-    }
-    let req = FrontendMessage::ImportRoleDraft {
+    let request = FrontendMessage::ImportRoleDraft {
         id: "ir-cli".into(),
         proposal_id: proposal_id.to_string(),
         role_name: role_name.to_string(),
         parent: parent.map(str::to_string),
     };
-    let frame = encode_frame(&req)?;
-    writer.write_all(&frame).await?;
-    loop {
-        match decode_frame::<DaemonEnvelope>(&buf) {
-            Ok((
-                DaemonEnvelope::RoleDraftImportAcked { ok, error, .. },
-                _,
-            )) => {
-                if ok {
-                    return Ok(());
-                }
-                return Err(DaemonError::Protocol(
-                    error.unwrap_or_else(|| "import-role-draft failed".into()),
-                ));
-            }
-            Ok((other, consumed)) => {
-                buf.drain(..consumed);
-                return Err(DaemonError::Protocol(format!(
-                    "expected RoleDraftImportAcked, got {other:?}"
-                )));
-            }
-            Err(FrameError::IncompleteBuf) => {
-                read_more(&mut reader, &mut buf).await?;
-            }
-            Err(e) => return Err(e.into()),
-        }
+    match one_shot(socket_path, &request).await? {
+        DaemonEnvelope::RoleDraftImportAcked { ok: true, .. } => Ok(()),
+        DaemonEnvelope::RoleDraftImportAcked { error, .. } => Err(refused(error, "import-role-draft failed")),
+        other => Err(unexpected("RoleDraftImportAcked", other)),
     }
 }
 
@@ -2431,59 +2180,15 @@ pub async fn resolve_persona_proposal(
     proposal_id: &str,
     resolution: PersonaProposalResolution,
 ) -> Result<PersonaProposalResolveSuccess, DaemonError> {
-    let stream = UnixStream::connect(socket_path).await?;
-    let (mut reader, mut writer) = stream.into_split();
-    let mut buf = Vec::with_capacity(4096);
-    read_more(&mut reader, &mut buf).await?;
-    match decode_frame::<DaemonEnvelope>(&buf) {
-        Ok((DaemonEnvelope::DaemonReady { .. }, consumed)) => {
-            buf.drain(..consumed);
-        }
-        Ok((other, _)) => {
-            return Err(DaemonError::Protocol(format!(
-                "expected DaemonReady, got {other:?}"
-            )))
-        }
-        Err(e) => return Err(e.into()),
-    }
-    let req = FrontendMessage::ResolvePersonaProposal {
+    let request = FrontendMessage::ResolvePersonaProposal {
         id: "rsp-cli".into(),
         proposal_id: proposal_id.to_string(),
         resolution,
     };
-    let frame = encode_frame(&req)?;
-    writer.write_all(&frame).await?;
-    loop {
-        match decode_frame::<DaemonEnvelope>(&buf) {
-            Ok((
-                DaemonEnvelope::PersonaProposalResolved {
-                    ok, success, error, ..
-                },
-                _,
-            )) => {
-                if ok {
-                    return success.ok_or_else(|| {
-                        DaemonError::Protocol(
-                            "PersonaProposalResolved ok=true but success is None"
-                                .into(),
-                        )
-                    });
-                }
-                return Err(DaemonError::Protocol(
-                    error.unwrap_or_else(|| "proposal resolution failed".into()),
-                ));
-            }
-            Ok((other, consumed)) => {
-                buf.drain(..consumed);
-                return Err(DaemonError::Protocol(format!(
-                    "expected PersonaProposalResolved, got {other:?}"
-                )));
-            }
-            Err(FrameError::IncompleteBuf) => {
-                read_more(&mut reader, &mut buf).await?;
-            }
-            Err(e) => return Err(e.into()),
-        }
+    match one_shot(socket_path, &request).await? {
+        DaemonEnvelope::PersonaProposalResolved { ok: true, success, .. } => success.ok_or_else(|| missing("PersonaProposalResolved", "success")),
+        DaemonEnvelope::PersonaProposalResolved { error, .. } => Err(refused(error, "proposal resolution failed")),
+        other => Err(unexpected("PersonaProposalResolved", other)),
     }
 }
 
@@ -2522,57 +2227,14 @@ pub async fn revert_persona_delta(
     socket_path: &Path,
     target_delta_id: &str,
 ) -> Result<u64, DaemonError> {
-    let stream = UnixStream::connect(socket_path).await?;
-    let (mut reader, mut writer) = stream.into_split();
-    let mut buf = Vec::with_capacity(4096);
-    read_more(&mut reader, &mut buf).await?;
-    match decode_frame::<DaemonEnvelope>(&buf) {
-        Ok((DaemonEnvelope::DaemonReady { .. }, consumed)) => {
-            buf.drain(..consumed);
-        }
-        Ok((other, _)) => {
-            return Err(DaemonError::Protocol(format!(
-                "expected DaemonReady, got {other:?}"
-            )))
-        }
-        Err(e) => return Err(e.into()),
-    }
-    let req = FrontendMessage::RevertPersonaDelta {
+    let request = FrontendMessage::RevertPersonaDelta {
         id: "rv-cli".into(),
         target_delta_id: target_delta_id.to_string(),
     };
-    let frame = encode_frame(&req)?;
-    writer.write_all(&frame).await?;
-    loop {
-        match decode_frame::<DaemonEnvelope>(&buf) {
-            Ok((
-                DaemonEnvelope::PersonaRevertResolved {
-                    ok, seq, error, ..
-                },
-                _,
-            )) => {
-                if ok {
-                    return seq.ok_or_else(|| {
-                        DaemonError::Protocol(
-                            "PersonaRevertResolved ok=true but seq is None".into(),
-                        )
-                    });
-                }
-                return Err(DaemonError::Protocol(
-                    error.unwrap_or_else(|| "persona revert failed".into()),
-                ));
-            }
-            Ok((other, consumed)) => {
-                buf.drain(..consumed);
-                return Err(DaemonError::Protocol(format!(
-                    "expected PersonaRevertResolved, got {other:?}"
-                )));
-            }
-            Err(FrameError::IncompleteBuf) => {
-                read_more(&mut reader, &mut buf).await?;
-            }
-            Err(e) => return Err(e.into()),
-        }
+    match one_shot(socket_path, &request).await? {
+        DaemonEnvelope::PersonaRevertResolved { ok: true, seq, .. } => seq.ok_or_else(|| missing("PersonaRevertResolved", "seq")),
+        DaemonEnvelope::PersonaRevertResolved { error, .. } => Err(refused(error, "persona revert failed")),
+        other => Err(unexpected("PersonaRevertResolved", other)),
     }
 }
 
@@ -2587,55 +2249,17 @@ pub async fn author_skill(
     trigger: Option<&str>,
     procedure: Option<&str>,
 ) -> Result<u64, DaemonError> {
-    let stream = UnixStream::connect(socket_path).await?;
-    let (mut reader, mut writer) = stream.into_split();
-    let mut buf = Vec::with_capacity(4096);
-    read_more(&mut reader, &mut buf).await?;
-    match decode_frame::<DaemonEnvelope>(&buf) {
-        Ok((DaemonEnvelope::DaemonReady { .. }, consumed)) => {
-            buf.drain(..consumed);
-        }
-        Ok((other, _)) => {
-            return Err(DaemonError::Protocol(format!(
-                "expected DaemonReady, got {other:?}"
-            )))
-        }
-        Err(e) => return Err(e.into()),
-    }
-    let req = FrontendMessage::AuthorSkill {
+    let request = FrontendMessage::AuthorSkill {
         id: "skill-cli".into(),
         op,
         name: name.to_string(),
         trigger: trigger.map(|s| s.to_string()),
         procedure: procedure.map(|s| s.to_string()),
     };
-    let frame = encode_frame(&req)?;
-    writer.write_all(&frame).await?;
-    loop {
-        match decode_frame::<DaemonEnvelope>(&buf) {
-            Ok((DaemonEnvelope::SkillAuthored { ok, seq, error, .. }, _)) => {
-                if ok {
-                    return seq.ok_or_else(|| {
-                        DaemonError::Protocol(
-                            "SkillAuthored ok=true but seq is None".into(),
-                        )
-                    });
-                }
-                return Err(DaemonError::Protocol(
-                    error.unwrap_or_else(|| "skill authoring failed".into()),
-                ));
-            }
-            Ok((other, consumed)) => {
-                buf.drain(..consumed);
-                return Err(DaemonError::Protocol(format!(
-                    "expected SkillAuthored, got {other:?}"
-                )));
-            }
-            Err(FrameError::IncompleteBuf) => {
-                read_more(&mut reader, &mut buf).await?;
-            }
-            Err(e) => return Err(e.into()),
-        }
+    match one_shot(socket_path, &request).await? {
+        DaemonEnvelope::SkillAuthored { ok: true, seq, .. } => seq.ok_or_else(|| missing("SkillAuthored", "seq")),
+        DaemonEnvelope::SkillAuthored { error, .. } => Err(refused(error, "skill authoring failed")),
+        other => Err(unexpected("SkillAuthored", other)),
     }
 }
 
@@ -2652,22 +2276,7 @@ pub async fn import_persona_chain(
     effective_at_export: crate::persona::EffectivePersona,
     force: bool,
 ) -> Result<crate::daemon_ipc::PersonaImportSuccess, DaemonError> {
-    let stream = UnixStream::connect(socket_path).await?;
-    let (mut reader, mut writer) = stream.into_split();
-    let mut buf = Vec::with_capacity(4096);
-    read_more(&mut reader, &mut buf).await?;
-    match decode_frame::<DaemonEnvelope>(&buf) {
-        Ok((DaemonEnvelope::DaemonReady { .. }, consumed)) => {
-            buf.drain(..consumed);
-        }
-        Ok((other, _)) => {
-            return Err(DaemonError::Protocol(format!(
-                "expected DaemonReady, got {other:?}"
-            )))
-        }
-        Err(e) => return Err(e.into()),
-    }
-    let req = FrontendMessage::ImportPersonaChain {
+    let request = FrontendMessage::ImportPersonaChain {
         id: "im-cli".into(),
         deltas,
         // Phase 118 — boxed at the IPC boundary; see
@@ -2675,38 +2284,10 @@ pub async fn import_persona_chain(
         effective_at_export: Box::new(effective_at_export),
         force,
     };
-    let frame = encode_frame(&req)?;
-    writer.write_all(&frame).await?;
-    loop {
-        match decode_frame::<DaemonEnvelope>(&buf) {
-            Ok((
-                DaemonEnvelope::PersonaImportResolved {
-                    ok, success, error, ..
-                },
-                _,
-            )) => {
-                if ok {
-                    return success.ok_or_else(|| {
-                        DaemonError::Protocol(
-                            "PersonaImportResolved ok=true but success is None".into(),
-                        )
-                    });
-                }
-                return Err(DaemonError::Protocol(
-                    error.unwrap_or_else(|| "persona import failed".into()),
-                ));
-            }
-            Ok((other, consumed)) => {
-                buf.drain(..consumed);
-                return Err(DaemonError::Protocol(format!(
-                    "expected PersonaImportResolved, got {other:?}"
-                )));
-            }
-            Err(FrameError::IncompleteBuf) => {
-                read_more(&mut reader, &mut buf).await?;
-            }
-            Err(e) => return Err(e.into()),
-        }
+    match one_shot(socket_path, &request).await? {
+        DaemonEnvelope::PersonaImportResolved { ok: true, success, .. } => success.ok_or_else(|| missing("PersonaImportResolved", "success")),
+        DaemonEnvelope::PersonaImportResolved { error, .. } => Err(refused(error, "persona import failed")),
+        other => Err(unexpected("PersonaImportResolved", other)),
     }
 }
 
@@ -3152,6 +2733,109 @@ mod tests {
             req
         });
         (sock, h)
+    }
+
+    // The first command after a crash meets the notice before its answer.
+    #[tokio::test]
+    async fn one_off_requests_skip_the_crash_notice() {
+        let notice = || DaemonEnvelope::RecoveryNotice {
+            lost_sessions: vec![],
+            lost_turns: vec![],
+            stale_since: 7,
+        };
+        let (sock, h) =
+            serve_once(vec![notice(), DaemonEnvelope::ShuttingDown { reason: "asked".into() }]).await;
+        assert_eq!(daemon_stop(&sock).await.unwrap(), "asked");
+        assert!(matches!(h.await.unwrap(), FrontendMessage::Shutdown));
+
+        let resolved = DaemonEnvelope::MemoryEvictResolved {
+            id: "ev-cli".into(),
+            ok: true,
+            deleted: Some(3),
+            error: None,
+        };
+        let (sock, h) = serve_once(vec![notice(), resolved]).await;
+        assert_eq!(evict_memory_topic(&sock, "old").await.unwrap(), 3);
+        let _ = h.await;
+    }
+
+    /// A fake daemon with a session: each request gets the next batch.
+    async fn serve_session(
+        batches: Vec<Vec<DaemonEnvelope>>,
+    ) -> (std::path::PathBuf, tokio::task::JoinHandle<()>) {
+        let sock = std::env::temp_dir().join(format!("aivyx-ses-{}.sock", uuid::Uuid::new_v4()));
+        let listener = UnixListener::bind(&sock).expect("bind fake daemon");
+        let h = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let ready = DaemonEnvelope::DaemonReady { version: "0.1".into() };
+            stream.write_all(&encode_frame(&ready).unwrap()).await.unwrap();
+            let mut buf = Vec::new();
+            let started = vec![DaemonEnvelope::SessionStarted { session_id: "s".into() }];
+            for batch in std::iter::once(started).chain(batches) {
+                loop {
+                    if let Ok((_, used)) = decode_frame::<FrontendMessage>(&buf) {
+                        buf.drain(..used);
+                        break;
+                    }
+                    let mut tmp = [0u8; 4096];
+                    let n = stream.read(&mut tmp).await.unwrap();
+                    assert!(n > 0, "the client hung up early");
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                for reply in batch {
+                    stream.write_all(&encode_frame(&reply).unwrap()).await.unwrap();
+                }
+            }
+            let mut tmp = [0u8; 64];
+            let _ = stream.read(&mut tmp).await;
+        });
+        (sock, h)
+    }
+
+    fn turn_done(text: &str) -> DaemonEnvelope {
+        DaemonEnvelope::TurnComplete { session_id: "s".into(), outcome: format!("completed: {text}") }
+    }
+
+    // Approving a gate starts a turn. Left unread, its answer was given to
+    // the next message, and every answer after that came one late.
+    #[tokio::test]
+    async fn answers_stay_in_step_after_an_approved_gate() {
+        let resolved = |approved| DaemonEnvelope::GateResolved {
+            mission_id: "m".into(),
+            gate_id: "g".into(),
+            approved,
+        };
+        let (sock, h) = serve_session(vec![
+            vec![resolved(true), turn_done("mission")],
+            vec![resolved(true), turn_done("mission again")],
+            vec![turn_done("hello")],
+            vec![resolved(false)],
+        ])
+        .await;
+        let mut s = DaemonSession::connect(&sock, None, None).await.unwrap();
+        s.resolve_gate("m".into(), "g".into(), true).await.unwrap();
+        assert_eq!(s.resumed_turn().await.unwrap().unwrap().1, "completed: mission");
+        assert!(s.resumed_turn().await.unwrap().is_none());
+        // Read or not, the next message gets its own answer.
+        s.resolve_gate("m".into(), "g".into(), true).await.unwrap();
+        assert_eq!(s.submit_input("hi".into()).await.unwrap().1, "completed: hello");
+        s.resolve_gate("m".into(), "g".into(), false).await.unwrap();
+        assert!(s.resumed_turn().await.unwrap().is_none());
+        let _ = s.disconnect().await;
+        h.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_error_is_reported_once() {
+        let error = DaemonEnvelope::Error { code: "no_session".into(), message: "nope".into() };
+        let (sock, h) =
+            serve_session(vec![vec![error.clone()], vec![error], vec![turn_done("fine")]]).await;
+        let mut s = DaemonSession::connect(&sock, None, None).await.unwrap();
+        assert!(s.submit_input("one".into()).await.is_err());
+        assert!(s.resolve_gate("m".into(), "g".into(), true).await.is_err());
+        assert_eq!(s.submit_input("two".into()).await.unwrap().1, "completed: fine");
+        let _ = s.disconnect().await;
+        h.await.unwrap();
     }
 
     #[tokio::test]

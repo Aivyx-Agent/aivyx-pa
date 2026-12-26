@@ -607,6 +607,19 @@ async fn run_slack_daemon_partition_task(
                         "send_message to partition {partition}: {e}"
                     ))
                 })?;
+            if let Some((events, outcome)) = session.resumed_turn().await? {
+                transport
+                    .send_message(OutgoingMessage {
+                        channel_id: msg.channel_id.clone(),
+                        text: build_slack_reply(&events, &outcome),
+                    })
+                    .await
+                    .map_err(|e| {
+                        DaemonError::Internal(format!(
+                            "send_message to partition {partition}: {e}"
+                        ))
+                    })?;
+            }
             continue;
         }
 

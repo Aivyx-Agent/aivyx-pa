@@ -237,6 +237,16 @@ where
                 writeln!(writer, "  Gate {status}.")
                     .map_err(|e| format!("gate status write: {e}"))?;
                 writer.flush().map_err(|e| format!("gate status flush: {e}"))?;
+                // The mission goes on: show what came of it.
+                if let Some((events, outcome)) =
+                    session.resumed_turn().await.map_err(|e| e.to_string())?
+                {
+                    let shown: String = events.iter().map(|e| e.render_for_cli()).collect();
+                    let shown = crate::daemon_ipc::chat_reply(shown, &events, &outcome);
+                    writeln!(writer, "{}", shown.trim_end())
+                        .map_err(|e| format!("mission write: {e}"))?;
+                    writer.flush().map_err(|e| format!("mission flush: {e}"))?;
+                }
             }
         }
 

@@ -242,6 +242,14 @@ async fn pump<T: SignalTransport + ?Sized>(
                 Err(e) => format!("✗ Gate resolve failed: {e}"),
             };
             settle("send", send_reply(transport, &sender, &reply, &[]).await)?;
+            if let Some((events, outcome)) = session.resumed_turn().await? {
+                let reply = crate::daemon_ipc::chat_reply(
+                    crate::discord_daemon_frontend::render_events_for_discord(&events),
+                    &events,
+                    &outcome,
+                );
+                settle("send", send_reply(transport, &sender, &reply, &[]).await)?;
+            }
             continue;
         }
         let (text, notes) = turn_text(&m);

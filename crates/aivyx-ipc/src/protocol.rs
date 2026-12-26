@@ -333,8 +333,9 @@ pub enum QueryPayload {
     /// Phase 73 — paginated walk of the audit chain for
     /// `AutoNotifyDispatched` events. The daemon filters by
     /// `target_filter` when set and renders each match into a
-    /// `NotificationHistoryEntry`. `limit` is server-side
-    /// capped (same as audit-entry queries: 500 max per page).
+    /// `NotificationHistoryEntry`. The answer is the newest `limit` of
+    /// them (500 at most), oldest first, leaving out audit entries before
+    /// `from_seq`.
     ListNotificationHistory {
         from_seq: u64,
         limit: u32,

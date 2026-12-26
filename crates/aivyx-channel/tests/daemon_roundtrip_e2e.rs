@@ -2757,6 +2757,93 @@ async fn list_sessions(
     }
 }
 
+struct WaitingAgent {
+    caps: CapabilitySet,
+    go: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl Agent for WaitingAgent {
+    fn id(&self) -> AgentId {
+        AgentId::new()
+    }
+    fn capabilities(&self) -> &CapabilitySet {
+        &self.caps
+    }
+    async fn turn(&self, _message: Message, _channel: &dyn ChannelContext) -> TurnOutcome {
+        self.go.notified().await;
+        TurnOutcome::Completed {
+            final_message: "thought it over".into(),
+            tool_calls_made: 0,
+            duration: Duration::from_millis(1),
+        }
+    }
+}
+
+// The Studio has one connection for everything: its other pages must not wait
+// for the reply being written. And what a crash would leave behind names the
+// session and the turn that were going on.
+#[tokio::test]
+async fn queries_are_answered_and_the_turn_is_on_record_while_it_runs() {
+    let scratch = ScratchDir::new();
+    let socket_path = scratch.socket_path();
+    let go = Arc::new(tokio::sync::Notify::new());
+    let agent: Arc<dyn Agent> =
+        Arc::new(WaitingAgent { caps: CapabilitySet::empty(), go: Arc::clone(&go) });
+    let channel = Arc::new(LocalChannel::new("daemon-test", Vec::<u8>::new()));
+    let shutdown = CancellationToken::new();
+    let (daemon_socket, daemon_shutdown) = (socket_path.clone(), shutdown.clone());
+    let daemon = tokio::spawn(async move {
+        run_daemon_compat(&daemon_socket, agent, channel, daemon_shutdown).await.unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let (mut reader, mut writer, mut buf) = connect_ready(&socket_path).await;
+    let start = FrontendMessage::StartSession { role: None, frontend_type: Some(FrontendType::Web) };
+    writer.write_all(&encode_frame(&start).unwrap()).await.unwrap();
+    let session_id = loop {
+        match decode_frame::<DaemonEnvelope>(&buf) {
+            Ok((DaemonEnvelope::SessionStarted { session_id }, consumed)) => {
+                buf.drain(..consumed);
+                break session_id;
+            }
+            Err(FrameError::IncompleteBuf) => read_more(&mut reader, &mut buf).await,
+            other => panic!("expected SessionStarted, got {other:?}"),
+        }
+    };
+    let submit = FrontendMessage::SubmitInput {
+        session_id: session_id.clone(),
+        text: "think".into(),
+        mission_id: None,
+        attachments: vec![],
+        headless: false,
+    };
+    writer.write_all(&encode_frame(&submit).unwrap()).await.unwrap();
+
+    let sessions = tokio::time::timeout(
+        Duration::from_secs(5),
+        list_sessions(&mut reader, &mut writer, &mut buf),
+    )
+    .await
+    .expect("a query is answered while the turn runs");
+    assert_eq!(sessions.len(), 1);
+
+    let state_file = socket_path.with_extension("state");
+    let left_behind = std::fs::read_to_string(&state_file).unwrap();
+    assert!(left_behind.contains(&format!("{session_id}:turn")), "{left_behind}");
+
+    go.notify_one();
+    let (_, outcome) = collect_turn_events(&mut reader, &mut buf).await;
+    assert_eq!(outcome, "completed: thought it over");
+    let after = std::fs::read_to_string(&state_file).unwrap();
+    assert!(after.contains(&session_id) && !after.contains(":turn"), "{after}");
+
+    writer.write_all(&encode_frame(&FrontendMessage::Disconnect).unwrap()).await.unwrap();
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(5), daemon).await.expect("stops").unwrap();
+    assert!(!state_file.exists());
+}
+
 // UX audit S5 — a client that ends with `Disconnect` (the Studio's bridge
 // always does) must leave the Sessions list; it used to return before the
 // deregistration ran, so every closed Studio tab stayed "connected". The

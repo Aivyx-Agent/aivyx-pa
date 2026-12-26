@@ -552,6 +552,17 @@ async fn run_discord_daemon_channel_task(
                         "send_message to channel {channel_id}: {e}"
                     ))
                 })?;
+            if let Some((events, outcome)) = session.resumed_turn().await? {
+                let text = build_discord_reply(&events, &outcome);
+                transport
+                    .send_message(OutgoingMessage { channel_id, text })
+                    .await
+                    .map_err(|e| {
+                        DaemonError::Internal(format!(
+                            "send_message to channel {channel_id}: {e}"
+                        ))
+                    })?;
+            }
             continue;
         }
 

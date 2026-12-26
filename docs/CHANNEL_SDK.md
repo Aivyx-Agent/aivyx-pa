@@ -133,6 +133,12 @@ A few invariants:
   pause the daemon — your adapter renders them and the daemon
   continues. The operator answers asynchronously via
   `ResolveGate`.
+- **An approved gate starts a turn.** After `GateResolved` with
+  `approved: true` the mission goes on: `StreamEvent`s and a
+  `TurnComplete` follow. Read them before you send the next
+  `SubmitInput`, or you will take them for its answer.
+- **A `Query` can be answered mid-turn.** Match `QueryResponse` to
+  your query by `id`, not by order.
 
 ---
 
@@ -165,7 +171,7 @@ is `crates/aivyx-channel/src/daemon_ipc.rs`.
 | `Error { code, message }` | Daemon-side failure for your last message |
 | `MissionCreated { mission_id }` | Agent created a mission |
 | `MissionStateChanged { mission_id, state }` | Mission state transition |
-| `GateResolved { mission_id, gate_id, approved }` | Echo after your `ResolveGate` |
+| `GateResolved { mission_id, gate_id, approved }` | Echo after your `ResolveGate`; when approved, a turn follows |
 | `QueryResponse { id, payload }` | Answer to a `Query` |
 | `ProtocolAccepted` / `ProtocolRejected` | Response to `ProtocolNegotiation` |
 
