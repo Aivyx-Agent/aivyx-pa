@@ -58,6 +58,8 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ### Fixed
 
+- The desktop app no longer crashes on Linux when it can't reach the X display
+  (RUSTSEC-2026-0717, in its window library `tao`, now 0.37.3).
 - A mission that works on a task from the board is called what the task is
   called, on the Line, in the terminal UI and in the briefing. It was called
   "Work this task from the operator's board."

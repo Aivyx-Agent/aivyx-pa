@@ -18,7 +18,7 @@ path = "src/main.rs"
 aivyx-instance = { path = "../aivyx-instance" }
 # Windowing + event loop (the tauri-ecosystem winit fork; pairs with wry and the
 # tray-icon / global-hotkey crates which integrate with its event loop).
-tao = "0.35"
+tao = "0.37.2"
 # The system webview (WebKitGTK on Linux, WebView2 on Windows, WKWebView on
 # macOS). On Linux this needs the `webkit2gtk-4.1` runtime/dev package — the one
 # real native dependency of the desktop shell.
