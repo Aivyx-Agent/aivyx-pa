@@ -450,6 +450,14 @@ pub trait Memory: Send + Sync {
     /// CLI render.
     async fn list_topics(&self) -> Result<Vec<String>, MemoryError>;
 
+    /// [`Self::get_recent`] without marking the entries as read: for a
+    /// writer's own checks, which aren't a use of the memory.
+    async fn peek_recent(
+        &self,
+        topic: &str,
+        limit: usize,
+    ) -> Result<Vec<MemoryEntry>, MemoryError>;
+
     /// Phase 74 — evict entries from `topic` whose
     /// `last_read_at_secs` is smallest, until at most `keep`
     /// entries remain. Returns the number of entries deleted.
@@ -729,6 +737,16 @@ struct State {
     next_seq: u64,
 }
 
+impl State {
+    /// Drop the vectors whose entry is gone.
+    fn drop_orphan_vectors(&mut self) {
+        let topics = &self.topics;
+        self.vectors.retain(|(topic, seq, _)| {
+            topics.get(topic).is_some_and(|entries| entries.iter().any(|e| e.seq == *seq))
+        });
+    }
+}
+
 impl InMemoryMemory {
     /// Construct an empty in-memory substrate.
     pub fn new() -> Self {
@@ -806,6 +824,22 @@ impl Memory for InMemoryMemory {
         // reverse and take `limit`. Cloning is fine — memory bodies are
         // small by construction and this is a fake.
         Ok(entries.iter().rev().take(limit).cloned().collect())
+    }
+
+    async fn peek_recent(
+        &self,
+        topic: &str,
+        limit: usize,
+    ) -> Result<Vec<MemoryEntry>, MemoryError> {
+        if topic.is_empty() {
+            return Err(MemoryError::EmptyTopic);
+        }
+        let state = self.state.lock().unwrap();
+        Ok(state
+            .topics
+            .get(topic)
+            .map(|entries| entries.iter().rev().take(limit).cloned().collect())
+            .unwrap_or_default())
     }
 
     async fn forget(&self, topic: &str) -> Result<usize, MemoryError> {
@@ -888,6 +922,7 @@ impl Memory for InMemoryMemory {
         // to keep the newest `max_entries`.
         let to_remove = entries.len() - max_entries;
         entries.drain(..to_remove);
+        state.drop_orphan_vectors();
         Ok(to_remove)
     }
 
@@ -903,6 +938,7 @@ impl Memory for InMemoryMemory {
             total_removed += before - entries.len();
             !entries.is_empty()
         });
+        state.drop_orphan_vectors();
         Ok(total_removed)
     }
 
@@ -1021,6 +1057,7 @@ impl Memory for InMemoryMemory {
             }
             !entries.is_empty()
         });
+        state.drop_orphan_vectors();
         Ok(total_removed)
     }
 

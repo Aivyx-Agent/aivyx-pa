@@ -56,6 +56,11 @@ the trust tiers in `aivyx-capability/src/lib.rs:503` (D5):
 | `SemiTrusted` | the operator over a remote, authenticated channel | their own Telegram bot, with chat-id allowlisted; the Matrix home room, from a verified operator device; an email to the Proton channel address, from you (proven by Sent) or an allowlisted sender with Proton's DMARC pass; a Signal message from an allowed number with a verified safety number | narrowed — no unqualified shell, no `fs.delete`, qualifier required on `fs.*` and `net.post` |
 | `Untrusted` | anyone the operator has not authenticated | webhook requests, unallowlisted senders | near-empty — read public memory, that's it |
 
+An `Untrusted` turn also gets nothing of yours: no recalled memories, secret
+names or field notes, and it saves nothing to memory or to the persona. A chat
+with an unallowlisted sender doesn't see your profile either; a webhook keeps
+its role's prompt, because its answer goes to you.
+
 A turn loop computes the **effective capability set** exactly
 once per turn, before any LLM call:
 

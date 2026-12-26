@@ -22,6 +22,7 @@ All notable changes to Aivyx are recorded here. This project adheres to
   and its like, removing containers, volumes, cluster resources or software,
   and stopping services.
 - Each turn has its own per-turn tool limits. A call you approved counts once.
+- `[rate_limit]` also covers team missions and `role.switch`, which skipped it.
 
 ### Fixed
 
@@ -43,6 +44,19 @@ All notable changes to Aivyx are recorded here. This project adheres to
 - A model server that doesn't answer can't hold up memory recall for more than
   half a minute.
 - Notes in the agent's workspace are filed under your local date.
+- Remembering something in a topic with hundreds of entries took seconds; it no
+  longer rewrites the whole topic, and no longer marks it all as read.
+- A long note is no longer replaced by one that differs in a word or two ("every
+  Tuesday", "every Thursday"). Only a note that contains all of the old one
+  replaces it.
+- Something forgotten while it was being read no longer comes back.
+- Memory clean-up also removes the search data of what it deletes, which could
+  crowd out good matches. Data left by older versions is removed at start.
+- `memory.search` finds a role's or chat's own notes when others fill the first
+  results, and leaves out internal records.
+- Several large files read in one step are cut to fit the model's context.
+- Team missions know the size of the model's context, so a long step no longer
+  outgrows it.
 - Two audit entries written at the same moment always reach the disk in order.
 
 ### Security
@@ -51,6 +65,10 @@ All notable changes to Aivyx are recorded here. This project adheres to
   as data, like their normal output.
 - The file tools refuse Chrome, Chromium, Brave and Thunderbird profiles,
   tokens of the GitHub CLI, Cargo, PyPI, Vault and rclone, and shell histories.
+- A bot without an allowlist answers anyone who finds it. Such a chat no longer
+  gets your memories, profile, secret names or field notes, and can't add to
+  your memory or change the persona. Set `chat_filter` (Telegram) or
+  `channel_id` (Discord, Slack) to use your own bot fully.
 - A web permission for part of a site can't be left with `..` in the address.
 
 ## [2.6.0] - 2026-12-26

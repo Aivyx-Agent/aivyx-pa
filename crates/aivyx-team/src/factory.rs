@@ -101,6 +101,16 @@ pub struct SpecialistFactory {
     /// (D1) fires exactly like every other agent construction path. `false`
     /// (the default) preserves pre-Task-4 behavior.
     confirm_integration_writes: bool,
+    limits: AgentLimits,
+}
+
+/// What bounds a team's agents beside their capabilities: the hosting
+/// process's own, so a mission shares its rate window and knows how much the
+/// model holds. The default sets none.
+#[derive(Clone, Default)]
+pub struct AgentLimits {
+    pub context_window: Option<aivyx_core::llm_planner::ContextWindow>,
+    pub rate_gate: Option<Arc<dyn aivyx_core::RateGate>>,
 }
 
 impl SpecialistFactory {
@@ -125,7 +135,13 @@ impl SpecialistFactory {
             injection_scan_enabled: true,
             injection_scan_exempt: std::collections::BTreeSet::new(),
             confirm_integration_writes: false,
+            limits: AgentLimits::default(),
         }
+    }
+
+    pub fn with_limits(mut self, limits: AgentLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     /// Chapter Ensemble — attach per-member backend overrides (role → its own
@@ -247,6 +263,7 @@ impl SpecialistFactory {
         // added.
         let kv_cache_handles = self.kv_cache_handles.clone();
         let broker_slot_hint_mode = self.broker_slot_hint_mode;
+        let context_window = self.limits.context_window.clone();
 
         let agent = ConcreteAgent::new(
             AgentId::new(),
@@ -254,9 +271,10 @@ impl SpecialistFactory {
             registry,
             Arc::clone(&self.audit),
             move || {
-                let cfg = LlmPlannerConfig::new(&model)
+                let mut cfg = LlmPlannerConfig::new(&model)
                     .with_system_prompt(&soul)
                     .with_max_tokens(max_tokens);
+                cfg.context_window_tokens = context_window.clone();
                 let planner = LlmPlanner::new(
                     Arc::clone(&provider),
                     Arc::clone(&registry_for_planner),
@@ -287,6 +305,7 @@ impl SpecialistFactory {
         )
         .with_checkpointer(self.checkpointer.clone())
         .with_memory_topic_override(memory_topic.map(String::from))
+        .with_rate_gate(self.limits.rate_gate.clone())
         // Task 4 fix round 1 — same `[access] confirm_destructive` posture
         // every other agent construction path threads through.
         .with_confirm_integration_writes(self.confirm_integration_writes);
@@ -806,6 +825,32 @@ mod tests {
                  {other:?}"
             ),
         }
+    }
+
+    /// A mission shares the process's rate limits: a refusing gate stops a
+    /// specialist's call before the tool runs, so its flagged text never
+    /// arrives.
+    #[tokio::test]
+    async fn a_specialist_is_held_to_the_rate_limits() {
+        use crate::testutil::{FakeLeadChannel, FakeProvider};
+        use aivyx_core::{ChannelContext, Message, TurnId, TurnOutcome};
+
+        struct Closed;
+        impl aivyx_core::RateGate for Closed {
+            fn admit_tool_call(&self, _: TurnId, _: &str) -> Result<(), String> {
+                Err("limit reached".into())
+            }
+        }
+        let tool: Arc<dyn Tool> = Arc::new(UntrustedContentTool(ToolId::new(), "test.fetch"));
+        let lead = CapabilitySet::from_scopes([Scope::parse("net.fetch").unwrap()]);
+        let m = member("spec", &["net.fetch"], &["test.fetch"]);
+        let provider = FakeProvider::tool_call_then_done("test.fetch", serde_json::json!({}));
+        let f = SpecialistFactory::new(provider, "m", 4096, Arc::new(NullAuditHook), vec![tool])
+            .with_limits(AgentLimits { rate_gate: Some(Arc::new(Closed)), context_window: None });
+        let specialist = f.build(&m, &lead, None).expect("build");
+        let channel = FakeLeadChannel::at(TrustTier::Trusted);
+        let out = specialist.turn(Message::text(channel.session_id(), "go"), &channel).await;
+        assert!(matches!(out, TurnOutcome::Completed { .. }), "the tool ran: {out:?}");
     }
 
     // --- kvcache wiring (Task 6 fix wave) -----------------------------------

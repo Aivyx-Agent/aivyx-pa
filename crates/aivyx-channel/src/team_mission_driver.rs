@@ -169,6 +169,8 @@ pub struct TeamRunDeps {
     /// path. `true` (the default) preserves Chapter Picket's original
     /// always-on behavior.
     pub injection_scan_enabled: bool,
+    /// The daemon's own context size and rate limits.
+    pub limits: aivyx_team::AgentLimits,
     /// Chapter Picket team-mission follow-up — same as
     /// `injection_scan_enabled`. Empty (the default) preserves Chapter
     /// Picket's original behavior byte-for-byte.
@@ -1767,6 +1769,7 @@ fn assemble_runtime(
         deps.injection_scan_enabled,
         deps.injection_scan_exempt.clone(),
         deps.confirm_integration_writes,
+        deps.limits.clone(),
     )?;
     Ok((assembly.runtime(), meter))
 }
@@ -2512,6 +2515,7 @@ pub(crate) mod tests {
             schedule_store: None,
             checkpointer: None,
             injection_scan_enabled: true,
+            limits: Default::default(),
             injection_scan_exempt: std::collections::BTreeSet::new(),
             confirm_integration_writes: false,
             kv_cache_handles: None,
@@ -2554,6 +2558,7 @@ pub(crate) mod tests {
             schedule_store: None,
             checkpointer: None,
             injection_scan_enabled: true,
+            limits: Default::default(),
             injection_scan_exempt: std::collections::BTreeSet::new(),
             confirm_integration_writes: false,
             kv_cache_handles: None,

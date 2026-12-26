@@ -8582,6 +8582,13 @@ async fn run_async(
         &model,
     )
     .await;
+    // One gate for every agent of this process: its sliding window is per tool,
+    // whoever calls it (the main agent, a `role.switch` child, a team).
+    let rate_gate = aivyx_channel::rate_gate::ChannelRateGate::new_gate(config_rate_limit);
+    let agent_limits = aivyx_team::AgentLimits {
+        context_window: Some(planner_context_window.clone()),
+        rate_gate: rate_gate.clone(),
+    };
 
     // ---- kvcache (Task 5) — build the shared slot pool + slot store, ----
     // only when this run actually selected the LlamaCpp provider. The
@@ -10851,6 +10858,7 @@ async fn run_async(
             // posture as every other agent construction path in this
             // function.
             confirm_integration_writes,
+            agent_limits,
         )
         .await;
     }
@@ -11108,6 +11116,7 @@ async fn run_async(
     let prompt_fs_root_cf = prompt_fs_root.clone();
     let child_confirm_all_areas = confirm_all_areas.clone();
     let context_window_for_factory = planner_context_window.clone();
+    let rate_gate_for_factory = rate_gate.clone();
     let child_factory: Arc<ChildAgentFactory> = Arc::new(move |target: &str| {
         // Resolve the target role. `roles` is the same validated
         // map the parent was built against, so a missing key is a
@@ -11304,6 +11313,7 @@ async fn run_async(
         .with_tool_allowlist(child_tool_allowlist)
         .with_memory_topic_prefix(child_memory_topic_prefix)
         .with_checkpointer(checkpointer_for_factory.clone())
+        .with_rate_gate(rate_gate_for_factory.clone())
         // Task 4 fix round 1 — same `[access] confirm_destructive`
         // posture as the tool-level gate wired above on this same
         // child's fs.write/fs.delete/git.commit configs; without this
@@ -11716,8 +11726,7 @@ async fn run_async(
         // to the daemon's agent so every interactive / team turn's tool calls are
         // bounded by the operator's `[rate_limit]` caps. `None` when uncapped, so
         // an unconfigured daemon keeps today's behavior byte-for-byte.
-        let daemon_rate_gate: Option<Arc<dyn aivyx_core::RateGate>> =
-            aivyx_channel::rate_gate::ChannelRateGate::new_gate(config_rate_limit.clone());
+        let daemon_rate_gate = rate_gate.clone();
 
         // Chapter L (L.5) — the daemon's team-mission service: the registry
         // over KeyDomain::TeamMissions (reloaded on startup so paused missions
@@ -11836,6 +11845,7 @@ async fn run_async(
                 // `with_broker_slot_hint()` called on its own planner.
                 broker_slot_hint_mode,
                 injection_scan_enabled,
+                limits: agent_limits.clone(),
                 injection_scan_exempt: injection_scan_exempt.clone(),
                 // Task 4 fix round 1 — same `[access] confirm_destructive`
                 // posture as every other agent construction path in this
@@ -12816,7 +12826,7 @@ async fn run_async(
                     aivyx_cost::Pricing::with_overrides(config_pricing.clone()),
                     max_reply_tokens,
                 ),
-                rate_gate: aivyx_channel::rate_gate::ChannelRateGate::new_gate(config_rate_limit.clone()),
+                rate_gate: rate_gate.clone(),
             };
 
             let stdin = io::stdin();
@@ -12946,7 +12956,7 @@ async fn run_async(
                     aivyx_cost::Pricing::with_overrides(config_pricing.clone()),
                     max_reply_tokens,
                 ),
-                rate_gate: aivyx_channel::rate_gate::ChannelRateGate::new_gate(config_rate_limit.clone()),
+                rate_gate: rate_gate.clone(),
             };
             run_telegram_multi_session(
                 "aivyx-telegram",
@@ -13082,7 +13092,7 @@ async fn run_async(
                     aivyx_cost::Pricing::with_overrides(config_pricing.clone()),
                     max_reply_tokens,
                 ),
-                rate_gate: aivyx_channel::rate_gate::ChannelRateGate::new_gate(config_rate_limit.clone()),
+                rate_gate: rate_gate.clone(),
             };
             aivyx_discord::run_discord_session(
                 "aivyx-discord",
@@ -13181,7 +13191,7 @@ async fn run_async(
                     aivyx_cost::Pricing::with_overrides(config_pricing.clone()),
                     max_reply_tokens,
                 ),
-                rate_gate: aivyx_channel::rate_gate::ChannelRateGate::new_gate(config_rate_limit.clone()),
+                rate_gate: rate_gate.clone(),
             };
             aivyx_matrix::run_matrix_session_with_transport(
                 transport, policy, matrix_config, provider, audit, checkpointer.clone(), shutdown,
@@ -13265,7 +13275,7 @@ async fn run_async(
                     aivyx_cost::Pricing::with_overrides(config_pricing.clone()),
                     max_reply_tokens,
                 ),
-                rate_gate: aivyx_channel::rate_gate::ChannelRateGate::new_gate(config_rate_limit.clone()),
+                rate_gate: rate_gate.clone(),
             };
             aivyx_signal::run_signal_session_with_transport(
                 &transport, &policy, &state_dir, signal_config, provider, audit, checkpointer.clone(), shutdown,
@@ -13360,7 +13370,7 @@ async fn run_async(
                     aivyx_cost::Pricing::with_overrides(config_pricing.clone()),
                     max_reply_tokens,
                 ),
-                rate_gate: aivyx_channel::rate_gate::ChannelRateGate::new_gate(config_rate_limit.clone()),
+                rate_gate: rate_gate.clone(),
             };
             aivyx_proton::run_proton_session_with_transport(
                 &transport, &policy, &state_dir, proton_config, provider, audit, checkpointer.clone(), shutdown,
@@ -13526,7 +13536,7 @@ async fn run_async(
                     aivyx_cost::Pricing::with_overrides(config_pricing.clone()),
                     max_reply_tokens,
                 ),
-                rate_gate: aivyx_channel::rate_gate::ChannelRateGate::new_gate(config_rate_limit.clone()),
+                rate_gate: rate_gate.clone(),
             };
             aivyx_slack::run_slack_session(
                 "aivyx-slack",
@@ -13656,9 +13666,7 @@ async fn run_async(
                     ),
                     // Chapter Throttle (TH.3) — voice tool calls are bounded by
                     // the same `[rate_limit]` caps as every other turn.
-                    rate_gate: aivyx_channel::rate_gate::ChannelRateGate::new_gate(
-                        config_rate_limit.clone(),
-                    ),
+                    rate_gate: rate_gate.clone(),
                     // Same per-turn safety knobs as the Local path (deadline +
                     // cycle breaker + injection-scan posture), applied
                     // uniformly in `build_agent_stack`.

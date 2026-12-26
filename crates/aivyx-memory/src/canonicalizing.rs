@@ -80,6 +80,15 @@ impl Memory for CanonicalizingMemory {
         self.inner.get_recent(&canonical, limit).await
     }
 
+    async fn peek_recent(
+        &self,
+        topic: &str,
+        limit: usize,
+    ) -> Result<Vec<MemoryEntry>, MemoryError> {
+        let canonical = canonicalize_topic(topic);
+        self.inner.peek_recent(&canonical, limit).await
+    }
+
     async fn forget(
         &self,
         topic: &str,

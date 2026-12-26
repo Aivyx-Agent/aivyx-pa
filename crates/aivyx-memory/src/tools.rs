@@ -767,28 +767,23 @@ fn word_set(s: &str) -> std::collections::HashSet<String> {
 /// Dogfood 2026-07-04 — a refine/rewrite of a fact lands as a second
 /// near-identical entry (the loop wrote a walking-benefit one-liner,
 /// then rewrote it with a citation appended: two entries, one fact).
-/// `old` is a near-duplicate of `new` when their word sets are
-/// essentially the same (Jaccard ≥ 0.85) or virtually every word of
-/// the old entry appears in a strictly larger new one (containment
-/// ≥ 0.95 — the "rewrite with an addition" signature). Thresholds
-/// are deliberately conservative: a survivor is recall noise (the
-/// pre-fix status quo), a false match deletes a distinct fact — so
-/// "…Tuesday…" vs "…Thursday…" (one word swapped, 0.9 containment,
-/// equal size) must stay apart. The containment rule also needs ≥ 5
-/// words so a tiny entry can't be swallowed by any longer one
-/// mentioning its words.
+/// `old` is a near-duplicate of `new` when the new entry has every word of
+/// the old one: the same words, or the "rewrite with an addition" (which
+/// needs ≥ 5 words, so a tiny entry can't be swallowed by any longer one
+/// that mentions its words). Deliberately strict: a survivor is recall noise,
+/// a false match deletes a distinct fact. A share of common words won't do:
+/// "…Tuesday…" and "…Thursday…" are 90 % the same in a long sentence.
 fn is_near_duplicate_of(old: &str, new: &str) -> bool {
     let a = word_set(old);
     let b = word_set(new);
     if a.is_empty() || b.is_empty() {
         return false;
     }
-    let inter = a.intersection(&b).count();
-    let union = a.len() + b.len() - inter;
-    if inter as f64 / union as f64 >= 0.85 {
-        return true;
+    if !a.is_subset(&b) {
+        return false;
     }
-    a.len() >= 5 && b.len() > a.len() && inter as f64 / a.len() as f64 >= 0.95
+    // The same words, or the old entry with something added.
+    a.len() == b.len() || a.len() >= 5
 }
 
 #[async_trait]
@@ -877,7 +872,7 @@ impl Tool for MemoryWriteTool {
         let physical = namespaced_topic(session.as_deref(), &role_qualified);
         let existing = match self
             .memory
-            .get_recent(&physical, self.max_per_topic)
+            .peek_recent(&physical, self.max_per_topic)
             .await
         {
             Ok(v) => v,
@@ -941,7 +936,7 @@ impl Tool for MemoryWriteTool {
         // out of sync with the store, we want `Verified` to be a
         // lie only when the write truly landed. D1 calls this the
         // "verify what you did" rule.
-        let verified = match self.memory.get_recent(&physical, 1).await {
+        let verified = match self.memory.peek_recent(&physical, 1).await {
             Ok(latest) => match latest.first() {
                 Some(top) if top.seq == seq && top.body == body => Verification::Verified,
                 _ => Verification::Unverified,
@@ -1085,7 +1080,7 @@ impl Tool for MemoryForgetTool {
         // write, not a survivor. But if the substrate returns an
         // error on the read, we cannot prove the forget worked, so
         // report Unverified.
-        let verified = match self.memory.get_recent(&physical, 1).await {
+        let verified = match self.memory.peek_recent(&physical, 1).await {
             Ok(v) if v.is_empty() => Verification::Verified,
             Ok(_) => Verification::Unverified,
             Err(_) => Verification::Unverified,
@@ -1292,7 +1287,7 @@ impl Tool for MemorySearchTool {
         let keyword = |tool: &Self| {
             let mem = tool.memory.clone();
             let q = query.clone();
-            async move { mem.search(&q, MAX_SEARCH_LIMIT * 4).await }
+            async move { mem.search(&q, usize::MAX).await }
         };
         let hits = if semantic_requested {
             let qvec = match &self.embedding {
@@ -1307,7 +1302,7 @@ impl Tool for MemorySearchTool {
                 Some(qvec) if has_vectors => {
                     match self
                         .memory
-                        .semantic_search(&qvec, MAX_SEARCH_LIMIT * 4)
+                        .semantic_search(&qvec, usize::MAX)
                         .await
                     {
                         Ok(v) => v,
@@ -1342,6 +1337,9 @@ impl Tool for MemorySearchTool {
             } else {
                 entry.topic.clone()
             };
+            if crate::is_internal_topic(&logical_topic) {
+                continue;
+            }
             filtered.push(json!({
                 "topic": logical_topic,
                 "body": entry.body,
@@ -1616,6 +1614,44 @@ mod tests {
             "buy milk, eggs, flour, butter, and a birthday card for Sam",
         ));
         assert!(!is_near_duplicate_of("", "anything"));
+    }
+
+    #[test]
+    fn a_long_fact_with_one_word_changed_is_a_distinct_fact() {
+        assert!(!is_near_duplicate_of(
+            "The weekly backup of the media server runs every Tuesday night at two and copies to the NAS",
+            "The weekly backup of the media server runs every Thursday night at two and copies to the NAS",
+        ));
+        let long = |who: &str| format!(
+            "{who} is allergic to peanuts and shellfish so always check the menu before booking a \
+             table and tell the kitchen when the reservation is made for the whole family"
+        );
+        assert!(!is_near_duplicate_of(&long("Alice"), &format!("{} please", long("Bob"))));
+    }
+
+    #[tokio::test]
+    async fn search_hides_internal_topics_and_is_not_crowded_out() {
+        let memory = fresh_memory();
+        memory.put("coder:notes", "findme").await.unwrap();
+        memory.put("context:pruned:abc", "findme").await.unwrap();
+        for _ in 0..300 {
+            memory.put("other", "findme").await.unwrap();
+        }
+        let tool = MemorySearchTool::new(Arc::clone(&memory));
+        let channel = fresh_channel();
+        let audit = NullAuditHook;
+        let run = async |input: Value| {
+            let ctx = make_ctx(&channel, &audit);
+            let ToolOutcome::Completed { output, .. } = tool.execute(input, &ctx).await else {
+                panic!("expected Completed");
+            };
+            output["matches"].as_array().unwrap().clone()
+        };
+        let mine = run(json!({"query": "findme", "role_prefix": "coder:"})).await;
+        assert_eq!(mine.len(), 1, "{mine:?}");
+        assert_eq!(mine[0]["topic"], "notes");
+        let pruned = run(json!({"query": "context:pruned"})).await;
+        assert!(pruned.is_empty(), "{pruned:?}");
     }
 
     #[tokio::test]

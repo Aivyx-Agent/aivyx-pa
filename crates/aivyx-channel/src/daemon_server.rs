@@ -2876,6 +2876,10 @@ async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
                                 st.in_flight_turns.push(turn_key.clone());
                             }
 
+                            // Someone the operator didn't vouch for must not
+                            // shape the persona.
+                            let may_teach =
+                                ch.trust_tier() != aivyx_capability::TrustTier::Untrusted;
                             let bridge = IpcChannelBridge {
                                 inner: ch,
                                 writer: Arc::new(tokio::sync::Mutex::new(writer)),
@@ -3046,7 +3050,7 @@ async fn handle_connection(ctx: ConnectionContext) -> Result<(), DaemonError> {
                             // (failure correction) path passes
                             // `ProposalSource::FailedTurn { .. }` to the
                             // pipeline.
-                            if let Some(proposer_ctx) = &skill_auto_proposer {
+                            if let Some(proposer_ctx) = skill_auto_proposer.as_ref().filter(|_| may_teach) {
                                 use crate::skill_auto_proposer::{
                                     self as sap, FailureKind, ProposalSource,
                                 };

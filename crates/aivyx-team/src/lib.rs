@@ -41,7 +41,7 @@ pub use attenuation::{attenuate_for_member, effective_trust};
 pub use config::{
     check_team_local, load_team, team_from_toml, DialogueConfig, TeamConfig, TeamError, TeamMember, MAX_SPECIALISTS,
 };
-pub use factory::{filter_tools, SpecialistBackend, SpecialistFactory};
+pub use factory::{filter_tools, AgentLimits, SpecialistBackend, SpecialistFactory};
 pub use message_bus::{Drained, MessageBus, Recipient, Subscription, TeamMessage};
 pub use message_tools::{ReadMessagesTool, SendMessageTool};
 pub use mission::{GateMode, MissionPlan, Step, StepKind};

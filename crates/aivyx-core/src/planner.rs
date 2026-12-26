@@ -124,6 +124,15 @@ pub trait TurnPlanner: Send + Sync {
     /// peer. Deterministic planners ignore it (the default).
     fn withhold_tools(&mut self) {}
 
+    /// Called before [`Self::begin_turn`] when nobody the operator vouched for
+    /// sent the message (`TrustTier::Untrusted`): a bot without an allowlist
+    /// answers anyone who finds it. An LLM-backed planner then leaves the
+    /// operator's memory, secret names and field notes out of the turn and
+    /// saves nothing from it. `they_read_the_reply` is false for a webhook,
+    /// whose answer goes to the operator; otherwise the operator's profile
+    /// stays out too. Deterministic planners ignore it (the default).
+    fn withhold_private(&mut self, _they_read_the_reply: bool) {}
+
     /// Model routing Part 3b — the conversation this turn belongs to,
     /// called just before [`Self::begin_turn`] with the channel's session
     /// id. That is the key taint is written under, so a planner that

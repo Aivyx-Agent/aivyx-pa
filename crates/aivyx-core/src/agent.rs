@@ -867,6 +867,9 @@ impl ConcreteAgent {
         if channel.capability_ceiling().is_some() && effective.iter().next().is_none() {
             planner.withhold_tools();
         }
+        if tier == TrustTier::Untrusted {
+            planner.withhold_private(channel.platform() != crate::ChannelPlatform::Local);
+        }
         planner.begin_turn(&message, turn_id).await;
 
         // Chapter K (K.4.2) — pre-call dollar gate. Reserve budget for this
@@ -8137,6 +8140,42 @@ mod tests {
         }
         async fn next_step(&mut self, _observed: &[StepObservation], _channel: &dyn ChannelContext) -> NextStep {
             NextStep::FinalMessage("ok".into())
+        }
+    }
+
+    struct PrivateProbe(Arc<Mutex<Vec<bool>>>);
+
+    #[async_trait]
+    impl TurnPlanner for PrivateProbe {
+        fn withhold_private(&mut self, they_read_the_reply: bool) {
+            self.0.lock().unwrap().push(they_read_the_reply);
+        }
+        async fn next_step(&mut self, _: &[StepObservation], _: &dyn ChannelContext) -> NextStep {
+            NextStep::FinalMessage("ok".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn only_an_untrusted_turn_withholds_what_is_private() {
+        for (platform, tier, expected) in [
+            (ChannelPlatform::Telegram, TrustTier::Untrusted, vec![true]),
+            // A webhook: its answer goes to the operator.
+            (ChannelPlatform::Local, TrustTier::Untrusted, vec![false]),
+            (ChannelPlatform::Telegram, TrustTier::SemiTrusted, vec![]),
+            (ChannelPlatform::Local, TrustTier::Trusted, vec![]),
+        ] {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let probe = Arc::clone(&seen);
+            let agent = ConcreteAgent::new(
+                AgentId::new(),
+                fs_read_caps(),
+                Arc::new(ToolRegistry::new(vec![])),
+                RecordingAudit::new(),
+                move || Box::new(PrivateProbe(Arc::clone(&probe))),
+            );
+            let channel = FakeChannel::new(platform, tier);
+            agent.turn(Message::text(channel.session, "hi"), &channel).await;
+            assert_eq!(*seen.lock().unwrap(), expected, "{platform:?} {tier:?}");
         }
     }
 

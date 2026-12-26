@@ -264,6 +264,7 @@ pub async fn run_mission(
     injection_scan_enabled: bool,
     injection_scan_exempt: std::collections::BTreeSet<String>,
     confirm_integration_writes: bool,
+    limits: aivyx_team::AgentLimits,
 ) -> Result<(), String> {
     let config = load_and_clamp_team(config, lead_scopes)?;
     let team_name = config.name.clone();
@@ -312,6 +313,7 @@ pub async fn run_mission(
         injection_scan_enabled,
         injection_scan_exempt.clone(),
         confirm_integration_writes,
+        limits.clone(),
     )
     .map_err(|e| format!("failed to assemble team: {e}"))?;
 
@@ -322,10 +324,12 @@ pub async fn run_mission(
     let soul = lead.soul.clone();
     let planner_kv_cache_handles = kv_cache_handles.clone();
     let planner_broker_slot_hint_mode = broker_slot_hint_mode;
+    let context_window = limits.context_window.clone();
     let agent = ConcreteAgent::new(AgentId::new(), lead_caps, registry, audit, move || {
-        let cfg = LlmPlannerConfig::new(&model_owned)
+        let mut cfg = LlmPlannerConfig::new(&model_owned)
             .with_system_prompt(&soul)
             .with_max_tokens(max_tokens);
+        cfg.context_window_tokens = context_window.clone();
         let planner = LlmPlanner::new(
             Arc::clone(&planner_provider),
             Arc::clone(&planner_registry),
@@ -353,6 +357,7 @@ pub async fn run_mission(
         Box::new(planner)
     })
     .with_checkpointer(checkpointer)
+    .with_rate_gate(limits.rate_gate)
     // Task 4 fix round 1 — same `[access] confirm_destructive` posture as
     // every specialist `TeamAssembly::build` just wired above; without
     // this the CLI `team run` lead agent's own D1 confirm-destructive gate

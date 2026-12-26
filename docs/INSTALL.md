@@ -832,10 +832,11 @@ handling, same Profile + Persona + mission-gate behavior.
    ```
 
 5. **Talk to the bot** — open a DM, type a message, watch the
-   agent reply. Each Discord channel id gets its own memory
-   partition (the same multi-tenant story Telegram's
-   `chat_id`-keyed partitions provide), so DMs and guild
-   channels stay isolated.
+   agent reply. Through the daemon (the default) an allowlisted
+   channel shares your one memory with the Studio and the
+   terminal, so allowlist only a channel that is yours. Run
+   in-process, each Discord channel id has its own memory, like
+   a Telegram `chat_id`.
 
 **Daemon-mode `/approve` / `/reject` text-command routing**
 landed at Phase 111 (Adapter Production Wiring) alongside
@@ -961,9 +962,11 @@ even when channel ids collide.
    ```
 
 8. **Talk to the bot** — open a DM with the bot or mention
-   it in an invited channel. Each `(team_id, channel_id)`
-   gets its own memory partition (multi-workspace bots
-   partition cleanly even on colliding channel ids).
+   it in an invited channel. Through the daemon (the default)
+   an allowlisted channel shares your one memory with the
+   Studio and the terminal, so allowlist only a channel that is
+   yours. Run in-process, each `(team_id, channel_id)` has its
+   own memory.
 
 **Production state — Phase 111 closed the Socket Mode
 live-wiring carve-out.** The `SlackMorphismTransport` Phase

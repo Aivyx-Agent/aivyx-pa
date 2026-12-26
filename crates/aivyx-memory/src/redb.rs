@@ -149,7 +149,7 @@ impl RedbMemory {
         let handle = storage.domain(KeyDomain::Memory);
         let vectors_handle = storage.domain(KeyDomain::MemoryVectors);
         let seed = Self::seed_counter_from_storage(&handle).await?;
-        let index = Self::load_vector_index(&vectors_handle).await?;
+        let index = Self::load_vector_index(&vectors_handle, &handle).await?;
         Ok(Arc::new(RedbMemory {
             handle,
             next_seq: tokio::sync::Mutex::new(seed),
@@ -169,22 +169,67 @@ impl RedbMemory {
     /// the daemon.
     async fn load_vector_index(
         handle: &DomainHandle,
+        entries: &DomainHandle,
     ) -> Result<Vec<(String, u64, Vec<f32>)>, MemoryError> {
+        let live: std::collections::HashSet<Vec<u8>> = entries
+            .scan_prefix(ENTRY_PREFIX)
+            .await
+            .map_err(|e| MemoryError::Backend(e.to_string()))?
+            .into_iter()
+            .map(|(key, _)| vector_key_of(&key))
+            .collect();
         let rows = handle
             .scan_prefix(VECTOR_PREFIX)
             .await
             .map_err(|e| MemoryError::Backend(e.to_string()))?;
         let mut index = Vec::with_capacity(rows.len());
-        for (key, value) in &rows {
-            let Some((topic, seq)) = parse_vector_key(key) else {
+        // Before 2.6.1 clean-up left the vectors of what it removed.
+        let mut orphans = Vec::new();
+        for (key, value) in rows {
+            let Some((topic, seq)) = parse_vector_key(&key) else {
                 continue;
             };
-            let Some(vector) = decode_vector(value) else {
+            if !live.contains(&key) {
+                orphans.push(key);
+                continue;
+            }
+            // Skip a malformed row rather than fail the open.
+            let Some(vector) = decode_vector(&value) else {
                 continue;
             };
             index.push((topic, seq, vector));
         }
+        if !orphans.is_empty() {
+            handle
+                .delete_many(orphans)
+                .await
+                .map_err(|e| MemoryError::Backend(e.to_string()))?;
+        }
         Ok(index)
+    }
+
+    /// Delete the entries at `keys` and their vectors. Returns how many.
+    async fn remove_entries(&self, keys: Vec<Vec<u8>>) -> Result<usize, MemoryError> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let deleted = keys.len();
+        let vector_keys: Vec<Vec<u8>> = keys.iter().map(|key| vector_key_of(key)).collect();
+        let gone: std::collections::HashSet<(String, u64)> =
+            vector_keys.iter().filter_map(|key| parse_vector_key(key)).collect();
+        self.handle
+            .delete_many(keys)
+            .await
+            .map_err(|e| MemoryError::Backend(e.to_string()))?;
+        self.vectors_handle
+            .delete_many(vector_keys)
+            .await
+            .map_err(|e| MemoryError::Backend(e.to_string()))?;
+        self.vector_index
+            .lock()
+            .await
+            .retain(|(topic, seq, _)| !gone.contains(&(topic.clone(), *seq)));
+        Ok(deleted)
     }
 
     /// Build the vector key for `(topic, seq)`. Same layout as
@@ -359,17 +404,40 @@ impl Memory for RedbMemory {
         // restart and break LRU semantics across daemon lifetimes.
         let now = now_secs();
         let mut out: Vec<MemoryEntry> = Vec::with_capacity(limit.min(rows.len()));
-        for (key, value) in rows.iter().rev().take(limit) {
-            let mut entry = InMemoryMemory::decode_entry(value)?;
+        let mut stamped = Vec::with_capacity(out.capacity());
+        for (key, value) in rows.into_iter().rev().take(limit) {
+            let mut entry = InMemoryMemory::decode_entry(&value)?;
             entry.last_read_at_secs = now;
-            let entry_bytes = InMemoryMemory::encode_entry(&entry)?;
-            self.handle
-                .put(key, &entry_bytes)
-                .await
-                .map_err(|e| MemoryError::Backend(e.to_string()))?;
+            stamped.push((key, InMemoryMemory::encode_entry(&entry)?));
             out.push(entry);
         }
+        // One transaction for them all (a commit each took seconds on a
+        // topic of a few hundred), and only for the entries still there: one
+        // forgotten since the scan must not come back.
+        self.handle
+            .update_existing(stamped)
+            .await
+            .map_err(|e| MemoryError::Backend(e.to_string()))?;
         Ok(out)
+    }
+
+    async fn peek_recent(
+        &self,
+        topic: &str,
+        limit: usize,
+    ) -> Result<Vec<MemoryEntry>, MemoryError> {
+        if topic.is_empty() {
+            return Err(MemoryError::EmptyTopic);
+        }
+        self.handle
+            .scan_prefix(&Self::topic_scan_prefix(topic))
+            .await
+            .map_err(|e| MemoryError::Backend(e.to_string()))?
+            .iter()
+            .rev()
+            .take(limit)
+            .map(|(_, value)| InMemoryMemory::decode_entry(value))
+            .collect()
     }
 
     async fn forget(&self, topic: &str) -> Result<usize, MemoryError> {
@@ -390,14 +458,11 @@ impl Memory for RedbMemory {
         // points in time could share a seq. The same invariant
         // task 1's `put_after_forget_continues_the_monotonic_sequence`
         // test locks in for the fake.
-        let mut deleted: usize = 0;
-        for (key, _value) in &rows {
-            self.handle
-                .delete(key)
-                .await
-                .map_err(|e| MemoryError::Backend(e.to_string()))?;
-            deleted += 1;
-        }
+        let deleted = rows.len();
+        self.handle
+            .delete_many(rows.into_iter().map(|(key, _)| key).collect())
+            .await
+            .map_err(|e| MemoryError::Backend(e.to_string()))?;
 
         // Phase 75 — drop the topic's vectors from the table and
         // the in-memory index so a forgotten topic leaves no
@@ -408,12 +473,10 @@ impl Memory for RedbMemory {
             .scan_prefix(&vprefix)
             .await
             .map_err(|e| MemoryError::Backend(e.to_string()))?;
-        for (key, _value) in &vrows {
-            self.vectors_handle
-                .delete(key)
-                .await
-                .map_err(|e| MemoryError::Backend(e.to_string()))?;
-        }
+        self.vectors_handle
+            .delete_many(vrows.into_iter().map(|(key, _)| key).collect())
+            .await
+            .map_err(|e| MemoryError::Backend(e.to_string()))?;
         self.vector_index
             .lock()
             .await
@@ -486,15 +549,8 @@ impl Memory for RedbMemory {
         // seq is big-endian). Delete the oldest entries (front of
         // the list) to keep only `max_entries` newest.
         let to_remove = rows.len() - max_entries;
-        let mut deleted = 0usize;
-        for (key, _value) in rows.iter().take(to_remove) {
-            self.handle
-                .delete(key)
-                .await
-                .map_err(|e| MemoryError::Backend(e.to_string()))?;
-            deleted += 1;
-        }
-        Ok(deleted)
+        let oldest = rows.into_iter().take(to_remove).map(|(key, _)| key).collect();
+        self.remove_entries(oldest).await
     }
 
     async fn gc_expired(
@@ -508,18 +564,13 @@ impl Memory for RedbMemory {
             .await
             .map_err(|e| MemoryError::Backend(e.to_string()))?;
 
-        let mut deleted = 0usize;
-        for (key, value) in &rows {
-            let entry = InMemoryMemory::decode_entry(value)?;
-            if entry.created_at_secs < cutoff_secs {
-                self.handle
-                    .delete(key)
-                    .await
-                    .map_err(|e| MemoryError::Backend(e.to_string()))?;
-                deleted += 1;
+        let mut expired = Vec::new();
+        for (key, value) in rows {
+            if InMemoryMemory::decode_entry(&value)?.created_at_secs < cutoff_secs {
+                expired.push(key);
             }
         }
-        Ok(deleted)
+        self.remove_entries(expired).await
     }
 
     async fn scan_prefix(
@@ -665,9 +716,9 @@ impl Memory for RedbMemory {
             .scan_prefix(ENTRY_PREFIX)
             .await
             .map_err(|e| MemoryError::Backend(e.to_string()))?;
-        let mut deleted = 0usize;
-        for (key, value) in &rows {
-            let entry = InMemoryMemory::decode_entry(value)?;
+        let mut expired = Vec::new();
+        for (key, value) in rows {
+            let entry = InMemoryMemory::decode_entry(&value)?;
             let cutoff = rules
                 .iter()
                 .find(|r| (r.matches)(entry.topic.as_str()))
@@ -677,14 +728,10 @@ impl Memory for RedbMemory {
                 continue;
             };
             if entry.created_at_secs < cutoff {
-                self.handle
-                    .delete(key)
-                    .await
-                    .map_err(|e| MemoryError::Backend(e.to_string()))?;
-                deleted += 1;
+                expired.push(key);
             }
         }
-        Ok(deleted)
+        self.remove_entries(expired).await
     }
 
     async fn evict_oldest_unread(
@@ -718,26 +765,8 @@ impl Memory for RedbMemory {
                 .then(a.1.seq.cmp(&b.1.seq))
         });
         let to_remove = ranked.len() - keep;
-        let mut deleted = 0;
-        let mut removed_seqs: Vec<u64> = Vec::with_capacity(to_remove);
-        for (key, entry) in ranked.into_iter().take(to_remove) {
-            self.handle
-                .delete(&key)
-                .await
-                .map_err(|e| MemoryError::Backend(e.to_string()))?;
-            // Phase 75 — evict the matching vector too.
-            self.vectors_handle
-                .delete(&Self::vector_key(topic, entry.seq))
-                .await
-                .map_err(|e| MemoryError::Backend(e.to_string()))?;
-            removed_seqs.push(entry.seq);
-            deleted += 1;
-        }
-        self.vector_index
-            .lock()
-            .await
-            .retain(|(t, s, _)| !(t == topic && removed_seqs.contains(s)));
-        Ok(deleted)
+        let coldest = ranked.into_iter().take(to_remove).map(|(key, _)| key).collect();
+        self.remove_entries(coldest).await
     }
 
     async fn put_vector(
@@ -975,6 +1004,10 @@ fn decode_u64_be(bytes: &[u8]) -> Option<u64> {
 /// Phase 75 — parse `(topic, seq)` out of a vector key
 /// (`v\x00 || topic || \x00 || seq_be(8)`). `None` if the bytes
 /// don't fit the layout or the topic isn't UTF-8.
+fn vector_key_of(entry_key: &[u8]) -> Vec<u8> {
+    [VECTOR_PREFIX, &entry_key[ENTRY_PREFIX.len()..]].concat()
+}
+
 fn parse_vector_key(key: &[u8]) -> Option<(String, u64)> {
     if !key.starts_with(VECTOR_PREFIX)
         || key.len() < VECTOR_PREFIX.len() + 1 + 8
@@ -1101,6 +1134,79 @@ mod tests {
         assert_eq!(bodies, vec!["third", "second", "first"]);
         assert_eq!(entries[0].seq, 2);
         assert_eq!(entries[2].seq, 0);
+    }
+
+    #[tokio::test]
+    async fn clean_up_removes_vectors_with_their_entries() {
+        let scratch = Scratch::new();
+        let mem = open_mem(&scratch, 9).await;
+        for i in 0..6 {
+            let seq = mem.put("notes", &format!("n{i}")).await.unwrap();
+            mem.put_vector("notes", seq, vec![1.0, i as f32]).await.unwrap();
+        }
+        assert_eq!(mem.gc_topic("notes", 4).await.unwrap(), 2);
+        assert_eq!(mem.load_all_vectors().await.unwrap().len(), 4);
+        // The two nearest vectors were the removed entries'.
+        assert_eq!(mem.semantic_search(&[1.0, 0.0], 2).await.unwrap().len(), 2);
+        let never = |_: &str| false;
+        let rules = [RetentionMatcher { matches: &never, cutoff_secs: None }];
+        mem.gc_expired_with_rules(&rules, Some(u64::MAX)).await.unwrap();
+        assert!(mem.load_all_vectors().await.unwrap().is_empty());
+
+        let seq = mem.put("notes", "again").await.unwrap();
+        mem.put_vector("notes", seq, vec![1.0, 0.0]).await.unwrap();
+        mem.gc_expired(u64::MAX).await.unwrap();
+        assert!(mem.load_all_vectors().await.unwrap().is_empty());
+        let on_disk = mem.vectors_handle.scan_prefix(VECTOR_PREFIX).await.unwrap();
+        assert!(on_disk.is_empty(), "{} left on disk", on_disk.len());
+    }
+
+    #[tokio::test]
+    async fn opening_drops_vectors_an_older_version_left_behind() {
+        let scratch = Scratch::new();
+        {
+            let mem = open_mem(&scratch, 9).await;
+            let seq = mem.put("notes", "kept").await.unwrap();
+            mem.put_vector("notes", seq, vec![1.0]).await.unwrap();
+            mem.put_vector("notes", 77, vec![1.0]).await.unwrap();
+        }
+        let mem = open_mem(&scratch, 9).await;
+        assert_eq!(mem.load_all_vectors().await.unwrap().len(), 1);
+        assert_eq!(mem.vectors_handle.scan_prefix(VECTOR_PREFIX).await.unwrap().len(), 1);
+    }
+
+    /// Reading marks entries as read; a delete that lands between the read
+    /// and the mark must win.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_read_never_brings_back_a_forgotten_entry() {
+        let scratch = Scratch::new();
+        let mem = open_mem(&scratch, 9).await;
+        for round in 0..10 {
+            for i in 0..20 {
+                mem.put("notes", &format!("{round}-{i}")).await.unwrap();
+            }
+            let reader = {
+                let mem = Arc::clone(&mem);
+                tokio::spawn(async move { mem.get_recent("notes", 20).await.unwrap().len() })
+            };
+            tokio::task::yield_now().await;
+            mem.forget("notes").await.unwrap();
+            reader.await.unwrap();
+            let left = mem.peek_recent("notes", 100).await.unwrap().len();
+            assert_eq!(left, 0, "round {round}: {left} came back");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_does_not_mark_the_topic_as_read() {
+        let scratch = Scratch::new();
+        let mem = open_mem(&scratch, 9).await;
+        mem.put("notes", "old").await.unwrap();
+        let seen = mem.peek_recent("notes", 10).await.unwrap();
+        assert_eq!(seen[0].last_read_at_secs, 0);
+        assert_eq!(mem.peek_recent("notes", 10).await.unwrap()[0].last_read_at_secs, 0);
+        assert!(mem.get_recent("notes", 10).await.unwrap()[0].last_read_at_secs > 0);
+        assert!(mem.peek_recent("notes", 10).await.unwrap()[0].last_read_at_secs > 0);
     }
 
     #[tokio::test]

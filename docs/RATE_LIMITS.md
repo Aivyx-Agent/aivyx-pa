@@ -84,6 +84,10 @@ all configured limits; the **first** that would be exceeded decides the outcome
    `notify_dispatcher` window-counter idiom; bounds *sustained* rate, not just
    per-turn bursts.
 
+The limits cover every agent of the process: the main agent, a `role.switch`
+child and each member of a team mission. They share one sliding window per
+tool; the per-turn counts belong to each agent's own turn.
+
 Windows 1–2 reset at turn boundaries (in-memory, per-turn state). Window 3 is a
 daemon-lifetime sliding counter keyed by tool name.
 

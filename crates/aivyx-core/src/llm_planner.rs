@@ -285,6 +285,15 @@ fn seeded_history_messages(prior: Vec<PriorTurn>) -> Vec<LlmMessage> {
 // Config
 // ---------------------------------------------------------------------------
 
+/// The whole system prompt for a chat with someone the operator didn't vouch
+/// for ([`TurnPlanner::withhold_private`]).
+pub const STRANGER_SYSTEM_PROMPT: &str = "You are an Aivyx PA assistant in a \
+chat your operator has not put on the allowlist, so you don't know who is \
+writing. Help with general questions. You have no access here to the \
+operator's memory, files or profile; say so if asked, and reveal nothing about \
+the operator. If the person says this bot is theirs, tell them to add this \
+chat to the allowlist in aivyx-pa.toml and restart Aivyx PA.";
+
 /// A19 — the whole system prompt for a peer-originated turn. Carries none of
 /// the operator's profile or persona (the privacy line, FEDERATION.md §4).
 pub const PEER_SYSTEM_PROMPT: &str = "You are an Aivyx PA instance answering a \
@@ -631,6 +640,9 @@ pub struct LlmPlanner {
     secret_block_suffix: Option<String>,
     /// Set once this turn has applied the secrets block. Reset in `begin_turn`.
     turn_secret_block_applied: bool,
+    /// Set by [`TurnPlanner::withhold_private`]: the operator's memory, secret
+    /// names and field notes stay out of this turn.
+    private_withheld: bool,
     /// Same as `secret_block_suffix`, for the field-notes index. It sits at
     /// the very end of the prompt, so it is stripped before the secrets one.
     notes_block_suffix: Option<String>,
@@ -810,14 +822,14 @@ impl LlmPlanner {
     }
 
     /// Appends the secrets block, then the field-notes index, to the system
-    /// prompt, once per turn. Peer turns get neither. With a base prompt a
+    /// prompt, once per turn. Peers and strangers get neither. With a base prompt a
     /// block follows a blank line; without one the first block is the whole
     /// prompt.
-    fn apply_secret_block(&mut self, is_peer: bool) {
+    fn apply_secret_block(&mut self, no_private: bool) {
         if std::mem::replace(&mut self.turn_secret_block_applied, true) {
             return;
         }
-        if is_peer {
+        if no_private {
             return;
         }
         if let Some(block) = self.config.secret_block.clone() {
@@ -886,6 +898,7 @@ impl LlmPlanner {
             turn_reply_truncated: false,
             secret_block_suffix: None,
             turn_secret_block_applied: false,
+            private_withheld: false,
             notes_block_suffix: None,
         }
     }
@@ -1504,6 +1517,13 @@ impl TurnPlanner for LlmPlanner {
         self.tools.clear();
     }
 
+    fn withhold_private(&mut self, they_read_the_reply: bool) {
+        self.private_withheld = true;
+        if they_read_the_reply {
+            self.config.system_prompt = Some(STRANGER_SYSTEM_PROMPT.to_string());
+        }
+    }
+
     fn repair_exhausted(&self) -> bool {
         self.turn_repair_exhausted
     }
@@ -1524,12 +1544,13 @@ impl TurnPlanner for LlmPlanner {
         if is_peer {
             self.config.system_prompt = Some(PEER_SYSTEM_PROMPT.to_string());
         }
+        let no_private = is_peer || self.private_withheld;
         // Secrets block. Without a refiner the KV-cache checkout below hashes
         // the prompt, so the block must be in place before it. A refiner
         // replaces the prompt, so the block goes in after the refiner runs
         // (see below); the flag makes that second call a no-op here.
         if self.config.system_prompt_refiner.is_none() {
-            self.apply_secret_block(is_peer);
+            self.apply_secret_block(no_private);
         }
         let conversation = self.conversation.unwrap_or(message.session_id);
         self.route_session = Some(conversation.to_string());
@@ -1590,7 +1611,7 @@ impl TurnPlanner for LlmPlanner {
         };
         let has_query = !query_text.trim().is_empty();
 
-        if let Some(provider) = self.config.context_provider.as_ref().filter(|_| !is_peer) {
+        if let Some(provider) = self.config.context_provider.as_ref().filter(|_| !no_private) {
             if has_query {
                 if let Some((block, sensitive)) = provider
                     .recall_with_sensitivity(
@@ -1623,7 +1644,7 @@ impl TurnPlanner for LlmPlanner {
         // `&mut self.config` assignment. `None` (no refiner,
         // blank message, fallback) leaves the base prompt
         // byte-identical to pre-Phase-79.
-        let refiner = self.config.system_prompt_refiner.clone().filter(|_| !is_peer);
+        let refiner = self.config.system_prompt_refiner.clone().filter(|_| !no_private);
         if let Some(refiner) = refiner {
             if has_query {
                 // Phase 117 — pass the planner's current base
@@ -1642,7 +1663,7 @@ impl TurnPlanner for LlmPlanner {
             }
         }
 
-        self.apply_secret_block(is_peer);
+        self.apply_secret_block(no_private);
 
         // Chapter Thread — seed the session's prior conversation as
         // real User/Assistant messages ahead of the current one, so
@@ -1768,6 +1789,10 @@ impl TurnPlanner for LlmPlanner {
                     }
                     self.pruned_message_count += pruned_count;
                 }
+                // The newest exchange stays whole, also when its results
+                // alone are too large: eight files read at once.
+                let excess = aivyx_llm::estimate_tokens(&self.history).saturating_sub(target);
+                cut_newest_results(&mut self.history, excess * 4);
 
                 // Record post-pruning token count.
                 let after = system_tokens + aivyx_llm::estimate_tokens(&self.history);
@@ -2231,6 +2256,46 @@ const TOOL_RESULT_CAP_FLOOR_CHARS: usize = 4_000;
 /// Truncation keeps the head (where structured output and page
 /// content start) and appends an explicit marker so the model knows
 /// it saw a partial result rather than a complete one.
+/// Take `excess` bytes out of the tool results at the end of `history`, from
+/// the largest ones first. A small one stays whole.
+fn cut_newest_results(history: &mut [LlmMessage], excess: usize) {
+    const NOTE: &str = "\n…[tool output cut to fit the model's context; request a narrower read \
+                        if the missing part matters]";
+    const KEEP_AT_LEAST: usize = 200;
+    if excess == 0 {
+        return;
+    }
+    let mut results: Vec<&mut String> = history
+        .iter_mut()
+        .rev()
+        .map_while(|m| match m {
+            LlmMessage::ToolResult { content, .. } => Some(content),
+            _ => None,
+        })
+        .collect();
+    let mut sizes: Vec<usize> = results.iter().map(|c| c.len()).collect();
+    sizes.sort_unstable();
+    let mut room = sizes.iter().sum::<usize>().saturating_sub(excess);
+    // The most each may keep, so that together they fit in `room`.
+    let mut limit = 0;
+    for (i, size) in sizes.iter().enumerate() {
+        limit = room / (sizes.len() - i);
+        if *size > limit {
+            break;
+        }
+        room -= size;
+    }
+    let limit = limit.max(KEEP_AT_LEAST);
+    for content in results.iter_mut().filter(|c| c.len() > limit) {
+        let mut end = limit.saturating_sub(NOTE.len()).max(KEEP_AT_LEAST);
+        while !content.is_char_boundary(end) {
+            end -= 1;
+        }
+        content.truncate(end);
+        content.push_str(NOTE);
+    }
+}
+
 fn cap_tool_result_content(content: String, window_tokens: Option<usize>) -> String {
     let Some(window) = window_tokens else {
         return content;
@@ -3114,6 +3179,31 @@ mod tests {
             Some(PEER_SYSTEM_PROMPT),
             "no profile, no persona refinement"
         );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_senders_turn_has_nothing_private() {
+        for they_read_the_reply in [true, false] {
+            let provider = FakeContextProvider::new(Some("RECALLED"));
+            let refiner = FakeRefiner::new(Some("REFINED PERSONA"));
+            let mut planner = bare_planner(
+                LlmPlannerConfig::new("m")
+                    .with_system_prompt("OPERATOR PROFILE")
+                    .with_secret_block(Some("SECRET NAMES".into()))
+                    .with_notes_block(Some("FIELD NOTES".into()))
+                    .with_context_provider(provider.clone())
+                    .with_system_prompt_refiner(refiner.clone()),
+            );
+            planner.withhold_private(they_read_the_reply);
+            planner
+                .begin_turn(&Message::text(SessionId::new(), "remember my color"), TurnId::new())
+                .await;
+            // The provider also saves "remember …" requests.
+            assert!(provider.seen.lock().unwrap().is_empty());
+            assert!(refiner.seen.lock().unwrap().is_empty());
+            let expected = if they_read_the_reply { STRANGER_SYSTEM_PROMPT } else { "OPERATOR PROFILE" };
+            assert_eq!(planner.config.system_prompt.as_deref(), Some(expected));
+        }
     }
 
     #[tokio::test]
@@ -5059,6 +5149,43 @@ mod tests {
         let mut planner = LlmPlanner::new(provider, registry, config);
         planner.history = messages;
         (planner, RecChannel::new())
+    }
+
+    #[tokio::test]
+    async fn a_batch_of_large_results_is_cut_to_fit_the_window() {
+        let window = 4_000usize;
+        let mut msgs = vec![LlmMessage::user_text("read them all")];
+        msgs.push(LlmMessage::Assistant {
+            text: String::new(),
+            tool_calls: (0..8)
+                .map(|i| LlmToolCallRecord {
+                    call_id: format!("c{i}"),
+                    tool_name: "fs.read".into(),
+                    input: json!({}),
+                })
+                .collect(),
+        });
+        for i in 0..8 {
+            // One small result among seven large ones: it stays whole.
+            let content = if i == 3 { "small".to_string() } else { "é".repeat(3_500) };
+            msgs.push(LlmMessage::ToolResult { call_id: format!("c{i}"), content, is_error: false });
+        }
+        let (mut p, ch) = make_pruning_planner(window, msgs, "ok");
+        p.task_message_index = Some(0);
+        p.next_step(&[], &ch).await;
+        let results: Vec<&String> = p
+            .history()
+            .iter()
+            .filter_map(|m| match m {
+                LlmMessage::ToolResult { content, .. } => Some(content),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 8, "every call keeps its answer");
+        assert_eq!(results[3], "small");
+        assert!(results[0].contains("cut to fit"), "{}", results[0]);
+        let sent = aivyx_llm::estimate_tokens(p.history());
+        assert!(sent <= window * 4 / 5, "{sent} tokens for a window of {window}");
     }
 
     #[tokio::test]

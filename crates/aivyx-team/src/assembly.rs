@@ -84,12 +84,14 @@ impl TeamAssembly {
         // so every specialist (and the lead, when built through this same
         // factory) honors it, same as every other agent construction path.
         confirm_integration_writes: bool,
+        limits: crate::factory::AgentLimits,
     ) -> Result<Self, TeamError> {
         config.validate()?;
         let dialogue = config.dialogue.clone();
         let bus = MessageBus::new(dialogue.message_bus_capacity);
 
         let factory = SpecialistFactory::new(provider, model, max_tokens, audit, base_tools)
+            .with_limits(limits)
             .with_dialogue(Arc::clone(&bus), dialogue.clone())
             .with_member_backends(member_backends)
             .with_checkpointer(checkpointer)
@@ -227,6 +229,7 @@ mod tests {
             true,
             std::collections::BTreeSet::new(),
             false,
+            Default::default(),
         )
         .expect("valid team")
     }
@@ -251,6 +254,7 @@ mod tests {
             true,
             std::collections::BTreeSet::new(),
             false,
+            Default::default(),
         );
         assert!(matches!(result, Err(TeamError::Config(m)) if m.contains("lead")));
     }
@@ -321,6 +325,7 @@ mod tests {
             true,
             std::collections::BTreeSet::new(),
             false,
+            Default::default(),
         )
         .unwrap();
 
@@ -451,6 +456,7 @@ mod tests {
             true,
             std::collections::BTreeSet::new(),
             true, // confirm_integration_writes
+            Default::default(),
         )
         .expect("valid team");
 

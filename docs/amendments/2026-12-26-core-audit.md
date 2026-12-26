@@ -4,8 +4,9 @@
 **Phase:** Core audit fixes (after aivyx-pa 2.6.0).
 **Amends:** **D1** (the turn loop contract): what Stop does to calls that have
 not started, how a failed call's text reaches the model, and which calls a
-rate limit counts. The rate gate's interface.
-**Leaves unchanged:** D2–D7, every capability check and its order, the audit
+rate limit counts. The rate gate's interface. **D5** (trust tiers): what an
+`Untrusted` turn is told and may leave behind.
+**Leaves unchanged:** the rest of D2–D7, every capability check and its order, the audit
 event set, the outcome types, and the rest of the amendments.
 
 ---
@@ -33,6 +34,14 @@ passes.
 The error text of a tool whose output is untrusted is scanned (Picket) and
 marked as data (Bulwark), like its normal output. A hit ends the turn for
 review. People see the tool's own words without the marking.
+
+## Senders the operator didn't vouch for
+
+An `Untrusted` turn gets no recalled memory, secret names, field notes or
+persona refinement, and nothing in it is saved to memory or taught to the
+persona. Unless it came from a webhook, whose answer goes to the operator, it
+also runs on a fixed prompt without the operator's profile. Until now only the
+tools were withheld (D5).
 
 ## Approvals and limits
 

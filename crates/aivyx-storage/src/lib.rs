@@ -932,26 +932,7 @@ impl DomainHandle {
     /// Write `value` under `key`, sealing with the domain subkey and
     /// a fresh 12-byte nonce. Overwrites any previous value.
     pub async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
-        // Fresh random nonce per write. `Uuid::new_v4` is uniform-
-        // random via getrandom; we truncate to 12 bytes. The same
-        // logical key can be `put` many times without nonce reuse
-        // because the nonce is resampled on every call — the AEAD
-        // uniqueness requirement is satisfied by write-time
-        // randomness, not by key identity.
-        let nonce_bytes: [u8; 16] = *uuid::Uuid::new_v4().as_bytes();
-        let mut nonce = [0u8; NONCE_LEN];
-        nonce.copy_from_slice(&nonce_bytes[..NONCE_LEN]);
-
-        let aad = self.aad(key);
-        let ciphertext = self.subkey.seal(&nonce, &aad, value)?;
-
-        // Prepend the nonce to the ciphertext for on-disk storage.
-        // The `get` path splits it back out. This is the standard
-        // "nonce || ct" wire format for unauthenticated-nonce
-        // AEAD schemes.
-        let mut stored = Vec::with_capacity(NONCE_LEN + ciphertext.len());
-        stored.extend_from_slice(&nonce);
-        stored.extend_from_slice(&ciphertext);
+        let stored = self.seal_value(key, value)?;
 
         let db = Arc::clone(&self.db);
         let domain = self.domain;
@@ -1072,6 +1053,87 @@ impl DomainHandle {
                 Ok(out)
             },
         )
+        .await
+        .map_err(join_error)?
+    }
+
+    /// `nonce || ciphertext` for `value`, bound to this domain and `key`.
+    fn seal_value(&self, key: &[u8], value: &[u8]) -> Result<Vec<u8>, StorageError> {
+        // Fresh random nonce per write. `Uuid::new_v4` is uniform-
+        // random via getrandom; we truncate to 12 bytes. The same
+        // logical key can be `put` many times without nonce reuse
+        // because the nonce is resampled on every call — the AEAD
+        // uniqueness requirement is satisfied by write-time
+        // randomness, not by key identity.
+        let nonce_bytes: [u8; 16] = *uuid::Uuid::new_v4().as_bytes();
+        let mut nonce = [0u8; NONCE_LEN];
+        nonce.copy_from_slice(&nonce_bytes[..NONCE_LEN]);
+
+        let aad = self.aad(key);
+        let ciphertext = self.subkey.seal(&nonce, &aad, value)?;
+
+        // Prepend the nonce to the ciphertext for on-disk storage.
+        // The `get` path splits it back out. This is the standard
+        // "nonce || ct" wire format for unauthenticated-nonce
+        // AEAD schemes.
+        let mut stored = Vec::with_capacity(NONCE_LEN + ciphertext.len());
+        stored.extend_from_slice(&nonce);
+        stored.extend_from_slice(&ciphertext);
+        Ok(stored)
+    }
+
+    /// Replace the values of keys that still exist, in one transaction. A key
+    /// deleted since the caller read it stays deleted.
+    pub async fn update_existing(&self, rows: Vec<ScanRow>) -> Result<(), StorageError> {
+        let db = Arc::clone(&self.db);
+        let domain = self.domain;
+        let mut sealed = Vec::with_capacity(rows.len());
+        for (key, value) in rows {
+            let stored = self.seal_value(&key, &value)?;
+            sealed.push((key, stored));
+        }
+        self.write_batch(db, domain, move |table| {
+            use redb::ReadableTable;
+            for (key, stored) in &sealed {
+                if table.get(key.as_slice())?.is_some() {
+                    table.insert(key.as_slice(), stored.as_slice())?;
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Delete every key in `keys`, in one transaction. Missing keys are fine.
+    pub async fn delete_many(&self, keys: Vec<Vec<u8>>) -> Result<(), StorageError> {
+        self.write_batch(Arc::clone(&self.db), self.domain, move |table| {
+            for key in &keys {
+                table.remove(key.as_slice())?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn write_batch(
+        &self,
+        db: Arc<Database>,
+        domain: KeyDomain,
+        apply: impl FnOnce(&mut redb::Table<'_, &[u8], &[u8]>) -> Result<(), StorageError>
+            + Send
+            + 'static,
+    ) -> Result<(), StorageError> {
+        tokio::task::spawn_blocking(move || -> Result<(), StorageError> {
+            let write = db.begin_write()?;
+            {
+                let table_def: TableDefinition<&[u8], &[u8]> =
+                    TableDefinition::new(domain.table_name());
+                let mut table = write.open_table(table_def)?;
+                apply(&mut table)?;
+            }
+            write.commit()?;
+            Ok(())
+        })
         .await
         .map_err(join_error)?
     }
@@ -1745,6 +1807,24 @@ mod tests {
         // Delete a never-written key — should not error.
         handle.delete(b"never-existed").await.unwrap();
         handle.delete(b"never-existed").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_batch_updates_only_what_exists_and_deletes_together() {
+        let dir = StoreDir::new();
+        let store = open_store(&dir, test_master(3)).await;
+        let handle = store.domain(KeyDomain::Audit);
+        handle.put(b"a", b"1").await.unwrap();
+        handle.put(b"b", b"1").await.unwrap();
+
+        let row = |key: &[u8]| (key.to_vec(), b"2".to_vec());
+        handle.update_existing(vec![row(b"a"), row(b"gone")]).await.unwrap();
+        assert_eq!(handle.get(b"a").await.unwrap(), Some(b"2".to_vec()));
+        assert_eq!(handle.get(b"b").await.unwrap(), Some(b"1".to_vec()));
+        assert_eq!(handle.get(b"gone").await.unwrap(), None);
+
+        handle.delete_many(vec![b"a".to_vec(), b"b".to_vec(), b"gone".to_vec()]).await.unwrap();
+        assert!(handle.scan_prefix(b"").await.unwrap().is_empty());
     }
 
     #[tokio::test]
