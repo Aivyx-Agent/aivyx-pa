@@ -6279,7 +6279,7 @@ async fn handle_query(
             let Some(svc) = team_missions else {
                 return no_team_missions();
             };
-            match svc.abort(&mission_id) {
+            match svc.stop(&mission_id).await {
                 Ok(message) => QueryResponsePayload::TeamMissionAborted {
                     mission_id,
                     message,
@@ -8539,7 +8539,7 @@ async fn build_memory_graph(
     let mut nodes = Vec::with_capacity(topics.len());
     for topic in &topics {
         let entry_count = mem
-            .get_recent(topic, NODE_COUNT_CAP)
+            .peek_recent(topic, NODE_COUNT_CAP)
             .await
             .map(|e| e.len() as u32)
             .unwrap_or(0);

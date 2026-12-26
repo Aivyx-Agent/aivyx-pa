@@ -280,7 +280,7 @@ pub async fn propose_specialized_skills(
         // Raw memory entries for the topic — concrete detail the wiki
         // summary abstracted away. Best-effort (an error → empty).
         let entries = memory
-            .get_recent(&page.topic, AUTHOR_MAX_ENTRIES)
+            .peek_recent(&page.topic, AUTHOR_MAX_ENTRIES)
             .await
             .map(|es| es.iter().map(|e| format!("- {}", e.body)).collect::<Vec<_>>().join("\n"))
             .unwrap_or_default();
@@ -417,7 +417,7 @@ impl SpecializationDrafter for LlmSpecializationDrafter {
         id_slot: None,
         slot_hint: None,
         route: None,
-        no_thinking: false,
+        no_thinking: true,
         };
         let cancel = CancellationToken::new();
         let mut stream = self.provider.chat_stream(request, &cancel).await.ok()?;

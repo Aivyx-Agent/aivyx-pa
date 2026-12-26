@@ -179,8 +179,13 @@ pub const TOOL_CORRECTION_PREFIX: &str = "tool:";
 ///
 /// Pure + deterministic. A corrected turn that used no tools
 /// contributes nothing.
+///
+/// Only corrections whose follow-up started after `after_ms` count: the
+/// caller passes the time of its last fold, so overlapping windows don't
+/// count one twice.
 pub fn detect_tool_corrections(
     outcomes: &[OutcomeSummary],
+    after_ms: u64,
 ) -> CorrectionTally {
     let mut tally = CorrectionTally::default();
     for outcome in outcomes {
@@ -188,7 +193,7 @@ pub fn detect_tool_corrections(
             continue;
         }
         if crate::recall_feedback::followup_outcome(outcome, outcomes)
-            .is_none()
+            .is_none_or(|f| f.started_at_unix_ms <= after_ms)
         {
             continue;
         }
@@ -220,12 +225,16 @@ pub struct CorrectionEvent {
 /// aggregate count it yields one [`CorrectionEvent`] per corrected
 /// turn, carrying the follow-up's captured query for LLM judgment.
 /// Pure; deterministic in `recalls` order.
+///
+/// `events` are the recalls to classify; `recalls` is the whole window, where
+/// the follow-up's own query is looked up.
 pub fn detect_corrections_detailed(
+    events: &[RecallEvent],
     recalls: &[RecallEvent],
     outcomes: &[OutcomeSummary],
 ) -> Vec<CorrectionEvent> {
     let mut out = Vec::new();
-    for recall in recalls {
+    for recall in events {
         let Some(outcome) =
             crate::recall_feedback::match_outcome(recall, outcomes)
         else {
@@ -301,6 +310,7 @@ mod tests {
         hits: &[(&str, u64, bool)],
     ) -> RecallEvent {
         RecallEvent {
+            counted: false,
             ts_secs,
             session_id: session,
             query_text: String::new(),
@@ -550,7 +560,7 @@ mod tests {
             outcome(&sid, "t0", 100_000, 1_000, "completed"),
             outcome(&sid, "t1", 106_000, 1_000, "completed"),
         ];
-        let events = detect_corrections_detailed(&recalls, &outcomes);
+        let events = detect_corrections_detailed(&recalls, &recalls, &outcomes);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].topics, vec!["auth".to_string()]);
         assert_eq!(
@@ -570,7 +580,7 @@ mod tests {
             outcome(&sid, "t0", 100_000, 1_000, "completed"),
             outcome(&sid, "t1", 106_000, 1_000, "completed"),
         ];
-        let events = detect_corrections_detailed(&recalls, &outcomes);
+        let events = detect_corrections_detailed(&recalls, &recalls, &outcomes);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].topics, vec!["auth".to_string()]);
         assert!(events[0].follow_up_query.is_none());
@@ -583,14 +593,14 @@ mod tests {
         // Clean completion, no quick follow-up.
         let recalls = [recall_q(100, s, "q", &[("auth", 1, false)])];
         let clean = [outcome(&sid, "t0", 100_000, 2_000, "completed")];
-        assert!(detect_corrections_detailed(&recalls, &clean).is_empty());
+        assert!(detect_corrections_detailed(&recalls, &recalls, &clean).is_empty());
         // Failed turn (agent failure, not a correction) even with
         // a quick follow-up.
         let failed = [
             outcome(&sid, "t0", 100_000, 1_000, "failed"),
             outcome(&sid, "t1", 106_000, 1_000, "completed"),
         ];
-        assert!(detect_corrections_detailed(&recalls, &failed).is_empty());
+        assert!(detect_corrections_detailed(&recalls, &recalls, &failed).is_empty());
     }
 
     // ---- Phase 179 — tool correction attribution -------------
@@ -621,7 +631,7 @@ mod tests {
             ),
             outcome(&sid, "t1", 106_000, 1_000, "completed"),
         ];
-        let tally = detect_tool_corrections(&outcomes);
+        let tally = detect_tool_corrections(&outcomes, 0);
         assert_eq!(tally.count("tool:gmail.send"), 1);
         assert_eq!(tally.count("tool:fs.read"), 1);
         assert_eq!(tally.len(), 2);
@@ -638,7 +648,7 @@ mod tests {
         let clean = [outcome_with_tools(
             &sid, "t0", 100_000, 2_000, "completed", &["fs.read"],
         )];
-        assert!(detect_tool_corrections(&clean).is_empty());
+        assert!(detect_tool_corrections(&clean, 0).is_empty());
         // Failed turn with a quick follow-up → not a correction.
         let failed = [
             outcome_with_tools(
@@ -646,13 +656,36 @@ mod tests {
             ),
             outcome(&sid, "t1", 106_000, 1_000, "completed"),
         ];
-        assert!(detect_tool_corrections(&failed).is_empty());
+        assert!(detect_tool_corrections(&failed, 0).is_empty());
         // Corrected turn that used no tools → nothing.
         let no_tools = [
             outcome(&sid, "t0", 100_000, 1_000, "completed"),
             outcome(&sid, "t1", 106_000, 1_000, "completed"),
         ];
-        assert!(detect_tool_corrections(&no_tools).is_empty());
+        assert!(detect_tool_corrections(&no_tools, 0).is_empty());
+    }
+
+    #[test]
+    fn a_tool_correction_counts_once_across_folds() {
+        let sid = SessionId::new().to_string();
+        let outcomes = [
+            outcome_with_tools(&sid, "t0", 100_000, 1_000, "completed", &["fs.read"]),
+            outcome(&sid, "t1", 106_000, 1_000, "completed"),
+        ];
+        assert_eq!(detect_tool_corrections(&outcomes, 105_000).len(), 1);
+        assert!(detect_tool_corrections(&outcomes, 106_000).is_empty());
+    }
+
+    #[test]
+    fn a_turn_is_settled_once_nobody_can_come_right_back() {
+        use crate::recall_feedback::settled;
+        let sid = SessionId::new().to_string();
+        let turn = outcome(&sid, "t0", 100_000, 1_000, "completed");
+        let next = outcome(&sid, "t1", 106_000, 1_000, "completed");
+        let alone = std::slice::from_ref(&turn);
+        assert!(!settled(&turn, alone, 120_000));
+        assert!(settled(&turn, alone, 161_001));
+        assert!(settled(&turn, &[turn.clone(), next], 120_000));
     }
 
     #[test]
@@ -667,7 +700,7 @@ mod tests {
             outcome(&sid, "t3", 306_000, 1_000, "completed"),
         ];
         assert_eq!(
-            detect_tool_corrections(&outcomes).count("tool:fs.read"),
+            detect_tool_corrections(&outcomes, 0).count("tool:fs.read"),
             2
         );
     }
@@ -683,6 +716,6 @@ mod tests {
             outcome(&sid, "t0", 100_000, 1_000, "completed"),
             outcome(&sid, "t1", 106_000, 1_000, "completed"),
         ];
-        assert!(detect_corrections_detailed(&recalls, &outcomes).is_empty());
+        assert!(detect_corrections_detailed(&recalls, &recalls, &outcomes).is_empty());
     }
 }

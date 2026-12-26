@@ -114,6 +114,27 @@ All notable changes to Aivyx are recorded here. This project adheres to
   not from routines or chats that ran at the same time.
 - Memory search leaves out internal records when it falls back to keywords.
 - PA no longer grows a little with every command and Studio page opened.
+- With a model that thinks before it answers, the check that a story or mission
+  was really done ran out of room, gave no verdict and passed everything.
+  Planning a team mission, the knowledge wiki and graph, and drafting persona
+  and skill proposals could come out empty for the same reason.
+- That check no longer turns down finished work because the task had words like
+  MUST or NEVER in capitals.
+- Approving a team mission's gate, or resuming a mission, in two places at once
+  no longer runs it twice.
+- A paused team mission can be stopped.
+- A team mission stays "running" until its result has been checked. The board
+  took it as done, also when it was then sent back.
+- A team mission can still be stopped after its progress couldn't be saved, and
+  one the autonomous loop started ends when it fails. When one step fails, what
+  the others finished is kept. One unreadable mission no longer hides the rest.
+- The autonomous loop's `gate_command` also runs after a story was handed to the
+  team, and `aivyx-pa loop status` gives the reason a run really ended.
+- What PA learns from your conversations counts each of them once. With
+  reflection schedules that look back further than they are apart, the same ones
+  were added again every time.
+- Checks PA makes for itself no longer mark memories as recently used, which
+  kept old ones from being cleaned up.
 
 ### Security
 

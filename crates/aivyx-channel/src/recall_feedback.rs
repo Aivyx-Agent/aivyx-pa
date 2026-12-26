@@ -311,6 +311,14 @@ pub(crate) fn followed_quickly(
     })
 }
 
+/// Whether a turn's signal is final: the operator came right back, or can no
+/// longer. Counting it earlier would record a turn as fine that the next
+/// minute shows wasn't.
+pub(crate) fn settled(this: &OutcomeSummary, all: &[OutcomeSummary], now_ms: u64) -> bool {
+    let ended = this.started_at_unix_ms.saturating_add(this.duration_ms);
+    ended.saturating_add(CORRECTION_WINDOW_MS) < now_ms || followed_quickly(this, all)
+}
+
 /// The signed contribution of one matched turn to its recalled
 /// memories: `Some(+WEIGHT)` helpful, `Some(-WEIGHT)`
 /// unhelpful, `None` no signal.
@@ -478,6 +486,7 @@ mod tests {
         hits: &[(&str, u64)],
     ) -> RecallEvent {
         RecallEvent {
+            counted: false,
             ts_secs,
             session_id: session,
             query_text: String::new(),
@@ -705,6 +714,7 @@ mod tests {
         triples: &[(&str, u64, Option<RecallJudgment>)],
     ) -> RecallEvent {
         RecallEvent {
+            counted: false,
             ts_secs,
             session_id: session,
             query_text: String::new(),

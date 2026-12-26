@@ -970,6 +970,14 @@ async fn fire_reflection(
         sched.lookback_window_secs,
     );
 
+    // Phase 91 — LLM-judged per-recall classification on the same cadence.
+    // No-op when absent or disabled. Before the feedback pass, which counts
+    // each recall in the ledgers once: judged later, a verdict would never
+    // reach them.
+    if let Some(deps) = recall_judgment {
+        run_recall_judgment_pass(deps, sched, now_ms).await;
+    }
+
     // Phase 77 — recall→reflection feedback, on the very same
     // cadence (Q4a). Independent of the LLM reflection turn
     // below; runs over the same lookback window the summaries
@@ -1029,16 +1037,6 @@ async fn fire_reflection(
         run_skill_authoring_pass(deps, sched, now_ms).await;
     }
 
-    // Phase 91 — LLM-judged per-recall classification on the
-    // same cadence (Q1a). Independent of the above; no-op when
-    // absent or disabled. Writes the new `judgment` field on
-    // unjudged recall hits (Q3a augment) — every existing
-    // accumulator stays byte-identical (no consumer reads the
-    // new field in v1).
-    if let Some(deps) = recall_judgment {
-        run_recall_judgment_pass(deps, sched, now_ms).await;
-    }
-
     let user_message = format!(
         "{REFLECTION_SYSTEM_PROMPT}\n\n{}",
         format_summaries_for_prompt(&summaries),
@@ -1081,8 +1079,22 @@ async fn run_recall_feedback_pass(
     let now_secs = now_ms / 1000;
     let since = now_secs.saturating_sub(sched.lookback_window_secs);
 
-    match deps.recall_log.events_since(since).await {
-        Ok(recalls) if !recalls.is_empty() => {
+    match deps.recall_log.events_with_keys_since(since).await {
+        Ok(rows) if !rows.is_empty() => {
+            // What the ledgers haven't counted yet. The actuators below look
+            // at the whole window each time; the ledgers add up over months,
+            // so an event goes in once, when its turn's signal is final.
+            let (fresh_keys, fresh): (Vec<_>, Vec<_>) = rows
+                .iter()
+                .filter(|(_, e)| {
+                    !e.counted
+                        && crate::recall_feedback::match_outcome(e, summaries).is_some_and(|o| {
+                            crate::recall_feedback::settled(o, summaries, now_ms)
+                        })
+                })
+                .cloned()
+                .unzip();
+            let recalls: Vec<_> = rows.into_iter().map(|(_, e)| e).collect();
             let tally = crate::recall_feedback::correlate(
                 &recalls,
                 summaries,
@@ -1112,6 +1124,12 @@ async fn run_recall_feedback_pass(
                     if tally.len() == 1 { "y" } else { "ies" },
                 );
 
+                let (fresh_tally, fresh_detail) = crate::recall_feedback::correlate_detailed(
+                    &fresh,
+                    summaries,
+                    deps.use_judgment_signal,
+                );
+
                 // Phase 82 — fold this window's per-topic net
                 // into the durable ledger (after the actuators,
                 // so recall-feedback is byte-identical). The
@@ -1123,7 +1141,7 @@ async fn run_recall_feedback_pass(
                         String,
                         f32,
                     > = std::collections::HashMap::new();
-                    for (topic, _seq, score) in tally.ranked() {
+                    for (topic, _seq, score) in fresh_tally.ranked() {
                         *net.entry(topic).or_insert(0.0) +=
                             score;
                     }
@@ -1158,19 +1176,12 @@ async fn run_recall_feedback_pass(
                 // are byte-identical; a passive add-on,
                 // absent → skipped.
                 if let Some(cooc) = &deps.cooccurrence_ledger {
-                    let detail =
-                        crate::recall_feedback::correlate_detailed(
-                            &recalls,
-                            summaries,
-                            deps.use_judgment_signal,
-                        )
-                        .1;
                     let mut pair_net: std::collections::HashMap<
                         (String, String),
                         f32,
                     > = std::collections::HashMap::new();
                     for (event, contrib) in
-                        recalls.iter().zip(detail.iter())
+                        fresh.iter().zip(fresh_detail.iter())
                     {
                         let Some(sig) = contrib.signal else {
                             continue;
@@ -1282,7 +1293,7 @@ async fn run_recall_feedback_pass(
                     let count_by_topic: Vec<(String, f32)> =
                         if let Some(judge) = &deps.correction_judge {
                             let events = crate::correction_detect::detect_corrections_detailed(
-                                &recalls, summaries,
+                                &fresh, &recalls, summaries,
                             );
                             let (counts, stat) =
                                 crate::correction_judgment::judged_correction_counts(
@@ -1313,7 +1324,7 @@ async fn run_recall_feedback_pass(
                             counts
                         } else {
                             crate::correction_detect::detect_corrections(
-                                &recalls, summaries,
+                                &fresh, summaries,
                             )
                             .ranked()
                             .into_iter()
@@ -1343,6 +1354,13 @@ async fn run_recall_feedback_pass(
                         }
                     }
                 }
+
+                for (key, mut event) in fresh_keys.into_iter().zip(fresh) {
+                    event.counted = true;
+                    if let Err(e) = deps.recall_log.update_event(&key, &event).await {
+                        eprintln!("aivyx-pa recall-feedback: couldn't mark an event counted: {e}");
+                    }
+                }
             }
         }
         Ok(_) => {}
@@ -1365,10 +1383,20 @@ async fn run_recall_feedback_pass(
     // nothing runs (byte-identical to Phase 172/178).
     if deps.attribute_tool_corrections {
         if let Some(ledger) = &deps.correction_ledger {
-            let tools =
-                crate::correction_detect::detect_tool_corrections(
-                    summaries,
-                );
+            // The last fold, by the ledger's own record of it.
+            let last_fold = ledger
+                .ranked(now_secs)
+                .await
+                .unwrap_or_default()
+                .iter()
+                .filter(|(key, _)| key.starts_with(crate::correction_detect::TOOL_CORRECTION_PREFIX))
+                .map(|(_, e)| e.last_update_secs)
+                .max()
+                .unwrap_or(0);
+            let tools = crate::correction_detect::detect_tool_corrections(
+                summaries,
+                last_fold.saturating_mul(1000),
+            );
             if !tools.is_empty() {
                 let counts: Vec<(String, f32)> = tools
                     .ranked()
@@ -1831,7 +1859,8 @@ async fn run_skill_retrofold_pass(
             .retrofold_watermark
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        *wm.get(&sched.name).unwrap_or(&0)
+        // The latest of any schedule: they all fold into one ledger.
+        wm.values().copied().max().unwrap_or(0)
     };
     let entries = match audit_log.entries_range(0, audit_log.len()) {
         Ok(e) => e,
@@ -2358,7 +2387,7 @@ async fn run_recall_judgment_pass(
             // unchanged.
             let body = match deps
                 .memory
-                .get_recent(&hit.topic, 32)
+                .peek_recent(&hit.topic, 32)
                 .await
             {
                 Ok(entries) => entries
@@ -3079,6 +3108,7 @@ mod tests {
             seqs.push(seq);
             recall_log
                 .append(&RecallEvent {
+                    counted: false,
                     ts_secs: 1000 + i * 100,
                     session_id: s,
                     query_text: String::new(),
@@ -3256,6 +3286,7 @@ mod tests {
         {
             recall_log
                 .append(&RecallEvent {
+                    counted: false,
                     ts_secs: 1000 + (i as u64) * 100,
                     session_id: s,
                     query_text: String::new(),
@@ -3425,6 +3456,7 @@ mod tests {
                 .unwrap();
             recall_log
                 .append(&RecallEvent {
+                    counted: false,
                     ts_secs: 1000 + i * 100,
                     session_id: s,
                     query_text: String::new(),
@@ -3497,8 +3529,32 @@ mod tests {
         );
         assert_eq!(e1.samples, 1);
 
-        // Cycle 2 exactly one half-life later: stored +3 decays
-        // to +1.5, then +3 folded in → +4.5; samples → 2.
+        // Cycle 2 exactly one half-life later, over a window that still
+        // holds the same turns: +3 decays to +1.5 and they don't count
+        // again. The recall whose turn is new does: → +2.5.
+        let seq = memory.put("proj", "note 3").await.unwrap();
+        recall_log
+            .append(&RecallEvent {
+                counted: false,
+                ts_secs: 2000,
+                session_id: s,
+                query_text: String::new(),
+                hits: vec![RecallHit {
+                    topic: "proj".into(),
+                    seq,
+                    score: 0.9,
+                    cluster: false,
+                    judgment: None,
+                }],
+            })
+            .await
+            .unwrap();
+        let mut summaries = summaries;
+        summaries.push(OutcomeSummary {
+            turn_id: "t3".into(),
+            started_at_unix_ms: 2_000_000,
+            ..summaries[0].clone()
+        });
         let now2_secs = 1_000_000 + HELPFULNESS_HALF_LIFE_SECS;
         run_recall_feedback_pass(
             &deps,
@@ -3513,8 +3569,8 @@ mod tests {
             .unwrap()
             .expect("present after cycle 2");
         assert!(
-            (e2.ewma_score - 4.5).abs() < 2e-2,
-            "cycle 2 decay(3)=1.5 + 3 = 4.5, got {}",
+            (e2.ewma_score - 2.5).abs() < 2e-2,
+            "cycle 2 decay(3)=1.5 + 1 = 2.5, got {}",
             e2.ewma_score
         );
         assert_eq!(e2.samples, 2);
@@ -3580,6 +3636,7 @@ mod tests {
         let db_seq = memory.put("db", "db note").await.unwrap();
         recall_log
             .append(&RecallEvent {
+                counted: false,
                 ts_secs: 1000,
                 session_id: s,
                 query_text: String::new(),
@@ -3595,6 +3652,7 @@ mod tests {
             .unwrap();
         recall_log
             .append(&RecallEvent {
+                counted: false,
                 ts_secs: 5000,
                 session_id: s,
                 query_text: String::new(),
@@ -3777,6 +3835,7 @@ mod tests {
         ] {
             recall_log
                 .append(&RecallEvent {
+                    counted: false,
                     ts_secs: ts,
                     session_id: s,
                     query_text: query.to_string(),
@@ -4034,6 +4093,7 @@ mod tests {
                 .unwrap();
             recall_log
                 .append(&RecallEvent {
+                    counted: false,
                     ts_secs: ts,
                     session_id: s,
                     query_text: String::new(),
@@ -4113,7 +4173,8 @@ mod tests {
         );
         assert_eq!(e1.samples, 1);
 
-        // Cycle 2 one half-life later: decay(2)=1 + 2 = 3.
+        // Cycle 2 one half-life later, same turns in the window: they
+        // counted once, so what's left is decay(2)=1.
         let now2 = 1_000_000 + COOCCURRENCE_HALF_LIFE_SECS;
         run_recall_feedback_pass(
             &deps,
@@ -4128,11 +4189,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(
-            (e2.ewma_score - 3.0).abs() < 2e-2,
-            "cycle 2 decay(2)=1 + 2 = 3, got {}",
+            (e2.ewma_score - 1.0).abs() < 2e-2,
+            "cycle 2 decay(2)=1, got {}",
             e2.ewma_score
         );
-        assert_eq!(e2.samples, 2);
+        assert_eq!(e2.samples, 1);
 
         // Disabled (absent ledger) → complete no-op.
         let off = RecallFeedbackDeps {
@@ -4152,7 +4213,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            e3.samples, 2,
+            e3.samples, 1,
             "absent ledger must not fold"
         );
 
@@ -4221,6 +4282,7 @@ mod tests {
         let b = memory.put("beta", "b").await.unwrap();
         recall_log
             .append(&RecallEvent {
+                counted: false,
                 ts_secs: 1000,
                 session_id: s1,
                 query_text: String::new(),
@@ -4259,6 +4321,7 @@ mod tests {
         let d = memory.put("dee", "d").await.unwrap();
         recall_log
             .append(&RecallEvent {
+                counted: false,
                 ts_secs: 1100,
                 session_id: s2,
                 query_text: String::new(),
@@ -5609,6 +5672,7 @@ mod tests {
         let now_ms = now_secs * 1000;
         recall_log
             .append(&crate::recall_log::RecallEvent {
+                counted: false,
                 ts_secs: now_secs,
                 session_id: aivyx_core::SessionId::new(),
                 query_text: String::new(),
@@ -5715,6 +5779,7 @@ mod tests {
         // skipped (and rolled to the next cycle).
         recall_log
             .append(&crate::recall_log::RecallEvent {
+                counted: false,
                 ts_secs: now_secs + 1,
                 session_id: aivyx_core::SessionId::new(),
                 query_text: String::new(),
@@ -5764,6 +5829,7 @@ mod tests {
         // unjudged hits (a fresh recall event seeded below).
         recall_log
             .append(&crate::recall_log::RecallEvent {
+                counted: false,
                 ts_secs: now_secs + 2,
                 session_id: aivyx_core::SessionId::new(),
                 query_text: String::new(),

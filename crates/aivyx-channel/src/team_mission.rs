@@ -59,11 +59,15 @@ pub async fn list_team_missions(
     debug_assert_eq!(handle.domain(), KeyDomain::TeamMissions);
     let rows = handle.scan_prefix(b"").await?;
     let mut out = Vec::with_capacity(rows.len());
-    for (_key, bytes) in rows {
-        let record: TeamMissionRecord = serde_json::from_slice(&bytes).map_err(|e| {
-            StorageError::Redb(format!("deserialize TeamMissionRecord: {e}"))
-        })?;
-        out.push(record);
+    for (key, bytes) in rows {
+        // One record that can't be read doesn't hide all the others.
+        match serde_json::from_slice::<TeamMissionRecord>(&bytes) {
+            Ok(record) => out.push(record),
+            Err(e) => eprintln!(
+                "aivyx-pa team: mission {} can't be read, skipped: {e}",
+                String::from_utf8_lossy(&key)
+            ),
+        }
     }
     Ok(out)
 }

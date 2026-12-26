@@ -158,7 +158,7 @@ impl ContradictionDetector {
                 continue;
             }
             let Ok(entries) = memory
-                .get_recent(&topic, self.config.max_entries_per_topic)
+                .peek_recent(&topic, self.config.max_entries_per_topic)
                 .await
             else {
                 continue;

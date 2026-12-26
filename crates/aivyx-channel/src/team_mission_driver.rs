@@ -423,7 +423,9 @@ impl SharedMissionState {
             reg.clear();
             for r in &records {
                 let mut r = r.clone();
-                if r.phase == TeamMissionPhase::Executing {
+                // `Planning` lasts from registration to the start of the
+                // drive, so nothing drives that one any more either.
+                if matches!(r.phase, TeamMissionPhase::Executing | TeamMissionPhase::Planning) {
                     r.phase = TeamMissionPhase::Halted;
                     r.pending_gate = None;
                     r.halt_reason =
@@ -478,6 +480,55 @@ impl SharedMissionState {
             .insert(record.id.clone(), record);
         self.broadcast_live_view(&id);
         Ok(())
+    }
+
+    /// Check and change a record in one step, then persist it. `f` refuses
+    /// by returning an error. Two decisions that arrive together (a gate
+    /// approved in a chat and in the Studio) can't both pass the check: the
+    /// second would start a second drive of the same mission.
+    async fn transition(
+        &self,
+        id: &str,
+        f: impl FnOnce(&mut TeamMissionRecord) -> Result<(), MissionDriverError>,
+    ) -> Result<TeamMissionRecord, MissionDriverError> {
+        let (before, after) = {
+            let mut reg = self.registry.write().expect("mission registry lock");
+            let entry = reg
+                .get_mut(id)
+                .ok_or_else(|| MissionDriverError::NotFound(id.to_string()))?;
+            let before = entry.clone();
+            let mut after = before.clone();
+            f(&mut after)?;
+            after.touch();
+            *entry = after.clone();
+            (before, after)
+        };
+        if let Err(e) = save_team_mission(&self.store, &after).await {
+            self.touch_in_memory(id, |r| *r = before);
+            return Err(e.into());
+        }
+        self.broadcast_live_view(id);
+        Ok(after)
+    }
+
+    /// End a mission whose drive failed, with the error as its reason. Left
+    /// `Executing` with no drive it would look live forever and couldn't be
+    /// stopped. It ends in memory even when it can't be saved.
+    async fn halt_failed(&self, id: &str, error: &MissionDriverError) {
+        let halt = |r: &mut TeamMissionRecord| {
+            r.phase = TeamMissionPhase::Halted;
+            r.pending_gate = None;
+            r.halt_reason = Some(error.to_string());
+        };
+        let Some(mut record) = self.snapshot(id).filter(|r| !r.phase.is_terminal()) else {
+            return;
+        };
+        halt(&mut record);
+        if let Err(e) = self.put(record).await {
+            eprintln!("aivyx-pa team: mission {id}: couldn't record the halt — {e}");
+            self.touch_in_memory(id, halt);
+            self.broadcast_live_view(id);
+        }
     }
 
     /// Apply `f` to the in-memory record (sync — for the observer's live
@@ -731,6 +782,7 @@ pub async fn drive_registered(
             &deps.audit,
             budget_guard,
             deps.step_parker.as_ref(),
+            deps.verify_missions,
         )
         .await?;
         // Only a completed mission is artifact-graded; anything else is terminal.
@@ -741,18 +793,26 @@ pub async fn drive_registered(
             return Ok(phase);
         }
         // Chapter Keystone — grade the deliverable against the goal.
-        let verified = verify_mission_artifact(shared, deps, id).await;
+        let rejected = verify_mission_artifact(shared, deps, id).await;
         // Failed verifications so far, INCLUDING this one.
         let attempts = shared
             .snapshot(id)
             .map(|r| r.verify_attempts)
             .unwrap_or(0)
             .saturating_add(1);
-        if verified == TeamMissionPhase::Done || attempts >= MAX_MISSION_ATTEMPTS {
-            if let Some(record) = shared.snapshot(id) {
-                notify_mission_result(deps, &record).await;
-            }
-            return Ok(verified);
+        if rejected.is_none() || attempts >= MAX_MISSION_ATTEMPTS {
+            let record = shared
+                .transition(id, |r| {
+                    r.phase = match rejected {
+                        None => TeamMissionPhase::Done,
+                        Some(_) => TeamMissionPhase::Rejected,
+                    };
+                    r.halt_reason = rejected;
+                    Ok(())
+                })
+                .await?;
+            notify_mission_result(deps, &record).await;
+            return Ok(record.phase);
         }
         // Rejected + a retry remains — persist the count and clear the
         // checkpoint for a fresh run.
@@ -786,21 +846,18 @@ async fn reset_mission_for_retry(
 }
 
 /// Chapter Keystone — grade a just-completed mission against its goal, grounded
-/// on the artifacts it produced. Returns the resulting phase: `Done` if the
-/// judge accepts (or can't run — best-effort fails open), `Rejected` if the
-/// deliverable isn't there. On a reject it updates the record (phase +
-/// halt_reason) and lands the verdict on the audit chain.
+/// on the artifacts it produced. `None` if the judge accepts (or can't run —
+/// best-effort fails open), the reason if the deliverable isn't there. A
+/// reject lands on the audit chain; the caller settles the record.
 async fn verify_mission_artifact(
     shared: &SharedMissionState,
     deps: &TeamRunDeps,
     id: &str,
-) -> TeamMissionPhase {
-    // Need a snapshot + at least one grounding source; else keep `Done`.
-    let Some(record) = shared.snapshot(id) else {
-        return TeamMissionPhase::Done;
-    };
+) -> Option<String> {
+    // Need a snapshot + at least one grounding source; else accept.
+    let record = shared.snapshot(id)?;
     if deps.memory.is_none() && deps.workspace_root.is_none() {
-        return TeamMissionPhase::Done;
+        return None;
     }
     let mut judge = crate::completion_judge::CompletionJudge::new(
         Arc::clone(&deps.provider),
@@ -826,20 +883,15 @@ async fn verify_mission_artifact(
         verdict.reason,
     );
     if verdict.passed {
-        return TeamMissionPhase::Done;
+        return None;
     }
-    // Flip to Rejected: the mission claimed done but the deliverable isn't there.
-    if let Some(mut rec) = shared.snapshot(id) {
-        rec.phase = TeamMissionPhase::Rejected;
-        rec.halt_reason = Some(format!("deliverable not verified: {}", verdict.reason));
-        let _ = shared.put(rec).await;
-    }
+    let reason = format!("deliverable not verified: {}", verdict.reason);
     deps.audit.on_event(AuditTag::HeadlessRefusal {
         run_id: id.to_string(),
         step: "<artifact-gate>".to_string(),
-        reason: format!("team mission rejected — deliverable not verified: {}", verdict.reason),
+        reason: format!("team mission rejected — {reason}"),
     });
-    TeamMissionPhase::Rejected
+    Some(reason)
 }
 
 /// Chapter Herald — render a mission's result-worth-notifying phase into a
@@ -1030,41 +1082,40 @@ pub async fn prepare_gate_resolution(
     step: &str,
     approve: bool,
 ) -> Result<TeamMissionPhase, MissionDriverError> {
-    let mut record = shared
-        .snapshot(id)
-        .ok_or_else(|| MissionDriverError::NotFound(id.to_string()))?;
-    if record.phase != TeamMissionPhase::AwaitingApproval {
-        return Err(MissionDriverError::NotAwaiting(id.to_string(), record.phase));
-    }
-    match &record.pending_gate {
-        Some(pending) if pending == step => {}
-        Some(pending) => {
-            return Err(MissionDriverError::WrongGate(
-                id.to_string(),
-                pending.clone(),
-                step.to_string(),
-            ))
+    let record = shared.transition(id, |record| {
+        if record.phase != TeamMissionPhase::AwaitingApproval {
+            return Err(MissionDriverError::NotAwaiting(id.to_string(), record.phase));
         }
-        None => return Err(MissionDriverError::NotAwaiting(id.to_string(), record.phase)),
-    }
+        match &record.pending_gate {
+            Some(pending) if pending == step => {}
+            Some(pending) => {
+                return Err(MissionDriverError::WrongGate(
+                    id.to_string(),
+                    pending.clone(),
+                    step.to_string(),
+                ))
+            }
+            None => return Err(MissionDriverError::NotAwaiting(id.to_string(), record.phase)),
+        }
 
-    record.pending_gate = None;
-    if approve {
-        // Record the gate as passed in the checkpoint, ready to re-drive.
-        record
-            .outputs
-            .insert(step.to_string(), "PASS (approved by operator)".to_string());
-        record.phase = TeamMissionPhase::Executing;
-    } else {
-        // Reject: the gate's dependents never run; preserve the checkpoint.
-        record
-            .outputs
-            .insert(step.to_string(), "rejected by operator".to_string());
-        record.phase = TeamMissionPhase::Rejected;
-    }
-    let phase = record.phase;
-    shared.put(record).await?;
-    Ok(phase)
+        record.pending_gate = None;
+        if approve {
+            // Record the gate as passed in the checkpoint, ready to re-drive.
+            record
+                .outputs
+                .insert(step.to_string(), "PASS (approved by operator)".to_string());
+            record.phase = TeamMissionPhase::Executing;
+        } else {
+            // Reject: the gate's dependents never run; preserve the checkpoint.
+            record
+                .outputs
+                .insert(step.to_string(), "rejected by operator".to_string());
+            record.phase = TeamMissionPhase::Rejected;
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(record.phase)
 }
 
 /// Chapter Mission Control — validate `id` is `Paused`, flip it back to
@@ -1077,15 +1128,16 @@ pub async fn prepare_pause_resolution(
     shared: &SharedMissionState,
     id: &str,
 ) -> Result<TeamMissionPhase, MissionDriverError> {
-    let mut record = shared
-        .snapshot(id)
-        .ok_or_else(|| MissionDriverError::NotFound(id.to_string()))?;
-    if record.phase != TeamMissionPhase::Paused {
-        return Err(MissionDriverError::NotResumable(id.to_string(), record.phase));
-    }
-    record.phase = TeamMissionPhase::Executing;
-    shared.put(record).await?;
-    Ok(TeamMissionPhase::Executing)
+    let record = shared
+        .transition(id, |record| {
+            if record.phase != TeamMissionPhase::Paused {
+                return Err(MissionDriverError::NotResumable(id.to_string(), record.phase));
+            }
+            record.phase = TeamMissionPhase::Executing;
+            Ok(())
+        })
+        .await?;
+    Ok(record.phase)
 }
 
 /// Chapter Belay — request that a **running** mission stop. Sets the mission's
@@ -1455,6 +1507,7 @@ impl TeamMissionService {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("aivyx-pa loop: delegated mission {id} drive ERRORED: {e}");
+                self.state.halt_failed(&id, &e).await;
                 return Err(e);
             }
         };
@@ -1509,28 +1562,37 @@ impl TeamMissionService {
     /// drive is spawned; a running mission is stopped with
     /// [`abort`](Self::abort) instead.
     pub async fn halt_undriven(&self, id: &str, reason: &str) -> Result<bool, MissionDriverError> {
-        let mut record = self
-            .state
-            .snapshot(id)
-            .ok_or_else(|| MissionDriverError::NotFound(id.to_string()))?;
         // An `Executing` mission has a live drive: halting it here would race
         // the drive's own writes. Only Planning, Paused and AwaitingApproval
         // (nothing driving) are ended this way.
-        if record.phase.is_terminal() || record.phase == TeamMissionPhase::Executing {
-            return Ok(false);
+        let mut halted = false;
+        self.state
+            .transition(id, |record| {
+                if !record.phase.is_terminal() && record.phase != TeamMissionPhase::Executing {
+                    record.phase = TeamMissionPhase::Halted;
+                    record.pending_gate = None;
+                    record.halt_reason = Some(reason.to_string());
+                    halted = true;
+                }
+                Ok(())
+            })
+            .await?;
+        Ok(halted)
+    }
+
+    /// Stop a mission for the operator: a running one at its next step
+    /// boundary, a paused one at once.
+    pub async fn stop(&self, id: &str) -> Result<String, MissionDriverError> {
+        let paused = self.snapshot(id).is_some_and(|r| r.phase == TeamMissionPhase::Paused);
+        if paused && self.halt_undriven(id, aivyx_ipc::team_mission::ABORTED_BY_OPERATOR).await? {
+            return Ok(format!("mission {id} stopped"));
         }
-        record.phase = TeamMissionPhase::Halted;
-        record.pending_gate = None;
-        record.halt_reason = Some(reason.to_string());
-        self.state.put(record).await?;
-        Ok(true)
+        self.abort(id)
     }
 
     /// Spawn the background drive for an already-registered or resumed
-    /// mission. A drive failure is logged and halts the mission with the
-    /// error as its reason: a record left `Executing` with no drive would
-    /// look live forever and couldn't be aborted (found by the A20 board
-    /// live check, 2026-11-18; applies to every caller).
+    /// mission. A drive failure is logged and halts the mission (found by the
+    /// A20 board live check, 2026-11-18).
     fn spawn_drive(&self, id: String) {
         let this = self.clone();
         tokio::spawn(async move {
@@ -1544,16 +1606,7 @@ impl TeamMissionService {
             .await
             {
                 eprintln!("aivyx-pa team: mission {id} drive failed — {e}");
-                if let Some(mut record) = this.state.snapshot(&id)
-                    && !record.phase.is_terminal()
-                {
-                    record.phase = TeamMissionPhase::Halted;
-                    record.pending_gate = None;
-                    record.halt_reason = Some(e.to_string());
-                    if let Err(e) = this.state.put(record).await {
-                        eprintln!("aivyx-pa team: mission {id}: couldn't record the halt — {e}");
-                    }
-                }
+                this.state.halt_failed(&id, &e).await;
             }
         });
     }
@@ -1816,6 +1869,7 @@ fn resolve_member_backends(
 /// Drive `id` from its current checkpoint until it pauses at a human gate or
 /// reaches a terminal state, persisting every step. Marks the mission
 /// `Executing`, then applies the [`RunYield`] outcome.
+#[allow(clippy::too_many_arguments)]
 async fn drive(
     shared: &SharedMissionState,
     runtime: Arc<TeamRuntime>,
@@ -1828,6 +1882,10 @@ async fn drive(
     budget_guard: Option<(crate::mission_meter::MissionMeter, aivyx_cost::MissionBudget)>,
     // Supervised batching — see `TeamRunDeps::step_parker`.
     step_parker: Option<&Arc<crate::parked_steps::StepParker>>,
+    // The deliverable is still to be checked: a completed mission stays
+    // `Executing` on record until then, so nobody watching it (the board, the
+    // Studio) takes it as done and then sees it run again.
+    verify_next: bool,
 ) -> Result<TeamMissionPhase, MissionDriverError> {
     let mut record = shared
         .snapshot(id)
@@ -1889,7 +1947,11 @@ async fn drive(
     });
 
     while rx.recv().await.is_some() {
-        shared.persist_current(id).await?;
+        // Not fatal: the run goes on in its own task, and giving up here would
+        // leave it running with nobody able to stop it.
+        if let Err(e) = shared.persist_current(id).await {
+            eprintln!("aivyx-pa team: mission {id}: couldn't save its progress — {e}");
+        }
     }
     let outcome = run
         .await
@@ -1990,6 +2052,9 @@ async fn drive(
         record.spend_usd = meter.usd();
     }
     let phase = record.phase;
+    if verify_next && phase == TeamMissionPhase::Done {
+        record.phase = TeamMissionPhase::Executing;
+    }
     shared.put(record).await?;
     Ok(phase)
 }
@@ -3192,6 +3257,104 @@ pub(crate) mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("deliverable not verified"));
+    }
+
+    // The board takes a mission's `Done` as final; one whose deliverable is
+    // still being checked may yet run again.
+    #[tokio::test]
+    async fn a_mission_is_not_done_while_its_deliverable_is_checked() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut deps = deps("");
+        deps.verify_missions = true;
+        deps.workspace_root = Some(std::env::temp_dir());
+        deps.provider = Arc::new(GatedProvider {
+            line: "PASS ok".into(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            gate_at: 1, // the step is call 0, the judge call 1
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            usage: LlmUsage::default(),
+        });
+        let svc = TeamMissionService::new(
+            SharedMissionState::new(team_domain().await),
+            deps,
+            default_nonagon(),
+            GatePolicy::Interactive,
+        );
+        let id = svc.start(artifact_plan(), None).await.unwrap();
+        started.notified().await;
+        assert_eq!(svc.snapshot(&id).unwrap().phase, TeamMissionPhase::Executing);
+        release.notify_one();
+        wait_for(&svc, &id, TeamMissionPhase::Done).await;
+    }
+
+    #[tokio::test]
+    async fn two_approvals_of_one_gate_start_one_drive() {
+        let shared = SharedMissionState::new(team_domain().await);
+        let id = team_run(&shared, &deps("ok"), default_nonagon(), gated_plan(), "twice")
+            .await
+            .unwrap();
+        let gate = shared.snapshot(&id).unwrap().pending_gate.unwrap();
+        let (a, b) = tokio::join!(
+            prepare_gate_resolution(&shared, &id, &gate, true),
+            prepare_gate_resolution(&shared, &id, &gate, true),
+        );
+        assert!(a.is_ok() != b.is_ok(), "{a:?} {b:?}");
+    }
+
+    #[tokio::test]
+    async fn a_paused_mission_can_be_stopped() {
+        let shared = SharedMissionState::new(team_domain().await);
+        register_mission(&shared, artifact_plan(), "p", None).await.unwrap();
+        let mut rec = shared.snapshot("p").unwrap();
+        rec.phase = TeamMissionPhase::Paused;
+        shared.put(rec).await.unwrap();
+        let svc =
+            TeamMissionService::new(shared, deps("ok"), default_nonagon(), GatePolicy::Interactive);
+        svc.stop("p").await.unwrap();
+        assert_eq!(svc.snapshot("p").unwrap().phase, TeamMissionPhase::Halted);
+        assert!(svc.stop("p").await.is_err(), "already ended");
+    }
+
+    /// Plans on the first call, then fails.
+    struct PlansThenFails(std::sync::atomic::AtomicBool);
+    #[async_trait]
+    impl LlmProvider for PlansThenFails {
+        async fn chat_stream(
+            &self,
+            _req: LlmRequest<'_>,
+            _cancel: &CancellationToken,
+        ) -> Result<Box<dyn LlmStream>, LlmError> {
+            if self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Err(LlmError::Transport("server gone".into()));
+            }
+            let plan = r#"{"goal":"g","steps":[{"id":"a","specialist":"writer","prompt":"p","deps":[]}]}"#;
+            Ok(Box::new(FakeStream {
+                events: vec![].into_iter(),
+                terminal: Some(LlmStepEnd::FinalMessage {
+                    text: plan.into(),
+                    usage: LlmUsage::default(),
+                }),
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_loop_mission_whose_drive_fails_does_not_stay_running() {
+        let mut deps = deps("");
+        deps.provider = Arc::new(PlansThenFails(Default::default()));
+        let svc = TeamMissionService::new(
+            SharedMissionState::new(team_domain().await),
+            deps,
+            default_nonagon(),
+            GatePolicy::RejectAndAbort,
+        );
+        let run = svc.run_goal_blocking("write it", None, GatePolicy::RejectAndAbort).await;
+        assert!(run.is_err(), "{run:?}");
+        let missions = svc.list();
+        assert_eq!(missions.len(), 1);
+        assert_eq!(missions[0].phase, TeamMissionPhase::Halted);
     }
 
     #[tokio::test]

@@ -284,7 +284,7 @@ impl WikiSynthesizer {
         id_slot: None,
         slot_hint: None,
         route: None,
-        no_thinking: false,
+        no_thinking: true,
         };
         let token = CancellationToken::new();
         let mut stream = self.provider.chat_stream(request, &token).await.ok()?;
@@ -334,7 +334,7 @@ impl WikiSynthesizer {
     /// summary + backlinks and stores the page. Best-effort: returns
     /// [`RegenOutcome::Skipped`] on any soft failure rather than erroring.
     pub async fn regenerate(&self, topic: &str, now_secs: u64) -> RegenOutcome {
-        let entries = match self.memory.get_recent(topic, self.config.max_entries).await {
+        let entries = match self.memory.peek_recent(topic, self.config.max_entries).await {
             Ok(e) => e,
             Err(_) => return RegenOutcome::Skipped,
         };

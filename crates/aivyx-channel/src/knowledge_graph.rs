@@ -609,7 +609,7 @@ impl GraphExtractor {
         id_slot: None,
         slot_hint: None,
         route: None,
-        no_thinking: false,
+        no_thinking: true,
         };
         let token = CancellationToken::new();
         let Ok(mut stream) = self.provider.chat_stream(request, &token).await else {
@@ -665,7 +665,7 @@ impl GraphExtractor {
     /// triples and records the new fingerprint. Best-effort: any soft
     /// failure returns [`GraphRegenOutcome::Skipped`].
     pub async fn regenerate(&self, topic: &str, now_secs: u64) -> GraphRegenOutcome {
-        let entries = match self.memory.get_recent(topic, self.config.max_entries).await {
+        let entries = match self.memory.peek_recent(topic, self.config.max_entries).await {
             Ok(e) => e,
             Err(_) => return GraphRegenOutcome::Skipped,
         };

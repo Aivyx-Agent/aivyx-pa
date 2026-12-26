@@ -188,6 +188,7 @@ mod tests {
         hits: &[(&str, u64)],
     ) -> RecallEvent {
         RecallEvent {
+            counted: false,
             ts_secs: ts,
             session_id: s,
             query_text: String::new(),

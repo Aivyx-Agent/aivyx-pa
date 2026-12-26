@@ -194,7 +194,7 @@ impl CompletionJudge {
         id_slot: None,
         slot_hint: None,
         route,
-        no_thinking: false,
+        no_thinking: true,
         };
         let cancel = CancellationToken::new();
         let text = match self.provider.chat_stream(request, &cancel).await {
@@ -225,7 +225,7 @@ impl CompletionJudge {
             }
             // A few newest per topic; the global sort+truncate below keeps the
             // overall most-recent set.
-            if let Ok(mut es) = memory.get_recent(&topic, 3).await {
+            if let Ok(mut es) = memory.peek_recent(&topic, 3).await {
                 entries.append(&mut es);
             }
         }
@@ -328,6 +328,15 @@ impl CompletionJudge {
     }
 }
 
+/// Words people write in capitals for emphasis. They name nothing, so a
+/// deliverable that doesn't repeat them isn't about something else.
+const EMPHASIS: &[&str] = &[
+    "ALL", "ALWAYS", "AND", "ANY", "BEFORE", "BOTH", "CANNOT", "DON", "DONE", "EACH", "EVERY",
+    "EXACTLY", "FIRST", "FIXME", "IMPORTANT", "MAY", "MUST", "NEVER", "NONE", "NOT", "NOTE",
+    "ONE", "ONLY", "OPTIONAL", "REQUIRED", "SHALL", "SHOULD", "STOP", "THE", "THEN", "TODO",
+    "WARNING", "WITHOUT",
+];
+
 /// Extract the goal's UPPERCASE identifier tokens — 3-8 chars of A-Z/0-9
 /// with at least two letters (ICAO codes, tickers, part numbers…), deduped
 /// in first-appearance order. Ordinary prose contributes nothing: a token
@@ -343,6 +352,9 @@ fn extract_goal_identifiers(text: &str) -> Vec<String> {
             .chars()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
         let letters = raw.chars().filter(|c| c.is_ascii_uppercase()).count();
+        if EMPHASIS.contains(&raw) {
+            continue;
+        }
         if all_upper_alnum && letters >= 2 && !out.iter().any(|o| o == raw) {
             out.push(raw.to_string());
         }
@@ -460,6 +472,37 @@ mod tests {
         .is_empty());
         // Pure digits are not identifiers.
         assert!(extract_goal_identifiers("check 12345 and 678").is_empty());
+    }
+
+    #[test]
+    fn words_in_capitals_for_emphasis_name_nothing() {
+        let body = "You MUST save the note and NEVER overwrite the old one. IMPORTANT: ALWAYS date it.";
+        assert!(extract_goal_identifiers(body).is_empty());
+        assert_eq!(extract_goal_identifiers("You MUST cover YPJT"), ["YPJT"]);
+    }
+
+    // With 256 tokens a thinking model never reaches its verdict, and no
+    // verdict counts as a pass. Looking at the memories for evidence isn't a
+    // use of them either.
+    #[tokio::test]
+    async fn the_judge_answers_without_thinking_and_leaves_memories_unread() {
+        struct NoThinking;
+        #[async_trait]
+        impl LlmProvider for NoThinking {
+            async fn chat_stream(
+                &self,
+                request: LlmRequest<'_>,
+                _cancel: &CancellationToken,
+            ) -> Result<Box<dyn LlmStream>, LlmError> {
+                assert!(request.no_thinking);
+                Ok(Box::new(OneShot { text: Some("FAIL — nothing there".into()) }))
+            }
+        }
+        let memory = Arc::new(InMemoryMemory::new());
+        memory.put("fares", "three fares").await.unwrap();
+        let judge = CompletionJudge::new(Arc::new(NoThinking), "m").with_memory(memory.clone());
+        assert!(!judge.verify("Fares", "three fares", "did it").await.passed);
+        assert_eq!(memory.peek_recent("fares", 1).await.unwrap()[0].last_read_at_secs, 0);
     }
 
     #[tokio::test]

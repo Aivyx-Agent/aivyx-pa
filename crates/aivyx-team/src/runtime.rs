@@ -254,8 +254,17 @@ impl TeamRuntime {
             });
             let results = futures_util::future::join_all(futures).await;
 
+            let mut failed = None;
             for (id, res) in results {
-                let output = res?; // a specialist error aborts the whole mission
+                // A specialist error ends the mission, after what the others
+                // in this wave finished has been recorded.
+                let output = match res {
+                    Ok(output) => output,
+                    Err(e) => {
+                        failed.get_or_insert(e);
+                        continue;
+                    }
+                };
                 // Only AUTO gates run here (human gates were filtered out above).
                 let is_gate = matches!(
                     plan.step(&id).map(|s| &s.kind),
@@ -283,6 +292,9 @@ impl TeamRuntime {
                     outputs.insert(id.clone(), output);
                 }
                 completed.insert(id);
+            }
+            if let Some(e) = failed {
+                return Err(e);
             }
         }
 
@@ -853,6 +865,20 @@ mod tests {
         let report = rt.run(&plan, &lead).await.unwrap();
         assert!(report.succeeded());
         assert!(report.outputs.contains_key("after_g"), "gate passed → dependent ran");
+    }
+
+    #[tokio::test]
+    async fn what_the_others_finished_is_kept_when_one_step_fails() {
+        let rt = runtime(FakeProvider::always("ok"), &["worker"]);
+        let plan = MissionPlan::new(
+            "one of two",
+            vec![Step::delegate("a", "ghost", "?"), Step::delegate("b", "worker", "do it")],
+        );
+        let obs = RecordingObserver::default();
+        let lead = FakeLeadChannel::at(TrustTier::Trusted);
+        assert!(rt.run_observed(&plan, &lead, &obs).await.is_err());
+        let events = obs.snapshot();
+        assert!(events.iter().any(|e| e.starts_with("done:b")), "{events:?}");
     }
 
     #[tokio::test]

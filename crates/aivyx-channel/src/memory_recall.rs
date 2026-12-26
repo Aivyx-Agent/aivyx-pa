@@ -1133,6 +1133,7 @@ impl ContextProvider for SemanticMemoryContext {
         if let Some(log) = &self.recall_log {
             let ts = now_secs();
             let event = crate::recall_log::RecallEvent {
+                counted: false,
                 ts_secs: ts,
                 session_id,
                 // Phase 178 — capture the (truncated) operator
@@ -1450,6 +1451,7 @@ impl ContextProvider for LiteRecallContext {
         // Phase 77 recall-feedback log (best-effort; never errors the turn).
         if let Some(log) = &self.recall_log {
             let event = crate::recall_log::RecallEvent {
+                counted: false,
                 ts_secs: now_secs(),
                 session_id,
                 query_text: crate::recall_log::truncate_query_text(

@@ -75,6 +75,10 @@ pub struct RecallEvent {
     /// encrypted at rest; the text is truncated at capture.
     #[serde(default)]
     pub query_text: String,
+    /// Already added to the durable ledgers. The lookback windows of the
+    /// reflection schedules overlap, and an event counts there once.
+    #[serde(default)]
+    pub counted: bool,
 }
 
 /// Phase 178 — max characters of the operator query stored on a
@@ -267,6 +271,7 @@ mod tests {
     fn recall_event_query_text_round_trips_and_defaults() {
         // New field serializes; an old row without it decodes to "".
         let ev = RecallEvent {
+            counted: false,
             ts_secs: 5,
             session_id: SessionId::new(),
             hits: vec![],
@@ -321,6 +326,7 @@ mod tests {
 
     fn ev(ts: u64, topic: &str, seq: u64, score: f32) -> RecallEvent {
         RecallEvent {
+            counted: false,
             ts_secs: ts,
             session_id: SessionId::new(),
             query_text: String::new(),

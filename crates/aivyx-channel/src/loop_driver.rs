@@ -867,7 +867,9 @@ pub async fn run_loop_driver(
         // Idle until a run is requested (or shutdown / poll).
         if !shared.is_active() {
             tokio::select! {
-                _ = shared.notify.notified() => {}
+                // Look again: a start seen without waiting leaves its wake-up
+                // behind, and that one must not count as a new run.
+                _ = shared.notify.notified() => { continue; }
                 _ = tokio::time::sleep(IDLE_POLL) => { continue; }
                 _ = shutdown.cancelled() => return,
             }
@@ -1126,6 +1128,17 @@ pub async fn run_loop_driver(
                             );
                         }
                         shared.record_idle(stall.consecutive_idle);
+                        // The team changes files too: the same check as after
+                        // a solo iteration.
+                        if let Some(g) = &gate {
+                            let outcome = g.run().await;
+                            if !outcome.is_green() {
+                                let reason = gate_stop_reason(&outcome, iter);
+                                shared.finish_run(&reason);
+                                eprintln!("aivyx-pa loop: run ended — {reason}");
+                                break;
+                            }
+                        }
                         if should_stop {
                             let mut reason = format!(
                                 "no progress for {max_idle_iterations} consecutive \
@@ -2141,12 +2154,8 @@ mod tests {
             .with_escalation_arming(Arc::new(RecordingArming { log: Arc::clone(&log) }));
             let shared = SharedLoopState::new();
             assert!(shared.request_start(max_iterations, now_unix_ms()));
-            // `request_start` stores a wake-up permit for a parked driver. The
-            // driver below starts already active and never parks first, so
-            // consume the permit here — otherwise, once the run ends, the
-            // idle driver would wake on it and record a spurious second
-            // (immediately stopped) run over the reason under test.
-            shared.notify.notified().await;
+            // The driver starts already active and never parks first, so the
+            // wake-up `request_start` left is still there when the run ends.
             let shutdown = CancellationToken::new();
             let driver = tokio::spawn(run_loop_driver(
                 dispatch,
@@ -2171,11 +2180,73 @@ mod tests {
                 assert!(std::time::Instant::now() < deadline, "loop run never ended");
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+            // Time for that wake-up to be taken for a second run.
+            tokio::time::sleep(Duration::from_millis(20)).await;
             shutdown.cancel();
             driver.await.unwrap();
             let reason = shared.snapshot().last_stop_reason.unwrap_or_default();
             let events = log.lock().unwrap().clone();
             (events, reason)
+        }
+
+        // Green before the run, red after the first iteration.
+        struct RedAfterStart(std::sync::atomic::AtomicBool);
+        #[async_trait::async_trait]
+        impl crate::loop_gate::GateRunner for RedAfterStart {
+            async fn run(&self) -> crate::loop_gate::GateOutcome {
+                if self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    crate::loop_gate::GateOutcome::Failed { code: Some(1) }
+                } else {
+                    crate::loop_gate::GateOutcome::Passed
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn the_gate_runs_after_a_delegated_story_too() {
+            let (bl, _id, _dir) = backlog_with_one_pending().await;
+            let factory: crate::daemon_server::ChannelFactory =
+                Arc::new(|_ft: crate::daemon_ipc::FrontendType| {
+                    Arc::new(TestChannel(SessionId::new()))
+                        as Arc<dyn ChannelContext + Send + Sync>
+                });
+            let agent = IdleAgent {
+                id: AgentId::new(),
+                caps: CapabilitySet::empty(),
+                log: Arc::new(StdMutex::new(Vec::new())),
+                add_on_first_turn: StdMutex::new(None),
+            };
+            let shared = SharedLoopState::new();
+            assert!(shared.request_start(5, now_unix_ms()));
+            let shutdown = CancellationToken::new();
+            let driver = tokio::spawn(run_loop_driver(
+                TriggerDispatch::new(Arc::new(agent), factory),
+                bl,
+                shared.clone(),
+                Some(Arc::new(RedAfterStart(Default::default()))),
+                None,
+                None,
+                0,
+                None,
+                None,
+                None,
+                aivyx_cost::Pricing::default(),
+                0,
+                shutdown.clone(),
+                Some((failing_delegate().await, 0)),
+                None,
+                false,
+            ));
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while shared.snapshot().active {
+                assert!(std::time::Instant::now() < deadline, "loop run never ended");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            shutdown.cancel();
+            driver.await.unwrap();
+            let end = shared.snapshot();
+            assert_eq!(end.iteration, 1);
+            assert_eq!(end.last_stop_reason.unwrap(), "gate failed (exit 1) after iteration 1");
         }
 
         #[tokio::test]

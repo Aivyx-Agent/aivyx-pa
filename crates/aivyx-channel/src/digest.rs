@@ -66,7 +66,7 @@ impl WeeklyDigestBuilder {
                 continue;
             }
             let entries =
-                self.memory.get_recent(&topic, 50).await.unwrap_or_default();
+                self.memory.peek_recent(&topic, 50).await.unwrap_or_default();
             let recent: Vec<String> = entries
                 .iter()
                 .filter(|e| e.created_at_secs >= since_secs)

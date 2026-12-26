@@ -309,7 +309,7 @@ impl TopicPhraser for LlmTopicPhraser {
         id_slot: None,
         slot_hint: None,
         route: None,
-        no_thinking: false,
+        no_thinking: true,
         };
         let cancel = CancellationToken::new();
         let mut stream =
