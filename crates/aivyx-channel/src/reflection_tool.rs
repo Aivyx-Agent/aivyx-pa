@@ -61,6 +61,7 @@ use aivyx_storage::{DomainHandle, KeyDomain};
 use crate::mission::{
     self, GateState, MissionRecord, MissionState,
 };
+use crate::persona_proposal::ProposalStatus;
 use crate::persona::{
     synthesize_delta_id, PersistentPersonaLog, PersonaDelta, ProposedPersonaDelta,
     SharedEffectivePersona,
@@ -675,6 +676,9 @@ pub struct ReflectionApplyTool {
     /// but skip the runtime mutation" (operator restart picks up
     /// the new state).
     effective_persona: OnceLock<SharedEffectivePersona>,
+    /// The same deltas, one card each in the Studio.
+    persona_proposal_log:
+        OnceLock<std::sync::Arc<crate::persona_proposal::PersistentPersonaProposalLog>>,
 }
 
 impl std::fmt::Debug for ReflectionApplyTool {
@@ -710,6 +714,7 @@ impl ReflectionApplyTool {
             role_overrides: OnceLock::new(),
             persona_log: OnceLock::new(),
             effective_persona: OnceLock::new(),
+            persona_proposal_log: OnceLock::new(),
         }
     }
 
@@ -741,6 +746,16 @@ impl ReflectionApplyTool {
     /// Phase 59 — register the shared runtime state. When set,
     /// approved persona deltas mutate the in-memory state alongside
     /// the chain append so the next turn's planner factory sees them.
+    pub fn set_persona_proposal_log(
+        &self,
+        log: std::sync::Arc<crate::persona_proposal::PersistentPersonaProposalLog>,
+    ) -> Result<
+        (),
+        std::sync::Arc<crate::persona_proposal::PersistentPersonaProposalLog>,
+    > {
+        self.persona_proposal_log.set(log)
+    }
+
     pub fn set_effective_persona(
         &self,
         shared: SharedEffectivePersona,
@@ -831,6 +846,18 @@ impl Tool for ReflectionApplyTool {
                 verified: Verification::NotApplicable,
             };
         };
+
+        // Approved once is applied once: again would add the memories twice
+        // and bring back what the operator has undone since.
+        if record.state == MissionState::Completed {
+            return ToolOutcome::Completed {
+                output: json!({
+                    "applied": false,
+                    "reason": "proposal was already applied"
+                }),
+                verified: Verification::NotApplicable,
+            };
+        }
 
         // Check gate status — all gates must be approved.
         let has_pending = record.gates.iter().any(|g| g.state == GateState::Pending);
@@ -928,7 +955,18 @@ impl Tool for ReflectionApplyTool {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(0);
+                let cards = self.persona_proposal_log.get();
+                let _resolving = match cards {
+                    Some(cards) => Some(cards.resolving().await),
+                    None => None,
+                };
                 for (idx, proposed) in proposal.persona_deltas.iter().enumerate() {
+                    let card = format!("pp-{}-{idx}", proposal_id.trim_start_matches("rp-"));
+                    let status = cards.and_then(|c| c.get(&card)).map(|p| p.status);
+                    // Already answered on its own card, whichever way.
+                    if status.as_ref().is_some_and(|s| *s != ProposalStatus::Pending) {
+                        continue;
+                    }
                     let delta = PersonaDelta {
                         delta_id: synthesize_delta_id(
                             &proposal_id,
@@ -943,7 +981,13 @@ impl Tool for ReflectionApplyTool {
                         op: proposed.op.clone(),
                     };
                     match log.append(delta.clone()).await {
-                        Ok(_seq) => {
+                        Ok(seq) => {
+                            if let (Some(cards), Some(_)) = (cards, status)
+                                && let Err(e) =
+                                    cards.append_approved(card, now_ms, proposed.clone(), seq).await
+                            {
+                                eprintln!("reflection.apply: proposal log append failed: {e}");
+                            }
                             persona_deltas_committed += 1;
                             // Phase 60: recompute the runtime state
                             // from the full chain. Per-delta apply is
@@ -1149,5 +1193,119 @@ mod tests {
         // read path.
         let parsed: ProposalRecord = serde_json::from_str(&json).unwrap();
         assert!(parsed.persona_deltas.is_empty());
+    }
+
+    struct Quiet(aivyx_core::SessionId);
+    #[async_trait]
+    impl aivyx_core::ChannelContext for Quiet {
+        fn session_id(&self) -> aivyx_core::SessionId {
+            self.0
+        }
+        fn platform(&self) -> aivyx_core::ChannelPlatform {
+            aivyx_core::ChannelPlatform::Local
+        }
+        fn channel_name(&self) -> &str {
+            "test"
+        }
+        fn trust_tier(&self) -> aivyx_capability::TrustTier {
+            aivyx_capability::TrustTier::Trusted
+        }
+        async fn stream_event(
+            &self,
+            _e: aivyx_core::StreamEvent<'_>,
+        ) -> Result<(), aivyx_core::ChannelError> {
+            Ok(())
+        }
+        async fn finalize(
+            &self,
+            _o: &aivyx_core::TurnOutcome,
+        ) -> Result<(), aivyx_core::ChannelError> {
+            Ok(())
+        }
+        fn cancellation_token(&self) -> aivyx_core::CancellationToken {
+            aivyx_core::CancellationToken::new()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_approved_proposal_is_applied_once_and_its_cards_are_answered() {
+        use crate::persona::{PersonaDeltaCategory, PersonaDeltaOp};
+        use crate::persona_proposal::PersistentPersonaProposalLog;
+        use aivyx_storage::{RedbStorage, Storage, StorageConfig};
+        use std::sync::Arc;
+        let dir = std::env::temp_dir().join(format!("aivyx-apply-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s: Arc<dyn Storage> = RedbStorage::open(
+            StorageConfig::new(dir.join("s.redb")),
+            aivyx_crypto::MasterKey::from_raw([6u8; 32]),
+        )
+        .await
+        .unwrap();
+        let key = b"k".to_vec();
+        let cards = Arc::new(
+            PersistentPersonaProposalLog::open(s.domain(KeyDomain::PersonaProposals), key.clone())
+                .await
+                .unwrap(),
+        );
+        let persona =
+            Arc::new(PersistentPersonaLog::open(s.domain(KeyDomain::Persona), key).await.unwrap());
+        let memory: Arc<dyn Memory> = Arc::new(aivyx_memory::InMemoryMemory::new());
+
+        let trait_of = |v: &str| ProposedPersonaDelta {
+            category: PersonaDeltaCategory::CharacterTraits,
+            op: PersonaDeltaOp::AppendList { value: v.into() },
+            reason: None,
+            supersedes_proposal_id: None,
+        };
+        let deltas = vec![trait_of("curious"), trait_of("loud")];
+        for (i, d) in deltas.iter().enumerate() {
+            cards.append_pending(format!("pp-x-{i}"), 1, "s".into(), d.clone()).await.unwrap();
+        }
+        // Turned down on its own card.
+        cards.append_rejected("pp-x-1".into(), 2, None).await.unwrap();
+        let proposal = ProposalRecord {
+            proposal_id: "rp-x".into(),
+            observations: vec![],
+            memory_writes: vec![ProposedWrite { topic: "t".into(), content: "c".into() }],
+            prompt_append: None,
+            allowlist_changes: None,
+            persona_deltas: deltas,
+        };
+        let missions = s.domain(KeyDomain::Missions);
+        let mut m = MissionRecord::new(
+            "m-x".into(),
+            "default".into(),
+            serde_json::to_string(&proposal).unwrap(),
+        );
+        mission::transition_to_running(&mut m).unwrap();
+        mission::add_gate(&mut m, "g".into(), "ok?".into(), None).unwrap();
+        mission::resolve_gate(&mut m, "g", true).unwrap();
+        mission::create_mission(&missions, &m).await.unwrap();
+
+        let tool = ReflectionApplyTool::new();
+        let _ = tool.set_mission_store(missions);
+        let _ = tool.set_memory(Arc::clone(&memory));
+        let _ = tool.set_persona_log(Arc::clone(&persona));
+        let _ = tool.set_persona_proposal_log(Arc::clone(&cards));
+        let ch = Quiet(aivyx_core::SessionId::new());
+        let token = aivyx_core::CancellationToken::new();
+        let ctx = ToolContext {
+            agent_id: aivyx_core::AgentId::new(),
+            session_id: ch.0,
+            turn_id: aivyx_core::TurnId::new(),
+            channel: &ch,
+            audit: &aivyx_core::NullAuditHook,
+            cancellation: &token,
+            message_origin: aivyx_core::MessageOrigin::Operator,
+        };
+        for applied in [true, false] {
+            match tool.execute(json!({"proposal_id": "rp-x"}), &ctx).await {
+                ToolOutcome::Completed { output, .. } => assert_eq!(output["applied"], applied),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(memory.peek_recent("t", 5).await.unwrap().len(), 1);
+        assert_eq!(persona.len(), 1, "only the trait that wasn't turned down");
+        assert!(matches!(cards.get("pp-x-0").unwrap().status, ProposalStatus::Approved { .. }));
     }
 }

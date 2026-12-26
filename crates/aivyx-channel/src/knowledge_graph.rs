@@ -241,16 +241,24 @@ impl PersistentGraphStore {
                 );
             }
         }
-        // Delete the synonym rows first, then write the merged canonical
-        // rows (only those that changed) — sorted seqs for determinism.
-        for (s, p, o) in old_keys {
-            self.delete_triple(&s, &p, &o).await?;
-        }
+        // Write the merged canonical rows (only those that changed), then
+        // delete the synonym rows: if a write fails, no fact is lost. Labels
+        // can differ and still share a stored row, which must stay.
+        let row = |s: &str, p: &str, o: &str| {
+            GraphTriple::key(&canonical_label(s), &canonical_label(p), &canonical_label(o))
+        };
+        let mut kept = HashSet::new();
         for (key, mut t) in groups {
+            kept.insert(row(&key.0, &key.1, &key.2));
             if changed.contains(&key) {
                 t.source_seqs.sort_unstable();
                 t.source_seqs.dedup();
                 self.put_triple(&t).await?;
+            }
+        }
+        for (s, p, o) in old_keys {
+            if !kept.contains(&row(&s, &p, &o)) {
+                self.delete_triple(&s, &p, &o).await?;
             }
         }
         Ok(remapped)
@@ -580,13 +588,15 @@ impl GraphExtractor {
     /// outermost `[ … ]` (ignoring any prose/fences around it) and decode.
     /// Returns an empty vec on any failure — best-effort.
     fn parse_triples(raw: &str) -> Vec<RawTriple> {
-        let (Some(start), Some(end)) = (raw.find('['), raw.rfind(']')) else {
+        let Some(start) = raw.find('[') else {
             return Vec::new();
         };
-        if end <= start {
-            return Vec::new();
-        }
-        serde_json::from_str::<Vec<RawTriple>>(&raw[start..=end]).unwrap_or_default()
+        // One at a time: a reply cut off at the token limit still gives the
+        // relations before the cut, and a malformed one costs only itself.
+        raw[start..]
+            .split_inclusive('}')
+            .filter_map(|part| serde_json::from_str(&part[part.find('{')?..]).ok())
+            .collect()
     }
 
     /// One-shot LLM extraction → validated, deduped `(s, p, o, count)`
@@ -596,7 +606,7 @@ impl GraphExtractor {
         &self,
         topic: &str,
         entries: &[MemoryEntry],
-    ) -> Vec<(String, String, String, u32)> {
+    ) -> Option<Vec<(String, String, String, u32)>> {
         let user = self.user_prompt(topic, entries);
         let messages = vec![LlmMessage::User { content: vec![ContentBlock::Text { text: user }] }];
         let request = LlmRequest {
@@ -612,13 +622,11 @@ impl GraphExtractor {
         no_thinking: true,
         };
         let token = CancellationToken::new();
-        let Ok(mut stream) = self.provider.chat_stream(request, &token).await else {
-            return Vec::new();
-        };
-        while stream.next_event().await.map(|e| e.is_some()).unwrap_or(false) {}
-        let text = match stream.finish().await {
-            Ok(LlmStepEnd::FinalMessage { text, .. }) => text,
-            _ => return Vec::new(),
+        let mut stream = self.provider.chat_stream(request, &token).await.ok()?;
+        while stream.next_event().await.ok()?.is_some() {}
+        let text = match stream.finish().await.ok()? {
+            LlmStepEnd::FinalMessage { text, .. } => text,
+            LlmStepEnd::ToolCalls { .. } => String::new(),
         };
 
         // Validate + canonicalize + dedup (counting repeats as mentions).
@@ -657,7 +665,7 @@ impl GraphExtractor {
         // Deterministic order, then cap.
         out.sort();
         out.truncate(self.config.max_triples);
-        out
+        Some(out)
     }
 
     /// Make a topic's triples current: pulls its entries, skips when the
@@ -677,7 +685,10 @@ impl GraphExtractor {
         if !self.store.needs_regen(topic, fingerprint).await {
             return GraphRegenOutcome::Skipped;
         }
-        let triples = self.extract(topic, &entries).await;
+        // The model gave no answer: leave the topic for the next sweep.
+        let Some(triples) = self.extract(topic, &entries).await else {
+            return GraphRegenOutcome::Skipped;
+        };
         let mut wrote = 0usize;
         for (subject, predicate, object, mentions) in triples {
             let t = GraphTriple {
@@ -696,6 +707,22 @@ impl GraphExtractor {
         // topic with no relations isn't re-extracted every sweep.
         let _ = self.store.set_topic_fingerprint(topic, fingerprint).await;
         GraphRegenOutcome::Wrote(wrote)
+    }
+
+    /// Remove the facts none of whose memories exist any more.
+    async fn drop_forgotten(&self) {
+        let (Ok(all), Ok(triples)) =
+            (self.memory.scan_prefix("", usize::MAX).await, self.store.all_triples().await)
+        else {
+            return;
+        };
+        let alive: std::collections::HashSet<u64> =
+            all.iter().flat_map(|(_, entries)| entries).map(|e| e.seq).collect();
+        for t in triples {
+            if !t.source_seqs.is_empty() && !t.source_seqs.iter().any(|s| alive.contains(s)) {
+                let _ = self.store.delete_triple(&t.subject, &t.predicate, &t.object).await;
+            }
+        }
     }
 
     /// Re-extract every topic whose entries have changed, capped at
@@ -729,6 +756,7 @@ impl GraphExtractor {
                 GraphRegenOutcome::NoEntries => report.no_entries += 1,
             }
         }
+        self.drop_forgotten().await;
         // Chapter Lexicon (LX.2) — fold any pre-LX.1 free-text predicates
         // into the controlled vocabulary, merging synonym collisions.
         // Best-effort + idempotent, so it's safe to run every sweep.
@@ -1066,6 +1094,9 @@ mod tests {
         let parsed = GraphExtractor::parse_triples(raw);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].subject, "deploy");
+        // Cut off at the token limit: what came before still counts.
+        let cut = r#"[{"subject":"a","predicate":"uses","object":"b"}, {"subject":"c","pred"#;
+        assert_eq!(GraphExtractor::parse_triples(cut).len(), 1);
         // Garbage → empty, never panics.
         assert!(GraphExtractor::parse_triples("no json here").is_empty());
         assert!(GraphExtractor::parse_triples("[").is_empty());
@@ -1122,11 +1153,12 @@ mod tests {
         // No entries.
         let x = extractor(Arc::clone(&mem), Arc::clone(&g), "[]", false);
         assert_eq!(x.regenerate("empty", 1).await, GraphRegenOutcome::NoEntries);
-        // LLM failure → Wrote(0), no triples, never errors.
+        // LLM failure → skipped, and tried again once it answers.
         mem.put("deploy", "note").await.unwrap();
         let xf = extractor(Arc::clone(&mem), Arc::clone(&g), "", true);
-        assert_eq!(xf.regenerate("deploy", 1).await, GraphRegenOutcome::Wrote(0));
+        assert_eq!(xf.regenerate("deploy", 1).await, GraphRegenOutcome::Skipped);
         assert!(g.all_triples().await.unwrap().is_empty());
+        assert_eq!(x.regenerate("deploy", 1).await, GraphRegenOutcome::Wrote(0));
     }
 
     #[tokio::test]
@@ -1333,5 +1365,19 @@ mod tests {
         assert!(matches!(x.regenerate("deploy", 1).await, GraphRegenOutcome::Wrote(1)));
         let t = g.get_triple("deploy", "uses", "ci").await.unwrap().unwrap();
         assert_eq!(t.mentions, 2);
+    }
+
+    #[tokio::test]
+    async fn facts_go_with_the_memories_they_came_from() {
+        let mem: Arc<dyn Memory> = Arc::new(InMemoryMemory::new());
+        mem.put("deploy", "ship via ci").await.unwrap();
+        let g = Arc::new(store().await);
+        let reply = r#"[{"subject":"deploy","predicate":"uses","object":"ci"}]"#;
+        let x = extractor(Arc::clone(&mem), Arc::clone(&g), reply, false);
+        x.sweep(1, 50).await;
+        assert_eq!(g.all_triples().await.unwrap().len(), 1);
+        mem.forget("deploy").await.unwrap();
+        x.sweep(2, 50).await;
+        assert!(g.all_triples().await.unwrap().is_empty());
     }
 }

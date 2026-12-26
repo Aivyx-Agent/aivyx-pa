@@ -1024,6 +1024,67 @@ pub fn snapshot_existing_persona(
     }
 }
 
+/// Add what is waiting for the operator's answer, and what they turned down,
+/// so that neither is proposed again.
+fn add_proposed(
+    known: &mut ExistingPersonaSnapshot,
+    log: &crate::persona_proposal::PersistentPersonaProposalLog,
+) {
+    use crate::persona::{LearnedSkill, PersonaDeltaCategory as C, PersonaDeltaOp};
+    // The newest are enough, and the judge's prompt stays short.
+    const NEWEST: usize = 40;
+    for p in undecided_or_rejected(log).into_iter().rev().take(NEWEST) {
+        let PersonaDeltaOp::AppendList { value } = p.proposed_op.op else { continue };
+        let list = match p.proposed_op.category {
+            C::PrimaryUseCases => &mut known.primary_use_cases,
+            C::BehavioralPreferences => &mut known.behavioral_preferences,
+            C::BehavioralConstraints => &mut known.behavioral_constraints,
+            C::LearnedContext => &mut known.learned_context,
+            C::CommunicationAdaptations => &mut known.communication_adaptations,
+            C::CharacterTraits => &mut known.character_traits,
+            C::RelationshipMilestones => &mut known.relationship_milestones,
+            C::ProfileHint => &mut known.profile_hints,
+            C::RoleDefinitionSuggestion => &mut known.role_drafts,
+            C::LearnedSkill => {
+                if let Some(s) = LearnedSkill::from_json_value(&value) {
+                    known.learned_skills.push(ExistingSkillSnapshot {
+                        name: s.name,
+                        trigger: s.trigger,
+                        procedure_summary: s.procedure.chars().take(200).collect(),
+                    });
+                }
+                continue;
+            }
+            C::AssistantName | C::OperatorProfile | C::CommunicationStyle => continue,
+        };
+        if !list.contains(&value) {
+            list.push(value);
+        }
+    }
+}
+
+fn undecided_or_rejected(
+    log: &crate::persona_proposal::PersistentPersonaProposalLog,
+) -> Vec<crate::persona_proposal::PersonaProposal> {
+    use crate::persona_proposal::{ProposalStatus, ProposalStatusFilter};
+    let mut all = log.list(ProposalStatusFilter::All);
+    all.retain(|p| matches!(p.status, ProposalStatus::Pending | ProposalStatus::Rejected { .. }));
+    all
+}
+
+/// Whether this very change is waiting or was turned down.
+fn was_proposed(
+    log: &crate::persona_proposal::PersistentPersonaProposalLog,
+    category: &str,
+    draft: &ProposedDraft,
+) -> bool {
+    build_proposed_op(category, draft, String::new()).is_ok_and(|new| {
+        undecided_or_rejected(log)
+            .iter()
+            .any(|p| p.proposed_op.category == new.category && p.proposed_op.op == new.op)
+    })
+}
+
 /// Phase 113 backwards-compat alias. Returns just the
 /// `learned_skills` portion of the full Persona snapshot —
 /// callers that only need the skill list (e.g. `decide_routing`'s
@@ -1167,7 +1228,10 @@ pub async fn run_auto_propose_pipeline_with_source(
     // Phase 114 — full Persona snapshot. The auto-proposer
     // sees every category; the routing decide-fn extracts
     // just the skill list for fuzzy-match.
-    let existing_persona = snapshot_existing_persona(shared_persona);
+    let mut existing_persona = snapshot_existing_persona(shared_persona);
+    if let Some(log) = persona_proposal_log {
+        add_proposed(&mut existing_persona, log);
+    }
 
     // Keep a copy of the source for the audit event below;
     // the call into auto_propose_for_turn_with_source moves
@@ -1207,6 +1271,16 @@ pub async fn run_auto_propose_pipeline_with_source(
         )),
         _ => None,
     };
+    let routing = routing.map(|decision| match (&decision, persona_proposal_log) {
+        (
+            SkillRoutingDecision::AutoAccept { category, draft, .. }
+            | SkillRoutingDecision::Staged { category, draft, .. },
+            Some(log),
+        ) if was_proposed(log, category, draft) => {
+            SkillRoutingDecision::DroppedFuzzyDup { matched_existing_name: draft.display_name() }
+        }
+        _ => decision,
+    });
 
     // Chain writes — best-effort. A failure here is logged but
     // does NOT bubble up; the audit event below still captures
@@ -1217,7 +1291,7 @@ pub async fn run_auto_propose_pipeline_with_source(
                 if let (Some(plog), Some(pp_log)) =
                     (persona_log, persona_proposal_log)
                 {
-                    let _ = write_auto_accepted_delta(
+                    let saved = write_auto_accepted_delta(
                         plog,
                         pp_log,
                         shared_persona,
@@ -1226,17 +1300,19 @@ pub async fn run_auto_propose_pipeline_with_source(
                         &session_id,
                     )
                     .await;
+                    log_unsaved(saved);
                 }
             }
             SkillRoutingDecision::Staged { category, draft, .. } => {
                 if let Some(pp_log) = persona_proposal_log {
-                    let _ = write_staged_delta(
+                    let saved = write_staged_delta(
                         pp_log,
                         category,
                         draft,
                         &session_id,
                     )
                     .await;
+                    log_unsaved(saved);
                 }
             }
             _ => {}
@@ -1291,6 +1367,12 @@ pub async fn run_auto_propose_pipeline_with_source(
                 "aivyx-pa skill-auto-proposer: audit append failed ({e})"
             );
         }
+    }
+}
+
+fn log_unsaved(saved: Result<(), String>) {
+    if let Err(e) = saved {
+        eprintln!("aivyx-pa skill-auto-proposer: the proposal wasn't saved ({e})");
     }
 }
 

@@ -392,6 +392,16 @@ impl WikiSynthesizer {
             Ok(t) => t,
             Err(_) => return report,
         };
+        // A page about a topic that was forgotten goes with it.
+        if let Ok(pages) = self.store.all_pages().await {
+            let known: std::collections::HashSet<String> =
+                topics.iter().map(|t| canonicalize_topic(t)).collect();
+            for page in pages {
+                if !known.contains(&canonicalize_topic(&page.topic)) {
+                    let _ = self.store.delete_page(&page.topic).await;
+                }
+            }
+        }
         for topic in topics {
             if report.wrote >= max_pages {
                 break;
@@ -824,5 +834,19 @@ mod tests {
         let p = s.user_prompt("deploy", &entries);
         assert!(p.contains("Topic: deploy"));
         assert!(p.contains("abcde…"), "body capped at 5 chars: {p}");
+    }
+
+    #[tokio::test]
+    async fn a_forgotten_topics_page_is_removed() {
+        let mem: Arc<dyn Memory> = Arc::new(InMemoryMemory::new());
+        mem.put("deploy", "ship via ci").await.unwrap();
+        mem.put("billing", "stripe").await.unwrap();
+        let st = Arc::new(store().await);
+        let s = synth(Arc::clone(&mem), Arc::clone(&st), "summary", false);
+        s.sweep(1, 50).await;
+        mem.forget("deploy").await.unwrap();
+        s.sweep(2, 50).await;
+        assert!(st.get_page("deploy").await.unwrap().is_none());
+        assert!(st.get_page("billing").await.unwrap().is_some());
     }
 }

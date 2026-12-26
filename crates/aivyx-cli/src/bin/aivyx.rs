@@ -11602,6 +11602,7 @@ async fn run_async(
     // Phase 59 — apply tool gets the persistent Persona chain (for
     // delta append on approval) and the shared runtime state (for
     // immediate hot-reload of the next turn's effective Persona).
+    let _ = reflection_apply_tool.set_persona_proposal_log(Arc::clone(&persona_proposal_log));
     reflection_apply_tool
         .set_persona_log(Arc::clone(&persona_log))
         .map_err(|_| {

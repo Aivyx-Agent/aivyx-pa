@@ -343,6 +343,11 @@ impl ProposalChainLog {
         Ok(seq)
     }
 
+    /// Take back entries from `seq` on: they couldn't be saved.
+    fn drop_from(&self, seq: u64) {
+        self.entries.lock().unwrap().truncate(seq as usize);
+    }
+
     /// All entries (cloned, chain order).
     pub fn entries(&self) -> Vec<SignedProposalEntry> {
         self.entries.lock().unwrap().clone()
@@ -556,6 +561,8 @@ fn compute_mac(key: &[u8], prev_mac: &[u8; 32], body: &[u8]) -> [u8; 32] {
 pub struct PersistentPersonaProposalLog {
     chain: ProposalChainLog,
     storage: DomainHandle,
+    /// One append at a time; see `PersistentPersonaLog`.
+    saving: tokio::sync::Mutex<()>,
     resolving: tokio::sync::Mutex<()>,
 }
 
@@ -584,6 +591,7 @@ impl PersistentPersonaProposalLog {
         Ok(PersistentPersonaProposalLog {
             chain: ProposalChainLog::from_verified_entries(key, entries),
             storage,
+            saving: tokio::sync::Mutex::new(()),
             resolving: tokio::sync::Mutex::new(()),
         })
     }
@@ -602,6 +610,7 @@ impl PersistentPersonaProposalLog {
         source_reflection_session_id: String,
         proposed_op: ProposedPersonaDelta,
     ) -> Result<u64, ProposalChainError> {
+        let _saving = self.saving.lock().await;
         let seq = self.chain.append_pending(
             proposal_id,
             at_unix_ms,
@@ -619,6 +628,7 @@ impl PersistentPersonaProposalLog {
         applied_op: ProposedPersonaDelta,
         applied_seq: u64,
     ) -> Result<u64, ProposalChainError> {
+        let _saving = self.saving.lock().await;
         let seq = self
             .chain
             .append_approved(proposal_id, at_unix_ms, applied_op, applied_seq)?;
@@ -632,6 +642,7 @@ impl PersistentPersonaProposalLog {
         at_unix_ms: u64,
         reason: Option<String>,
     ) -> Result<u64, ProposalChainError> {
+        let _saving = self.saving.lock().await;
         let seq = self
             .chain
             .append_rejected(proposal_id, at_unix_ms, reason)?;
@@ -639,9 +650,16 @@ impl PersistentPersonaProposalLog {
     }
 
     async fn persist_last(&self, seq: u64) -> Result<u64, ProposalChainError> {
+        let saved = self.persist(seq).await;
+        if saved.is_err() {
+            self.chain.drop_from(seq);
+        }
+        saved.map(|()| seq)
+    }
+
+    async fn persist(&self, seq: u64) -> Result<(), ProposalChainError> {
         let entries = self.chain.entries();
-        // By number: another append may have landed since.
-        let last = entries.iter().rfind(|e| e.seq == seq).expect("just appended");
+        let last = entries.last().expect("just appended");
         let key = seq.to_be_bytes();
         let value = serde_json::to_vec(last)
             .map_err(|e| ProposalChainError::Serialize(e.to_string()))?;
@@ -649,7 +667,7 @@ impl PersistentPersonaProposalLog {
             .put(&key, &value)
             .await
             .map_err(|e| ProposalChainError::Storage(e.to_string()))?;
-        Ok(seq)
+        Ok(())
     }
 
     /// Snapshot every signed entry (cloned).

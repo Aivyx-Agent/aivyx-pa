@@ -1456,3 +1456,62 @@ async fn phase_118_profile_hint_disabled_drops_with_correct_audit_signal() {
         other => panic!("expected SkillAutoProposal, got {other:?}"),
     }
 }
+
+// The judge only knew what had been approved, so the same card came back
+// after every similar turn, also once the operator had said no.
+#[tokio::test]
+async fn what_is_waiting_or_was_turned_down_is_not_proposed_again() {
+    let storage = scratch_storage().await;
+    let log = Arc::new(
+        PersistentPersonaProposalLog::open(
+            storage.handle.domain(KeyDomain::PersonaProposals),
+            test_chain_key(),
+        )
+        .await
+        .unwrap(),
+    );
+    let shared = persona::shared_effective_persona(EffectivePersona::default());
+    let list = STAGED_VERDICT_JSON
+        .replace("\"category\": \"LearnedSkill\"", "\"category\": \"LearnedContext\"")
+        .replace("\"kind\": \"LearnedSkill\"", "\"kind\": \"ListAppend\", \"value\": \"flies from Jandakot\"");
+    // The same skill, written a little differently.
+    let reworded = STAGED_VERDICT_JSON.replace("\"...\"", "\"other steps\"");
+    let ctx = SkillAutoProposerContext {
+        config: SkillAutoProposeConfig::default(),
+        llm_provider: ScriptedProvider::new(vec![
+            STAGED_VERDICT_JSON,
+            &reworded,
+            &list,
+            &list,
+            &list,
+        ]),
+    };
+    let cancel = CancellationToken::new();
+    macro_rules! run {
+        () => {
+            run_auto_propose_pipeline(
+                &ctx,
+                None,
+                None,
+                Some(&log),
+                &shared,
+                SessionId::new(),
+                fire_threshold_signals(),
+                "summary".into(),
+                &cancel,
+            )
+            .await
+        };
+    }
+    run!();
+    assert_eq!(log.len(), 1);
+    run!();
+    assert_eq!(log.len(), 1, "the skill is still waiting");
+    run!();
+    run!();
+    assert_eq!(log.len(), 2, "so is the note");
+    let id = log.entries()[1].proposal_id.clone();
+    log.append_rejected(id, 1, None).await.unwrap();
+    run!();
+    assert_eq!(log.len(), 3, "and no means no");
+}

@@ -109,6 +109,10 @@ pub async fn run_backfill_pass(
     let mut seqs: Vec<u64> = Vec::new();
     let mut bodies: Vec<String> = Vec::new();
     for (topic, entries) in &all {
+        // Never recalled, so not worth a vector.
+        if crate::prune_sink::is_internal_topic(topic) {
+            continue;
+        }
         for e in entries {
             if have.contains(&(topic.clone(), e.seq)) {
                 continue;

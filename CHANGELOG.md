@@ -135,6 +135,27 @@ All notable changes to Aivyx are recorded here. This project adheres to
   were added again every time.
 - Checks PA makes for itself no longer mark memories as recently used, which
   kept old ones from being cleaned up.
+- PA starts again after a persona change, a proposal or a loop story couldn't be
+  saved, for example on a full disk. The gap made its signed log look tampered
+  with, and PA refused to start.
+- "Remember…" is only taken from you. The prompt of a routine or trigger that
+  began that way was saved as your own note, every time it ran. "Don't forget
+  to…" is a task and no longer saved as a fact.
+- When you answer a question from PA, it saves the question and your answer, not
+  its whole reply, and nothing for "yes", "thanks" or the reply to "anything
+  else?".
+- What you forget is no longer brought up from its wiki page, and the page and
+  the facts drawn from it are removed at the next sweep.
+- Archived parts of long chats no longer take the place of memories in recall. A
+  long memory no longer uses up `recall_token_budget` with text that isn't shown.
+- A suggestion that is waiting for you, or that you turned down, isn't made
+  again.
+- An approved reflection is applied once, and its cards no longer stay open.
+- Undoing an older name, profile or style leaves the newer one alone.
+- The knowledge graph tries a topic again when the model didn't answer, and
+  keeps the facts from an answer that was cut off.
+- PA can't get around its 15-minute limit for its own schedules with two times
+  close together.
 
 ### Security
 

@@ -265,6 +265,11 @@ impl BacklogChainLog {
         Ok(seq)
     }
 
+    /// Take back entries from `seq` on: they couldn't be saved.
+    fn drop_from(&self, seq: u64) {
+        self.entries.lock().unwrap().truncate(seq as usize);
+    }
+
     /// All entries (cloned, chain order).
     pub fn entries(&self) -> Vec<SignedStoryEntry> {
         self.entries.lock().unwrap().clone()
@@ -482,6 +487,8 @@ fn compute_mac(key: &[u8], prev_mac: &[u8; 32], body: &[u8]) -> [u8; 32] {
 pub struct PersistentLoopBacklog {
     chain: BacklogChainLog,
     storage: DomainHandle,
+    /// One append at a time; see `PersistentPersonaLog`.
+    saving: tokio::sync::Mutex<()>,
 }
 
 impl PersistentLoopBacklog {
@@ -509,6 +516,7 @@ impl PersistentLoopBacklog {
         Ok(PersistentLoopBacklog {
             chain: BacklogChainLog::from_verified_entries(key, entries),
             storage,
+            saving: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -521,6 +529,7 @@ impl PersistentLoopBacklog {
         title: String,
         body: String,
     ) -> Result<u64, BacklogError> {
+        let _saving = self.saving.lock().await;
         let seq = self
             .chain
             .append_created(story_id, at_unix_ms, priority, title, body)?;
@@ -533,6 +542,7 @@ impl PersistentLoopBacklog {
         story_id: String,
         at_unix_ms: u64,
     ) -> Result<u64, BacklogError> {
+        let _saving = self.saving.lock().await;
         let seq = self.chain.append_done(story_id, at_unix_ms)?;
         self.persist_last(seq).await
     }
@@ -544,14 +554,22 @@ impl PersistentLoopBacklog {
         at_unix_ms: u64,
         reason: Option<String>,
     ) -> Result<u64, BacklogError> {
+        let _saving = self.saving.lock().await;
         let seq = self.chain.append_skipped(story_id, at_unix_ms, reason)?;
         self.persist_last(seq).await
     }
 
     async fn persist_last(&self, seq: u64) -> Result<u64, BacklogError> {
+        let saved = self.persist(seq).await;
+        if saved.is_err() {
+            self.chain.drop_from(seq);
+        }
+        saved.map(|()| seq)
+    }
+
+    async fn persist(&self, seq: u64) -> Result<(), BacklogError> {
         let entries = self.chain.entries();
-        // By number: another append may have landed since.
-        let last = entries.iter().rfind(|e| e.seq == seq).expect("just appended");
+        let last = entries.last().expect("just appended");
         let key = seq.to_be_bytes();
         let value = serde_json::to_vec(last)
             .map_err(|e| BacklogError::Serialize(e.to_string()))?;
@@ -559,7 +577,7 @@ impl PersistentLoopBacklog {
             .put(&key, &value)
             .await
             .map_err(|e| BacklogError::Storage(e.to_string()))?;
-        Ok(seq)
+        Ok(())
     }
 
     pub fn get(&self, story_id: &str) -> Option<Story> {

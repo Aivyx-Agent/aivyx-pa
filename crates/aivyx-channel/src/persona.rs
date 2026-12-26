@@ -147,6 +147,11 @@ impl PersonaChainLog {
         Ok(seq)
     }
 
+    /// Take back entries from `seq` on: they couldn't be saved.
+    fn drop_from(&self, seq: u64) {
+        self.entries.lock().unwrap().truncate(seq as usize);
+    }
+
     /// All entries (cloned).
     pub fn entries(&self) -> Vec<SignedPersonaEntry> {
         self.entries.lock().unwrap().clone()
@@ -238,6 +243,10 @@ fn compute_mac(key: &[u8], prev_mac: &[u8; 32], body: &[u8]) -> [u8; 32] {
 pub struct PersistentPersonaLog {
     chain: PersonaChainLog,
     storage: DomainHandle,
+    /// One append at a time, so one that can't be saved can be taken back.
+    /// Left in memory, it would be a gap on disk once the next one is saved,
+    /// and the chain wouldn't open again.
+    saving: tokio::sync::Mutex<()>,
 }
 
 impl PersistentPersonaLog {
@@ -270,6 +279,7 @@ impl PersistentPersonaLog {
         Ok(PersistentPersonaLog {
             chain: PersonaChainLog::from_verified_entries(key, entries),
             storage,
+            saving: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -279,10 +289,18 @@ impl PersistentPersonaLog {
     /// not written and the caller can retry by re-appending the same
     /// delta with a new `delta_id`.
     pub async fn append(&self, delta: PersonaDelta) -> Result<u64, PersonaChainError> {
+        let _saving = self.saving.lock().await;
         let seq = self.chain.append(delta)?;
+        let saved = self.persist(seq).await;
+        if saved.is_err() {
+            self.chain.drop_from(seq);
+        }
+        saved.map(|()| seq)
+    }
+
+    async fn persist(&self, seq: u64) -> Result<(), PersonaChainError> {
         let entries = self.chain.entries();
-        // By number: another append may have landed since.
-        let last = entries.iter().rfind(|e| e.seq == seq).expect("just appended");
+        let last = entries.last().expect("just appended");
         let key = seq.to_be_bytes();
         let value = serde_json::to_vec(last)
             .map_err(|e| PersonaChainError::Serialize(e.to_string()))?;
@@ -290,7 +308,7 @@ impl PersistentPersonaLog {
             .put(&key, &value)
             .await
             .map_err(|e| PersonaChainError::Storage(e.to_string()))?;
-        Ok(seq)
+        Ok(())
     }
 
     /// Snapshot of every signed entry (cloned). Phase 60 will
@@ -400,7 +418,42 @@ pub fn compute_effective_persona(entries: &[SignedPersonaEntry]) -> EffectivePer
     for i in 0..entries.len() {
         apply_entry_to_state(i, entries, &mut state);
     }
+    apply_scalars(entries, &mut state);
     state
+}
+
+/// Each single-value field holds the last value set for it that isn't undone.
+/// Undoing an older value leaves a newer one alone, and never brings back a
+/// value that was itself undone.
+fn apply_scalars(entries: &[SignedPersonaEntry], state: &mut EffectivePersona) {
+    let mut first: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (i, e) in entries.iter().enumerate() {
+        first.entry(e.delta.delta_id.as_str()).or_insert(i);
+    }
+    // Only a later entry can undo one, so its own fate is known by the time
+    // it is reached from the end.
+    let mut undone = vec![false; entries.len()];
+    for (i, e) in entries.iter().enumerate().rev() {
+        if let PersonaDeltaOp::Revert { target_delta_id } = &e.delta.op
+            && !undone[i]
+            && let Some(&target) = first.get(target_delta_id.as_str())
+            && target < i
+        {
+            undone[target] = true;
+        }
+    }
+    for (e, undone) in entries.iter().zip(undone) {
+        let PersonaDeltaOp::SetScalar { value } = &e.delta.op else { continue };
+        if undone {
+            continue;
+        }
+        match e.delta.category {
+            PersonaDeltaCategory::AssistantName => state.assistant_name = value.clone(),
+            PersonaDeltaCategory::OperatorProfile => state.operator_profile = value.clone(),
+            PersonaDeltaCategory::CommunicationStyle => state.communication_style = value.clone(),
+            _ => {}
+        }
+    }
 }
 
 /// Apply the entry at `entries[idx]` to `state`. Dispatches on the
@@ -436,15 +489,6 @@ fn apply_entry_to_state(
 /// `state`. Revert is handled separately by [`apply_entry_to_state`].
 fn apply_forward_op(delta: &PersonaDelta, state: &mut EffectivePersona) {
     match (delta.category, &delta.op) {
-        (PersonaDeltaCategory::AssistantName, PersonaDeltaOp::SetScalar { value }) => {
-            state.assistant_name = value.clone();
-        }
-        (PersonaDeltaCategory::OperatorProfile, PersonaDeltaOp::SetScalar { value }) => {
-            state.operator_profile = value.clone();
-        }
-        (PersonaDeltaCategory::CommunicationStyle, PersonaDeltaOp::SetScalar { value }) => {
-            state.communication_style = value.clone();
-        }
         (cat, PersonaDeltaOp::AppendList { value }) => {
             apply_append_to_list(field_for_list_category(state, cat), value);
         }
@@ -462,10 +506,7 @@ fn apply_forward_op(delta: &PersonaDelta, state: &mut EffectivePersona) {
 /// the core of revert semantics.
 ///
 /// - `AppendList` ↔ `RemoveList`
-/// - `SetScalar { value: <new> }` → `SetScalar { value: <prior> }`
-///   where `<prior>` is the most-recent scalar value for the same
-///   category before this entry, found by replaying `entries[..idx]`
-///   into a probe state.
+/// - `SetScalar` → see [`apply_scalars`]
 /// - `Revert { target }` → re-apply `target` forward. This is the
 ///   revert-of-revert case: undoing a revert restores the original
 ///   effect.
@@ -488,17 +529,8 @@ fn apply_inverse_of_entry(
                 value,
             );
         }
-        PersonaDeltaOp::SetScalar { .. } => {
-            let prior = find_prior_scalar(entries, idx, entry.delta.category);
-            match entry.delta.category {
-                PersonaDeltaCategory::AssistantName => state.assistant_name = prior,
-                PersonaDeltaCategory::OperatorProfile => state.operator_profile = prior,
-                PersonaDeltaCategory::CommunicationStyle => {
-                    state.communication_style = prior
-                }
-                _ => {} // SetScalar is only valid on scalar categories.
-            }
-        }
+        // See `apply_scalars`.
+        PersonaDeltaOp::SetScalar { .. } => {}
         PersonaDeltaOp::Revert { target_delta_id } => {
             if let Some(t_idx) = entries
                 .iter()
@@ -512,26 +544,6 @@ fn apply_inverse_of_entry(
                 }
             }
         }
-    }
-}
-
-/// Find the scalar value for `category` that would have been in
-/// effect immediately before `entries[at_idx]` was applied. Used by
-/// `apply_inverse_of_entry` to invert a `SetScalar`.
-fn find_prior_scalar(
-    entries: &[SignedPersonaEntry],
-    at_idx: usize,
-    category: PersonaDeltaCategory,
-) -> Option<String> {
-    let mut probe = EffectivePersona::default();
-    for i in 0..at_idx {
-        apply_entry_to_state(i, entries, &mut probe);
-    }
-    match category {
-        PersonaDeltaCategory::AssistantName => probe.assistant_name,
-        PersonaDeltaCategory::OperatorProfile => probe.operator_profile,
-        PersonaDeltaCategory::CommunicationStyle => probe.communication_style,
-        _ => None,
     }
 }
 
@@ -1684,5 +1696,61 @@ mod tests {
         assert!(!p.is_non_empty());
         p.role_drafts.push("{\"name\":\"x\"}".to_string());
         assert!(p.is_non_empty());
+    }
+
+    fn name(id: &str, value: &str) -> PersonaDelta {
+        PersonaDelta {
+            delta_id: id.into(),
+            ..scalar_delta(PersonaDeltaCategory::AssistantName, Some(value))
+        }
+    }
+
+    #[test]
+    fn undoing_an_older_name_leaves_the_newer_one() {
+        let chain = PersonaChainLog::new(test_key());
+        chain.append(name("a", "Ada")).unwrap();
+        chain.append(name("b", "Bea")).unwrap();
+        chain.append(revert_delta(PersonaDeltaCategory::AssistantName, "a")).unwrap();
+        let now = |c: &PersonaChainLog| compute_effective_persona(&c.entries()).assistant_name;
+        assert_eq!(now(&chain).as_deref(), Some("Bea"));
+        // Undoing that one too doesn't bring the undone one back.
+        chain.append(revert_delta(PersonaDeltaCategory::AssistantName, "b")).unwrap();
+        assert_eq!(now(&chain), None);
+        chain.append(revert_delta(PersonaDeltaCategory::AssistantName, "pd-revert-b")).unwrap();
+        assert_eq!(now(&chain).as_deref(), Some("Bea"));
+    }
+
+    // Working it out took twice as long for every undo before it.
+    #[test]
+    fn many_undone_names_are_quick_to_work_out() {
+        let chain = PersonaChainLog::new(test_key());
+        for i in 0..200 {
+            let id = format!("n{i}");
+            chain.append(name(&id, &id)).unwrap();
+            chain.append(revert_delta(PersonaDeltaCategory::AssistantName, &id)).unwrap();
+        }
+        assert_eq!(compute_effective_persona(&chain.entries()).assistant_name, None);
+    }
+
+    // An entry that couldn't be saved left a gap, and PA didn't start again.
+    #[tokio::test]
+    async fn the_chain_opens_after_an_entry_could_not_be_saved() {
+        use aivyx_storage::{KeyDomain, RedbStorage, Storage, StorageConfig};
+        let dir = tempdir();
+        let store: std::sync::Arc<dyn Storage> = RedbStorage::open(
+            StorageConfig::new(dir.path().join("store.redb")),
+            aivyx_crypto::MasterKey::from_raw([78u8; 32]),
+        )
+        .await
+        .unwrap();
+        let handle = store.domain(KeyDomain::Persona);
+        let log = PersistentPersonaLog::open(handle.clone(), test_key()).await.unwrap();
+        log.append(name("a", "Ada")).await.unwrap();
+        // What `append` does when saving fails.
+        let lost = log.chain.append(name("b", "Bea")).unwrap();
+        log.chain.drop_from(lost);
+        log.append(name("c", "Cleo")).await.unwrap();
+        drop(log);
+        assert_eq!(PersistentPersonaLog::open(handle, test_key()).await.unwrap().len(), 2);
     }
 }

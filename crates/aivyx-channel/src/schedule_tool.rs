@@ -45,14 +45,20 @@ const MAX_AGENT_SCHEDULES: usize = 10;
 /// Two consecutive future fires closer than the floor ⇒ too frequent.
 /// A cron with no second fire (one-shot with a year field) passes.
 fn fires_too_frequently(cron: &str) -> bool {
-    let now = chrono::Utc::now();
-    let Some(first) = schedule::next_fire_after(cron, now) else {
-        return false;
-    };
-    let Some(second) = schedule::next_fire_after(cron, first) else {
-        return false;
-    };
-    (second - first).num_seconds() < MIN_FIRE_GAP_SECS
+    // More than the next two: `0,1` in the minutes looks daily from in between.
+    let mut last: Option<chrono::DateTime<chrono::Utc>> = None;
+    let mut from = chrono::Utc::now();
+    for _ in 0..64 {
+        let Some(next) = schedule::next_fire_after(cron, from) else {
+            return false;
+        };
+        if last.is_some_and(|l| (next - l).num_seconds() < MIN_FIRE_GAP_SECS) {
+            return true;
+        }
+        last = Some(next);
+        from = next;
+    }
+    false
 }
 
 /// Whether the growth gradient lets agent creations arm without approval.
@@ -1353,5 +1359,12 @@ mod tests {
         };
         assert!(detail.contains("federation peer"), "{detail}");
         assert_eq!(schedule::list_schedules(&store).await.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn two_fires_close_together_are_found_whatever_the_time_is() {
+        assert!(fires_too_frequently("0 0,1 * * * * *"));
+        assert!(!fires_too_frequently("0 0 9 * * * *"));
+        assert!(!fires_too_frequently("0 0,30 * * * * *"));
     }
 }
