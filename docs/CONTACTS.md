@@ -15,7 +15,8 @@
 > **Open questions resolved as committed:** F-1 — `contacts.list` returns one
 > page + `next_page_token` (not eager pagination). F-2 — `contacts.update`
 > derives the `updatePersonFields` mask from the keys supplied, guarded by the
-> required `etag`.
+> required `etag`. Google replaces each masked field as a whole, so the tool
+> reads the contact first and keeps the parts that were not named.
 >
 > Capabilities gate *what* a tool may do; budgets
 > ([`COST_GOVERNANCE.md`](COST_GOVERNANCE.md)) gate *how much it spends*;

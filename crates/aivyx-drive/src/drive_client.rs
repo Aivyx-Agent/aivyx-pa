@@ -67,6 +67,9 @@ pub struct DriveClient {
     tokens: Arc<Mutex<TokenSet>>,
     token_path: PathBuf,
     token_endpoint: String,
+    api_base: String,
+    upload_base: String,
+    activity_base: String,
 }
 
 impl DriveClient {
@@ -82,7 +85,18 @@ impl DriveClient {
             tokens: Arc::new(Mutex::new(tokens)),
             token_path,
             token_endpoint: GOOGLE_TOKEN_ENDPOINT.to_string(),
+            api_base: DRIVE_API_BASE.to_string(),
+            upload_base: DRIVE_UPLOAD_BASE.to_string(),
+            activity_base: DRIVE_ACTIVITY_API_BASE.to_string(),
         }
+    }
+
+    /// Test seam: send the calls of all three APIs to another base URL.
+    pub fn with_api_base_url(mut self, base: impl Into<String>) -> Self {
+        self.api_base = base.into();
+        self.upload_base = self.api_base.clone();
+        self.activity_base = self.api_base.clone();
+        self
     }
 
     /// Same refresh-on-expiry posture as `CalendarClient` /
@@ -115,11 +129,12 @@ impl DriveClient {
         query: &[(&str, String)],
     ) -> Result<T, DriveClientError> {
         let token = self.ensure_fresh_token().await?;
-        let url = format!("{}{}", DRIVE_API_BASE, path);
+        let url = format!("{}{}", self.api_base, path);
         let resp = self
             .http
             .get(&url)
             .bearer_auth(&token)
+            .query(&shared_drive_params(path))
             .query(query)
             .send()
             .await
@@ -136,11 +151,12 @@ impl DriveClient {
         body: &Value,
     ) -> Result<T, DriveClientError> {
         let token = self.ensure_fresh_token().await?;
-        let url = format!("{}{}", DRIVE_API_BASE, path);
+        let url = format!("{}{}", self.api_base, path);
         let resp = self
             .http
             .post(&url)
             .bearer_auth(&token)
+            .query(&shared_drive_params(path))
             .json(body)
             .send()
             .await
@@ -161,7 +177,7 @@ impl DriveClient {
         body: &Value,
     ) -> Result<T, DriveClientError> {
         let token = self.ensure_fresh_token().await?;
-        let url = format!("{}{}", DRIVE_ACTIVITY_API_BASE, path);
+        let url = format!("{}{}", self.activity_base, path);
         let resp = self
             .http
             .post(&url)
@@ -207,11 +223,12 @@ impl DriveClient {
         query: &[(&str, String)],
     ) -> Result<Vec<u8>, DriveClientError> {
         let token = self.ensure_fresh_token().await?;
-        let url = format!("{}{}", DRIVE_API_BASE, path);
+        let url = format!("{}{}", self.api_base, path);
         let resp = self
             .http
             .get(&url)
             .bearer_auth(&token)
+            .query(&shared_drive_params(path))
             .query(query)
             .send()
             .await
@@ -245,7 +262,7 @@ impl DriveClient {
         content_mime: &str,
     ) -> Result<T, DriveClientError> {
         let token = self.ensure_fresh_token().await?;
-        let url = format!("{}{}", DRIVE_UPLOAD_BASE, path);
+        let url = format!("{}{}", self.upload_base, path);
         let form = reqwest::multipart::Form::new()
             .part(
                 "metadata",
@@ -264,6 +281,7 @@ impl DriveClient {
             .post(&url)
             .bearer_auth(&token)
             .query(&[("uploadType", "multipart")])
+            .query(&shared_drive_params(path))
             .multipart(form)
             .send()
             .await
@@ -276,11 +294,12 @@ impl DriveClient {
     /// Gone (idempotent delete).
     pub async fn delete(&self, path: &str) -> Result<StatusCode, DriveClientError> {
         let token = self.ensure_fresh_token().await?;
-        let url = format!("{}{}", DRIVE_API_BASE, path);
+        let url = format!("{}{}", self.api_base, path);
         let resp = self
             .http
             .delete(&url)
             .bearer_auth(&token)
+            .query(&shared_drive_params(path))
             .send()
             .await
             .map_err(|e| DriveClientError::Transport(e.to_string()))?;
@@ -298,6 +317,20 @@ impl DriveClient {
             })
         }
     }
+}
+
+/// What Drive needs to be told on every call about files; without it, a file
+/// on a shared drive "does not exist".
+fn shared_drive_params(path: &str) -> Vec<(&'static str, &'static str)> {
+    let path = path.split('?').next().unwrap_or(path);
+    let mut params = Vec::new();
+    if path.starts_with("/files") && !path.ends_with("/export") {
+        params.push(("supportsAllDrives", "true"));
+    }
+    if path == "/files" {
+        params.push(("includeItemsFromAllDrives", "true"));
+    }
+    params
 }
 
 async fn decode_json<T: DeserializeOwned>(

@@ -98,7 +98,7 @@ impl Tool for CalendarUpdateEvent {
             });
         }
 
-        let body = build_patch_body(&parsed);
+        let mut body = build_patch_body(&parsed);
         let send_updates = if parsed.send_notifications {
             "all"
         } else {
@@ -111,6 +111,18 @@ impl Tool for CalendarUpdateEvent {
             send_updates
         );
 
+        if parsed.attendees.as_ref().is_some_and(|a| !a.is_empty()) {
+            let event_path = path.split('?').next().unwrap_or(&path);
+            match self.client.get_json::<Value>(event_path, &[]).await {
+                Ok(current) => keep_known_attendees(&mut body, &current),
+                Err(e) => {
+                    return ToolOutcome::Failed(AivyxError::Tool {
+                        tool: self.id,
+                        detail: format!("calendar.update_event: reading the event failed: {e}"),
+                    });
+                }
+            }
+        }
         let body_json: Value = match self.client.patch_json(&path, &body).await {
             Ok(v) => v,
             Err(e) => {
@@ -148,25 +160,16 @@ fn build_patch_body(parsed: &ParsedPatch) -> Value {
         body.insert("location".to_string(), Value::String(l.clone()));
     }
     if let Some(ref s) = parsed.start {
-        body.insert("start".to_string(), build_timestamp(s, parsed.time_zone.as_deref()));
+        body.insert("start".to_string(), super::time_slot(s, parsed.time_zone.as_deref(), true));
     }
     if let Some(ref e) = parsed.end {
-        body.insert("end".to_string(), build_timestamp(e, parsed.time_zone.as_deref()));
+        body.insert("end".to_string(), super::time_slot(e, parsed.time_zone.as_deref(), true));
     }
     if let Some(ref atts) = parsed.attendees {
         let arr: Vec<Value> = atts.iter().map(|email| json!({"email": email})).collect();
         body.insert("attendees".to_string(), Value::Array(arr));
     }
     Value::Object(body)
-}
-
-fn build_timestamp(ts: &str, time_zone: Option<&str>) -> Value {
-    let mut obj = Map::new();
-    obj.insert("dateTime".to_string(), Value::String(ts.to_string()));
-    if let Some(tz) = time_zone {
-        obj.insert("timeZone".to_string(), Value::String(tz.to_string()));
-    }
-    Value::Object(obj)
 }
 
 fn flatten_timestamp(slot: Option<&Value>) -> Value {
@@ -178,6 +181,18 @@ fn flatten_timestamp(slot: Option<&Value>) -> Value {
         return Value::String(d.to_string());
     }
     Value::Null
+}
+
+/// Google replaces the guest list as a whole. An address alone would reset
+/// that guest's answer, so guests who stay are sent as they are.
+fn keep_known_attendees(body: &mut Value, current: &Value) {
+    let known = current["attendees"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let address = |a: &Value| a["email"].as_str().map(str::to_lowercase);
+    for guest in body["attendees"].as_array_mut().into_iter().flatten() {
+        if let Some(old) = known.iter().find(|k| address(k) == address(guest)) {
+            *guest = old.clone();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -233,8 +248,19 @@ fn parse_input(input: &Value) -> Result<ParsedPatch, String> {
     let description = optional_nonempty_string(obj.get("description"), "description")?;
     let location = optional_nonempty_string(obj.get("location"), "location")?;
     let time_zone = optional_nonempty_string(obj.get("time_zone"), "time_zone")?;
-    let start = optional_rfc3339(obj.get("start"), "start")?;
-    let end = optional_rfc3339(obj.get("end"), "end")?;
+    let start = optional_time(obj.get("start"), "start")?;
+    let end = optional_time(obj.get("end"), "end")?;
+    let zone = time_zone.is_some();
+    let kind = |t: &Option<String>, field: &str| {
+        t.as_deref().map(|t| super::event_time(t, field, zone)).transpose()
+    };
+    match (kind(&start, "start")?, kind(&end, "end")?) {
+        (Some(a), Some(b)) => super::same_kind(a, b)?,
+        (None, None) if zone => {
+            return Err("`time_zone` needs a new `start` or `end` to apply to".to_string());
+        }
+        _ => {}
+    }
     let attendees = parse_optional_attendees(obj.get("attendees"))?;
     let send_notifications = match obj.get("send_notifications") {
         None => true,
@@ -271,18 +297,13 @@ fn optional_nonempty_string(value: Option<&Value>, field: &str) -> Result<Option
     }
 }
 
-fn optional_rfc3339(value: Option<&Value>, field: &str) -> Result<Option<String>, String> {
+fn optional_time(value: Option<&Value>, field: &str) -> Result<Option<String>, String> {
     match value {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => {
             let trimmed = s.trim();
             if trimmed.is_empty() {
                 return Err(format!("`{field}` must not be empty when present"));
-            }
-            if !trimmed.chars().any(|c| c.is_ascii_digit()) {
-                return Err(format!(
-                    "`{field}` must look like an RFC 3339 timestamp (e.g. 2026-06-10T09:00:00-07:00)"
-                ));
             }
             Ok(Some(trimmed.to_string()))
         }
@@ -332,13 +353,13 @@ fn input_schema() -> Value {
             "summary": {"type": ["string", "null"]},
             "description": {"type": ["string", "null"]},
             "location": {"type": ["string", "null"]},
-            "start": {"type": ["string", "null"], "description": "RFC 3339 timestamp"},
-            "end": {"type": ["string", "null"], "description": "RFC 3339 timestamp"},
+            "start": {"type": ["string", "null"], "description": "RFC 3339 timestamp, or a date for an all-day event. When changing between the two, give both `start` and `end`."},
+            "end": {"type": ["string", "null"], "description": "RFC 3339 timestamp, or a date for an all-day event. When changing between the two, give both `start` and `end`."},
             "time_zone": {"type": ["string", "null"]},
             "attendees": {
                 "type": ["array", "null"],
                 "items": {"type": "string"},
-                "description": "REPLACES the existing attendee list."
+                "description": "REPLACES the existing attendee list: name everyone who should stay. Their answers are kept."
             },
             "send_notifications": {"type": "boolean", "default": true}
         },

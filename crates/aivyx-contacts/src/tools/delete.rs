@@ -7,7 +7,7 @@
 //! DELETE to `people/{resourceName}:deleteContact`.
 //!
 //! The People API DELETE is idempotent — the client treats
-//! 404/410 as already-gone so re-deleting reports success.
+//! 404/410 as already-gone, and the output says `not_found`.
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -56,7 +56,9 @@ impl Tool for ContactsDelete {
          IRREVERSIBLE. Input is a JSON object with required \
          `resource_name` (e.g. `people/c123`) and `confirm` \
          (must be the boolean `true` — the tool refuses without \
-         it). Returns `{resource_name, deleted: true}`."
+         it). Returns `{resource_name, deleted, not_found}`; \
+         `not_found: true` means there is no such contact (any \
+         more), so nothing was deleted."
     }
 
     fn input_schema(&self) -> &Value {
@@ -76,10 +78,17 @@ impl Tool for ContactsDelete {
 
         let path = format!("/{resource_name}:deleteContact");
         match self.client.delete(&path).await {
-            Ok(_status) => ToolOutcome::Completed {
-                output: json!({ "resource_name": resource_name, "deleted": true }),
-                verified: Verification::NotApplicable,
-            },
+            Ok(status) => {
+                let not_found = !status.is_success();
+                ToolOutcome::Completed {
+                    output: json!({
+                        "resource_name": resource_name,
+                        "deleted": !not_found,
+                        "not_found": not_found,
+                    }),
+                    verified: Verification::NotApplicable,
+                }
+            }
             Err(e) => self.fail(&format!("API call failed: {e}")),
         }
     }

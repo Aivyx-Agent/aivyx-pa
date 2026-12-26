@@ -19,6 +19,10 @@ readme.workspace = true
 [package.metadata.dist]
 dist = false
 
+[features]
+# A canned API server and a tool caller, for the tests of tool crates.
+test-support = ["tokio/net"]
+
 [dependencies]
 # Phase 49 — Tool Process IPC Foundation (P12). This crate mirrors
 # aivyx-mcp's shape (Phase 23): a bridge that spawns subprocess

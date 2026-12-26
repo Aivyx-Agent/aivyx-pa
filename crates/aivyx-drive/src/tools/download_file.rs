@@ -79,20 +79,18 @@ impl Tool for DriveDownloadFile {
     }
 
     fn description(&self) -> &str {
-        "Download a Google Drive file's content as \
-         base64-encoded bytes. Input is a JSON object with \
-         a required `file_id` and an optional \
-         `export_mime_type` (for Google-native types like \
-         Docs / Sheets / Slides — defaults to \
-         `application/pdf` for Docs/Slides and `text/csv` \
-         for Sheets when omitted). Content is inline up to \
-         10 MB; above the cap the response returns \
-         metadata-only with `content_truncated: true` and a \
-         null `content_base64`. Returns `{file_id, name, \
-         mime_type, size, content_base64, \
-         content_truncated, exported_as}` — `exported_as` \
-         is the actual export mime for Google-native files, \
-         null for regular files."
+        "Download a Google Drive file's content. Input is a \
+         JSON object with a required `file_id` and an optional \
+         `export_mime_type` (for Google-native types; by \
+         default Docs come as Markdown, Slides as plain text, \
+         Sheets as CSV of the first sheet). Text comes in \
+         `content_text`, anything else base64-encoded in \
+         `content_base64`; the other one is null. Above 10 MB \
+         both are null and `content_truncated` is true. \
+         Returns `{file_id, name, mime_type, size, \
+         content_text, content_base64, content_truncated, \
+         exported_as}` — `exported_as` is the actual export \
+         mime for Google-native files, null for regular files."
     }
 
     fn input_schema(&self) -> &Value {
@@ -231,14 +229,23 @@ impl Tool for DriveDownloadFile {
             };
         }
 
-        let content_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
         let size_for_output: u64 = bytes.len() as u64;
+        // A model can read text; of base64 it can't, and gets only the start.
+        let kind = exported_as.as_deref().unwrap_or(&mime_type_str);
+        let (content_text, content_base64) = match String::from_utf8(bytes) {
+            Ok(text) if is_text_mime(kind) => (json!(text), Value::Null),
+            other => {
+                let bytes = other.map_or_else(|e| e.into_bytes(), String::into_bytes);
+                (Value::Null, json!(base64::engine::general_purpose::STANDARD.encode(bytes)))
+            }
+        };
 
         let output = json!({
             "file_id": file_id,
             "name": name,
             "mime_type": mime_type,
             "size": size_for_output,
+            "content_text": content_text,
             "content_base64": content_base64,
             "content_truncated": false,
             "exported_as": exported_as.map(Value::String).unwrap_or(Value::Null),
@@ -268,15 +275,35 @@ pub(crate) fn build_truncated_output(
         "name": name.clone(),
         "mime_type": mime_type.clone(),
         "size": size,
+        "content_text": Value::Null,
         "content_base64": Value::Null,
         "content_truncated": true,
         "exported_as": exported_as.map(|s| Value::String(s.to_string())).unwrap_or(Value::Null),
         "error": format!(
-            "file size {} exceeds inline cap {} bytes; use a narrower query or wait for Phase 130+ streaming substrate",
+            "file size {} exceeds inline cap {} bytes; open it in Drive instead",
             actual_size.or(declared_size.map(|n| n as usize)).unwrap_or(0),
             CONTENT_INLINE_CAP_BYTES,
         ),
     })
+}
+
+/// Whether content of this type is meant to be read as text.
+fn is_text_mime(mime: &str) -> bool {
+    let mime = mime.split(';').next().unwrap_or(mime).trim();
+    mime.starts_with("text/")
+        || mime.ends_with("+json")
+        || mime.ends_with("+xml")
+        || matches!(
+            mime,
+            "application/json"
+                | "application/xml"
+                | "application/yaml"
+                | "application/x-yaml"
+                | "application/toml"
+                | "application/javascript"
+                | "application/x-sh"
+                | "application/sql"
+        )
 }
 
 /// Sensible export-mime defaults for the common Google-
@@ -284,9 +311,9 @@ pub(crate) fn build_truncated_output(
 /// `export_mime_type` input.
 pub(crate) fn default_export_mime_for(google_mime: &str) -> &'static str {
     match google_mime {
-        "application/vnd.google-apps.document" => "application/pdf",
+        "application/vnd.google-apps.document" => "text/markdown",
         "application/vnd.google-apps.spreadsheet" => "text/csv",
-        "application/vnd.google-apps.presentation" => "application/pdf",
+        "application/vnd.google-apps.presentation" => "text/plain",
         "application/vnd.google-apps.drawing" => "image/png",
         _ => "application/pdf",
     }
@@ -338,7 +365,7 @@ fn input_schema() -> Value {
             },
             "export_mime_type": {
                 "type": ["string", "null"],
-                "description": "Export target mime type for Google-native files (Docs / Sheets / Slides). Ignored for regular files. Defaults: Docs+Slides → application/pdf, Sheets → text/csv, Drawings → image/png."
+                "description": "Export target mime type for Google-native files (Docs / Sheets / Slides). Ignored for regular files. Defaults: Docs → text/markdown, Slides → text/plain, Sheets → text/csv (the first sheet), Drawings → image/png."
             }
         },
         "required": ["file_id"],
@@ -402,10 +429,10 @@ mod tests {
     }
 
     #[test]
-    fn default_export_mime_for_docs_is_pdf() {
+    fn default_export_mime_for_docs_is_markdown() {
         assert_eq!(
             default_export_mime_for("application/vnd.google-apps.document"),
-            "application/pdf"
+            "text/markdown"
         );
     }
 
@@ -418,10 +445,10 @@ mod tests {
     }
 
     #[test]
-    fn default_export_mime_for_slides_is_pdf() {
+    fn default_export_mime_for_slides_is_text() {
         assert_eq!(
             default_export_mime_for("application/vnd.google-apps.presentation"),
-            "application/pdf"
+            "text/plain"
         );
     }
 

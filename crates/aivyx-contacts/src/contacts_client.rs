@@ -20,6 +20,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use reqwest::{Client, StatusCode};
 use serde::de::DeserializeOwned;
@@ -60,7 +61,12 @@ pub struct ContactsClient {
     token_path: PathBuf,
     token_endpoint: String,
     api_base: String,
+    /// When the search cache was last asked for (`warm_search`).
+    search_warmed: Mutex<Option<Instant>>,
 }
+
+/// How long one warm-up of the search cache counts.
+const SEARCH_WARM_FOR: Duration = Duration::from_secs(300);
 
 impl ContactsClient {
     pub fn new(
@@ -76,7 +82,22 @@ impl ContactsClient {
             token_path,
             token_endpoint: GOOGLE_TOKEN_ENDPOINT.to_string(),
             api_base: PEOPLE_API_BASE.to_string(),
+            search_warmed: Mutex::new(None),
         }
+    }
+
+    /// Google searches a cache that it only fills after a request with an
+    /// empty query; without one, contacts are missing from the results.
+    /// Returns true when this call sent that request.
+    pub async fn warm_search(&self, read_mask: &str) -> Result<bool, ContactsClientError> {
+        let mut warmed = self.search_warmed.lock().await;
+        if warmed.is_some_and(|at| at.elapsed() < SEARCH_WARM_FOR) {
+            return Ok(false);
+        }
+        let query = [("query", String::new()), ("readMask", read_mask.to_string())];
+        self.get_json::<Value>("/people:searchContacts", &query).await?;
+        *warmed = Some(Instant::now());
+        Ok(true)
     }
 
     /// Test seam — override the People API base URL to point at

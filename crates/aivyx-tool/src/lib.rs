@@ -25,6 +25,8 @@ pub mod harness;
 pub mod multi_harness;
 pub mod proxy;
 pub mod sandbox;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 pub mod wire;
 
 pub use bridge::{

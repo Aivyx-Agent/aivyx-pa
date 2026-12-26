@@ -20,15 +20,17 @@
 //! - Δ < 60s             → "now"
 //! - Δ < 60min           → "in N minutes"
 //! - Δ < 24h             → "in N hours"
-//! - Δ < 48h             → "tomorrow"
-//! - Δ ≥ 48h             → "in N days"
+//! - the next date       → "tomorrow"
+//! - later               → "in N days"
 //!
 //! Past events:
 //! - Δ ≥ -60s            → "now"
 //! - Δ ≥ -60min          → "N minutes ago"
 //! - Δ ≥ -24h            → "N hours ago"
-//! - Δ ≥ -48h            → "yesterday"
-//! - Δ < -48h            → "N days ago"
+//! - the date before     → "yesterday"
+//! - earlier             → "N days ago"
+//!
+//! All-day events are counted in days only ("today", "tomorrow").
 //!
 //! Past events surface only because some API
 //! responses include very-recently-started events
@@ -36,7 +38,7 @@
 //! standup started 3 minutes ago" is more useful
 //! than just dropping it.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 
 /// Parse the event timestamp string Google returns
 /// (RFC 3339 with timezone offset, or ISO 8601
@@ -72,12 +74,18 @@ pub(crate) fn parse_event_time(s: &str) -> Option<DateTime<Utc>> {
 /// string if the timestamp can't be parsed (the
 /// caller decides whether to surface the field or
 /// drop it).
-pub fn format_relative_time(event_iso8601: &str, now: DateTime<Utc>) -> String {
-    let Some(event_time) = parse_event_time(event_iso8601) else {
+pub fn format_relative_time<Z: TimeZone>(event_iso8601: &str, now: DateTime<Z>) -> String {
+    // An all-day event has no hour, only days from the user's today.
+    if let Ok(day) = NaiveDate::parse_from_str(event_iso8601, "%Y-%m-%d") {
+        return match (day - now.date_naive()).num_days() {
+            0 => "today".to_string(),
+            days => days_phrase(days),
+        };
+    }
+    let Ok(event_time) = DateTime::parse_from_rfc3339(event_iso8601) else {
         return String::new();
     };
-    let delta = event_time.signed_duration_since(now);
-    let secs = delta.num_seconds();
+    let secs = event_time.signed_duration_since(&now).num_seconds();
 
     // Within a minute either direction reads as
     // "now" — the agent's "starting now" framing
@@ -85,38 +93,31 @@ pub fn format_relative_time(event_iso8601: &str, now: DateTime<Utc>) -> String {
     if secs.abs() < 60 {
         return "now".to_string();
     }
-
+    let (minutes, hours) = (secs.abs() / 60, secs.abs() / 3600);
+    let (n, unit) = match (minutes, hours) {
+        (0..60, _) => (minutes, "minute"),
+        (_, 0..24) => (hours, "hour"),
+        _ => {
+            // The event carries the offset of its calendar: "tomorrow"
+            // is about dates there, not about 24 to 48 hours.
+            let today = now.with_timezone(event_time.offset()).date_naive();
+            return days_phrase((event_time.date_naive() - today).num_days());
+        }
+    };
+    let s = if n == 1 { "" } else { "s" };
     if secs > 0 {
-        // Future event.
-        let minutes = secs / 60;
-        if minutes < 60 {
-            return format!("in {minutes} minutes");
-        }
-        let hours = secs / 3600;
-        if hours < 24 {
-            return format!("in {hours} hours");
-        }
-        if hours < 48 {
-            return "tomorrow".to_string();
-        }
-        let days = secs / 86_400;
-        format!("in {days} days")
+        format!("in {n} {unit}{s}")
     } else {
-        // Past event.
-        let abs_secs = -secs;
-        let minutes = abs_secs / 60;
-        if minutes < 60 {
-            return format!("{minutes} minutes ago");
-        }
-        let hours = abs_secs / 3600;
-        if hours < 24 {
-            return format!("{hours} hours ago");
-        }
-        if hours < 48 {
-            return "yesterday".to_string();
-        }
-        let days = abs_secs / 86_400;
-        format!("{days} days ago")
+        format!("{n} {unit}{s} ago")
+    }
+}
+
+fn days_phrase(days: i64) -> String {
+    match days {
+        1 => "tomorrow".to_string(),
+        -1 => "yesterday".to_string(),
+        d if d < 0 => format!("{} days ago", -d),
+        d => format!("in {d} days"),
     }
 }
 
@@ -126,7 +127,8 @@ pub fn format_relative_time(event_iso8601: &str, now: DateTime<Utc>) -> String {
 /// The tool uses this to flag events the agent
 /// should treat as "very soon."
 pub fn is_imminent(event_iso8601: &str, now: DateTime<Utc>, threshold_secs: i64) -> bool {
-    let Some(event_time) = parse_event_time(event_iso8601) else {
+    // An all-day event has no starting moment, so it never is.
+    let Ok(event_time) = DateTime::parse_from_rfc3339(event_iso8601) else {
         return false;
     };
     let delta_secs = event_time.signed_duration_since(now).num_seconds();
@@ -140,7 +142,6 @@ pub fn is_imminent(event_iso8601: &str, now: DateTime<Utc>, threshold_secs: i64)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{TimeZone, Utc};
 
     fn now_fixed() -> DateTime<Utc> {
         // Deterministic "current time" for every
@@ -165,10 +166,10 @@ mod tests {
         assert_eq!(format_relative_time(&at_offset(30), now_fixed()), "now");
         // 30 seconds in the past.
         assert_eq!(format_relative_time(&at_offset(-30), now_fixed()), "now");
-        // Boundary: exactly 60s reads as "in 1 minutes".
+        // Boundary: exactly 60s reads as "in 1 minute".
         assert_eq!(
             format_relative_time(&at_offset(60), now_fixed()),
-            "in 1 minutes"
+            "in 1 minute"
         );
     }
 
@@ -207,10 +208,10 @@ mod tests {
             format_relative_time(&at_offset(25 * 3600), now_fixed()),
             "tomorrow"
         );
-        // 47 hours ahead — still "tomorrow".
+        // 47 hours ahead is 11:00 on the day after tomorrow.
         assert_eq!(
             format_relative_time(&at_offset(47 * 3600), now_fixed()),
-            "tomorrow"
+            "in 2 days"
         );
         // 48 hours ahead — flips to "in N days".
         assert_eq!(
@@ -261,15 +262,39 @@ mod tests {
     fn relative_parses_all_day_date_format() {
         // Google returns "2026-06-10" for all-day
         // events (the `date` field, not
-        // `dateTime`). We treat as midnight UTC.
-        // From `now` = 2026-06-03 noon UTC, that's
-        // 6.5 days out. Integer-day truncation
-        // → "in 6 days". The rough-grain phrasing
-        // is good enough for the agent's natural-
-        // language summary; tomorrow's all-day vs
-        // today's all-day still split cleanly.
-        let got = format_relative_time("2026-06-10", now_fixed());
-        assert_eq!(got, "in 6 days");
+        // `dateTime`): counted in days, not hours.
+        for (day, want) in [
+            ("2026-06-02", "yesterday"),
+            ("2026-06-03", "today"),
+            ("2026-06-04", "tomorrow"),
+            ("2026-06-10", "in 7 days"),
+        ] {
+            assert_eq!(format_relative_time(day, now_fixed()), want, "{day}");
+        }
+    }
+
+    #[test]
+    fn an_all_day_event_counts_from_the_users_day() {
+        // 20:00 on June 3 in Los Angeles is June 4 in UTC.
+        let zone = chrono::FixedOffset::west_opt(7 * 3600).unwrap();
+        let now = zone.with_ymd_and_hms(2026, 6, 3, 20, 0, 0).unwrap();
+        assert_eq!(format_relative_time("2026-06-04", now), "tomorrow");
+        assert_eq!(format_relative_time("2026-06-03", now), "today");
+    }
+
+    #[test]
+    fn days_are_counted_in_the_events_own_zone() {
+        // From 23:00, 26 hours ahead is the day after tomorrow.
+        let now = Utc.with_ymd_and_hms(2026, 6, 3, 23, 0, 0).unwrap();
+        assert_eq!(format_relative_time("2026-06-05T01:00:00Z", now), "in 2 days");
+        assert_eq!(format_relative_time("2026-06-05T00:30:00-01:00", now), "in 2 days");
+        assert_eq!(format_relative_time("2026-06-04T23:30:00-01:00", now), "tomorrow");
+    }
+
+    #[test]
+    fn an_all_day_event_is_never_imminent() {
+        let midnight = Utc.with_ymd_and_hms(2026, 6, 3, 0, 5, 0).unwrap();
+        assert!(!is_imminent("2026-06-03", midnight, 30 * 60));
     }
 
     #[test]

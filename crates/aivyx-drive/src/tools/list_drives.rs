@@ -88,11 +88,10 @@ impl Tool for DriveListDrives {
          `{drives: [{id, name, created_at}]}`. \
          Use this once per conversation so the \
          agent knows which shared drive IDs exist; \
-         then pass specific IDs to `drive.search` \
-         via its query DSL (`'<drive_id>' in \
-         parents` plus the `corpora=drive` query \
-         param, which `drive.search` exposes via \
-         hand-written `q`). Files in the \
+         then pass an ID to `drive.search` as \
+         `'<drive_id>' in parents`, or as \
+         `drive_id` to `drive.recent_files` / \
+         `drive.recent_changes`. Files in the \
          operator's My Drive are NOT listed here — \
          use `drive.recent_files` / \
          `drive.recent_changes` for those."
@@ -109,24 +108,31 @@ impl Tool for DriveListDrives {
     }
 
     async fn execute(&self, _input: Value, _ctx: &ToolContext<'_>) -> ToolOutcome {
-        let query: Vec<(&str, String)> =
-            vec![("fields", DRIVES_LIST_FIELDS.to_string())];
-
-        let body: Value = match self.client.get_json("/drives", &query).await {
-            Ok(v) => v,
-            Err(e) => {
-                return ToolOutcome::Failed(AivyxError::Tool {
-                    tool: self.id,
-                    detail: format!("drive.list_drives: API call failed: {e}"),
-                });
+        let mut query: Vec<(&str, String)> = vec![
+            ("fields", DRIVES_LIST_FIELDS.to_string()),
+            // Google gives 10 unless asked.
+            ("pageSize", "100".to_string()),
+        ];
+        let mut drives: Vec<Value> = Vec::new();
+        loop {
+            let body: Value = match self.client.get_json("/drives", &query).await {
+                Ok(v) => v,
+                Err(e) => {
+                    return ToolOutcome::Failed(AivyxError::Tool {
+                        tool: self.id,
+                        detail: format!("drive.list_drives: API call failed: {e}"),
+                    });
+                }
+            };
+            drives.extend(body["drives"].as_array().into_iter().flatten().map(drive_summary));
+            query.truncate(2);
+            match body["nextPageToken"].as_str() {
+                Some(token) if drives.len() < 1000 => {
+                    query.push(("pageToken", token.to_string()));
+                }
+                _ => break,
             }
-        };
-
-        let drives: Vec<Value> = body
-            .get("drives")
-            .and_then(|v| v.as_array())
-            .map(|arr| arr.iter().map(drive_summary).collect())
-            .unwrap_or_default();
+        }
 
         ToolOutcome::Completed {
             output: json!({ "drives": drives }),

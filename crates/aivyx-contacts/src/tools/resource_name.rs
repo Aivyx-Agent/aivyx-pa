@@ -1,7 +1,7 @@
 //! Shared People API resource-name validation.
 //!
 //! People resource names are `people/<id>`. Requiring that
-//! prefix (and rejecting `..`) keeps a tool from being coerced
+//! prefix (and a plain id after it) keeps a tool from being coerced
 //! into building a request path that escapes the `people`
 //! collection. Used by `contacts.get`, `contacts.update`, and
 //! `contacts.delete`.
@@ -10,7 +10,8 @@ use serde_json::Value;
 
 /// Validate a bare resource-name string.
 pub fn validate_resource_name(name: &str) -> Result<(), String> {
-    if !name.starts_with("people/") || name.contains("..") {
+    let id = name.strip_prefix("people/").unwrap_or_default();
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)) {
         return Err(format!(
             "`resource_name` must look like `people/<id>` (got {name:?})"
         ));

@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 /// The People API field mask every contacts tool requests —
 /// the four fields [`trim_person`] surfaces. Passed as
 /// `readMask` (search) or `personFields` (list / get / update).
-pub const PERSON_FIELDS: &str = "names,emailAddresses,phoneNumbers,organizations";
+pub const PERSON_FIELDS: &str = "names,emailAddresses,phoneNumbers,organizations,metadata";
 
 /// Flatten a raw People API `Person` JSON object into the
 /// trimmed snake-cased shape Aivyx tools return.
@@ -183,6 +183,72 @@ pub fn build_contact_fields(
         );
     }
     Ok((Value::Object(body), fields))
+}
+
+/// Put the parts of `current` (a person as Google returned it) that the
+/// change does not name into `body`. Google replaces a changed field as a
+/// whole, so a new first name alone would erase the last name. Also adds
+/// `metadata.sources`, without which Google refuses the update.
+pub fn merge_into_current(body: &mut Value, current: &Value) {
+    let Value::Object(body) = body else { return };
+    for (field, stale) in [
+        ("names", &["displayName", "displayNameLastFirst", "unstructuredName"][..]),
+        ("organizations", &[]),
+    ] {
+        let Some(change) = body.get_mut(field).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let mut merged = contact_entries(current, field);
+        if merged.is_empty() {
+            continue;
+        }
+        if let (Some(first), Some(Value::Object(new))) = (merged[0].as_object_mut(), change.pop()) {
+            for key in stale {
+                first.remove(*key);
+            }
+            first.extend(new);
+        }
+        *change = merged;
+    }
+    for field in ["emailAddresses", "phoneNumbers"] {
+        let known = contact_entries(current, field);
+        for entry in body.get_mut(field).and_then(Value::as_array_mut).into_iter().flatten() {
+            // Keeps the label ("work", "home") of a value that stays.
+            if let Some(old) = known.iter().find(|k| k["value"] == entry["value"]) {
+                *entry = old.clone();
+            }
+        }
+    }
+    let sources: Vec<Value> = current["metadata"]["sources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["type"] == "CONTACT")
+        .cloned()
+        .collect();
+    body.insert("metadata".into(), json!({ "sources": sources }));
+}
+
+/// The entries of `field` that belong to the contact itself, not to the
+/// person's own Google profile, without what only Google sets.
+fn contact_entries(person: &Value, field: &str) -> Vec<Value> {
+    person[field]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| {
+            let source = &e["metadata"]["source"]["type"];
+            source.is_null() || source == "CONTACT"
+        })
+        .cloned()
+        .map(|mut e| {
+            if let Some(map) = e.as_object_mut() {
+                map.remove("metadata");
+                map.remove("formattedType");
+            }
+            e
+        })
+        .collect()
 }
 
 fn opt_string(

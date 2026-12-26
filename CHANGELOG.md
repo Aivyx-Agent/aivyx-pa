@@ -243,6 +243,39 @@ All notable changes to Aivyx are recorded here. This project adheres to
   - What a tool prints is no longer broken in the middle of a line.
   - `/record older` says when there is nothing older; it went back to the newest.
   - The hint for Esc is right when a message waits and there is text in the box.
+- In Google Contacts:
+  - Changing only a first name no longer erases the last name; the same for a
+    company and the job title. Labels such as "work" stay on addresses you keep.
+  - An update names the contact's source, which Google requires, and refuses to
+    write when the contact changed since it was read.
+  - The first search finds everyone. Google needs a request before it to fill
+    its search list.
+  - Deleting a contact that isn't there says so instead of "deleted".
+- In Google Calendar:
+  - All-day events can be created and moved, also to a time and back.
+  - Adding a guest keeps the answers of the others. They were reset.
+  - "Tomorrow" is the next date, not 24 to 48 hours from now, and an all-day
+    event of today is "today", not "10 hours ago".
+  - Two events with the same title and time on one calendar are both shown.
+  - A time without an offset or time zone is explained instead of refused by
+    Google, and an update with only a time zone no longer reports success.
+- In Google Drive:
+  - Files on shared drives can be found, read, changed and deleted, and all
+    shared drives are listed, not the first ten.
+  - Text files and Google Docs, Slides and Sheets come as text. They came
+    encoded, as PDF for Docs and Slides, which a model can't read. Text can be
+    uploaded as text too.
+  - Filtering activity by several actions finds any of them; it found nothing.
+    A filter by e-mail address, which Google doesn't give, is refused.
+  - Searches in a folder and everything below it look into more than 100
+    subfolders of one folder, and say when folders were left out.
+- Lists from Gmail, Calendar and Drive can be read past the first page.
+- Mail subjects and names with letters outside English arrive intact in other
+  mail programs, also when long.
+- Signing in to Google no longer fails when the browser opens a second
+  connection. When a sign-in has ended, the error says to run `auth init` again.
+- A Google service that stops answering fails after two minutes; it held the
+  tool forever.
 
 ### Security
 

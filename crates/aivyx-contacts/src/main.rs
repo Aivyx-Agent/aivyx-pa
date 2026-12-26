@@ -145,7 +145,7 @@ async fn run_ipc_loop() -> ExitCode {
     };
 
     let client = Arc::new(ContactsClient::new(
-        reqwest::Client::new(),
+        aivyx_google_oauth::http_client(),
         oauth_config,
         tokens,
         token_path,
@@ -180,7 +180,7 @@ async fn run_revoke() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let client = reqwest::Client::new();
+    let client = aivyx_google_oauth::http_client();
     match run_auth_revoke(&client, GOOGLE_REVOKE_ENDPOINT, &token_path).await {
         Ok(outcome) => {
             println!("{}", outcome.message);

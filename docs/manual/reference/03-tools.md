@@ -224,7 +224,7 @@ Needs `aivyx-pa connect drive`.
 |---|---|
 | `drive.create_folder` | Create a new Google Drive folder. |
 | `drive.delete_file` | Permanently delete a Google Drive file or folder by ID. |
-| `drive.download_file` | Download a Google Drive file's content as base64-encoded bytes. |
+| `drive.download_file` | Download a Google Drive file's content. |
 | `drive.get_metadata` | Fetch full metadata for one Google Drive file by ID. |
 | `drive.list_drives` | Enumerate the Google Shared Drives (formerly Team Drives) the operator is a member of. Takes no arguments. |
 | `drive.list_folder` | List the children of a Google Drive folder. |

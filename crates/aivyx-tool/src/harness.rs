@@ -338,7 +338,7 @@ pub enum HarnessError {
     Decode(String),
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn test_channel(cancellation: CancellationToken) -> impl ChannelContext {
     HarnessChannel {
         session: SessionId::new(),

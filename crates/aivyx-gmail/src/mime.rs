@@ -91,14 +91,14 @@ pub fn build_raw(params: &MimeMessageParams) -> Result<String, MimeError> {
 
     if let Some(from) = params.from.as_deref() {
         out.push_str("From: ");
-        out.push_str(from);
+        out.push_str(&encode_addresses(from));
         out.push_str("\r\n");
     }
     out.push_str("To: ");
-    out.push_str(&params.to);
+    out.push_str(&encode_addresses(&params.to));
     out.push_str("\r\n");
     out.push_str("Subject: ");
-    out.push_str(&encode_subject(&params.subject));
+    out.push_str(&encode_words(&params.subject));
     out.push_str("\r\n");
 
     if let Some(raw_id) = params.in_reply_to_message_id.as_deref() {
@@ -179,18 +179,60 @@ fn normalize_message_id(raw: &str) -> String {
     }
 }
 
-/// RFC 2047 encoded-word format when non-ASCII; raw when
-/// ASCII. Phase 123 ships one encoded-word per Subject —
-/// long non-ASCII subjects may exceed RFC 2047's 75-char
-/// limit per encoded-word; in practice Gmail accepts the
-/// over-long form. A future phase can add proper line-
-/// folding if real use surfaces a parser that rejects it.
-fn encode_subject(subject: &str) -> String {
-    if subject.is_ascii() {
-        return subject.to_string();
+/// `text` as RFC 2047 encoded words when it is not plain ASCII, or looks
+/// like an encoded word itself. A word has at most 75 characters, so 45
+/// bytes of text, and never splits a character.
+fn encode_words(text: &str) -> String {
+    if text.is_ascii() && !text.contains("=?") {
+        return text.to_string();
     }
-    let encoded = BASE64_STANDARD.encode(subject.as_bytes());
-    format!("=?UTF-8?B?{encoded}?=")
+    let mut words: Vec<String> = vec![String::new()];
+    for c in text.chars() {
+        if words[words.len() - 1].len() + c.len_utf8() > 45 {
+            words.push(String::new());
+        }
+        let last = words.len() - 1;
+        words[last].push(c);
+    }
+    let words: Vec<String> = words
+        .iter()
+        .map(|w| format!("=?UTF-8?B?{}?=", BASE64_STANDARD.encode(w)))
+        .collect();
+    words.join("\r\n ")
+}
+
+/// A `To` / `From` value with the names encoded and the addresses as given.
+fn encode_addresses(list: &str) -> String {
+    if list.is_ascii() {
+        return list.to_string();
+    }
+    let (mut quoted, mut escaped) = (false, false);
+    let addresses = list.split(|c: char| {
+        let here = std::mem::take(&mut escaped);
+        match c {
+            '\\' if quoted => escaped = !here,
+            '"' if !here => quoted = !quoted,
+            _ => {}
+        }
+        c == ',' && !quoted
+    });
+    let encoded: Vec<String> = addresses
+        .map(|address| {
+            let address = address.trim();
+            match address.rsplit_once('<') {
+                Some((name, mailbox)) if !name.is_ascii() => {
+                    let name = name.trim();
+                    let name = match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
+                        Some(inner) => inner.replace("\\\"", "\"").replace("\\\\", "\\"),
+                        None => name.to_string(),
+                    };
+                    format!("{} <{mailbox}", encode_words(&name))
+                }
+                _ => address.to_string(),
+            }
+        })
+        .collect();
+    encoded.join(", ")
 }
 
 /// Base64-encode the body and wrap at 76 chars per RFC 2045.
@@ -415,5 +457,49 @@ mod tests {
         assert_eq!(normalize_message_id("<id@host>"), "<id@host>");
         assert_eq!(normalize_message_id("  <id@host>  "), "<id@host>");
         assert_eq!(normalize_message_id("id@host"), "<id@host>");
+    }
+
+    /// The decoded text of the encoded words in `header`.
+    fn decode_words(header: &str) -> String {
+        header
+            .split("=?UTF-8?B?")
+            .skip(1)
+            .map(|w| {
+                let bytes = BASE64_STANDARD.decode(w.split("?=").next().unwrap()).unwrap();
+                String::from_utf8(bytes).expect("whole characters in each word")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_long_subject_is_split_into_words_a_mail_program_reads() {
+        // RFC 2047: an encoded word has at most 75 characters.
+        let mut p = sample();
+        p.subject = "Blåbærsyltetøy 🌍 ".repeat(12).trim().to_string();
+        let raw = build_raw(&p).expect("build");
+        let start = raw.find("Subject: ").unwrap();
+        let end = raw.find("\r\nMIME-Version").unwrap();
+        let header = &raw[start..end];
+        for line in header.split("\r\n") {
+            assert!(line.trim_start_matches("Subject: ").trim().len() <= 75, "{line}");
+        }
+        assert!(header.split("\r\n").skip(1).all(|l| l.starts_with(' ')), "{header}");
+        assert_eq!(decode_words(header), p.subject);
+    }
+
+    #[test]
+    fn a_name_with_other_letters_is_encoded_and_its_address_is_not() {
+        let mut p = sample();
+        p.to = "\"Ås, Zoë\" <zoe@x.example>, Bob <bob@x.example>".to_string();
+        p.from = Some("Zoë <me@x.example>".to_string());
+        let raw = build_raw(&p).expect("build");
+        let head = raw.split("\r\n\r\n").next().unwrap();
+        assert!(head.is_ascii(), "{head}");
+        let to = head.lines().find(|l| l.starts_with("To: ")).unwrap();
+        assert_eq!(decode_words(to), "Ås, Zoë");
+        assert!(to.ends_with(" <zoe@x.example>, Bob <bob@x.example>"), "{to}");
+        let from = head.lines().find(|l| l.starts_with("From: ")).unwrap();
+        assert_eq!(decode_words(from), "Zoë");
+        assert!(from.ends_with(" <me@x.example>"), "{from}");
     }
 }

@@ -94,8 +94,11 @@ impl Tool for DriveRecentFiles {
          `parent_folder_id` (optional — when \
          supplied, scopes results to direct children \
          of that folder only; not recursive). \
-         Returns `{files: [...], next_page_token, \
-         window_days}` sorted by modifiedTime \
+         Returns `{files: [...], more_files, \
+         folders_left_out, window_days}` (`more_files`: \
+         there are more than `max_results`; \
+         `folders_left_out`: a recursive search \
+         stopped before the last folder) sorted by modifiedTime \
          descending — most recent first. The \
          cognitive shape is \"what did I work on \
          this week\"; for broader queries \
@@ -130,6 +133,7 @@ impl Tool for DriveRecentFiles {
         // Single-folder: `'<id>' in parents`.
         // Recursive: walk the tree first, then
         // OR-join all folder IDs.
+        let mut folders_left_out = false;
         let parent_clause: Option<String> = match (
             parsed.parent_folder_id.as_deref(),
             parsed.recursive,
@@ -156,15 +160,8 @@ impl Tool for DriveRecentFiles {
                 )
                 .await
                 {
-                    Ok(folder_ids) => {
-                        if folder_ids.len() >= max_folders {
-                            eprintln!(
-                                "drive.recent_files: recursive folder walk hit \
-                                 max_folders={} cap; results may miss \
-                                 deeper subtrees",
-                                max_folders
-                            );
-                        }
+                    Ok((folder_ids, cut_short)) => {
+                        folders_left_out = cut_short;
                         Some(super::compose_recursive_parent_clause(&folder_ids))
                     }
                     Err(e) => {
@@ -178,7 +175,11 @@ impl Tool for DriveRecentFiles {
                 }
             }
         };
-        let base_q = build_owned_recent_q(now, parsed.window_days, parent_clause.as_deref());
+        let mut base_q = build_owned_recent_q(now, parsed.window_days, parent_clause.as_deref());
+        if parsed.drive_id.is_some() {
+            // Files on a shared drive have no owner; this would find none.
+            base_q = base_q.replacen("'me' in owners and ", "", 1);
+        }
         let q_string = build_q_string(Some(&base_q), parsed.include_trashed);
         let max_results_str = parsed.max_results.to_string();
         let mut query: Vec<(&str, String)> = vec![
@@ -201,8 +202,6 @@ impl Tool for DriveRecentFiles {
         if let Some(ref drive_id) = parsed.drive_id {
             query.push(("corpora", "drive".to_string()));
             query.push(("driveId", drive_id.clone()));
-            query.push(("includeItemsFromAllDrives", "true".to_string()));
-            query.push(("supportsAllDrives", "true".to_string()));
         }
         if let Some(ref q) = q_string {
             query.push(("q", q.clone()));
@@ -223,15 +222,14 @@ impl Tool for DriveRecentFiles {
             .and_then(|v| v.as_array())
             .map(|arr| arr.iter().map(file_summary).collect())
             .unwrap_or_default();
-        let next_page_token = body
-            .get("nextPageToken")
-            .and_then(|v| v.as_str())
-            .map(String::from);
 
         ToolOutcome::Completed {
             output: json!({
                 "files": files,
-                "next_page_token": next_page_token,
+                // Not the page token: the time window moves with every
+                // call, so Google would not take it.
+                "more_files": body["nextPageToken"].is_string(),
+                "folders_left_out": folders_left_out,
                 "window_days": parsed.window_days,
             }),
             verified: Verification::NotApplicable,

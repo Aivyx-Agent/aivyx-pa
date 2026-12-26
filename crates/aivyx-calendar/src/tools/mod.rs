@@ -109,6 +109,65 @@ pub(crate) fn flatten_timestamp(slot: Option<&Value>) -> Value {
 /// We don't pull a full `url` / `percent_encoding` crate —
 /// just handle the chars that realistically appear in
 /// calendar / event IDs.
+/// What a `start` / `end` input is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EventTime {
+    /// `2026-06-10`: an all-day event.
+    Day,
+    /// A time, with an offset or a separate time zone.
+    Moment,
+}
+
+/// Check a `start` / `end` input the way Google does, so the model gets a
+/// reason it can act on.
+pub(crate) fn event_time(s: &str, field: &str, has_zone: bool) -> Result<EventTime, String> {
+    if chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok() {
+        return Ok(EventTime::Day);
+    }
+    if chrono::DateTime::parse_from_rfc3339(s).is_ok() {
+        return Ok(EventTime::Moment);
+    }
+    match chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f") {
+        Ok(_) if has_zone => Ok(EventTime::Moment),
+        Ok(_) => Err(format!(
+            "`{field}` has no offset: add one (e.g. {s}+02:00) or give `time_zone`"
+        )),
+        Err(_) => Err(format!(
+            "`{field}` must look like an RFC 3339 timestamp (e.g. 2026-06-10T09:00:00-07:00), \
+             or a date (e.g. 2026-06-10) for an all-day event"
+        )),
+    }
+}
+
+/// An all-day event has dates at both ends.
+pub(crate) fn same_kind(start: EventTime, end: EventTime) -> Result<(), String> {
+    if start == end {
+        return Ok(());
+    }
+    Err("`start` and `end` must both be dates (all-day) or both be times".to_string())
+}
+
+/// A checked `start` / `end` as Google wants it. For a patch, the fields of
+/// the other kind are cleared: Google keeps what a patch does not name, and
+/// refuses an event with a date and a time.
+pub(crate) fn time_slot(ts: &str, time_zone: Option<&str>, patch: bool) -> Value {
+    let day = event_time(ts, "", true) == Ok(EventTime::Day);
+    match (day, patch) {
+        (true, false) => json!({ "date": ts }),
+        (true, true) => json!({ "date": ts, "dateTime": null, "timeZone": null }),
+        (false, _) => {
+            let mut slot = json!({ "dateTime": ts });
+            if let Some(zone) = time_zone {
+                slot["timeZone"] = json!(zone);
+            }
+            if patch {
+                slot["date"] = Value::Null;
+            }
+            slot
+        }
+    }
+}
+
 pub(crate) fn list_events_urlencode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {

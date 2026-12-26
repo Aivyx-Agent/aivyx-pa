@@ -96,9 +96,11 @@ impl Tool for DriveRecentActivity {
          Input is a JSON object with optional \
          `window_hours` (default 24, capped at 720 = 30 \
          days) and `max_results` (default 25, capped at \
-         100). Returns `{activities: [...], count}` \
+         100). Returns `{activities: [...], count, more_activities}` \
          where each entry has `timestamp`, `action_type`, \
-         `target_title`, `target_id`, `actor_email`. \
+         `target_title`, `target_id`, `actor_email` \
+         (Google gives `people/<number>`, not an \
+         address) and `actor_is_you`. \
          Requires the `drive.activity.readonly` OAuth \
          scope — operators upgrading from a pre-Phase-159 \
          install must re-run `aivyx-drive auth init`."
@@ -185,6 +187,7 @@ impl Tool for DriveRecentActivity {
         let output = json!({
             "activities": &shaped,
             "count": shaped.len(),
+            "more_activities": response["nextPageToken"].is_string(),
             "window_hours": parsed.window_hours,
         });
 
@@ -227,7 +230,7 @@ fn input_schema() -> Value {
             },
             "actor_email_filter": {
                 "type": "string",
-                "description": "Phase 169 — case-insensitive substring match against each activity's enriched actor_email field. Applied POST-fetch (the Activity API DSL has no native actor predicate), so the filter operates after the max_results page-size cut. Operators wanting a guaranteed N matching results should request a larger max_results and trust the filter to keep pace."
+                "description": "Case-insensitive substring of `actor_email`, which holds what Google gives: `people/<number>`, `anonymous`, `system`, ... An e-mail address is refused. Applied POST-fetch (the Activity API DSL has no native actor predicate), so the filter operates after the max_results page-size cut. Operators wanting a guaranteed N matching results should request a larger max_results and trust the filter to keep pace."
             }
         },
         "additionalProperties": false
@@ -362,6 +365,13 @@ pub(crate) fn parse_actor_email_filter(
     };
     if s.is_empty() {
         return Ok(None);
+    }
+    if s.contains('@') {
+        return Err(
+            "`actor_email_filter` can't be an e-mail address: Google names people as \
+             `people/<number>` here. Use that, or read `actor_is_you`"
+                .to_string(),
+        );
     }
     Ok(Some(s.to_ascii_lowercase()))
 }
@@ -512,8 +522,11 @@ pub(crate) fn compose_filter(
 ) -> String {
     let mut parts: Vec<String> =
         vec![format!("time >= \"{window_start_rfc3339}\"")];
-    for case in action_types {
-        parts.push(format!("detail.action_detail_case:{case}"));
+    match action_types {
+        [] => {}
+        [one] => parts.push(format!("detail.action_detail_case:{one}")),
+        // Any of them. One clause each would ask for all at once.
+        many => parts.push(format!("detail.action_detail_case:({})", many.join(" "))),
     }
     parts.join(" ")
 }
@@ -539,6 +552,7 @@ pub(crate) fn shape_activity(raw: &Value) -> Value {
         "target_title": target_title,
         "target_id": target_id,
         "actor_email": actor_email,
+        "actor_is_you": raw["actors"][0]["user"]["knownUser"]["isCurrentUser"] == true,
     })
 }
 
@@ -976,8 +990,7 @@ mod tests {
         assert_eq!(
             s,
             "time >= \"2026-06-05T10:00:00+00:00\" \
-             detail.action_detail_case:EDIT \
-             detail.action_detail_case:CREATE"
+             detail.action_detail_case:(EDIT CREATE)"
         );
     }
 
@@ -1153,11 +1166,11 @@ mod tests {
     #[test]
     fn parse_actor_email_filter_case_folds_to_lowercase() {
         let p =
-            parse_input(&json!({"actor_email_filter": "ALICE@WORK.com"}))
+            parse_input(&json!({"actor_email_filter": "People/12"}))
                 .unwrap();
         assert_eq!(
             p.actor_email_filter,
-            Some("alice@work.com".to_string())
+            Some("people/12".to_string())
         );
     }
 

@@ -121,7 +121,7 @@ impl Tool for CalendarListCalendars {
         // Phase 143+ adds pagination.
         let body: Value = match self
             .client
-            .get_json("/users/me/calendarList", &[])
+            .get_json("/users/me/calendarList", &[("maxResults", "250".to_string())])
             .await
         {
             Ok(v) => v,

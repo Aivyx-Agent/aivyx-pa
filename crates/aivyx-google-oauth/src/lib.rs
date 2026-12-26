@@ -76,6 +76,7 @@
 
 pub mod config;
 pub mod exchange;
+pub mod sign_in;
 pub mod storage;
 pub mod tokens;
 
@@ -87,7 +88,41 @@ pub use exchange::{
 pub use storage::{load_tokens, save_tokens, StorageError};
 pub use tokens::TokenSet;
 
+use std::time::Duration;
+
 use thiserror::Error;
+
+/// The HTTP client for Google's APIs. It gives up when nothing is heard for
+/// two minutes: without a limit, a connection that dies silently holds a tool
+/// call, and a token refresh all calls after it, forever.
+pub fn http_client() -> reqwest::Client {
+    http_client_with(Duration::from_secs(120))
+}
+
+fn http_client_with(silence: Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(silence)
+        .build()
+        .expect("the TLS backend is built in")
+}
+
+#[cfg(test)]
+mod client_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_silent_server_is_given_up_on() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let call = http_client_with(Duration::from_millis(100)).get(url).send();
+        let e = tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .expect("it hung")
+            .expect_err("no answer");
+        assert!(e.is_timeout(), "{e:?}");
+    }
+}
 
 /// Top-level OAuth error covering all sub-module failure
 /// modes. Kept at the crate root so callers can `?`-bubble

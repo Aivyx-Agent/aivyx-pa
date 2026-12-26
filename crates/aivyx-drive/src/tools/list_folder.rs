@@ -76,7 +76,7 @@ impl Tool for DriveListFolder {
          mime_type, size, modified_at, owner_email, \
          parent_folder_ids}` entries (subfolders appear \
          with mime_type `application/vnd.google-apps.folder`) \
-         and an optional `next_page_token` for pagination."
+         and an optional `next_page_token` (give it as `page_token` for the next page)."
     }
 
     fn input_schema(&self) -> &Value {
@@ -102,12 +102,15 @@ impl Tool for DriveListFolder {
 
         let q_string = build_folder_q(&parsed.folder_id, parsed.include_trashed);
         let max_results_str = parsed.max_results.to_string();
-        let query: Vec<(&str, String)> = vec![
+        let mut query: Vec<(&str, String)> = vec![
             ("pageSize", max_results_str),
             ("fields", FILES_LIST_FIELDS.to_string()),
             ("q", q_string),
         ];
 
+        if let Some(ref t) = parsed.page_token {
+            query.push(("pageToken", t.clone()));
+        }
         let body: Value = match self.client.get_json("/files", &query).await {
             Ok(v) => v,
             Err(e) => {
@@ -162,6 +165,7 @@ struct ParsedInput {
     folder_id: String,
     max_results: u64,
     include_trashed: bool,
+    page_token: Option<String>,
 }
 
 fn parse_input(input: &Value) -> Result<ParsedInput, String> {
@@ -189,6 +193,11 @@ fn parse_input(input: &Value) -> Result<ParsedInput, String> {
         return Err("`max_results` must be >= 1".to_string());
     }
     let max_results = max_results.min(MAX_RESULTS_CAP);
+    let page_token = match obj.get("page_token") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+        Some(_) => return Err("`page_token` must be a string".to_string()),
+    };
     let include_trashed = match obj.get("include_trashed") {
         None => false,
         Some(v) => v
@@ -199,6 +208,7 @@ fn parse_input(input: &Value) -> Result<ParsedInput, String> {
         folder_id,
         max_results,
         include_trashed,
+        page_token,
     })
 }
 
@@ -217,6 +227,10 @@ fn input_schema() -> Value {
                 "maximum": MAX_RESULTS_CAP,
                 "default": DEFAULT_MAX_RESULTS,
                 "description": "Maximum entries to return. Capped at 100."
+            },
+            "page_token": {
+                "type": ["string", "null"],
+                "description": "The `next_page_token` of an earlier call, with the same other inputs, for the next page."
             },
             "include_trashed": {
                 "type": "boolean",

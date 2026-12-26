@@ -64,14 +64,13 @@ impl Tool for DriveUploadFile {
         "Create a new Google Drive file with content. Input \
          is a JSON object with required `name`, `mime_type` \
          (the file's content type — e.g. `application/pdf`, \
-         `text/plain`, `image/png`), `content_base64` \
-         (base64-encoded file bytes; raw content capped at \
-         10 MB), and optional `parent_folder_id` (default \
+         `text/plain`, `image/png`), the content as either \
+         `content_text` (for text) or `content_base64` \
+         (base64-encoded bytes), at most 10 MB, and optional `parent_folder_id` (default \
          `\"root\"`) and `description`. Returns `{id, name, \
          mime_type, size, parent_folder_id}` of the created \
          file. Requires Trusted-tier capability grant for \
-         `drive.write`. For files above 10 MB, wait for the \
-         Phase 130+ streaming substrate."
+         `drive.write`."
     }
 
     fn input_schema(&self) -> &Value {
@@ -96,7 +95,7 @@ impl Tool for DriveUploadFile {
         };
 
         let metadata = build_metadata(&parsed);
-        let path = "/files?uploadType=multipart&fields=id,name,mimeType,size,parents";
+        let path = "/files?fields=id,name,mimeType,size,parents";
 
         let resp: Value = match self
             .client
@@ -188,13 +187,22 @@ fn parse_input(input: &Value) -> Result<ParsedInput, String> {
     if mime_type.is_empty() {
         return Err("`mime_type` must not be empty".to_string());
     }
-    let content_base64 = obj
-        .get("content_base64")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "input must include a `content_base64` string field".to_string())?;
-    let content_bytes = base64::engine::general_purpose::STANDARD
-        .decode(content_base64.trim())
-        .map_err(|e| format!("`content_base64` failed to decode: {e}"))?;
+    let text_field = |key: &str| match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(format!("`{key}` must be a string")),
+    };
+    let content_bytes = match (text_field("content_text")?, text_field("content_base64")?) {
+        (Some(text), None) => text.as_bytes().to_vec(),
+        (None, Some(encoded)) => base64::engine::general_purpose::STANDARD
+            .decode(encoded.trim())
+            .map_err(|e| format!("`content_base64` failed to decode: {e}"))?,
+        _ => {
+            return Err(
+                "input must include exactly one of `content_text` and `content_base64`".to_string(),
+            )
+        }
+    };
     if content_bytes.len() > CONTENT_INLINE_CAP_BYTES {
         return Err(format!(
             "decoded content size {} bytes exceeds inline cap {} bytes",
@@ -246,6 +254,10 @@ fn input_schema() -> Value {
                 "type": "string",
                 "description": "Content type — e.g. `application/pdf`, `text/plain`, `image/png`. Required."
             },
+            "content_text": {
+                "type": "string",
+                "description": "The content, when it is text. Give this or `content_base64`."
+            },
             "content_base64": {
                 "type": "string",
                 "description": "Base64-encoded file content. Decoded size capped at 10 MB."
@@ -260,7 +272,7 @@ fn input_schema() -> Value {
                 "description": "Long-form description shown in Drive UI. Optional."
             }
         },
-        "required": ["name", "mime_type", "content_base64"],
+        "required": ["name", "mime_type"],
         "additionalProperties": false
     })
 }
@@ -433,13 +445,14 @@ mod tests {
     }
 
     #[test]
-    fn input_schema_declares_three_required_fields() {
+    fn input_schema_declares_required_fields() {
         let schema = input_schema();
         let req = schema["required"].as_array().expect("required");
         let req_strs: Vec<&str> = req.iter().filter_map(|v| v.as_str()).collect();
         assert!(req_strs.contains(&"name"));
         assert!(req_strs.contains(&"mime_type"));
-        assert!(req_strs.contains(&"content_base64"));
+        // One of `content_text` and `content_base64`, checked on parsing.
+        assert!(!req_strs.contains(&"content_base64"));
         assert_eq!(schema["additionalProperties"], false);
     }
 

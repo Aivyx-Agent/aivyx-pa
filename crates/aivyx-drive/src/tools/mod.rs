@@ -97,10 +97,8 @@ pub(crate) const RECURSIVE_MAX_FOLDERS: usize = 100;
 /// `max_depth` levels of descent;
 /// `max_folders` total folders returned. On
 /// cap-hit (either bound) the walk stops early
-/// and returns the partial list — no error.
-/// Callers can detect "we hit the cap" by
-/// comparing the returned length to
-/// `max_folders`.
+/// and returns the partial list — no error —
+/// with `true`: folders may be missing.
 pub(crate) async fn walk_folder_tree(
     client: &crate::drive_client::SharedDriveClient,
     root_folder_id: &str,
@@ -109,12 +107,12 @@ pub(crate) async fn walk_folder_tree(
     drive_id: Option<&str>,
     max_concurrent: Option<usize>,
     min_concurrent: Option<usize>,
-) -> Result<Vec<String>, crate::drive_client::DriveClientError> {
+) -> Result<(Vec<String>, bool), crate::drive_client::DriveClientError> {
     let mut visited: Vec<String> = vec![root_folder_id.to_string()];
     let mut current_level: Vec<String> = vec![root_folder_id.to_string()];
 
-    for depth in 0..max_depth {
-        if visited.len() >= max_folders || current_level.is_empty() {
+    for _ in 0..max_depth {
+        if current_level.is_empty() {
             break;
         }
         // Phase 160 — semaphore throttle. When
@@ -145,30 +143,29 @@ pub(crate) async fn walk_folder_tree(
                     .acquire()
                     .await
                     .expect("semaphore not closed");
-                children_of(&client, &folder_id, drive_id.as_deref()).await
+                children_of(&client, &folder_id, drive_id.as_deref(), max_folders).await
             }
         });
         let results = futures_util::future::join_all(futures).await;
 
         let mut next_level: Vec<String> = Vec::new();
         for result in results {
-            let children = result?;
-            for child in children {
+            for child in result? {
+                if visited.contains(&child) {
+                    continue;
+                }
                 if visited.len() >= max_folders {
-                    break;
+                    return Ok((visited, true));
                 }
                 visited.push(child.clone());
                 next_level.push(child);
             }
-            if visited.len() >= max_folders {
-                break;
-            }
         }
-        let _ = depth; // we use the loop counter via iteration count
         current_level = next_level;
     }
-
-    Ok(visited)
+    // Folders of the last level were not looked into.
+    let cut_short = !current_level.is_empty();
+    Ok((visited, cut_short))
 }
 
 /// Phase 157 — pure helper that queries one
@@ -180,6 +177,7 @@ async fn children_of(
     client: &crate::drive_client::SharedDriveClient,
     folder_id: &str,
     drive_id: Option<&str>,
+    limit: usize,
 ) -> Result<Vec<String>, crate::drive_client::DriveClientError> {
     let q = format!(
         "'{}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false",
@@ -196,19 +194,18 @@ async fn children_of(
     if let Some(did) = drive_id {
         query.push(("corpora", "drive".to_string()));
         query.push(("driveId", did.to_string()));
-        query.push(("includeItemsFromAllDrives", "true".to_string()));
-        query.push(("supportsAllDrives", "true".to_string()));
     }
-    let body: serde_json::Value = client.get_json("/files", &query).await?;
     let mut out: Vec<String> = Vec::new();
-    if let Some(files) = body.get("files").and_then(|v| v.as_array()) {
-        for f in files {
-            if let Some(id) = f.get("id").and_then(|v| v.as_str()) {
-                out.push(id.to_string());
-            }
+    loop {
+        let body: serde_json::Value = client.get_json("/files", &query).await?;
+        let files = body["files"].as_array().map(Vec::as_slice).unwrap_or_default();
+        out.extend(files.iter().filter_map(|f| f["id"].as_str()).map(str::to_string));
+        query.retain(|(key, _)| *key != "pageToken");
+        match body["nextPageToken"].as_str() {
+            Some(token) if out.len() < limit => query.push(("pageToken", token.to_string())),
+            _ => return Ok(out),
         }
     }
-    Ok(out)
 }
 
 /// Phase 153 — compose an OR-joined `'<id>' in

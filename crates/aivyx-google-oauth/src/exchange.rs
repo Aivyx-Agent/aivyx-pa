@@ -42,6 +42,11 @@ pub enum ExchangeError {
     Http(#[from] reqwest::Error),
     #[error("token endpoint returned status {status}; body: {body}")]
     NonSuccessStatus { status: u16, body: String },
+    #[error(
+        "Google no longer accepts the saved sign-in (withdrawn, expired, or the app is still \
+         in \"Testing\", where it ends after 7 days). Run `auth init` of this tool again"
+    )]
+    SignInEnded,
     #[error("token endpoint response missing expected field: {0}")]
     MissingField(&'static str),
     #[error("token endpoint response failed to parse: {0}")]
@@ -141,7 +146,12 @@ pub async fn refresh_access_token(
         ("client_secret", config.client_secret.as_str()),
         ("grant_type", "refresh_token"),
     ];
-    let response = post_form(client, token_endpoint, &params).await?;
+    let response = match post_form(client, token_endpoint, &params).await {
+        Err(ExchangeError::NonSuccessStatus { body, .. }) if body.contains("invalid_grant") => {
+            return Err(ExchangeError::SignInEnded);
+        }
+        other => other?,
+    };
     let access_token = response
         .access_token
         .ok_or(ExchangeError::MissingField("access_token"))?;
@@ -371,5 +381,22 @@ mod tests {
     fn endpoints_are_google_official_urls() {
         assert!(GOOGLE_AUTH_ENDPOINT.starts_with("https://accounts.google.com"));
         assert!(GOOGLE_TOKEN_ENDPOINT.starts_with("https://oauth2.googleapis.com"));
+    }
+
+    #[tokio::test]
+    async fn an_ended_sign_in_says_what_to_do() {
+        let canned = r#"{"error":"invalid_grant","error_description":"Token has been expired or revoked."}"#;
+        let (endpoint, _) = spawn_mock_token_endpoint(canned.to_string(), 400).await;
+        let existing = TokenSet {
+            access_token: "a".into(),
+            refresh_token: Some("r".into()),
+            expires_at_unix_secs: 0,
+            granted_scope: "s".into(),
+            token_type: "Bearer".into(),
+        };
+        let e = refresh_access_token(&Client::new(), &endpoint, &sample_config(), &existing)
+            .await
+            .expect_err("ended");
+        assert!(e.to_string().contains("auth init"), "{e}");
     }
 }

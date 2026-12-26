@@ -60,12 +60,13 @@ impl Tool for CalendarCreateEvent {
     fn description(&self) -> &str {
         "Create a new Google Calendar event. Input is a JSON \
          object with required `summary` (event title), \
-         `start` (RFC 3339 timestamp), `end` (RFC 3339 \
-         timestamp), and optional `description`, \
+         `start` and `end` (RFC 3339 timestamps, or two \
+         dates like `2026-06-10` for an all-day event; its \
+         `end` is the day after the last), and optional `description`, \
          `location`, `attendees` (array of email \
          strings), `calendar_id` (default `\"primary\"`), \
          `time_zone` (IANA name like `\"America/Los_Angeles\"`; \
-         optional — Google infers from offset), and \
+         needed when the timestamps have no offset), and \
          `send_notifications` (boolean; controls whether \
          attendees get an invite email; default true). \
          Returns `{id, summary, start, end, html_link}` of \
@@ -145,8 +146,8 @@ fn build_event_body(parsed: &ParsedInput) -> Value {
     if let Some(ref l) = parsed.location {
         event.insert("location".to_string(), Value::String(l.clone()));
     }
-    event.insert("start".to_string(), build_timestamp(&parsed.start, parsed.time_zone.as_deref()));
-    event.insert("end".to_string(), build_timestamp(&parsed.end, parsed.time_zone.as_deref()));
+    event.insert("start".to_string(), super::time_slot(&parsed.start, parsed.time_zone.as_deref(), false));
+    event.insert("end".to_string(), super::time_slot(&parsed.end, parsed.time_zone.as_deref(), false));
     if !parsed.attendees.is_empty() {
         let arr: Vec<Value> = parsed
             .attendees
@@ -156,19 +157,6 @@ fn build_event_body(parsed: &ParsedInput) -> Value {
         event.insert("attendees".to_string(), Value::Array(arr));
     }
     Value::Object(event)
-}
-
-/// Wrap an RFC 3339 timestamp in Google's
-/// `{dateTime, [timeZone]}` shape. Omits timeZone when
-/// not provided — Google infers from the timestamp's
-/// offset suffix.
-fn build_timestamp(ts: &str, time_zone: Option<&str>) -> Value {
-    let mut obj = Map::new();
-    obj.insert("dateTime".to_string(), Value::String(ts.to_string()));
-    if let Some(tz) = time_zone {
-        obj.insert("timeZone".to_string(), Value::String(tz.to_string()));
-    }
-    Value::Object(obj)
 }
 
 /// Mirror of list_events / get_event's timestamp flattener
@@ -210,11 +198,15 @@ fn parse_input(input: &Value) -> Result<ParsedInput, String> {
     if summary.is_empty() {
         return Err("`summary` must not be empty".to_string());
     }
-    let start = require_rfc3339(obj.get("start"), "start")?;
-    let end = require_rfc3339(obj.get("end"), "end")?;
+    let start = require_time(obj.get("start"), "start")?;
+    let end = require_time(obj.get("end"), "end")?;
     let description = optional_nonempty_string(obj.get("description"), "description")?;
     let location = optional_nonempty_string(obj.get("location"), "location")?;
     let time_zone = optional_nonempty_string(obj.get("time_zone"), "time_zone")?;
+    super::same_kind(
+        super::event_time(&start, "start", time_zone.is_some())?,
+        super::event_time(&end, "end", time_zone.is_some())?,
+    )?;
     let attendees = parse_attendees(obj.get("attendees"))?;
     let calendar_id = match obj.get("calendar_id") {
         None => DEFAULT_CALENDAR_ID.to_string(),
@@ -246,18 +238,13 @@ fn parse_input(input: &Value) -> Result<ParsedInput, String> {
     })
 }
 
-fn require_rfc3339(value: Option<&Value>, field: &str) -> Result<String, String> {
+fn require_time(value: Option<&Value>, field: &str) -> Result<String, String> {
     let s = value
         .and_then(|v| v.as_str())
         .map(str::trim)
         .ok_or_else(|| format!("`{field}` is required as an RFC 3339 timestamp string"))?;
     if s.is_empty() {
         return Err(format!("`{field}` must not be empty"));
-    }
-    if !s.chars().any(|c| c.is_ascii_digit()) {
-        return Err(format!(
-            "`{field}` must look like an RFC 3339 timestamp (e.g. 2026-06-10T09:00:00-07:00)"
-        ));
     }
     Ok(s.to_string())
 }
@@ -314,11 +301,11 @@ fn input_schema() -> Value {
             },
             "start": {
                 "type": "string",
-                "description": "Event start as RFC 3339 timestamp (e.g. `2026-06-10T09:00:00-07:00`). Required."
+                "description": "Event start as RFC 3339 timestamp (e.g. `2026-06-10T09:00:00-07:00`), or a date (`2026-06-10`) for an all-day event. Required."
             },
             "end": {
                 "type": "string",
-                "description": "Event end as RFC 3339 timestamp. Required."
+                "description": "Event end, of the same kind as `start`. For an all-day event: the day after its last day. Required."
             },
             "description": {
                 "type": ["string", "null"],
@@ -330,7 +317,7 @@ fn input_schema() -> Value {
             },
             "time_zone": {
                 "type": ["string", "null"],
-                "description": "IANA time zone (e.g. `America/Los_Angeles`). Optional — Google infers from the timestamp's offset when omitted."
+                "description": "IANA time zone (e.g. `America/Los_Angeles`). Needed when the timestamps have no offset."
             },
             "attendees": {
                 "type": "array",

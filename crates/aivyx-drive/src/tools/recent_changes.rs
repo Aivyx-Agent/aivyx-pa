@@ -98,8 +98,11 @@ impl Tool for DriveRecentChanges {
          (optional — when supplied, scopes \
          results to direct children of that \
          folder only; not recursive). Returns \
-         `{files: [...], next_page_token, \
-         window_hours}` sorted by modifiedTime \
+         `{files: [...], more_files, \
+         folders_left_out, window_hours}` (`more_files`: \
+         there are more than `max_results`; \
+         `folders_left_out`: a recursive search \
+         stopped before the last folder) sorted by modifiedTime \
          descending. Read `owner_email` on each \
          entry to distinguish operator-owned \
          from collaborator-edited files. For \
@@ -131,6 +134,7 @@ impl Tool for DriveRecentChanges {
         let now = Utc::now();
         // Phase 153 — compose parent clause; see
         // recent_files.rs for the matching shape.
+        let mut folders_left_out = false;
         let parent_clause: Option<String> = match (
             parsed.parent_folder_id.as_deref(),
             parsed.recursive,
@@ -157,14 +161,8 @@ impl Tool for DriveRecentChanges {
                 )
                 .await
                 {
-                    Ok(folder_ids) => {
-                        if folder_ids.len() >= max_folders {
-                            eprintln!(
-                                "drive.recent_changes: recursive folder walk hit \
-                                 max_folders={} cap; results may miss deeper subtrees",
-                                max_folders
-                            );
-                        }
+                    Ok((folder_ids, cut_short)) => {
+                        folders_left_out = cut_short;
                         Some(super::compose_recursive_parent_clause(&folder_ids))
                     }
                     Err(e) => {
@@ -193,8 +191,6 @@ impl Tool for DriveRecentChanges {
         if let Some(ref drive_id) = parsed.drive_id {
             query.push(("corpora", "drive".to_string()));
             query.push(("driveId", drive_id.clone()));
-            query.push(("includeItemsFromAllDrives", "true".to_string()));
-            query.push(("supportsAllDrives", "true".to_string()));
         }
         if let Some(ref q) = q_string {
             query.push(("q", q.clone()));
@@ -215,15 +211,14 @@ impl Tool for DriveRecentChanges {
             .and_then(|v| v.as_array())
             .map(|arr| arr.iter().map(file_summary).collect())
             .unwrap_or_default();
-        let next_page_token = body
-            .get("nextPageToken")
-            .and_then(|v| v.as_str())
-            .map(String::from);
 
         ToolOutcome::Completed {
             output: json!({
                 "files": files,
-                "next_page_token": next_page_token,
+                // Not the page token: the time window moves with every
+                // call, so Google would not take it.
+                "more_files": body["nextPageToken"].is_string(),
+                "folders_left_out": folders_left_out,
                 "window_hours": parsed.window_hours,
             }),
             verified: Verification::NotApplicable,

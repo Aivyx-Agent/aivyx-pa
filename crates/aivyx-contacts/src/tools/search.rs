@@ -11,13 +11,15 @@
 //! Returns `{ "results": [ { "person": {…} }, … ] }`; we unwrap
 //! each `person` and trim it via [`super::person::trim_person`].
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use aivyx_capability::Scope;
 use aivyx_core::{AivyxError, Tool, ToolContext, ToolId, ToolOutcome, Verification};
 
-use crate::contacts_client::SharedContactsClient;
+use crate::contacts_client::{ContactsClientError, SharedContactsClient};
 use crate::tools::person::{trim_person, PERSON_FIELDS};
 
 const MAX_RESULTS_CAP: u64 = 30;
@@ -92,9 +94,20 @@ impl Tool for ContactsSearch {
             ("pageSize", parsed.max_results.to_string()),
         ];
 
-        let body: Value = match self.client.get_json("/people:searchContacts", &query).await {
+        let search = async {
+            let warmed_now = self.client.warm_search(PERSON_FIELDS).await?;
+            let body: Value = self.client.get_json("/people:searchContacts", &query).await?;
+            if !warmed_now || !extract_results(&body).is_empty() {
+                return Ok(body);
+            }
+            // The cache takes a moment to fill.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            self.client.get_json("/people:searchContacts", &query).await
+        };
+        let body: Value = match search.await {
             Ok(v) => v,
             Err(e) => {
+                let e: ContactsClientError = e;
                 return ToolOutcome::Failed(AivyxError::Tool {
                     tool: self.id,
                     detail: format!("contacts.search: API call failed: {e}"),

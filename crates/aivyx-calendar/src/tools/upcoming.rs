@@ -107,8 +107,10 @@ impl Tool for CalendarUpcoming {
          merged event list is sorted by start \
          time before the max_results cap is \
          applied. Returns a JSON object with an \
-         `events` array, a `now` timestamp, and \
-         the `window_hours` actually used. Each \
+         `events` array, `more_events` (true when \
+         there are more than `max_results`), a \
+         `now` timestamp, and the `window_hours` \
+         actually used. Each \
          event has the same shape as \
          `calendar.list_events` plus three Phase \
          141/142 fields: `starts_in_human` \
@@ -192,6 +194,7 @@ impl Tool for CalendarUpcoming {
                 return ToolOutcome::Completed {
                     output: json!({
                         "events": [],
+                        "more_events": false,
                         "now": now.to_rfc3339(),
                         "window_hours": parsed.window_hours,
                     }),
@@ -266,9 +269,11 @@ impl Tool for CalendarUpcoming {
         let results = futures_util::future::join_all(per_calendar_futures).await;
 
         let mut merged: Vec<Value> = Vec::new();
+        let mut more_events = false;
         for result in results {
             match result {
                 Ok((calendar_id, body)) => {
+                    more_events |= body["nextPageToken"].is_string();
                     if let Some(items) = body.get("items").and_then(|v| v.as_array()) {
                         for raw in items {
                             merged.push(enrich_event(raw, now, &calendar_id));
@@ -297,10 +302,12 @@ impl Tool for CalendarUpcoming {
         // calendar when calendar_ids is listed
         // primary-first.
         merged = dedup_events(merged, parsed.fuzzy_dedup);
+        more_events |= merged.len() > parsed.max_results as usize;
         merge_sort_and_cap(&mut merged, parsed.max_results as usize);
 
         let output = json!({
             "events": merged,
+            "more_events": more_events,
             "now": now.to_rfc3339(),
             "window_hours": parsed.window_hours,
         });
@@ -366,8 +373,9 @@ fn sort_key(event: &Value) -> Option<DateTime<Utc>> {
 pub(crate) fn dedup_events(events: Vec<Value>, fuzzy: bool) -> Vec<Value> {
     if !fuzzy {
         // Phase 151 exact-key dedup, unchanged.
-        let mut seen: std::collections::HashSet<(String, String)> =
-            std::collections::HashSet::new();
+        // The calendar each key was first seen on.
+        let mut seen: std::collections::HashMap<(String, String), Value> =
+            std::collections::HashMap::new();
         let mut out: Vec<Value> = Vec::with_capacity(events.len());
         for event in events {
             let raw_summary = event
@@ -380,14 +388,26 @@ pub(crate) fn dedup_events(events: Vec<Value>, fuzzy: bool) -> Vec<Value> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            if seen.insert((raw_summary, raw_start)) {
-                out.push(event);
+            let key = (raw_summary, raw_start);
+            match seen.get(&key) {
+                Some(calendar) if !same_calendar(calendar, &event["calendar_id"]) => {}
+                Some(_) => out.push(event),
+                None => {
+                    seen.insert(key, event["calendar_id"].clone());
+                    out.push(event);
+                }
             }
         }
         return out;
     }
 
     sliding_window_dedup(events)
+}
+
+/// Two events of one calendar are two events, even with the same title and
+/// time: only copies on another calendar are duplicates.
+fn same_calendar(a: &Value, b: &Value) -> bool {
+    !a.is_null() && a == b
 }
 
 /// Phase 158 — sliding-window adjacency merge
@@ -474,11 +494,13 @@ fn sliding_window_dedup(events: Vec<Value>) -> Vec<Value> {
                 break;
             }
         }
-        let winner = cluster
-            .into_iter()
-            .min_by_key(|t| t.index)
-            .expect("cluster always has at least one element");
+        // The first one stays, and what else is on its calendar.
+        cluster.sort_by_key(|t| t.index);
+        let mut cluster = cluster.into_iter();
+        let winner = cluster.next().expect("cluster always has at least one element");
+        let calendar = winner.event["calendar_id"].clone();
         kept.push(winner);
+        kept.extend(cluster.filter(|t| same_calendar(&calendar, &t.event["calendar_id"])));
     }
 
     // Restore original input order.
@@ -510,7 +532,7 @@ fn enrich_event(event: &Value, now: DateTime<Utc>, calendar_id: &str) -> Value {
         .get("start")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let starts_in_human = format_relative_time(start_str, now);
+    let starts_in_human = format_relative_time(start_str, now.with_timezone(&chrono::Local));
     let imminent = is_imminent(start_str, now, IMMINENT_THRESHOLD_SECS);
     summary["starts_in_human"] = Value::String(starts_in_human);
     summary["is_imminent"] = Value::Bool(imminent);
@@ -1383,7 +1405,7 @@ mod tests {
             "end":   { "date": "2026-06-11" },
         });
         let enriched = enrich_event(&event, now_fixed(), "primary");
-        assert_eq!(enriched["starts_in_human"], json!("in 6 days"));
+        assert_eq!(enriched["starts_in_human"], json!("in 7 days"));
         assert_eq!(enriched["is_imminent"], json!(false));
     }
 }

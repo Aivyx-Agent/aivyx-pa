@@ -67,6 +67,7 @@ pub struct CalendarClient {
     tokens: Arc<Mutex<TokenSet>>,
     token_path: PathBuf,
     token_endpoint: String,
+    api_base: String,
     /// Phase 158 — session cache of writable
     /// calendar IDs for `calendar.upcoming`'s
     /// `writable_only: true` path. None until the
@@ -140,6 +141,7 @@ impl CalendarClient {
             tokens: Arc::new(Mutex::new(tokens)),
             token_path,
             token_endpoint: GOOGLE_TOKEN_ENDPOINT.to_string(),
+            api_base: CALENDAR_API_BASE.to_string(),
             writable_calendars_cache: Arc::new(Mutex::new(None)),
             writable_calendars_cache_ttl: cache_ttl_from_env_or_default(),
         }
@@ -154,6 +156,12 @@ impl CalendarClient {
         ttl: Duration,
     ) -> Self {
         self.writable_calendars_cache_ttl = ttl;
+        self
+    }
+
+    /// Test seam: send the API calls to another base URL.
+    pub fn with_api_base_url(mut self, base: impl Into<String>) -> Self {
+        self.api_base = base.into();
         self
     }
 
@@ -173,6 +181,7 @@ impl CalendarClient {
             tokens: Arc::new(Mutex::new(tokens)),
             token_path,
             token_endpoint: token_endpoint.into(),
+            api_base: CALENDAR_API_BASE.to_string(),
             writable_calendars_cache: Arc::new(Mutex::new(None)),
             writable_calendars_cache_ttl: cache_ttl_from_env_or_default(),
         }
@@ -214,7 +223,7 @@ impl CalendarClient {
         query: &[(&str, String)],
     ) -> Result<T, CalendarClientError> {
         let token = self.ensure_fresh_token().await?;
-        let url = format!("{}{}", CALENDAR_API_BASE, path);
+        let url = format!("{}{}", self.api_base, path);
         let resp = self
             .http
             .get(&url)
@@ -234,7 +243,7 @@ impl CalendarClient {
         body: &Value,
     ) -> Result<T, CalendarClientError> {
         let token = self.ensure_fresh_token().await?;
-        let url = format!("{}{}", CALENDAR_API_BASE, path);
+        let url = format!("{}{}", self.api_base, path);
         let resp = self
             .http
             .post(&url)
@@ -256,7 +265,7 @@ impl CalendarClient {
         body: &Value,
     ) -> Result<T, CalendarClientError> {
         let token = self.ensure_fresh_token().await?;
-        let url = format!("{}{}", CALENDAR_API_BASE, path);
+        let url = format!("{}{}", self.api_base, path);
         let resp = self
             .http
             .patch(&url)
@@ -297,7 +306,10 @@ impl CalendarClient {
         let body: Value = self
             .get_json(
                 "/users/me/calendarList",
-                &[("fields", "items(id,accessRole)".to_string())],
+                &[
+                    ("fields", "items(id,accessRole)".to_string()),
+                    ("maxResults", "250".to_string()),
+                ],
             )
             .await?;
         let ids: Vec<String> = body
@@ -372,7 +384,7 @@ impl CalendarClient {
         query: &[(&str, String)],
     ) -> Result<StatusCode, CalendarClientError> {
         let token = self.ensure_fresh_token().await?;
-        let url = format!("{}{}", CALENDAR_API_BASE, path);
+        let url = format!("{}{}", self.api_base, path);
         let resp = self
             .http
             .delete(&url)

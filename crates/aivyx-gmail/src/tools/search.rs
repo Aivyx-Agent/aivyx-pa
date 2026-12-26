@@ -80,7 +80,8 @@ impl Tool for GmailSearch {
          (default false). Returns a JSON object with a \
          `messages` array of `{id, thread_id}` pairs, a \
          `result_size_estimate` count, and an optional \
-         `next_page_token` for pagination. Message bodies and \
+         `next_page_token` (give it as `page_token` for the next \
+         page). Message bodies and \
          snippets are NOT in the response — pass each `id` to \
          `gmail.read` for the full message."
     }
@@ -113,11 +114,14 @@ impl Tool for GmailSearch {
         } else {
             "false"
         };
-        let query: Vec<(&str, &str)> = vec![
+        let mut query: Vec<(&str, &str)> = vec![
             ("q", parsed.q.as_str()),
             ("maxResults", max_results_str.as_str()),
             ("includeSpamTrash", include_spam_trash_str),
         ];
+        if let Some(token) = parsed.page_token.as_deref() {
+            query.push(("pageToken", token));
+        }
 
         let response = match self
             .client
@@ -196,6 +200,7 @@ struct ParsedInput {
     q: String,
     max_results: u64,
     include_spam_trash: bool,
+    page_token: Option<String>,
 }
 
 fn parse_input(input: &Value) -> Result<ParsedInput, String> {
@@ -217,6 +222,11 @@ fn parse_input(input: &Value) -> Result<ParsedInput, String> {
         return Err("`max_results` must be >= 1".to_string());
     }
     let max_results = max_results.min(MAX_RESULTS_CAP);
+    let page_token = match input.get("page_token") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+        Some(_) => return Err("`page_token` must be a string".to_string()),
+    };
     let include_spam_trash = match input.get("include_spam_trash") {
         None => false,
         Some(v) => v
@@ -227,6 +237,7 @@ fn parse_input(input: &Value) -> Result<ParsedInput, String> {
         q: q.to_string(),
         max_results,
         include_spam_trash,
+        page_token,
     })
 }
 
@@ -244,6 +255,10 @@ fn input_schema() -> Value {
                 "maximum": MAX_RESULTS_CAP,
                 "default": DEFAULT_MAX_RESULTS,
                 "description": "Maximum messages to return in this call. Capped at 100."
+            },
+            "page_token": {
+                "type": ["string", "null"],
+                "description": "The `next_page_token` of an earlier call, with the same other inputs, for the next page."
             },
             "include_spam_trash": {
                 "type": "boolean",

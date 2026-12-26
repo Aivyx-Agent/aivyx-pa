@@ -20,7 +20,7 @@ use aivyx_capability::Scope;
 use aivyx_core::{AivyxError, Tool, ToolContext, ToolId, ToolOutcome, Verification};
 
 use crate::contacts_client::SharedContactsClient;
-use crate::tools::person::{build_contact_fields, trim_person, PERSON_FIELDS};
+use crate::tools::person::{build_contact_fields, merge_into_current, trim_person, PERSON_FIELDS};
 use crate::tools::resource_name::validate_resource_name;
 
 pub struct ContactsUpdate {
@@ -83,7 +83,21 @@ impl Tool for ContactsUpdate {
             Err(reason) => return self.fail(&reason),
         };
 
+        let path = format!("/{}", parsed.resource_name);
+        let query: Vec<(&str, String)> = vec![("personFields", PERSON_FIELDS.to_string())];
+        let current: Value = match self.client.get_json(&path, &query).await {
+            Ok(v) => v,
+            Err(e) => return self.fail(&format!("reading the contact failed: {e}")),
+        };
+        if current["etag"].as_str().is_some_and(|now| now != parsed.etag) {
+            return self.fail(
+                "the contact changed since this `etag` was read. Read it again with \
+                 contacts.get and use the new `etag`",
+            );
+        }
+
         let mut body = parsed.body;
+        merge_into_current(&mut body, &current);
         if let Value::Object(ref mut map) = body {
             map.insert("etag".into(), Value::String(parsed.etag));
         }

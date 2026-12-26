@@ -22,9 +22,11 @@ serde_json = { workspace = true }
 
 # Async runtime (file I/O for token persistence + reqwest's
 # async client).
-tokio = { workspace = true, features = ["rt", "io-util", "sync", "time", "fs", "macros"] }
+tokio = { workspace = true, features = ["rt", "io-util", "net", "sync", "time", "fs", "macros"] }
 
 thiserror = { workspace = true }
+# The `state` of a sign-in.
+uuid = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "time", "fs"] }

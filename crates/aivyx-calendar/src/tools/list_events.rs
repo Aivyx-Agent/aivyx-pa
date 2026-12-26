@@ -97,7 +97,8 @@ impl Tool for CalendarListEvents {
          `\"primary\"`). Returns a JSON object with an \
          `events` array of `{id, summary, start, end, \
          location, attendee_count}` entries and an \
-         optional `next_page_token` for pagination. \
+         optional `next_page_token` (give it as `page_token` \
+         for the next page). \
          Recurring events are expanded to individual \
          occurrences. Returns ONLY the visible-to-the- \
          operator subset of fields — pass each `id` to \
@@ -142,6 +143,9 @@ impl Tool for CalendarListEvents {
             query.push(("timeMax", t.clone()));
         }
 
+        if let Some(ref t) = parsed.page_token {
+            query.push(("pageToken", t.clone()));
+        }
         let body: Value = match self.client.get_json(&path, &query).await {
             Ok(v) => v,
             Err(e) => {
@@ -189,6 +193,7 @@ struct ParsedInput {
     time_max: Option<String>,
     max_results: u64,
     calendar_id: String,
+    page_token: Option<String>,
 }
 
 fn parse_input(input: &Value) -> Result<ParsedInput, String> {
@@ -210,6 +215,11 @@ fn parse_input(input: &Value) -> Result<ParsedInput, String> {
     }
     let max_results = max_results.min(MAX_RESULTS_CAP);
 
+    let page_token = match obj.get("page_token") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+        Some(_) => return Err("`page_token` must be a string".to_string()),
+    };
     let calendar_id = match obj.get("calendar_id") {
         None => DEFAULT_CALENDAR_ID.to_string(),
         Some(v) => v
@@ -227,6 +237,7 @@ fn parse_input(input: &Value) -> Result<ParsedInput, String> {
         time_max,
         max_results,
         calendar_id,
+        page_token,
     })
 }
 
@@ -249,9 +260,9 @@ fn parse_optional_rfc3339(value: Option<&Value>, field: &str) -> Result<Option<S
             // must contain at least one digit, one `T` or
             // `-` separator. Don't go deeper — Google
             // rejects malformed input with a clear error.
-            if !trimmed.chars().any(|c| c.is_ascii_digit()) {
+            if chrono::DateTime::parse_from_rfc3339(trimmed).is_err() {
                 return Err(format!(
-                    "`{field}` must look like an RFC 3339 timestamp (e.g. 2026-06-10T00:00:00Z)"
+                    "`{field}` must look like an RFC 3339 timestamp with an offset (e.g. 2026-06-10T00:00:00Z)"
                 ));
             }
             Ok(Some(trimmed.to_string()))
@@ -271,6 +282,10 @@ fn input_schema() -> Value {
             "time_max": {
                 "type": ["string", "null"],
                 "description": "Upper bound (exclusive) for the event's start time as an RFC 3339 timestamp. Optional."
+            },
+            "page_token": {
+                "type": ["string", "null"],
+                "description": "The `next_page_token` of an earlier call, with the same other inputs, for the next page."
             },
             "max_results": {
                 "type": "integer",
