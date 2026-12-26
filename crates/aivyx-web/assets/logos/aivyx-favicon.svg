@@ -1,8 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
-  <title>Aivyx Favicon</title>
-  <rect width="32" height="32" rx="6" fill="#12161f"/>
-  <circle cx="16" cy="16" r="12" fill="none" stroke="#c9a24b" stroke-width="1.5"/>
-  <g transform="translate(16,20.55)">
-    <path d="M0 -8 C-1.6 -5.3, -2.4 -3.2, 0 -1.1 C2.4 -3.2, 1.6 -5.3, 0 -8Z" fill="#b5432b"/>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+<!-- Written by `brandkit art`. Don't edit. -->
+<title>Aivyx</title>
+<rect width="64" height="64" rx="10" fill="#1b3b42"/><path d="M23.09 8L28.91 8L37.76 32L26.03 32L26 31.91L25.97 32L20 32L20 48L20.07 48L17.16 55.9L6.84 52.1ZM31.93 48L43.65 48L45.16 52.1L34.84 55.9Z" fill="#e6ebe3"/><rect x="24" y="36" width="32" height="8" fill="#f2d64b"/>
 </svg>

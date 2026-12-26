@@ -1,9 +1,9 @@
 //! Routing visibility B4 — the Studio's pure routing helpers: the plain
-//! words the Models screen, the status bar and the shared-consent card show
+//! words the Models screen, the header and the shared-consent card show
 //! for the router's state. No Dioxus, no IPC — every function here is a
 //! pure mapping so it can be tested natively (`cargo test -p aivyx-web`).
 
-use aivyx_ipc::protocol::{RoutingStatusView, turn_outcome_correction};
+use aivyx_ipc::protocol::RoutingStatusView;
 
 /// The "Can do" column, split so the UI can mute the unknown clause: the
 /// known capabilities already joined with " · " (empty when there are
@@ -59,7 +59,7 @@ pub fn residency_label(residency: Option<&str>) -> &'static str {
     }
 }
 
-/// The chip tone for a residency value (a `stitch.css` `.chip` modifier).
+/// The chip tone for a residency value (a `studio.css` `.chip` modifier).
 pub fn residency_chip(residency: Option<&str>) -> &'static str {
     match residency {
         Some("loaded") => "chip success",
@@ -192,11 +192,9 @@ pub enum ConsentPart {
     Code(String),
 }
 
-/// The consent card's sentence — the same channel-neutral two sentences as
-/// `aivyx-llm`'s `consent_lead` — split into pieces so the Chat card can
-/// render the model and endpoint as inline `code` while [`consent_lead`]
-/// (used wherever the sentence is plain text, e.g. the stored `ChatLine`)
-/// stays the one source both read from.
+/// The consent card's two sentences, the same as `aivyx-llm`'s
+/// `consent_lead`, in pieces so the card can set the model and the endpoint
+/// as code.
 pub fn consent_parts(model: &str, endpoint: &str, why: &str, estimated_tokens: u32) -> Vec<ConsentPart> {
     vec![
         ConsentPart::Text("This would use ".to_string()),
@@ -211,30 +209,7 @@ pub fn consent_parts(model: &str, endpoint: &str, why: &str, estimated_tokens: u
     ]
 }
 
-/// [`consent_parts`] flattened to plain text (each [`ConsentPart::Code`]
-/// backtick-quoted) — the same channel-neutral wording as `aivyx-llm`'s
-/// `consent_lead`, built from the event's fields.
-pub fn consent_lead(model: &str, endpoint: &str, why: &str, estimated_tokens: u32) -> String {
-    consent_parts(model, endpoint, why, estimated_tokens)
-        .into_iter()
-        .map(|part| match part {
-            ConsentPart::Text(t) => t,
-            ConsentPart::Code(c) => format!("`{c}`"),
-        })
-        .collect()
-}
-
-/// The outcome line to add after a turn: none when a consent card was
-/// shown this turn (the outcome text is that same request, worded for the
-/// channel), else [`turn_outcome_correction`].
-pub fn outcome_note(displayed: &str, outcome: &str, consent_shown: bool) -> Option<String> {
-    if consent_shown {
-        return None;
-    }
-    turn_outcome_correction(displayed, outcome)
-}
-
-/// What the status bar's model segment shows.
+/// The model to name in Record and Settings.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StatusModel {
     /// The latest `ModelRouted` for the Studio's conversation.
@@ -486,56 +461,22 @@ mod tests {
     }
 
     #[test]
-    fn the_consent_lead_matches_the_daemons_wording() {
-        assert_eq!(
-            consent_lead("claude-sonnet-5", "claude", "this kind of request is set to use a less-trusted endpoint", 12578),
-            "This would use `claude-sonnet-5` on the `claude` endpoint, which you marked less trusted \
-             (`locality = \"shared\"`), because this kind of request is set to use a less-trusted \
-             endpoint. About 12,578 tokens — this conversation plus the assistant's instructions — \
-             would be sent there."
-        );
-    }
-
-    #[test]
-    fn consent_parts_is_the_one_source_consent_lead_flattens() {
-        let parts = consent_parts("claude-sonnet-5", "claude", "this kind of request is set to use a less-trusted endpoint", 12578);
-        assert_eq!(
-            parts,
-            vec![
-                ConsentPart::Text("This would use ".to_string()),
-                ConsentPart::Code("claude-sonnet-5".to_string()),
-                ConsentPart::Text(" on the ".to_string()),
-                ConsentPart::Code("claude".to_string()),
-                ConsentPart::Text(
-                    " endpoint, which you marked less trusted (`locality = \"shared\"`), because this kind \
-                     of request is set to use a less-trusted endpoint. About 12,578 tokens — this \
-                     conversation plus the assistant's instructions — would be sent there."
-                        .to_string()
-                ),
-            ]
-        );
-        // Flattening the parts (Code pieces backtick-quoted) is exactly
-        // consent_lead's plain text — one source, not two.
-        let flattened: String = parts
+    fn the_consent_card_says_what_the_daemon_says() {
+        let why = "this kind of request is set to use a less-trusted endpoint";
+        let said: String = consent_parts("claude-sonnet-5", "claude", why, 12578)
             .into_iter()
-            .map(|p| match p {
+            .map(|part| match part {
                 ConsentPart::Text(t) => t,
                 ConsentPart::Code(c) => format!("`{c}`"),
             })
             .collect();
         assert_eq!(
-            flattened,
-            consent_lead("claude-sonnet-5", "claude", "this kind of request is set to use a less-trusted endpoint", 12578)
+            said,
+            "This would use `claude-sonnet-5` on the `claude` endpoint, which you marked less trusted \
+             (`locality = \"shared\"`), because this kind of request is set to use a less-trusted \
+             endpoint. About 12,578 tokens — this conversation plus the assistant's instructions — \
+             would be sent there."
         );
-    }
-
-    #[test]
-    fn the_outcome_line_is_suppressed_when_a_consent_card_was_shown() {
-        let outcome = "completed: This would use a less-trusted endpoint: … Send /allow-shared to allow it.";
-        assert_eq!(outcome_note("", outcome, true), None);
-        assert!(outcome_note("", outcome, false).is_some());
-        // A normal turn is untouched either way.
-        assert_eq!(outcome_note("hi", "completed: hi", false), None);
     }
 
     #[test]

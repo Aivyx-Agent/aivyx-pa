@@ -449,6 +449,18 @@ enum BoardTab {
     Agents,
 }
 
+/// "just now", "12 min ago", "9 h ago", "3 days ago".
+fn ago(then: i64, now: i64) -> String {
+    let d = (now - then).max(0);
+    match d {
+        0..=59 => "just now".to_string(),
+        60..=3_599 => format!("{} min ago", d / 60),
+        3_600..=86_399 => format!("{} h ago", d / 3_600),
+        _ if d < 2 * 86_400 => "1 day ago".to_string(),
+        _ => format!("{} days ago", d / 86_400),
+    }
+}
+
 #[component]
 pub fn BoardPanel() -> Element {
     let ws = use_context::<Sender>();
@@ -940,7 +952,7 @@ fn AgentsTab() -> Element {
                         let open = open_count(&s.snapshot.tasks, &a.id);
                         let last = a.last_wake.map_or_else(
                             || "never".to_string(),
-                            |ms| crate::command_center::ago((ms / 1000) as i64, now),
+                            |ms| ago((ms / 1000) as i64, now),
                         );
                         let pad = depth * 24;
                         rsx! {

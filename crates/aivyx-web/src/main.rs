@@ -1,20 +1,14 @@
-//! Aivyx Studio — a Dioxus (Rust→WASM) browser client (Chapter M; reskinned to
-//! the **Stitch** design system in Chapter R).
+//! Aivyx Studio: a Dioxus (Rust to WASM) browser client.
 //!
-//! Two live views over the daemon's `/ws` bridge, speaking the protocol through
-//! the shared [`aivyx_ipc`] types (the browser sends `serde_json(FrontendMessage)`
-//! and receives `serde_json(DaemonEnvelope)` — what `web_ui.rs` relays):
+//! It speaks the daemon's protocol over the `/ws` bridge through the shared
+//! [`aivyx_ipc`] types: the browser sends `serde_json(FrontendMessage)` and
+//! receives `serde_json(DaemonEnvelope)`, which `web_ui.rs` relays.
 //!
-//! - **Missions**: a live `TeamMissionList` feed, start-a-mission, approve/reject
-//!   of human gates — the Mission-Orchestration look.
-//! - **Chat**: submit a turn, render streamed events, resolve the single-agent
-//!   gate — the Terminal look.
-//!
-//! Chapter R is **presentation-only**: the shell (Sidebar / Topbar / StatusBar),
-//! the Stitch token CSS, self-hosted fonts and brand icons, and a small component
-//! kit. The WebSocket task, the `aivyx_ipc` data flow, and every handler are
-//! unchanged from Chapter M. Stitch tokens are the single source of truth
-//! (`aivyx-brand/design-tokens.md`); see `docs/FRONTEND.md`.
+//! The Studio opens on the **Line** (`line_view`, `line_state`): the
+//! conversation, and everything that is to come, that needs the operator, or
+//! that was done, as strips around a line that means now. The rules for
+//! strips are the terminal's, shared through `aivyx-desk`. The other screens
+//! belong to four more places (`places`). See `docs/FRONTEND.md`.
 
 use aivyx_ipc::protocol::{
     AuditEntrySummary, DaemonEnvelope, DiscordConfigView, DocEntry, DocFile, EffectivePersonaSummary,
@@ -40,22 +34,18 @@ mod board_view;
 mod field_notes_view;
 mod playbooks_view;
 mod secrets_view;
-/// The Command Center home screen: a logbook rendered from the daemon's `Briefing`.
-mod command_center;
 mod cron_text;
 /// End-user guide content + markdown rendering for the Guide screen.
 mod guide;
-mod nav_state;
-/// Routing visibility B4 — pure helpers for the Models screen, the status
-/// bar's model segment and the shared-consent card.
+mod line_state;
+mod line_view;
+mod places;
+/// Pure helpers for the Models screen, the model's name in Record and
+/// Settings, and the shared-consent card.
 mod routing;
 mod sessions;
 mod tool_text;
 
-/// How many of the newest audit entries the `mc-audit` poll fetches. Nothing
-/// shows them any more: they only feed `nothing_has_happened_yet` (the
-/// first-visit welcome card) and mark the dashboard loaded.
-const AUDIT_FEED_N: u32 = 8;
 /// Chapter Herald — how many recent notification-history entries the
 /// poll keeps in view (mirrors the audit feed's self-correcting window).
 const NOTIFICATION_FEED_N: u32 = 50;
@@ -63,6 +53,7 @@ const NOTIFICATION_FEED_N: u32 = 50;
 const MEMORY_LIMIT: u32 = 50;
 
 use dioxus::prelude::*;
+use futures_util::future::Either;
 use futures_util::{SinkExt, StreamExt};
 use gloo_net::websocket::{futures::WebSocket, Message};
 use gloo_timers::future::TimeoutFuture;
@@ -71,45 +62,13 @@ const POLL_INTERVAL_MS: u32 = 1500;
 
 // ── Bundled assets (every asset goes through `asset!()` so it lands in the
 //    bundle and is served offline by the daemon — no CDN). ──────────────────
-const STITCH_CSS: Asset = asset!("/assets/stitch.css");
+const STUDIO_CSS: Asset = asset!("/assets/studio.css");
 const FAVICON: Asset = asset!("/assets/logos/aivyx-favicon.svg");
 const LOGOMARK: Asset = asset!("/assets/logos/aivyx-logomark.svg");
-const FONT_DISPLAY: Asset = asset!("/assets/fonts/fraunces-var.woff2");
-const FONT_BODY: Asset = asset!("/assets/fonts/ibm-plex-sans-var.woff2");
-const FONT_MONO: Asset = asset!("/assets/fonts/ibm-plex-mono-var.woff2");
-const ICON_COMMAND: Asset = asset!("/assets/icons/command-center.svg");
-const ICON_CHAT: Asset = asset!("/assets/icons/chat.svg");
-const ICON_MISSIONS: Asset = asset!("/assets/icons/missions.svg");
-const ICON_TEAMS: Asset = asset!("/assets/icons/teams.svg");
-const ICON_AGENTS: Asset = asset!("/assets/icons/agents.svg");
-const ICON_MEMORY: Asset = asset!("/assets/icons/memory.svg");
-const ICON_DOCUMENTS: Asset = asset!("/assets/icons/documents.svg");
-const ICON_VOICE: Asset = asset!("/assets/icons/voice.svg");
-const ICON_SETTINGS: Asset = asset!("/assets/icons/settings.svg");
-const ICON_THEME: Asset = asset!("/assets/icons/theme-toggle.svg");
-// Distinct per-screen nav icons (UI polish): every sidebar item gets its own
-// glyph instead of sharing one. `plugins`/`candle-flame` are pre-existing brand
-// spares; `wiki`/`graph`/`skills`/`guide` were authored to match the set.
-const ICON_WIKI: Asset = asset!("/assets/icons/wiki.svg");
-const ICON_GRAPH: Asset = asset!("/assets/icons/graph.svg");
-const ICON_SKILLS: Asset = asset!("/assets/icons/skills.svg");
-const ICON_GUIDE: Asset = asset!("/assets/icons/guide.svg");
-const ICON_PLUGINS: Asset = asset!("/assets/icons/plugins.svg");
-const ICON_CREATE: Asset = asset!("/assets/icons/candle-flame.svg");
-const ICON_SCHEDULES: Asset = asset!("/assets/icons/schedules.svg");
-const ICON_LOOP: Asset = asset!("/assets/icons/loop.svg");
-const ICON_MISSION_CONTROL: Asset = asset!("/assets/icons/mission-control.svg");
-const ICON_REMINDERS: Asset = asset!("/assets/icons/reminders.svg");
-const ICON_SECURITY: Asset = asset!("/assets/icons/security.svg");
-const ICON_BOARD: Asset = asset!("/assets/icons/board.svg");
-const ICON_AUDIT: Asset = asset!("/assets/icons/security.svg");
-const ICON_SESSIONS: Asset = asset!("/assets/icons/channels.svg");
-const ICON_NOTIFICATIONS: Asset = asset!("/assets/icons/notifications.svg");
-const ICON_TOOLS: Asset = asset!("/assets/icons/tools.svg");
-const ICON_GALLERY: Asset = asset!("/assets/icons/gallery.svg");
-// Routing visibility B4 — the Models screen (a router fork, authored to match
-// the set).
-const ICON_MODELS: Asset = asset!("/assets/icons/models.svg");
+const FONT_TEXT: Asset = asset!("/assets/fonts/barlow-semi-condensed-medium.woff2");
+const FONT_SEMIBOLD: Asset = asset!("/assets/fonts/barlow-semi-condensed-semibold.woff2");
+const FONT_BOLD: Asset = asset!("/assets/fonts/barlow-semi-condensed-bold.woff2");
+const FONT_CODE: Asset = asset!("/assets/fonts/ibm-plex-mono-var.woff2");
 // POLISH_WAVES.md sub-project 6, item D — vendored, not referenced from
 // the base app shell (see FileViewer's mermaid loader below): loading it
 // eagerly on every Studio boot would cost every operator a few hundred
@@ -195,13 +154,9 @@ enum View {
 }
 
 impl View {
-    /// Every view — drives the command palette + slug lookup. NOT sidebar
-    /// order: `Audit`/`Sessions` (`/classic` retirement) are appended here
-    /// after `Guide` to minimize diff noise against this array, while the
-    /// sidebar itself places them mid-"System" group (see `Sidebar`'s own
-    /// `groups`) — reordering this array is a bigger, riskier change than
-    /// this comment fix, since other code (e.g. Tab-cycling) may depend on
-    /// this exact order.
+    /// Every view — drives the command palette + slug lookup. NOT the
+    /// header's order: `Audit`/`Sessions` (`/classic` retirement) are appended here
+    /// in no particular order; `places` says where each is shown.
     const ALL: [View; 29] = [
         View::Command,
         View::Chat,
@@ -237,7 +192,7 @@ impl View {
     /// The URL-hash slug for this view (deep-linking: `…/#memory`).
     fn slug(self) -> &'static str {
         match self {
-            View::Command => "command",
+            View::Command => "line",
             View::Missions => "missions",
             View::MissionControl => "mission-control",
             View::Schedules => "schedules",
@@ -271,18 +226,22 @@ impl View {
 
     /// Parse a slug back to a view (for reading the URL hash on load / back).
     fn from_slug(s: &str) -> Option<View> {
+        // The Line's address before 2.6, kept for bookmarks.
+        if s == "command" {
+            return Some(View::Command);
+        }
         View::ALL.into_iter().find(|v| v.slug() == s)
     }
 
-    /// Human label for the command palette (matches the sidebar).
+    /// The screen's name, in the header and when searching.
     fn label(self) -> &'static str {
         match self {
-            View::Command => "Command",
+            View::Command => "Today",
             View::Missions => "Missions",
             View::MissionControl => "Mission Control",
             View::Schedules => "Schedules",
             View::Notifications => "Notifications",
-            View::Chat => "Chat",
+            View::Chat => "Write a strip",
             View::Memory => "Memory",
             View::Wiki => "Wiki",
             View::Lattice => "Graph",
@@ -376,10 +335,10 @@ struct McpState {
 }
 
 /// Routing visibility B4 — the model router as the Studio sees it: the
-/// latest `GetRoutingStatus` answer (the Models screen + whether the status
-/// bar says "routing off"), the latest `ModelRouted` for the Studio's own
-/// conversation (the status bar), the pin selector's last outcome, and the
-/// Chat screen's shared-consent card. A dedicated struct so its context
+/// latest `GetRoutingStatus` answer (the Models screen + whether the header
+/// says "routing off"), the latest `ModelRouted` for the Studio's own
+/// conversation (the header), the pin selector's last outcome, and the
+/// Line's shared-consent card. A dedicated struct so its context
 /// can't collide by type with any other signal.
 #[derive(Clone, Default, PartialEq)]
 struct RoutingUi {
@@ -396,13 +355,18 @@ struct RoutingUi {
     /// computed `value` reverts to the same string it started at) is
     /// forced to re-render to the actual pinned value.
     pin_key: u64,
-    /// The transcript index of the live consent card; `None` once the
-    /// operator sends another message (older cards stay as plain text).
-    consent_line: Option<usize>,
-    consent: ConsentState,
-    /// Set when a `SharedConsentRequested` arrives; the next `TurnComplete`
-    /// reads (and clears) it to drop the duplicate outcome line.
-    consent_this_turn: bool,
+    /// The last request to use a less trusted endpoint, until the operator
+    /// sends another message.
+    consent: Option<(ConsentInfo, ConsentState)>,
+}
+
+impl RoutingUi {
+    /// Where the request to use a less trusted endpoint stands.
+    fn consent_now(&mut self, state: ConsentState) {
+        if let Some((_, was)) = &mut self.consent {
+            *was = state;
+        }
+    }
 }
 
 /// The live consent card's "Allow for this conversation" state.
@@ -649,17 +613,13 @@ struct DocumentsState {
     loaded: bool,
 }
 
-/// Command Center dashboard state — read-only snapshots fanned in by `ws_task`.
+/// Read-only snapshots fanned in by `ws_task`.
 #[derive(Clone, Default, PartialEq)]
 struct Dashboard {
-    audit_entries: Vec<AuditEntrySummary>,
-    audit_total: u64,
     chain_ok: Option<bool>,
     assistant_name: Option<String>,
-    /// The running agent's settings (model / provider / context / budget /
-    /// …) from `GetSettings` — drives the Command Center's model and spend
-    /// instruments.
-    settings: Option<SettingsSnapshot>,
+    /// The assistant was never named, so nobody has set it up yet.
+    not_set_up: bool,
     /// The agent's scheduled background routines (`GetSchedules`) — read by
     /// the Schedules screen.
     schedules: Vec<ScheduleView>,
@@ -672,10 +632,6 @@ struct Dashboard {
     /// Learning pane), shown as the Learning section of the Memory screen.
     /// `None` until the first response arrives.
     learning: Option<aivyx_ipc::insights::LearningDigest>,
-    /// `false` until the first dashboard snapshot (the audit-entries response)
-    /// arrives. Distinguishes "not loaded yet" from "loaded and genuinely
-    /// empty" so the Command Center shows a skeleton instead of flashing zeros.
-    loaded: bool,
 }
 
 /// Chapter Herald — Notifications screen + header-bell state. Targets
@@ -884,110 +840,6 @@ mod server_info_tests {
     }
 }
 
-/// One rendered chat transcript line.
-#[derive(Clone, PartialEq)]
-struct ChatLine {
-    role: Role,
-    text: String,
-    /// Routing visibility B4 — set on a shared-consent card line (`text`
-    /// then holds the card's sentence).
-    consent: Option<ConsentInfo>,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Role {
-    Operator,
-    Assistant,
-    System,
-    Error,
-}
-
-impl ChatLine {
-    fn operator(text: String) -> Self {
-        Self { role: Role::Operator, text, consent: None }
-    }
-    fn assistant(text: String) -> Self {
-        Self { role: Role::Assistant, text, consent: None }
-    }
-    fn system(text: String) -> Self {
-        Self { role: Role::System, text, consent: None }
-    }
-    fn error(text: String) -> Self {
-        Self { role: Role::Error, text, consent: None }
-    }
-    /// A shared-consent card (rendered by `ConsentCard`, not as text).
-    fn consent_card(info: ConsentInfo) -> Self {
-        let text = routing::consent_lead(&info.model, &info.endpoint, &info.why, info.estimated_tokens);
-        Self { role: Role::System, text, consent: Some(info) }
-    }
-    fn class(&self) -> &'static str {
-        match self.role {
-            Role::Operator => "line op",
-            Role::Assistant => "line asst",
-            Role::System => "line sys",
-            Role::Error => "line err",
-        }
-    }
-}
-
-/// The operator's most recent message — what the consent card's Resend
-/// button submits again.
-fn last_operator_message(lines: &[ChatLine]) -> Option<String> {
-    lines
-        .iter()
-        .rev()
-        .find(|l| l.role == Role::Operator)
-        .map(|l| l.text.clone())
-}
-
-#[cfg(test)]
-mod chat_line_tests {
-    use super::*;
-
-    #[test]
-    fn resend_takes_the_latest_operator_message() {
-        let lines = vec![
-            ChatLine::operator("first".into()),
-            ChatLine::assistant("reply".into()),
-            ChatLine::operator("second".into()),
-            ChatLine::consent_card(
-                ConsentInfo {
-                    model: "m".into(),
-                    endpoint: "e".into(),
-                    why: "why".into(),
-                    estimated_tokens: 1,
-                    can_allow_here: true,
-                },
-            ),
-        ];
-        assert_eq!(last_operator_message(&lines).as_deref(), Some("second"));
-        assert_eq!(last_operator_message(&[ChatLine::system("x".into())]), None);
-    }
-
-    #[test]
-    fn a_consent_card_line_carries_the_daemons_sentence() {
-        let line = ChatLine::consent_card(
-            ConsentInfo {
-                model: "claude-sonnet-5".into(),
-                endpoint: "claude".into(),
-                why: "this kind of request is set to use a less-trusted endpoint".into(),
-                estimated_tokens: 12578,
-                can_allow_here: true,
-            },
-        );
-        assert!(line.consent.is_some());
-        assert!(line.text.contains("About 12,578 tokens"), "{}", line.text);
-    }
-}
-
-/// A pending single-agent approval gate.
-#[derive(Clone, PartialEq)]
-struct GateInfo {
-    mission_id: String,
-    gate_id: String,
-    reason: String,
-}
-
 fn main() {
     console_error_panic_hook::set_once();
     dioxus::launch(App);
@@ -1007,11 +859,16 @@ fn apply_theme(light: bool) {
 /// `@font-face` rules built from the hashed asset paths (so the fonts always
 /// resolve to the bundled, offline woff2 — not a CDN).
 fn font_faces() -> String {
-    format!(
-        "@font-face{{font-family:'Fraunces';src:url('{FONT_DISPLAY}') format('woff2');font-weight:100 900;font-display:swap;}}\
-         @font-face{{font-family:'IBM Plex Sans';src:url('{FONT_BODY}') format('woff2');font-weight:100 700;font-display:swap;}}\
-         @font-face{{font-family:'IBM Plex Mono';src:url('{FONT_MONO}') format('woff2');font-weight:100 700;font-display:swap;}}"
-    )
+    let face = |family: &str, file: Asset, weight: &str| {
+        format!("@font-face{{font-family:'{family}';src:url('{file}') format('woff2');font-weight:{weight};font-display:swap;}}")
+    };
+    [
+        face("Barlow Semi Condensed", FONT_TEXT, "500"),
+        face("Barlow Semi Condensed", FONT_SEMIBOLD, "600"),
+        face("Barlow Semi Condensed", FONT_BOLD, "700"),
+        face("IBM Plex Mono", FONT_CODE, "100 700"),
+    ]
+    .concat()
 }
 
 /// The view named by the current URL hash (`…/#memory`), if it's a known slug.
@@ -1020,8 +877,7 @@ fn hash_view() -> Option<View> {
     View::from_slug(h.trim_start_matches('#'))
 }
 
-/// The view to start on: the URL hash if it names a real screen, else Command.
-/// (First-run onboarding still takes over via the no-profile redirect.)
+/// The view to start on: the URL hash if it names a real screen, else the Line.
 fn initial_view() -> View {
     hash_view().unwrap_or(View::Command)
 }
@@ -1084,11 +940,8 @@ fn App() -> Element {
     });
 
     let connected = use_signal(|| false);
-    let light = use_signal(|| false);
-    // Mobile drawer state: below the shell breakpoint the sidebar is off-canvas
-    // and this toggles it. Ignored on desktop (the sidebar is always in-grid).
-    let mut nav_open = use_signal(|| false);
-    // The Guide's current page — App-owned so the topbar "?" can deep-link it.
+    let light = use_signal(places::chose_light);
+    // The Guide's current page — App-owned so Help can open the page for a screen.
     let guide_page = use_signal(|| 0usize);
     let missions = use_signal(Vec::<TeamMissionView>::new);
     // Chapter Mission Control — see `apply_running_overlay`'s own doc
@@ -1098,8 +951,8 @@ fn App() -> Element {
     // poll tick.
     let running_overlay = use_signal(HashMap::<String, HashSet<usize>>::new);
     let dashboard = use_signal(Dashboard::default);
-    let briefing = use_signal(command_center::BriefingState::default);
-    use_context_provider(|| briefing);
+    let line = use_signal(line_state::LineUi::default);
+    use_context_provider(|| line);
     let memory = use_signal(MemoryState::default);
     let wiki = use_signal(WikiState::default);
     let lattice = use_signal(GraphKnowledgeState::default);
@@ -1127,23 +980,16 @@ fn App() -> Element {
     let notify_config_ui = use_signal(NotifyConfigUi::default);
     let mut audit_page = use_signal(AuditState::default);
     let sessions_page = use_signal(SessionsState::default);
-    // Chat state, shared with the read task + the Chat view (via context).
     let session = use_signal(|| None::<String>);
-    let transcript = use_signal(Vec::<ChatLine>::new);
-    let streaming = use_signal(String::new);
-    let gate = use_signal(|| None::<GateInfo>);
-    // Chat approvals — a paused tool call waiting for Approve / Deny.
-    let approval = use_signal(|| None::<PendingApproval>);
-    use_context_provider(|| approval);
     // Chapter Mission Control — pure UI-navigation state (which mission's
     // graph is currently open); never written by `ws_task`'s coroutine, so
     // deliberately not threaded into its parameter list below. Passed to
     // `MissionControlPanel` as an explicit prop (see its call site below),
     // NOT via `use_context_provider` -- `Signal<Option<String>>` is also
-    // `session`'s own context type (the Chat state, above), and Dioxus
+    // `session`'s own context type (above), and Dioxus
     // contexts are keyed purely by type: a second `use_context_provider`
     // for the same type in the same scope silently overwrites the first.
-    // Providing this one shadowed `session` and broke `ChatPanel`'s own
+    // Providing this one shadowed `session` and broke every
     // `use_context::<Signal<Option<String>>>()` read. Do not re-add the
     // provider call for this signal.
     let selected_mission = use_signal(|| None::<String>);
@@ -1153,16 +999,16 @@ fn App() -> Element {
     // collide with any other context the way a bare `Signal<Option<(bool,
     // String)>>` could.
     let mission_ui = use_signal(MissionControlUi::default);
-    // Routing visibility B4 — the router's state for the status bar, the
-    // Models screen and the Chat screen's consent card.
+    // Routing visibility B4 — the router's state for the header, the
+    // Models screen and the Line's consent card.
     let routing = use_signal(RoutingUi::default);
 
     let ws: Sender = use_coroutine(move |rx| {
         ws_task(
             rx, missions, running_overlay, dashboard, memory, memory_ui, wiki, lattice, settings, agents,
             teams, documents, voice, skills, skills_ui, mcp, mcp_config_ui, tools, gallery, schedules_ui,
-            notifications, loop_ui, reminders_ui, board_ui, secrets_ui, field_notes_ui, playbooks_ui, notify_config_ui, audit_page, sessions_page, connected, session, transcript, streaming,
-            gate, mission_ui, server_info, routing, briefing,
+            notifications, loop_ui, reminders_ui, board_ui, secrets_ui, field_notes_ui, playbooks_ui, notify_config_ui, audit_page, sessions_page, connected, session,
+            mission_ui, server_info, routing, line,
         )
     });
     use_context_provider(|| ws);
@@ -1188,7 +1034,7 @@ fn App() -> Element {
     use_context_provider(|| notifications);
     use_context_provider(|| loop_ui);
     use_context_provider(|| reminders_ui);
-    // A20 — the Board screen and the sidebar's review badge read this; a
+    // A20 — the Board screen and the header's count read this; a
     // missing provider panics at runtime.
     use_context_provider(|| board_ui);
     use_context_provider(|| secrets_ui);
@@ -1208,9 +1054,6 @@ fn App() -> Element {
     use_context_provider(|| missions);
     use_context_provider(|| running_overlay);
     use_context_provider(|| session);
-    use_context_provider(|| transcript);
-    use_context_provider(|| streaming);
-    use_context_provider(|| gate);
     use_context_provider(|| mission_ui);
     use_context_provider(|| routing);
     // The Guide's page, so an empty screen can link straight to its page
@@ -1220,31 +1063,12 @@ fn App() -> Element {
     // Reflect the theme signal onto `<html data-theme>`.
     use_effect(move || apply_theme(light()));
 
-    // First-run routing: when the profile snapshot says pre-genesis and
-    // the operator hasn't navigated anywhere yet, land on the Create
-    // wizard (its nav entry only exists pre-genesis, so the wizard must
-    // present itself). One-shot — never hijacks later navigation.
-    let mut genesis_routed = use_signal(|| false);
-    use_effect(move || {
-        let pre_genesis = agents()
-            .profile
-            .as_ref()
-            .is_some_and(|p| p.assistant_name_source != "toml");
-        if pre_genesis && !genesis_routed() && view() == View::Command {
-            genesis_routed.set(true);
-            let mut v = view;
-            v.set(View::Onboarding);
-        }
-    });
-
     // /classic retirement — the dedicated Audit screen's own mount query
     // (in `AuditPanel`) can't know the chain's true `total_len` before its
     // first response arrives, so on a chain longer than one page it
     // necessarily asks for the OLDEST page first (from_seq=0), not the
-    // newest — unlike the dashboard's own `mc-audit` tail below,
-    // which self-corrects every poll tick, `AuditPanel`'s query is a
-    // one-shot `use_future` with no ongoing poll (by design — this screen
-    // doesn't need the Command Center's continuous refresh).
+    // newest: `AuditPanel`'s query is a one-shot `use_future` with no
+    // ongoing poll.
     //
     // The actual "was the guess wrong, and by how much" check lives in the
     // "audit-page" response handler below (it alone knows, atomically, both
@@ -1274,19 +1098,17 @@ fn App() -> Element {
         }
     });
 
-    // Live poll: mission feed + the newest audit tail (for the first-visit
-    // check), every interval. The audit window self-corrects to the newest
-    // entries once `audit_total` is known.
+    // Live poll: missions, routines and notifications, every interval.
     use_future(move || async move {
         loop {
+            // Nothing piles up for a connection that isn't there.
+            if !connected() {
+                TimeoutFuture::new(200).await;
+                continue;
+            }
             ws.send(FrontendMessage::Query {
                 id: "mc-poll".to_string(),
                 payload: QueryPayload::TeamMissionList,
-            });
-            let from_seq = dashboard().audit_total.saturating_sub(AUDIT_FEED_N as u64);
-            ws.send(FrontendMessage::Query {
-                id: "mc-audit".to_string(),
-                payload: QueryPayload::ListAuditEntries { from_seq, limit: AUDIT_FEED_N },
             });
             // Vitrine final sweep — routines have live-changing fields
             // (last-fired / next-fire move as crons tick), so the
@@ -1319,26 +1141,42 @@ fn App() -> Element {
         }
     });
 
-    // Command Center — the briefing walks the recent audit chain, so it
-    // refreshes every 10 s (and right after each card action), not on the
-    // 1.5 s live poll.
+    // The Line looks around every 3 s, on every screen: the header counts
+    // what waits there.
     use_future(move || async move {
+        let mut line = line;
         loop {
-            if view() == View::Command && connected() {
-                ws.send(command_center::briefing_query());
+            for q in line.write().look(web_time::Instant::now()) {
+                ws.send(q);
             }
-            TimeoutFuture::new(10_000).await;
+            TimeoutFuture::new(3_000).await;
+        }
+    });
+    // The now line's clock, and how long things have been running.
+    use_future(move || async move {
+        let mut line = line;
+        loop {
+            line.write().tick(&clock(), web_time::Instant::now());
+            TimeoutFuture::new(1_000).await;
+        }
+    });
+    // Looking at the notifications is what makes them seen.
+    use_effect(move || {
+        let mut notifications = notifications;
+        let newest = notifications().history.iter().map(|e| e.seq).max().unwrap_or(0);
+        if view() == View::Notifications && notifications.peek().last_seen_seq < newest {
+            notifications.write().last_seen_seq = newest;
         }
     });
     // A20 — the Board refreshes every 5 s while open; elsewhere every 30 s so
-    // the sidebar's review badge stays roughly current.
+    // the header's count stays roughly current.
     use_future(move || async move {
         let mut tick: u32 = 0;
         loop {
             if connected() && (view() == View::Board || tick % 6 == 0) {
                 ws.send(board_view::snapshot_query());
             }
-            // Field notes: the sidebar badge and the chat banner read the queue.
+            // Field notes: the header's count reads the queue.
             if connected() && (view() == View::FieldNotes || tick % 6 == 0) {
                 ws.send(field_notes_view::list_query());
             }
@@ -1346,14 +1184,6 @@ fn App() -> Element {
             TimeoutFuture::new(5_000).await;
         }
     });
-    // ...and at once on opening the Command Center (or on reconnecting while
-    // it is open), so the page doesn't wait for the next tick.
-    use_effect(move || {
-        if view() == View::Command && connected() {
-            ws.send(command_center::briefing_query());
-        }
-    });
-
     // One-shot: the agent profile + a chain integrity check for the dashboard.
     use_future(move || async move {
         ws.send(FrontendMessage::Query {
@@ -1381,68 +1211,77 @@ fn App() -> Element {
             id: "mc-learning".to_string(),
             payload: QueryPayload::GetLearningInsights { window_secs: None },
         });
-        // Routing visibility B4 — whether routing is on, for the status bar.
+        // Routing visibility B4 — whether routing is on, for the header.
         ws.send(routing_status_query(None));
     });
 
-    let title = match view() {
-        View::Command => "Command Center",
-        View::Missions => "Missions",
-        View::MissionControl => "Mission Control",
-        View::Schedules => "Schedules",
-        View::Notifications => "Notifications",
-        View::Chat => "Chat",
-        View::Memory => "Memory",
-        View::Wiki => "Knowledge Wiki",
-        View::Lattice => "Knowledge Graph",
-        View::Skills => "Skills",
-        View::Settings => "Settings",
-        View::Agents => "Agents",
-        View::Teams => "Teams",
-        View::Documents => "Documents",
-        View::Gallery => "Gallery",
-        View::Mcp => "MCP Servers",
-        View::Tools => "Tools",
-        View::Models => "Models",
-        View::Voice => "Voice",
-        View::Guide => "Guide",
-        View::Onboarding => "Create your agent",
-        View::Audit => "Audit",
-        View::Sessions => "Sessions",
-        View::Loop => "Autonomous Loop",
-        View::Reminders => "Reminders",
-        View::Board => "Board",
-        View::Secrets => "Secrets",
-        View::FieldNotes => "Field notes",
-        View::Playbooks => "Playbooks",
+    let waiting = places::Waiting {
+        line: line.read().desk.board.line.held().len(),
+        board: board_view::review_count(&board_ui().snapshot),
+        notes: field_notes_view::queue_count(&field_notes_ui().notebook),
+        unseen: {
+            let n = notifications();
+            n.history.iter().filter(|e| e.seq > n.last_seen_seq).count()
+        },
     };
+    let facts = places::Facts {
+        model: routing::StatusModel::from_state(
+            routing().routed.as_ref(),
+            routing().status.as_ref().map(|s| s.enabled),
+        ),
+        chain_ok: dashboard().chain_ok,
+        instance: server_info().instance.clone(),
+        not_set_up: dashboard().not_set_up,
+    };
+    let on_the_line = matches!(view(), View::Command | View::Chat);
 
     rsx! {
         document::Title { {studio_title(server_info().instance.as_deref())} }
         document::Link { rel: "icon", href: FAVICON }
-        document::Stylesheet { href: STITCH_CSS }
+        document::Stylesheet { href: STUDIO_CSS }
         style { {font_faces()} }
-        div { class: if nav_open() { "app nav-open" } else { "app" },
-            // Keyboard a11y: first focusable element jumps past the nav.
-            a { class: "skip-link", href: "#main-content", "Skip to content" }
-            Sidebar { view, nav_open }
-            // Mobile-only scrim behind the open drawer; tap to dismiss.
-            div { class: "nav-backdrop", onclick: move |_| nav_open.set(false) }
+        div { class: if on_the_line { "app on-line" } else { "app" },
+            // The first thing the keyboard reaches jumps past the header.
+            a { class: "skip-link", href: "#main-content",
+                onclick: move |e: MouseEvent| {
+                    // The address names the screen, so move there by hand.
+                    e.prevent_default();
+                    use wasm_bindgen::JsCast;
+                    if let Some(main) = web_sys::window()
+                        .and_then(|w| w.document())
+                        .and_then(|d| d.get_element_by_id("main-content"))
+                        .and_then(|m| m.dyn_into::<web_sys::HtmlElement>().ok())
+                    {
+                        let _ = main.focus();
+                    }
+                },
+                "Skip to content"
+            }
+            places::Header { view, light, today: today(), waiting, facts,
+                help: move |_| {
+                    let (mut view, mut guide_page) = (view, guide_page);
+                    guide_page.set(guide_page_for(view()));
+                    view.set(View::Guide);
+                },
+                search: move |_| {
+                    let mut palette_open = palette_open;
+                    palette_open.set(true);
+                },
+            }
             div { class: "main",
                 if !connected() {
-                    div {
-                        style: "position:sticky;top:0;z-index:1000;background:var(--danger, #b91c1c);color:#fff;text-align:center;padding:6px 12px;font-size:13px;letter-spacing:0.02em;",
-                        role: "alert",
-                        "Connection to the agent lost — reconnecting…"
+                    p { class: "shell-notice bad", role: "alert",
+                        "The connection to Aivyx PA is lost. Trying again."
                     }
                 }
-                if let Some(name) = server_info().instance.clone() {
-                    div { class: "notice info instance-badge", role: "status",
-                        "Instance: {name}"
+                if dashboard().chain_ok == Some(false) {
+                    p { class: "shell-notice bad", role: "alert",
+                        "The record of what was done was altered outside Aivyx PA. "
+                        a { href: "#audit", "Look at the record" }
                     }
                 }
                 if server_info().update_available {
-                    div { class: "notice info reload-hint", role: "status",
+                    div { class: "shell-notice", role: "status",
                         // POLISH_WAVES.md sub-project 6 Minor follow-up:
                         // `boot_id` (a fresh random value minted once per
                         // daemon process, compared across reconnects — see
@@ -1452,8 +1291,8 @@ fn App() -> Element {
                         // daemon run` with no code change still changes
                         // `boot_id`. The copy below says what's actually
                         // known, not what's merely likely.
-                        "The daemon has restarted since this page loaded — reload to make sure \
-                         you're running its current version. "
+                        "Aivyx PA has restarted since this page was loaded. Load it again to have \
+                         the version that is running. "
                         button {
                             class: "btn btn-primary btn-xs",
                             onclick: move |_| {
@@ -1461,7 +1300,7 @@ fn App() -> Element {
                                     let _ = w.location().reload();
                                 }
                             },
-                            "Reload"
+                            "Load again"
                         }
                         button {
                             class: "btn btn-glass btn-xs",
@@ -1480,19 +1319,15 @@ fn App() -> Element {
                         }
                     }
                 }
-                Topbar { title, light, nav_open, view, guide_page }
-                main { class: "view fade-in", id: "main-content", tabindex: "-1",
+                main { class: "view", id: "main-content", tabindex: "-1",
                     match view() {
-                        View::Command => rsx! {
-                            CommandPanel { missions: missions(), dashboard: dashboard(), connected: connected(), view }
-                        },
+                        View::Command | View::Chat => rsx! { line_view::LinePanel {} },
                         View::Missions => rsx! { MissionsPanel { missions: missions() } },
                         View::MissionControl => rsx! {
                             MissionControlPanel { missions: missions(), selected_mission }
                         },
                         View::Schedules => rsx! { SchedulesPanel {} },
                         View::Notifications => rsx! { NotificationsPanel {} },
-                        View::Chat => rsx! { ChatPanel {} },
                         View::Memory => rsx! { MemoryPanel {} },
                         View::Wiki => rsx! { WikiPanel {} },
                         View::Lattice => rsx! { LatticePanel {} },
@@ -1519,14 +1354,6 @@ fn App() -> Element {
                     }
                 }
             }
-            StatusBar {
-                connected: connected(),
-                agent_name: dashboard().assistant_name.clone().unwrap_or_default(),
-                model: routing::StatusModel::from_state(
-                    routing().routed.as_ref(),
-                    routing().status.as_ref().map(|s| s.enabled),
-                ),
-            }
             if palette_open() {
                 CommandPalette { view, open: palette_open }
             }
@@ -1540,20 +1367,14 @@ fn App() -> Element {
 fn CommandPalette(view: Signal<View>, open: Signal<bool>) -> Element {
     let mut query = use_signal(String::new);
     let mut selected = use_signal(|| 0usize);
-    // Post-genesis the Create wizard leaves the jump list too (it
-    // mirrors the sidebar — operator nav-cleanup ask, 2026-07-06).
-    let agents = use_context::<Signal<AgentsState>>();
-    let genesis_done = agents()
-        .profile
-        .as_ref()
-        .map(|p| p.assistant_name_source == "toml")
-        .unwrap_or(true);
+    // The Create wizard is only offered until the assistant has a name.
+    let set_up = !use_context::<Signal<Dashboard>>()().not_set_up;
 
     // The filtered screen list (case-insensitive label contains).
     let q = query().to_lowercase();
     let results: Vec<View> = View::ALL
         .into_iter()
-        .filter(|v| !(genesis_done && *v == View::Onboarding))
+        .filter(|v| !(set_up && *v == View::Onboarding))
         .filter(|v| q.is_empty() || v.label().to_lowercase().contains(&q))
         .collect();
     let sel = selected().min(results.len().saturating_sub(1));
@@ -1605,251 +1426,22 @@ fn CommandPalette(view: Signal<View>, open: Signal<bool>) -> Element {
     }
 }
 
-// ---------------------------------------------------------------------------
-// App shell — Sidebar / Topbar / StatusBar
-// ---------------------------------------------------------------------------
-
-/// One sidebar nav entry: its icon, label, and the view it opens.
-type NavEntry = (Asset, &'static str, View);
-
-/// A nav entry that may carry nested entries (Missions → Mission Control,
-/// Memory → Wiki and Graph), shown when its group is open.
-struct NavNode {
-    entry: NavEntry,
-    /// The `nav_state` key that opens the children, and the children.
-    children: Option<(&'static str, Vec<NavEntry>)>,
+/// "10:42", in this browser's time.
+fn clock() -> String {
+    let now = js_sys::Date::new_0();
+    format!("{:02}:{:02}", now.get_hours(), now.get_minutes())
 }
 
-impl NavNode {
-    fn leaf(entry: NavEntry) -> Self {
-        NavNode { entry, children: None }
-    }
-}
-
-/// UX audit S4 — the sidebar is grouped so it fits a normal window: Mission
-/// Control sits under Missions, Wiki and Graph under Memory, rarely used
-/// screens under a collapsed "More", and Guide and Settings are pinned at
-/// the bottom. Which groups are open is remembered per browser
-/// (`nav_state`); a group opens by itself when you land on one of its
-/// screens.
-#[component]
-fn Sidebar(view: Signal<View>, nav_open: Signal<bool>) -> Element {
-    // Operator ask (2026-07-06): the Create wizard is a pre-genesis
-    // surface — once an agent exists (an operator-declared Profile),
-    // the nav entry is dead weight; editing lives in Agents/Settings.
-    // While the snapshot is loading we assume post-genesis (the common
-    // case) so the entry doesn't flash in and out.
-    let agents = use_context::<Signal<AgentsState>>();
-    let genesis_done = agents()
-        .profile
-        .as_ref()
-        .map(|p| p.assistant_name_source == "toml")
-        .unwrap_or(true);
-    let mut open_groups = use_signal(nav_state::load);
-    // A20 — tasks waiting for review, shown on the Board entry.
-    let review_badge = board_view::review_count(&use_context::<Signal<board_view::BoardUi>>()().snapshot);
-    let notes_badge = field_notes_view::queue_count(&use_context::<Signal<field_notes_view::FieldNotesUi>>()().notebook);
-
-    // Landing on a nested screen (from the palette, a link or the URL)
-    // opens its group, so the active item is always visible.
-    use_effect(move || {
-        if let Some(group) = nav_state::group_of(view().slug())
-            && !open_groups.peek().contains(group)
-        {
-            open_groups.write().insert(group.to_string());
-            nav_state::save(&open_groups.peek());
-        }
-    });
-
-    // Keep the active item in sight when the nav scrolls (an open "More"
-    // runs past the fold at laptop heights). Deferred a tick so a group
-    // that just opened is already in the DOM.
-    use_effect(move || {
-        let _ = view();
-        let _ = open_groups();
-        spawn(async move {
-            TimeoutFuture::new(50).await;
-            if let Some(item) = web_sys::window()
-                .and_then(|w| w.document())
-                .and_then(|d| d.query_selector(".sidebar-nav .nav-item.active").ok().flatten())
-            {
-                item.scroll_into_view_with_bool(false);
-            }
-        });
-    });
-
-    let mut agent_group: Vec<NavNode> = Vec::new();
-    if !genesis_done {
-        agent_group.push(NavNode::leaf((ICON_CREATE, "Create", View::Onboarding)));
-    }
-    agent_group.extend([
-        NavNode::leaf((ICON_AGENTS, "Agents", View::Agents)),
-        NavNode::leaf((ICON_SKILLS, "Skills", View::Skills)),
-        NavNode::leaf((ICON_TEAMS, "Teams", View::Teams)),
-    ]);
-    let groups: Vec<(&'static str, Vec<NavNode>)> = vec![
-        ("", vec![NavNode::leaf((ICON_COMMAND, "Command", View::Command))]),
-        (
-            "Workspace",
-            vec![
-                NavNode::leaf((ICON_CHAT, "Chat", View::Chat)),
-                NavNode {
-                    entry: (ICON_MISSIONS, "Missions", View::Missions),
-                    children: Some((
-                        nav_state::MISSIONS,
-                        vec![
-                            (ICON_MISSION_CONTROL, "Mission Control", View::MissionControl),
-                            (ICON_BOARD, "Board", View::Board),
-                        ],
-                    )),
-                },
-                NavNode::leaf((ICON_SCHEDULES, "Schedules", View::Schedules)),
-            ],
-        ),
-        (
-            "Knowledge",
-            vec![NavNode {
-                entry: (ICON_MEMORY, "Memory", View::Memory),
-                children: Some((
-                    nav_state::MEMORY,
-                    vec![(ICON_WIKI, "Wiki", View::Wiki), (ICON_GRAPH, "Graph", View::Lattice)],
-                )),
-            }],
-        ),
-        ("Agent", agent_group),
-        (
-            "System",
-            vec![
-                NavNode::leaf((ICON_DOCUMENTS, "Documents", View::Documents)),
-                NavNode::leaf((ICON_AUDIT, "Audit", View::Audit)),
-                NavNode::leaf((ICON_NOTIFICATIONS, "Notifications", View::Notifications)),
-                NavNode::leaf((ICON_LOOP, "Loop", View::Loop)),
-                NavNode::leaf((ICON_REMINDERS, "Reminders", View::Reminders)),
-                NavNode::leaf((ICON_MODELS, "Models", View::Models)),
-            ],
-        ),
+/// "Saturday 26 December".
+fn today() -> String {
+    const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const MONTHS: [&str; 12] = [
+        "January", "February", "March", "April", "May", "June", "July", "August", "September",
+        "October", "November", "December",
     ];
-    let more: Vec<NavEntry> = vec![
-        (ICON_GALLERY, "Gallery", View::Gallery),
-        (ICON_VOICE, "Voice", View::Voice),
-        (ICON_SESSIONS, "Sessions", View::Sessions),
-        (ICON_PLUGINS, "MCP", View::Mcp),
-        (ICON_TOOLS, "Tools", View::Tools),
-    ];
-    let pinned: Vec<NavEntry> = vec![
-        (ICON_GUIDE, "Guide", View::Guide),
-        (ICON_SETTINGS, "Settings", View::Settings),
-        (ICON_SECURITY, "Secrets", View::Secrets),
-        (ICON_DOCUMENTS, "Field notes", View::FieldNotes),
-        (ICON_TOOLS, "Playbooks", View::Playbooks),
-    ];
-    let more_open = open_groups().contains(nav_state::MORE);
-    let mut toggle = move |key: &'static str| {
-        {
-            let mut g = open_groups.write();
-            if !g.remove(key) {
-                g.insert(key.to_string());
-            }
-        }
-        nav_state::save(&open_groups.peek());
-    };
-
-    rsx! {
-        aside { class: "sidebar",
-            div { class: "brand-lockup",
-                img { src: LOGOMARK, alt: "Aivyx PA" }
-                span { class: "wordmark", "AIVYX PA" }
-            }
-            nav { class: "sidebar-nav", "aria-label": "Primary",
-                for (header, nodes) in groups {
-                    if !header.is_empty() {
-                        div { class: "nav-section label-tech", "{header}" }
-                    }
-                    for NavNode { entry: (icon, label, v), children } in nodes {
-                        match children {
-                            None => rsx! {
-                                NavItem { icon, label, active: view() == v,
-                                    onclick: move |_| { view.set(v); nav_open.set(false); } }
-                            },
-                            Some((key, kids)) => {
-                                let is_open = open_groups().contains(key);
-                                rsx! {
-                                    div { class: "nav-row",
-                                        NavItem { icon, label, active: view() == v, badge: if v == View::Missions { review_badge } else { 0 },
-                                            onclick: move |_| { view.set(v); nav_open.set(false); } }
-                                        button {
-                                            class: if is_open { "nav-caret open" } else { "nav-caret" },
-                                            "aria-expanded": if is_open { "true" } else { "false" },
-                                            "aria-label": if is_open { format!("Hide the screens under {label}") } else { format!("Show the screens under {label}") },
-                                            title: if is_open { "Hide" } else { "Show more" },
-                                            onclick: move |_| toggle(key),
-                                            span { class: "chevron" }
-                                        }
-                                    }
-                                    if is_open {
-                                        div { class: "nav-children",
-                                            for (icon, label, v) in kids {
-                                                NavItem { icon, label, active: view() == v,
-                                                    badge: if v == View::Board { review_badge } else { 0 },
-                                                    onclick: move |_| { view.set(v); nav_open.set(false); } }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                button {
-                    class: "nav-section nav-more label-tech",
-                    "aria-expanded": if more_open { "true" } else { "false" },
-                    onclick: move |_| toggle(nav_state::MORE),
-                    "More"
-                    span { class: if more_open { "chevron open" } else { "chevron" } }
-                }
-                if more_open {
-                    for (icon, label, v) in more {
-                        NavItem { icon, label, active: view() == v,
-                            onclick: move |_| { view.set(v); nav_open.set(false); } }
-                    }
-                }
-            }
-            div { class: "sidebar-pinned",
-                for (icon, label, v) in pinned {
-                    NavItem { icon, label, active: view() == v,
-                        badge: if v == View::FieldNotes { notes_badge } else { 0 },
-                        onclick: move |_| { view.set(v); nav_open.set(false); } }
-                }
-            }
-        }
-    }
-}
-
-#[component]
-fn NavItem(
-    icon: Asset,
-    label: &'static str,
-    active: bool,
-    #[props(default = 0)] badge: usize,
-    onclick: EventHandler<MouseEvent>,
-) -> Element {
-    rsx! {
-        button {
-            class: if active { "nav-item active" } else { "nav-item" },
-            "aria-current": if active { "page" } else { "false" },
-            onclick: move |e| onclick.call(e),
-            span { class: "ico", style: "--ico: url({icon})" }
-            "{label}"
-            if badge > 0 {
-                span {
-                    class: "badge",
-                    "aria-label": "{badge} waiting for review",
-                    style: "margin-left:auto; min-width:16px; height:16px; border-radius:8px; background:var(--danger, #b91c1c); color:#fff; font-size:10px; line-height:16px; text-align:center; padding:0 4px;",
-                    if badge > 9 { "9+" } else { "{badge}" }
-                }
-            }
-        }
-    }
+    let now = js_sys::Date::new_0();
+    let day = DAYS[now.get_day() as usize % 7];
+    format!("{day} {} {}", now.get_date(), MONTHS[now.get_month() as usize % 12])
 }
 
 /// The Guide screen — a page list plus the rendered markdown body. Pure static
@@ -1869,7 +1461,7 @@ fn GuidePanel(page: Signal<usize>) -> Element {
     use dioxus::web::WebEventExt;
     use wasm_bindgen::JsCast;
 
-    // The current page is shared (App-owned) so the topbar "?" help button can
+    // The current page is shared (App-owned) so Help can
     // open the Guide directly to the page relevant to the screen you were on.
     let mut selected = page;
     let body_html = use_memo(move || {
@@ -1912,83 +1504,11 @@ fn GuidePanel(page: Signal<usize>) -> Element {
     }
 }
 
-#[component]
-fn Topbar(
-    title: &'static str,
-    light: Signal<bool>,
-    nav_open: Signal<bool>,
-    mut view: Signal<View>,
-    mut guide_page: Signal<usize>,
-) -> Element {
-    // Chapter Herald — the unseen count is purely client-side: every
-    // history entry with a seq newer than the last time the operator
-    // opened the Notifications screen. Resets to 0 the moment they
-    // visit it (below), same "badge clears on view" convention as
-    // any notification center.
-    let mut notifications = use_context::<Signal<NotificationsState>>();
-    let unseen = {
-        let n = notifications();
-        n.history.iter().filter(|e| e.seq > n.last_seen_seq).count()
-    };
-    rsx! {
-        header { class: "topbar",
-            // Hamburger — CSS shows it only below the shell breakpoint.
-            button {
-                class: "icon-btn nav-toggle",
-                "aria-label": "Toggle navigation",
-                onclick: move |_| nav_open.toggle(),
-                span { class: "hamburger" }
-            }
-            span { class: "title", "{title}" }
-            div { class: "spacer" }
-            // Daemon connection status lives in the status bar (footer) as the
-            // single source — the topbar no longer duplicates it.
-            // Contextual help: open the Guide to the page for the current screen.
-            button {
-                class: "icon-btn",
-                title: "Help for this screen",
-                "aria-label": "Open the guide for this screen",
-                onclick: move |_| {
-                    guide_page.set(guide_page_for(view()));
-                    view.set(View::Guide);
-                },
-                span { class: "ico", style: "--ico: url({ICON_GUIDE})" }
-            }
-            button {
-                class: "icon-btn notify-bell",
-                style: "position:relative;",
-                title: "Notifications",
-                "aria-label": if unseen > 0 { format!("{unseen} unread notifications") } else { "Notifications".to_string() },
-                onclick: move |_| {
-                    let max_seq = notifications().history.iter().map(|e| e.seq).max().unwrap_or(0);
-                    notifications.write().last_seen_seq = max_seq;
-                    view.set(View::Notifications);
-                },
-                span { class: "ico", style: "--ico: url({ICON_NOTIFICATIONS})" }
-                if unseen > 0 {
-                    span {
-                        class: "badge",
-                        style: "position:absolute; top:2px; right:2px; min-width:14px; height:14px; border-radius:7px; background:var(--danger, #b91c1c); border: 1px solid var(--color-primary); color:#fff; font-size:9px; line-height:14px; text-align:center; padding:0 3px;",
-                        if unseen > 9 { "9+" } else { "{unseen}" }
-                    }
-                }
-            }
-            button {
-                class: "icon-btn",
-                title: "Toggle theme",
-                "aria-label": "Toggle light/dark theme",
-                onclick: move |_| light.toggle(),
-                span { class: "ico", style: "--ico: url({ICON_THEME})" }
-            }
-        }
-    }
-}
-
 /// Map a screen to the most relevant end-user guide page (index into
-/// [`guide::PAGES`]) for the topbar "?" help button.
+/// [`guide::PAGES`]) for Help.
 fn guide_page_for(v: View) -> usize {
     let id = match v {
-        View::Chat | View::Missions => "chat-and-missions",
+        View::Command | View::Chat | View::Missions => "chat-and-missions",
         View::Board => "board",
         View::Secrets => "access-and-settings",
         View::FieldNotes => "access-and-settings",
@@ -2016,133 +1536,6 @@ mod guide_page_tests {
         assert_eq!(guide::PAGES[guide_page_for(View::Board)].id, "board");
         assert_eq!(guide::PAGES[guide_page_for(View::Missions)].id, "chat-and-missions");
         assert_eq!(guide::PAGES[guide_page_for(View::Playbooks)].id, "playbooks");
-    }
-}
-
-#[component]
-fn StatusBar(connected: bool, agent_name: String, model: routing::StatusModel) -> Element {
-    // Vitrine final sweep (2026-07-05): this segment was a hardcoded
-    // "AGENT · NONAGON" literal — the one static datum in the shell.
-    // It now shows the RUNNING agent's name from the dashboard profile
-    // snapshot (empty until the first snapshot arrives).
-    let agent = if agent_name.trim().is_empty() {
-        "AGENT · —".to_string()
-    } else {
-        format!("AGENT · {}", agent_name.to_uppercase())
-    };
-    rsx! {
-        footer { class: "statusbar label-tech",
-            div { class: if connected { "seg live" } else { "seg" },
-                span { class: "dot" }
-                if connected { "DAEMON · CONNECTED" } else { "DAEMON · OFFLINE" }
-            }
-            div { class: "seg seg-mid", "{agent}" }
-            // Routing visibility B4 — the model the router last chose for
-            // this conversation, its reason in the tooltip.
-            div { class: "seg seg-model", title: "{model.tooltip()}",
-                match &model {
-                    routing::StatusModel::Routed { model: id, .. } => rsx! {
-                        "MODEL · "
-                        span { class: "model-id", {routing::short_model_name(id)} }
-                    },
-                    routing::StatusModel::NoneYet => rsx! { "MODEL · —" },
-                    routing::StatusModel::Off => rsx! { "ROUTING OFF" },
-                }
-            }
-            div { class: "seg seg-ver", {format!("AIVYX PA · v{}", env!("CARGO_PKG_VERSION"))} }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Command Center — the home screen (a logbook; see `command_center`)
-// ---------------------------------------------------------------------------
-
-#[component]
-fn CommandPanel(
-    missions: Vec<TeamMissionView>,
-    dashboard: Dashboard,
-    connected: bool,
-    view: Signal<View>,
-) -> Element {
-    // Until the first dashboard snapshot arrives, show a skeleton instead of
-    // flashing placeholder values (which then pop to real ones on load).
-    if !dashboard.loaded {
-        return rsx! { CommandSkeleton {} };
-    }
-    let first_visit = missions.is_empty() && nothing_has_happened_yet(&dashboard);
-    let name = dashboard
-        .assistant_name
-        .clone()
-        .unwrap_or_else(|| "your assistant".to_string());
-    rsx! {
-        command_center::Logbook { dashboard, connected, view, first_visit, name }
-    }
-}
-
-/// No conversation or task has run yet: the audit feed holds the whole
-/// chain (so nothing older is hiding) and none of it is a turn. Setup
-/// writes a few entries of its own (persona, settings), which don't count.
-fn nothing_has_happened_yet(dashboard: &Dashboard) -> bool {
-    dashboard.audit_total <= u64::from(AUDIT_FEED_N)
-        && !dashboard
-            .audit_entries
-            .iter()
-            .any(|e| e.event_type == "TurnStarted" || e.event_type == "TurnEnded")
-}
-
-#[cfg(test)]
-mod first_visit_tests {
-    use super::*;
-
-    fn entry(event_type: &str) -> AuditEntrySummary {
-        AuditEntrySummary {
-            seq: 0,
-            appended_at_unix_ms: 0,
-            event_type: event_type.into(),
-            event: serde_json::Value::Null,
-            mac_hex: String::new(),
-        }
-    }
-
-    #[test]
-    fn setup_entries_alone_still_count_as_a_first_visit() {
-        let d = Dashboard {
-            audit_entries: vec![entry("PersonaSeeded"), entry("ConfigChanged")],
-            audit_total: 2,
-            ..Default::default()
-        };
-        assert!(nothing_has_happened_yet(&d));
-    }
-
-    #[test]
-    fn a_turn_or_a_longer_chain_means_it_has_been_used() {
-        let d = Dashboard {
-            audit_entries: vec![entry("PersonaSeeded"), entry("TurnStarted")],
-            audit_total: 2,
-            ..Default::default()
-        };
-        assert!(!nothing_has_happened_yet(&d));
-        let d = Dashboard {
-            audit_entries: vec![entry("ConfigChanged")],
-            audit_total: u64::from(AUDIT_FEED_N) + 1,
-            ..Default::default()
-        };
-        assert!(!nothing_has_happened_yet(&d));
-    }
-}
-
-/// Loading skeleton for the Command Center — the instrument strip and three
-/// quiet bars, so swapping in live data doesn't shift the page.
-#[component]
-fn CommandSkeleton() -> Element {
-    rsx! {
-        div { class: "cc-page",
-            div { class: "cc-strip skeleton", "\u{00a0}" }
-            div { class: "skeleton cc-skel-line wide" }
-            div { class: "skeleton cc-skel-line" }
-            div { class: "skeleton cc-skel-line" }
-        }
     }
 }
 
@@ -4455,162 +3848,26 @@ fn SpecialistDrillIn(node: MissionGraphNode, roster: TeamConfig, mission: TeamMi
     }
 }
 
-// ---------------------------------------------------------------------------
-// Chat view — the terminal look
-// ---------------------------------------------------------------------------
-
-/// Example first messages on an empty Chat: a click fills the box (it
-/// doesn't send), so the operator sees what they're asking before asking.
-const CHAT_SUGGESTIONS: [&str; 3] = [
-    "What can you help me with?",
-    "Remember that I prefer short answers.",
-    "Make a file with my to-dos for this week.",
-];
-
+/// A reply that needs a less trusted endpoint: the model, why and how much
+/// it would send, with a button to allow it and one to send the message
+/// again.
 #[component]
-fn ChatPanel() -> Element {
+fn ConsentCard(info: ConsentInfo, state: ConsentState) -> Element {
     let ws = use_context::<Sender>();
     let session = use_context::<Signal<Option<String>>>();
-    let mut transcript = use_context::<Signal<Vec<ChatLine>>>();
-    let streaming = use_context::<Signal<String>>();
-    let gate = use_context::<Signal<Option<GateInfo>>>();
-    let pending_approval = use_context::<Signal<Option<PendingApproval>>>();
+    let mut line = use_context::<Signal<line_state::LineUi>>();
     let mut routing = use_context::<Signal<RoutingUi>>();
-    let mut input = use_signal(String::new);
-    let ready = session().is_some();
-    let live_card = routing().consent_line;
-    let notes_waiting = field_notes_view::queue_count(&use_context::<Signal<field_notes_view::FieldNotesUi>>()().notebook);
-    let mut chat_view = use_context::<Signal<View>>();
-    let assistant_name = use_context::<Signal<Dashboard>>()()
-        .assistant_name
-        .unwrap_or_else(|| "your assistant".to_string());
-
-    rsx! {
-        div { class: "chat",
-            if let Some(banner) = field_notes_view::banner_text(notes_waiting) {
-                div { class: "notice info", role: "status",
-                    "{banner} — "
-                    button { class: "btn-ghost", onclick: move |_| chat_view.set(View::FieldNotes), "review" }
-                }
-            }
-            div { class: "transcript",
-                for (i, line) in transcript().iter().enumerate() {
-                    if let Some(info) = line.consent.clone() {
-                        ConsentCard { info, live: live_card == Some(i) }
-                    } else {
-                        div { class: "{line.class()}", "{line.text}" }
-                    }
-                }
-                if !streaming().is_empty() {
-                    div { class: "line asst streaming", "{streaming}" }
-                }
-                if transcript().is_empty() && streaming().is_empty() {
-                    div { class: "chat-empty",
-                        h3 { "Say hi to {assistant_name}" }
-                        p { class: "muted",
-                            "Ask a question or give it something to do — it remembers what you "
-                            "tell it, keeps notes, searches the web and works with files in its folder. "
-                            "Before deleting or overwriting a file, it asks you."
-                        }
-                        div { class: "chat-suggestions",
-                            for suggestion in CHAT_SUGGESTIONS {
-                                button {
-                                    class: "btn ghost",
-                                    onclick: move |_| input.set(suggestion.to_string()),
-                                    "{suggestion}"
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(p) = pending_approval() {
-                ApprovalCard { p }
-            }
-            if let Some(g) = gate() {
-                GatePrompt { gate: g }
-            } else {
-                div { class: "composer",
-                    input {
-                        class: "input",
-                        "aria-label": "Message",
-                        placeholder: if ready { "message…" } else { "connecting…" },
-                        disabled: !ready,
-                        value: "{input}",
-                        oninput: move |e| input.set(e.value()),
-                        onkeydown: move |e| {
-                            if e.key() == Key::Enter
-                                && let Some(sid) = session() {
-                                let text = input().trim().to_string();
-                                if !text.is_empty() {
-                                    transcript.write().push(ChatLine::operator(text.clone()));
-                                    // A new message retires the live consent card, and — if the
-                                    // last turn asked for consent but never got a TurnComplete
-                                    // (e.g. the operator moved on without answering) — clears the
-                                    // stale flag so it can't suppress this new turn's outcome line.
-                                    let mut r = routing.write();
-                                    r.consent_line = None;
-                                    r.consent_this_turn = false;
-                                    drop(r);
-                                    ws.send(submit_query(sid, text));
-                                    input.set(String::new());
-                                }
-                            }
-                        },
-                    }
-                    button {
-                        class: "btn btn-primary",
-                        disabled: !ready,
-                        onclick: move |_| {
-                            if let Some(sid) = session() {
-                                let text = input().trim().to_string();
-                                if !text.is_empty() {
-                                    transcript.write().push(ChatLine::operator(text.clone()));
-                                    // A new message retires the live consent card, and clears any
-                                    // stale consent-this-turn flag — see the Enter handler above.
-                                    let mut r = routing.write();
-                                    r.consent_line = None;
-                                    r.consent_this_turn = false;
-                                    drop(r);
-                                    ws.send(submit_query(sid, text));
-                                    input.set(String::new());
-                                }
-                            }
-                        },
-                        "Send"
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Routing visibility B4 — a shared-consent request in the Chat transcript:
-/// the model, why, and the token estimate, with "Allow for this
-/// conversation" (`AllowSharedEscalation`) and, once allowed, "Resend" (the
-/// last message again). Only the latest card (`live`) has buttons; an
-/// older one stays as a record.
-#[component]
-fn ConsentCard(info: ConsentInfo, live: bool) -> Element {
-    let ws = use_context::<Sender>();
-    let session = use_context::<Signal<Option<String>>>();
-    let mut transcript = use_context::<Signal<Vec<ChatLine>>>();
-    let mut routing = use_context::<Signal<RoutingUi>>();
-    let state = routing().consent.clone();
+    let asked = info.clone();
     let allow = move |_| {
         if let Some(sid) = session() {
-            routing.write().consent = ConsentState::Allowing;
+            routing.write().consent = Some((asked.clone(), ConsentState::Allowing));
             ws.send(allow_shared_query(sid));
         }
     };
-    // One source for the sentence: routing::consent_parts (also what
-    // ChatLine::consent_card's plain-text `text` field flattens from),
-    // rendered here with the model/endpoint as inline code.
     let parts = routing::consent_parts(&info.model, &info.endpoint, &info.why, info.estimated_tokens);
     rsx! {
-        div { class: "glass-card consent-card", role: "status",
-            span { class: "gate-label", "⚠ less-trusted endpoint: consent needed" }
-            p { class: "consent-text",
+        div { class: "line-notice consent", role: "status",
+            p {
                 for part in parts {
                     match part {
                         routing::ConsentPart::Text(t) => rsx! { "{t}" },
@@ -4619,187 +3876,35 @@ fn ConsentCard(info: ConsentInfo, live: bool) -> Element {
                 }
             }
             if !info.can_allow_here {
-                p { class: "help",
-                    "Only the operator can allow a less-trusted endpoint — from the terminal \
-                     (/allow-shared) or the Studio."
-                }
-            } else if live {
-                div { class: "actions",
+                p { "Only you can allow that, from the terminal or the Studio." }
+            } else {
+                div { class: "answers",
                     match state {
                         ConsentState::Asking => rsx! {
-                            button { class: "btn btn-primary btn-xs", onclick: allow,
-                                "Allow for this conversation"
-                            }
+                            button { class: "answer first", onclick: allow, "Allow for this conversation" }
                         },
                         ConsentState::Allowing => rsx! {
-                            button { class: "btn btn-primary btn-xs", disabled: true, "Allowing…" }
+                            button { class: "answer first", disabled: true, "Allowing" }
                         },
                         ConsentState::Allowed => rsx! {
-                            span { class: "notice ok", "Allowed for this conversation until the page reloads or the daemon restarts." }
+                            span { "Allowed until the page is loaded again or Aivyx PA restarts." }
                             button {
-                                class: "btn btn-glass btn-xs",
+                                class: "answer first",
                                 onclick: move |_| {
-                                    let Some(sid) = session() else { return };
-                                    let Some(text) = last_operator_message(&transcript()) else { return };
-                                    transcript.write().push(ChatLine::operator(text.clone()));
-                                    let mut r = routing.write();
-                                    r.consent_line = None;
-                                    r.consent_this_turn = false;
-                                    drop(r);
-                                    ws.send(submit_query(sid, text));
+                                    routing.write().consent = None;
+                                    for message in line.write().send_again() {
+                                        ws.send(message);
+                                    }
                                 },
-                                "Resend"
+                                "Send the message again"
                             }
                         },
-                        ConsentState::Failed(msg) => rsx! {
-                            span { class: "notice err", "{msg}" }
-                            button { class: "btn btn-primary btn-xs", onclick: allow,
-                                "Allow for this conversation"
-                            }
+                        ConsentState::Failed(why) => rsx! {
+                            span { class: "trouble", "{why}" }
+                            button { class: "answer first", onclick: allow, "Try again" }
                         },
                     }
                 }
-            }
-        }
-    }
-}
-
-/// A chat tool call waiting for Approve / Deny.
-#[derive(Clone, PartialEq)]
-struct PendingApproval {
-    request_id: String,
-    summary: String,
-    reason: String,
-    input: serde_json::Value,
-    expires_at_ms: f64,
-}
-
-/// The arguments as the card shows them: every argument, short ones first
-/// (recipients before a long body), a long value cut with a count of what is
-/// hidden. The full text is one click away (audit P4).
-fn approval_args_preview(input: &serde_json::Value) -> aivyx_ipc::display::Described {
-    aivyx_ipc::display::describe_args(input, Some(2000))
-}
-
-/// The reason as the card shows it: one line per line (a playbook's plan
-/// has many), each neutralised on its own, as `playbooks_view::display_text`
-/// does.
-fn approval_reason_lines(reason: &str) -> Vec<String> {
-    reason.split('\n').map(aivyx_ipc::display::neutralise).collect()
-}
-
-/// Chat approvals — the paused call, with Approve / Deny. The answer goes to
-/// the daemon, which runs the exact call (or tells the model it was
-/// declined) and continues the turn.
-#[component]
-fn ApprovalCard(p: PendingApproval) -> Element {
-    let ws = use_context::<Sender>();
-    let mut pending = use_context::<Signal<Option<PendingApproval>>>();
-    let mut transcript = use_context::<Signal<Vec<ChatLine>>>();
-    let minutes_left = ((p.expires_at_ms - js_sys::Date::now()) / 60_000.0).ceil().max(0.0);
-    let args = approval_args_preview(&p.input);
-    let full = aivyx_ipc::display::describe_args(&p.input, None).text;
-    let summary_shown = aivyx_ipc::display::neutralise(&p.summary);
-    let reason_lines = approval_reason_lines(&p.reason);
-    let (p_yes, p_no) = (p.clone(), p.clone());
-    rsx! {
-        div { class: "glass-card approval-card",
-            h4 { "⚑ Approval needed — {summary_shown}" }
-            div { class: "muted approval-reason",
-                for line in reason_lines {
-                    div { "{line}" }
-                }
-            }
-            details { open: true,
-                summary { "Arguments" }
-                pre { class: "approval-args", "{args.text}" }
-            }
-            if args.hidden > 0 {
-                details {
-                    summary { "Show everything ({args.hidden} characters were cut)" }
-                    pre { class: "approval-args", "{full}" }
-                }
-            }
-            div { class: "approval-actions",
-                button {
-                    class: "btn",
-                    onclick: move |_| {
-                        ws.send(FrontendMessage::ResolveApproval {
-                            request_id: p_yes.request_id.clone(),
-                            approved: true,
-                            note: None,
-                        });
-                        transcript.write().push(ChatLine::system(format!("✓ approved: {}", p_yes.summary)));
-                        pending.set(None);
-                    },
-                    "Approve"
-                }
-                button {
-                    class: "btn ghost",
-                    onclick: move |_| {
-                        ws.send(FrontendMessage::ResolveApproval {
-                            request_id: p_no.request_id.clone(),
-                            approved: false,
-                            note: None,
-                        });
-                        transcript.write().push(ChatLine::system(format!("✗ declined: {}", p_no.summary)));
-                        pending.set(None);
-                    },
-                    "Deny"
-                }
-                span { class: "label-tech", "answer within {minutes_left} min" }
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod approval_card_tests {
-    #[test]
-    fn the_reason_shows_one_line_per_line_each_neutralised() {
-        let lines = super::approval_reason_lines("Run playbook p (2 steps)\n1. a\n2. b\u{202e}");
-        assert_eq!(lines, ["Run playbook p (2 steps)", "1. a", "2. b\\u{202e}"]);
-        assert_eq!(super::approval_reason_lines("one line"), ["one line"]);
-    }
-
-    #[test]
-    fn args_preview_lists_everything_and_counts_what_it_cuts() {
-        let small = super::approval_args_preview(&serde_json::json!({"path": "todo.md"}));
-        assert!(small.text.contains("path: todo.md"), "{}", small.text);
-        assert_eq!(small.hidden, 0);
-        let big = super::approval_args_preview(
-            &serde_json::json!({"content": "x".repeat(5000), "to": ["a@b.c"]}),
-        );
-        assert!(big.text.starts_with("  to: a@b.c"), "{}", big.text);
-        assert_eq!(big.hidden, 3000);
-        assert!(big.text.contains("3,000 more characters hidden"));
-    }
-}
-
-#[component]
-fn GatePrompt(gate: GateInfo) -> Element {
-    let ws = use_context::<Sender>();
-    let mut gate_sig = use_context::<Signal<Option<GateInfo>>>();
-    let approve = (gate.mission_id.clone(), gate.gate_id.clone());
-    let reject = (gate.mission_id.clone(), gate.gate_id.clone());
-    rsx! {
-        div { class: "glass-card gateprompt",
-            span { class: "gate-label", "⚑ approval needed — {gate.reason}" }
-            button {
-                class: "btn btn-success",
-                onclick: move |_| {
-                    ws.send(resolve_gate_query(approve.0.clone(), approve.1.clone(), true));
-                    gate_sig.set(None);
-                },
-                "Approve"
-            }
-            button {
-                class: "btn btn-ghost-danger",
-                onclick: move |_| {
-                    ws.send(resolve_gate_query(reject.0.clone(), reject.1.clone(), false));
-                    gate_sig.set(None);
-                },
-                "Reject"
             }
         }
     }
@@ -4961,7 +4066,7 @@ fn MemoryPanel() -> Element {
 }
 
 /// The self-learning digest (`GetLearningInsights`, polled as `mc-learning`)
-/// — what used to be the Command Center's Learning panel.
+/// (the Learning panel).
 #[component]
 fn LearningSection(learning: Option<aivyx_ipc::insights::LearningDigest>) -> Element {
     rsx! {
@@ -8354,7 +7459,7 @@ fn OnboardingAccessStep(step: Signal<u8>, view: Signal<View>) -> Element {
                         ws.send(set_access_query(level(), None, true));
                         view.set(View::Command);
                     },
-                    "Finish — go to Command Center"
+                    "Finish and go to the Line"
                 }
             }
         }
@@ -8984,20 +8089,6 @@ fn resume_team_mission_query(mission_id: String) -> FrontendMessage {
     FrontendMessage::Query {
         id: "mc-resume".to_string(),
         payload: QueryPayload::ResumeTeamMission { mission_id },
-    }
-}
-
-fn resolve_gate_query(mission_id: String, gate_id: String, approved: bool) -> FrontendMessage {
-    FrontendMessage::ResolveGate { mission_id, gate_id, approved }
-}
-
-fn submit_query(session_id: String, text: String) -> FrontendMessage {
-    FrontendMessage::SubmitInput {
-        session_id,
-        text,
-        mission_id: None,
-        attachments: Vec::new(),
-        headless: false,
     }
 }
 
@@ -10662,25 +9753,17 @@ async fn ws_task(
     sessions_page: Signal<SessionsState>,
     mut connected: Signal<bool>,
     session: Signal<Option<String>>,
-    transcript: Signal<Vec<ChatLine>>,
-    streaming: Signal<String>,
-    gate: Signal<Option<GateInfo>>,
     mission_ui: Signal<MissionControlUi>,
     server_info: Signal<ServerInfoUi>,
     routing: Signal<RoutingUi>,
-    briefing: Signal<command_center::BriefingState>,
+    line: Signal<line_state::LineUi>,
 ) {
-    // Vitrine walkthrough fix (2026-07-05, third operator casualty): a
-    // daemon restart used to END this task — the socket died, `connected`
-    // flipped false (visible only as the Command Center chip), the write
-    // loop broke, and every later `ws.send` from every screen vanished
-    // silently into a dead coroutine. The page looked alive (stale
-    // signals still rendered) while edits, mission starts, and roster
-    // saves went nowhere. This loop reconnects with backoff, replays the
-    // dashboard boot queries on every (re)connect, and re-sends the one
-    // in-flight message a dying socket rejected. Outbound traffic flows
-    // at least every POLL_INTERVAL_MS (the mission/audit poll), so a dead
-    // socket is detected within one poll tick.
+    // A restart of the daemon must not end this task, or every later send
+    // from every screen would go nowhere. So: connect, relay until the
+    // connection closes, wait a little, connect again.
+    //
+    // The reading side says when it closed. The writing side can't: a
+    // browser drops what is sent on a closed connection without an error.
     let mut attempt: u32 = 0;
     // The message a dying socket refused — re-sent first on reconnect so
     // an operator action that raced the disconnect still lands.
@@ -10695,9 +9778,8 @@ async fn ws_task(
                 continue;
             }
         };
-        connected.set(true);
-        attempt = 0;
         let (mut write, read) = ws.split();
+        let (closed, mut closing) = futures_channel::oneshot::channel::<()>();
 
         // A playbook run waiting on the old connection was cancelled with
         // it (no report will come), unless its send failed and it goes out
@@ -10714,8 +9796,8 @@ async fn ws_task(
         spawn(read_task(
             read, missions, running_overlay, dashboard, memory, memory_ui, wiki, lattice, settings, agents,
             teams, documents, voice, skills, skills_ui, mcp, mcp_config_ui, tools, gallery, schedules_ui,
-            notifications, loop_ui, reminders_ui, board_ui, secrets_ui, field_notes_ui, playbooks_ui, notify_config_ui, audit_page, sessions_page, connected, session, transcript, streaming,
-            gate, mission_ui, server_info, routing, briefing,
+            notifications, loop_ui, reminders_ui, board_ui, secrets_ui, field_notes_ui, playbooks_ui, notify_config_ui, audit_page, sessions_page, connected, session,
+            mission_ui, server_info, routing, line, closed,
         ));
 
         // (Re)hydrate the dashboard one-shots — on a fresh page load this
@@ -10738,11 +9820,12 @@ async fn ws_task(
             }
         }
 
-        // Outbound relay: runs until the socket dies (write error) or the
-        // app tears down (rx closed).
+        // Relay until the connection closes or the page goes away.
+        let mut was_up = false;
         loop {
-            match rx.next().await {
-                Some(msg) => {
+            match futures_util::future::select(rx.next(), &mut closing).await {
+                Either::Left((Some(msg), _)) => {
+                    was_up |= *connected.peek();
                     let Ok(json) = serde_json::to_string(&msg) else {
                         continue;
                     };
@@ -10751,11 +9834,12 @@ async fn ws_task(
                         break;
                     }
                 }
-                None => return,
+                Either::Left((None, _)) => return,
+                Either::Right(_) => break,
             }
         }
         connected.set(false);
-        attempt = attempt.saturating_add(1);
+        attempt = if was_up { 1 } else { attempt.saturating_add(1) };
         TimeoutFuture::new(reconnect_backoff_ms(attempt)).await;
     }
 }
@@ -10828,13 +9912,12 @@ async fn read_task(
     mut sessions_page: Signal<SessionsState>,
     mut connected: Signal<bool>,
     mut session: Signal<Option<String>>,
-    mut transcript: Signal<Vec<ChatLine>>,
-    mut streaming: Signal<String>,
-    mut gate: Signal<Option<GateInfo>>,
     mut mission_ui: Signal<MissionControlUi>,
     mut server_info: Signal<ServerInfoUi>,
     mut routing: Signal<RoutingUi>,
-    mut briefing: Signal<command_center::BriefingState>,
+    mut line: Signal<line_state::LineUi>,
+    // Dropped with this task, which tells `ws_task` the connection closed.
+    _closed: futures_channel::oneshot::Sender<()>,
 ) {
     // POLISH_WAVES.md sub-project 5, item E — the conflict resolve/dismiss
     // acks below need to re-issue `mem_conflicts_query()` after a
@@ -10848,22 +9931,40 @@ async fn read_task(
     // calling a hook outside a render pass, while resolving the same
     // context.
     let ws = consume_context::<Sender>();
-    let mut approval = consume_context::<Signal<Option<PendingApproval>>>();
     {
         while let Some(Ok(Message::Text(text))) = read.next().await {
             let Ok(env) = serde_json::from_str::<DaemonEnvelope>(&text) else {
                 continue;
             };
+            if line.peek().takes(&env) {
+                // The model is named in Record and Settings, too.
+                if let DaemonEnvelope::StreamEvent {
+                    event: StreamEventPayload::ModelRouted { model, reason, .. }, ..
+                } = &env
+                {
+                    routing.write().routed = Some((model.clone(), reason.clone()));
+                }
+                let more = line.write().message(env, web_time::Instant::now());
+                for message in more {
+                    ws.send(message);
+                }
+                continue;
+            }
             match env {
                 DaemonEnvelope::SessionStarted { session_id } => {
+                    connected.set(true);
+                    line.write().session_started(session_id.clone());
+                    let first = line.write().look(web_time::Instant::now());
+                    for query in first {
+                        ws.send(query);
+                    }
                     session.set(Some(session_id));
                     // Routing visibility B4 — a new conversation: no routed
                     // model yet, and an old consent card can't be allowed
                     // for it.
                     let mut r = routing.write();
                     r.routed = None;
-                    r.consent_line = None;
-                    r.consent_this_turn = false;
+                    r.consent = None;
                     // The pin note now says a reload/reconnect/restart all
                     // start a new conversation without it — a stale notice
                     // from the old one shouldn't linger into this one.
@@ -10965,20 +10066,6 @@ async fn read_task(
                         (false, error.unwrap_or_else(|| "Operation failed.".to_string()))
                     });
                 }
-                // A failed Command Center card action or briefing → the one
-                // notice line above the "Needs you" cards.
-                DaemonEnvelope::QueryResponse {
-                    id,
-                    payload: QueryResponsePayload::QueryError { message, .. },
-                } if id == "cc-action" => {
-                    briefing.write().on_action_error(message);
-                }
-                DaemonEnvelope::QueryResponse {
-                    id,
-                    payload: QueryResponsePayload::QueryError { message, .. },
-                } if id == "cc-briefing" => {
-                    briefing.write().on_briefing_error(message);
-                }
                 // A denied path / read failure on the Documents screen (ids
                 // prefixed `mc-docs`) → a notice, leaving the listing intact.
                 DaemonEnvelope::QueryResponse {
@@ -10986,22 +10073,6 @@ async fn read_task(
                     payload: QueryResponsePayload::QueryError { message, .. },
                 } if id.starts_with("mc-docs") => {
                     documents.write().notice = Some((false, message));
-                }
-                // /classic retirement — the dedicated Audit screen sends its
-                // own ListAuditEntries with a different id ("audit-page");
-                // guard this arm to the Command Center poll's own id so the
-                // two screens' state don't cross-populate (same pattern the
-                // GetProfile handler already uses to route mc-agents-get vs
-                // the dashboard's own snapshot).
-                DaemonEnvelope::QueryResponse {
-                    id,
-                    payload: QueryResponsePayload::ListAuditEntries { entries, total_len },
-                } if id == "mc-audit" => {
-                    let mut d = dashboard.write();
-                    d.audit_entries = entries;
-                    d.audit_total = total_len;
-                    // First dashboard snapshot in — switch off the skeleton.
-                    d.loaded = true;
                 }
                 DaemonEnvelope::QueryResponse {
                     id,
@@ -11067,7 +10138,9 @@ async fn read_task(
                     if id == "mc-agents-get" {
                         agents.write().profile = Some(profile);
                     } else {
-                        dashboard.write().assistant_name = Some(profile.assistant_name);
+                        let mut d = dashboard.write();
+                        d.not_set_up = !profile.assistant_name_source.eq_ignore_ascii_case("toml");
+                        d.assistant_name = Some(profile.assistant_name);
                     }
                 }
                 DaemonEnvelope::QueryResponse {
@@ -11201,22 +10274,6 @@ async fn read_task(
                     ..
                 } => {
                     loop_ui.write().last_control_result = Some((ok, message));
-                }
-                DaemonEnvelope::QueryResponse {
-                    payload: QueryResponsePayload::Briefing { briefing: b },
-                    ..
-                } => {
-                    briefing.write().on_briefing(b, js_sys::Date::now());
-                }
-                DaemonEnvelope::QueryResponse {
-                    payload: QueryResponsePayload::ReminderUpdated { ok, .. },
-                    ..
-                } => {
-                    if !ok {
-                        briefing.write().on_action_error(
-                            "That reminder couldn't be updated — it may already be gone.".to_string(),
-                        );
-                    }
                 }
                 DaemonEnvelope::QueryResponse {
                     payload: QueryResponsePayload::Board { snapshot },
@@ -11413,9 +10470,6 @@ async fn read_task(
                     payload: QueryResponsePayload::GetSettings { settings: snap },
                     ..
                 } => {
-                    // Feeds both the Settings screen and the Command Center's
-                    // model and spend instruments (same snapshot).
-                    dashboard.write().settings = Some(snap.clone());
                     settings.write().snapshot = Some(snap);
                 }
                 DaemonEnvelope::QueryResponse {
@@ -11818,95 +10872,15 @@ async fn read_task(
                 } => {
                     mission_ui.write().notice = Some((true, format!("Resumed — now {}.", phase_label(phase))));
                 }
-                DaemonEnvelope::StreamEvent { session_id: event_session, event } => match event {
-                    StreamEventPayload::Text { text } => streaming.write().push_str(&text),
-                    StreamEventPayload::Status { status } => {
-                        transcript.write().push(ChatLine::system(format!("· {status}")));
-                    }
-                    StreamEventPayload::ToolCallStarted { tool_name, input, .. } => {
-                        // POLISH_WAVES.md sub-project 4, item D — parity
-                        // with mission/cron turns, which already journal
-                        // full args via StreamEventPayload::render_for_cli
-                        // (`→ {tool_name} {input}`); chat previously
-                        // dropped `input` here, so distinct calls with
-                        // different arguments looked like stuck repetition.
-                        let input_oneline = serde_json::to_string(&input).unwrap_or_default();
-                        transcript.write().push(ChatLine::system(format!("→ {tool_name} {input_oneline}")));
-                    }
-                    StreamEventPayload::ApprovalRequest {
-                        request_id,
-                        summary,
-                        reason,
-                        input,
-                        expires_in_secs,
-                        ..
-                    } => {
-                        approval.set(Some(PendingApproval {
-                            request_id,
-                            summary,
-                            reason,
-                            input,
-                            expires_at_ms: js_sys::Date::now() + (expires_in_secs as f64) * 1000.0,
-                        }));
-                    }
-                    StreamEventPayload::ApprovalGate { mission_id, gate_id, reason, .. } => {
-                        gate.set(Some(GateInfo { mission_id, gate_id, reason }));
-                    }
-                    // Routing visibility B4 — the status bar shows the
-                    // latest routed model for the Studio's own conversation.
-                    StreamEventPayload::ModelRouted { model, reason, .. } => {
-                        if session.peek().as_deref() == Some(event_session.as_str()) {
-                            routing.write().routed = Some((model, reason));
-                        }
-                    }
-                    // Routing visibility B4 — the turn stopped to ask for
-                    // shared consent: a card in the transcript (the turn's
-                    // outcome line, the same request in words, is dropped at
-                    // `TurnComplete`).
-                    StreamEventPayload::SharedConsentRequested {
-                        model,
-                        endpoint,
-                        why,
-                        estimated_tokens,
-                        can_allow_here,
-                    } if session.peek().as_deref() == Some(event_session.as_str()) => {
-                        let line = ChatLine::consent_card(ConsentInfo {
-                            model,
-                            endpoint,
-                            why,
-                            estimated_tokens,
-                            can_allow_here,
-                        });
-                        let idx = {
-                            let mut t = transcript.write();
-                            t.push(line);
-                            t.len() - 1
-                        };
-                        let mut r = routing.write();
-                        r.consent_line = Some(idx);
-                        r.consent = ConsentState::Asking;
-                        r.consent_this_turn = true;
-                    }
-                    _ => {}
-                },
-                DaemonEnvelope::TurnComplete { outcome, .. } => {
-                    // A prompt still open when the turn ends was never
-                    // answered here (it timed out, or the turn was cancelled).
-                    if let Some(p) = approval() {
-                        approval.set(None);
-                        transcript
-                            .write()
-                            .push(ChatLine::system(format!("✗ not approved (no answer): {}", p.summary)));
-                    }
-                    let text = streaming();
-                    if !text.is_empty() {
-                        transcript.write().push(ChatLine::assistant(text.clone()));
-                    }
-                    let consent_shown = std::mem::take(&mut routing.write().consent_this_turn);
-                    if let Some(note) = routing::outcome_note(&text, &outcome, consent_shown) {
-                        transcript.write().push(ChatLine::system(note));
-                    }
-                    streaming.set(String::new());
+                // The reply stopped to ask whether it may use a less trusted
+                // endpoint: `ConsentCard`.
+                DaemonEnvelope::StreamEvent {
+                    session_id: of,
+                    event: StreamEventPayload::SharedConsentRequested { model, endpoint, why, estimated_tokens, can_allow_here },
+                } if session.peek().as_deref() == Some(of.as_str()) => {
+                    let info = ConsentInfo { model, endpoint, why, estimated_tokens, can_allow_here };
+                    routing.write().consent = Some((info, ConsentState::Asking));
+                    line.write().consent_asked = true;
                 }
                 // Routing visibility B4 — the router's state (the status
                 // bar's "routing off", and the Models screen).
@@ -11949,30 +10923,21 @@ async fn read_task(
                     payload: QueryResponsePayload::SharedEscalationAllowed { .. },
                     ..
                 } => {
-                    routing.write().consent = ConsentState::Allowed;
+                    routing.write().consent_now(ConsentState::Allowed);
                 }
                 DaemonEnvelope::QueryResponse {
                     payload: QueryResponsePayload::SharedEscalationNotEnabled,
                     ..
                 } => {
-                    routing.write().consent = ConsentState::Failed(
+                    routing.write().consent_now(ConsentState::Failed(
                         "Escalation to a less-trusted endpoint isn't configured on this daemon.".to_string(),
-                    );
+                    ));
                 }
                 DaemonEnvelope::QueryResponse {
                     id,
                     payload: QueryResponsePayload::QueryError { message, .. },
                 } if id == "routing-allow-shared" => {
-                    routing.write().consent = ConsentState::Failed(message);
-                }
-                DaemonEnvelope::GateResolved { mission_id, gate_id, .. } => {
-                    briefing.write().on_gate_resolved(&mission_id, &gate_id);
-                }
-                DaemonEnvelope::Error { message, .. } => {
-                    // A Command Center mission-gate press answers with a bare
-                    // Error (no request id); show it there too.
-                    briefing.write().on_daemon_error(message.clone());
-                    transcript.write().push(ChatLine::error(message));
+                    routing.write().consent_now(ConsentState::Failed(message));
                 }
                 DaemonEnvelope::ServerInfo { boot_id, instance } => {
                     let current = server_info();
@@ -11985,9 +10950,7 @@ async fn read_task(
         // session — the ws bridge mints a fresh one on reconnect.
         connected.set(false);
         session.set(None);
-        // A gate press the dead socket never answered can't claim a later,
-        // unrelated error.
-        briefing.write().pending_gate = None;
+        line.write().lost();
     }
 }
 

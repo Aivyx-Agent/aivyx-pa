@@ -146,18 +146,9 @@ fn send_op(ws: Sender, ui: Signal<FieldNotesUi>, op: Op) {
     act(ws, ui, "notes-op".into(), QueryPayload::NotesOp { op });
 }
 
-/// How many proposals wait for review (the nav badge and the chat banner).
+/// How many proposals wait for review (the header's count).
 pub fn queue_count(nb: &Notebook) -> usize {
     nb.queue.len()
-}
-
-/// The chat banner text, `None` when nothing waits.
-pub fn banner_text(count: usize) -> Option<String> {
-    match count {
-        0 => None,
-        1 => Some("1 field-note proposal waiting".into()),
-        n => Some(format!("{n} field-note proposals waiting")),
-    }
 }
 
 /// `"my-host.os = debian 12"`.
@@ -771,17 +762,6 @@ mod tests {
         assert_eq!(proposal_title(&proposal(None)), "web.os = debian 12");
         assert_eq!(citation_badge(&proposal(Some("shell.exec"))), Ok("shell.exec".into()));
         assert_eq!(citation_badge(&proposal(None)), Err(()));
-    }
-
-    #[test]
-    fn queue_count_and_banner() {
-        let mut nb = Notebook::default();
-        assert_eq!(queue_count(&nb), 0);
-        assert_eq!(banner_text(0), None);
-        nb.queue.push(proposal(None));
-        assert_eq!(queue_count(&nb), 1);
-        assert_eq!(banner_text(1).as_deref(), Some("1 field-note proposal waiting"));
-        assert_eq!(banner_text(3).as_deref(), Some("3 field-note proposals waiting"));
     }
 
     #[test]
