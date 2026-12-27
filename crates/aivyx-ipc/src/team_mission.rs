@@ -35,8 +35,7 @@ pub enum TeamMissionPhase {
     /// otherwise-unattended run). **Non-terminal** — `is_terminal()`
     /// deliberately omits it. Completed-step outputs are preserved exactly
     /// like `Halted`'s are; resume continues the DAG walk from them. Never
-    /// carries a `halt_reason` (that field's own contract is "set iff
-    /// phase == Halted").
+    /// carries a `halt_reason` (it is for missions that have ended).
     Paused,
     /// Finished — every step ran and any gates passed.
     Done,
@@ -88,8 +87,9 @@ pub struct TeamMissionRecord {
     #[serde(default)]
     pub pending_gate: Option<String>,
     /// Why the mission `Halted` — e.g. a per-mission budget cap detail (Chapter
-    /// Ballast) or "aborted by operator" (Chapter Belay). Set iff `phase ==
-    /// Halted`; lets the operator see *which* cause ended it rather than guessing.
+    /// Ballast) or "aborted by operator" (Chapter Belay) — or was `Rejected`,
+    /// or that the result of a `Done` one couldn't be checked. Lets the
+    /// operator see *which* cause ended it rather than guessing.
     /// `#[serde(default)]` keeps pre-existing records decoding.
     #[serde(default)]
     pub halt_reason: Option<String>,
@@ -305,8 +305,7 @@ pub struct TeamMissionView {
     /// AwaitingApproval` — what `aivyx-pa team approve|reject <id> <step>` /
     /// the approve/reject affordances target.
     pub pending_gate: Option<String>,
-    /// Why the mission `Halted` (budget cap detail, or "aborted by operator"),
-    /// when `phase == Halted`. Lets a client show *which* cause ended it.
+    /// See [`TeamMissionRecord::halt_reason`]; shown in any phase.
     #[serde(default)]
     pub halt_reason: Option<String>,
     /// POLISH_WAVES.md sub-project 5, item B — the mission's current

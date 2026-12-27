@@ -143,10 +143,9 @@ fn render_team_status(record: &TeamMissionRecord) -> String {
             record.id, record.id
         ));
     }
-    if record.phase == TeamMissionPhase::Halted {
-        if let Some(reason) = &record.halt_reason {
-            out.push_str(&format!("  reason: {reason}\n"));
-        }
+    if let Some(reason) = &record.halt_reason {
+        let label = if record.phase == TeamMissionPhase::Done { "note" } else { "reason" };
+        out.push_str(&format!("  {label}: {reason}\n"));
     }
     if record.phase == TeamMissionPhase::Paused {
         out.push_str(&format!("  ↳ resume with `/team resume {}`\n", record.id));

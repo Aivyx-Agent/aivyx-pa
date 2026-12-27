@@ -93,25 +93,16 @@ impl ChannelBudgetGate {
             .map(|g| Arc::new(g) as Arc<dyn BudgetGate>)
     }
 
-    /// Sum priced `LlmCost` spend over the last 24h from the chain. On a read
-    /// error this degrades to `0.0` (fail-open) with a warning — a transient
-    /// chain hiccup must not brick the assistant; the reservation tier still
-    /// guards concurrent in-flight turns.
-    fn committed_day_usd(&self) -> f64 {
+    /// Sum priced `LlmCost` spend over the last 24h from the chain.
+    fn committed_day_usd(&self) -> Result<f64, String> {
         let cutoff = SystemTime::now().checked_sub(DAY);
         let mut total = 0.0;
         let mut cursor = 0u64;
         loop {
-            let batch = match self.audit_log.entries_range(cursor, PAGE_SIZE) {
-                Ok(b) => b,
-                Err(e) => {
-                    eprintln!(
-                        "aivyx-pa budget: chain read failed at seq={cursor} ({e}); \
-                         treating committed day spend as $0 for this turn"
-                    );
-                    return 0.0;
-                }
-            };
+            let batch = self
+                .audit_log
+                .entries_range(cursor, PAGE_SIZE)
+                .map_err(|e| e.to_string())?;
             if batch.is_empty() {
                 break;
             }
@@ -130,7 +121,7 @@ impl ChannelBudgetGate {
             }
             cursor = batch.last().map(|e| e.seq + 1).unwrap_or(cursor);
         }
-        total
+        Ok(total)
     }
 
     /// Price a conservative estimate for one upcoming turn: the whole output
@@ -145,13 +136,24 @@ impl ChannelBudgetGate {
     }
 }
 
+/// The day's spend to hold against the cap. When it can't be read, a turn
+/// that costs money is refused: nobody knows whether the cap is reached. A
+/// free one goes on.
+fn known_day_usd(committed: Result<f64, String>, estimate: f64) -> Result<f64, String> {
+    match committed {
+        Err(_) if estimate <= 0.0 => Ok(0.0),
+        Err(e) => Err(format!("today's spending couldn't be read, so the daily limit can't be checked: {e}")),
+        known => known,
+    }
+}
+
 impl BudgetGate for ChannelBudgetGate {
     fn open_turn(
         &self,
         model: &str,
     ) -> Result<Box<dyn TurnBudgetGuard>, String> {
-        let day_usd = self.committed_day_usd();
         let estimate = self.estimate_usd(model);
+        let day_usd = known_day_usd(self.committed_day_usd(), estimate)?;
         match self.enforcer.reserve(day_usd, 0.0, estimate) {
             Ok(reservation) => Ok(Box::new(ChannelTurnGuard {
                 enforcer: Arc::clone(&self.enforcer),
@@ -321,6 +323,14 @@ mod tests {
                 .expect("gate");
         // Even a million-token local turn estimates at $0.
         assert!(gate.open_turn("llama3.1").is_ok());
+    }
+
+    #[test]
+    fn a_spend_that_cant_be_read_is_not_zero() {
+        assert_eq!(known_day_usd(Ok(2.0), 1.0), Ok(2.0));
+        let why = known_day_usd(Err("it broke".into()), 1.0).unwrap_err();
+        assert!(why.contains("couldn't be read") && why.contains("it broke"), "{why}");
+        assert_eq!(known_day_usd(Err("it broke".into()), 0.0), Ok(0.0), "a free model");
     }
 
     #[tokio::test]

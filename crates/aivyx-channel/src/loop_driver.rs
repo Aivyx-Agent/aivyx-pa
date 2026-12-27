@@ -43,6 +43,7 @@ use std::time::Duration;
 use aivyx_core::CancellationToken;
 use tokio::sync::Notify;
 
+use crate::completion_judge::Verdict;
 use crate::loop_backlog::PersistentLoopBacklog;
 use crate::trigger::{TriggerDispatch, TriggerSource};
 
@@ -185,10 +186,12 @@ async fn write_progress_note(
 /// against its own acceptance criteria — the judge grounds on the memory /
 /// workspace artifacts the turn produced — and mark it `Done` iff the judge
 /// passes. Genuinely-incomplete work stays pending (the grounded judge rejects
-/// it). Returns what happened: [`CloseResult::Closed`] (⇒ the iteration made
-/// progress), [`CloseResult::JudgedIncomplete`] (a Verdict FAIL — the signal
-/// `on_failure` escalation arms the next iteration on), or
-/// [`CloseResult::NotNeeded`] (the story was already resolved).
+/// it), and so does work the judge couldn't look at: neither the agent nor the
+/// judge has said it is done. Returns what happened: [`CloseResult::Closed`]
+/// (⇒ the iteration made progress), [`CloseResult::JudgedIncomplete`] (a
+/// Verdict FAIL — the signal `on_failure` escalation arms the next iteration
+/// on), [`CloseResult::NotChecked`], or [`CloseResult::NotNeeded`] (the story
+/// was already resolved).
 async fn verify_and_close(
     backlog: &Arc<PersistentLoopBacklog>,
     judge: &crate::completion_judge::CompletionJudge,
@@ -213,28 +216,28 @@ async fn verify_and_close(
         )
         .await;
     eprintln!(
-        "aivyx-pa loop: verify-and-close for '{}' — {}: {}",
+        "aivyx-pa loop: verify-and-close for '{}' — {v} ({})",
         candidate.title,
-        if v.passed { "CLOSED" } else { "left pending" },
-        v.reason,
+        if matches!(v, Verdict::Accepted(_)) { "closed" } else { "left pending" },
     );
-    if v.passed {
-        let _ = backlog
-            .mark_done(candidate.id.clone(), now_unix_ms())
-            .await;
-        write_progress_note(
-            memory,
-            &format!(
-                "auto-closed '{}' — work verified against the acceptance \
-                 criteria (agent omitted loop.complete)",
-                candidate.title
-            ),
-        )
-        .await;
-        CloseResult::Closed
-    } else {
-        CloseResult::JudgedIncomplete
+    match v {
+        Verdict::Accepted(_) => {}
+        Verdict::Rejected(_) => return CloseResult::JudgedIncomplete,
+        Verdict::NotChecked(_) => return CloseResult::NotChecked,
     }
+    let _ = backlog
+        .mark_done(candidate.id.clone(), now_unix_ms())
+        .await;
+    write_progress_note(
+        memory,
+        &format!(
+            "auto-closed '{}' — work verified against the acceptance \
+             criteria (agent omitted loop.complete)",
+            candidate.title
+        ),
+    )
+    .await;
+    CloseResult::Closed
 }
 
 /// Chapter Capstone — the outcome of [`verify_and_close`].
@@ -244,6 +247,8 @@ enum CloseResult {
     Closed,
     /// Verdict FAIL — the story was still pending and the judge rejected it.
     JudgedIncomplete,
+    /// The judge couldn't say; the story is still pending.
+    NotChecked,
     /// The story was already resolved; the judge wasn't consulted.
     NotNeeded,
 }
@@ -283,7 +288,7 @@ fn next_arm(
     }
     match close {
         CloseResult::JudgedIncomplete => (Some(SIGNAL_VERDICT_FAIL), false, rescue_used),
-        CloseResult::Closed | CloseResult::NotNeeded => (None, false, rescue_used),
+        CloseResult::Closed | CloseResult::NotChecked | CloseResult::NotNeeded => (None, false, rescue_used),
     }
 }
 
@@ -413,27 +418,40 @@ pub fn sum_turn_usage(entries: &[aivyx_audit::SignedEntry]) -> u64 {
         .sum()
 }
 
-/// Phase 176 — best-effort read of the run-window token total:
-/// the sum of `TurnEnded` usage for audit entries appended since
-/// `start_seq`. `None` audit log or any read error → `0` (the
-/// budget simply isn't enforced, never breaks the run).
+/// Phase 176 — the run-window token total: the sum of `TurnEnded`
+/// usage for audit entries appended since `start_seq`. Without an
+/// audit log it is `0` (the budget simply isn't enforced).
 fn read_run_tokens(
     audit_log: Option<&Arc<aivyx_audit::PersistentAuditLog>>,
     start_seq: usize,
-) -> u64 {
+) -> Result<u64, String> {
     let Some(al) = audit_log else {
-        return 0;
+        return Ok(0);
     };
     let len = al.len();
     if len <= start_seq {
-        return 0;
+        return Ok(0);
     }
     // entries_range(from_seq, limit): read the `len - start_seq`
     // entries appended since the run began.
-    match al.entries_range(start_seq as u64, len - start_seq) {
-        Ok(entries) => sum_turn_usage(&entries),
-        Err(_) => 0,
-    }
+    al.entries_range(start_seq as u64, len - start_seq)
+        .map(|entries| sum_turn_usage(&entries))
+        .map_err(|e| e.to_string())
+}
+
+/// Stops a run with a spending cap whose spending can't be read; without a
+/// cap nobody needs to know.
+fn spend_unreadable(
+    tokens: &Result<u64, String>,
+    max_run_tokens: Option<u64>,
+    usd: &Result<f64, String>,
+    max_run_usd: Option<f64>,
+) -> Option<String> {
+    let tokens = tokens.as_ref().err().filter(|_| max_run_tokens.is_some());
+    let usd = usd.as_ref().err().filter(|_| max_run_usd.is_some());
+    tokens
+        .or(usd)
+        .map(|e| format!("the run's spending couldn't be read, so its cap can't be checked: {e}"))
 }
 
 /// Chapter K — sum the **priced** spend (USD) over every `LlmCost` event in a
@@ -458,25 +476,23 @@ pub fn sum_turn_cost(entries: &[aivyx_audit::SignedEntry], pricing: &aivyx_cost:
         .sum()
 }
 
-/// Chapter K — best-effort read of the run-window priced spend (the dollar
-/// analogue of [`read_run_tokens`]). `None` audit log or any read error → `0.0`
-/// (the dollar cap simply isn't enforced; never breaks the run).
+/// Chapter K — the run-window priced spend (the dollar analogue of
+/// [`read_run_tokens`]).
 fn read_run_cost(
     audit_log: Option<&Arc<aivyx_audit::PersistentAuditLog>>,
     start_seq: usize,
     pricing: &aivyx_cost::Pricing,
-) -> f64 {
+) -> Result<f64, String> {
     let Some(al) = audit_log else {
-        return 0.0;
+        return Ok(0.0);
     };
     let len = al.len();
     if len <= start_seq {
-        return 0.0;
+        return Ok(0.0);
     }
-    match al.entries_range(start_seq as u64, len - start_seq) {
-        Ok(entries) => sum_turn_cost(&entries, pricing),
-        Err(_) => 0.0,
-    }
+    al.entries_range(start_seq as u64, len - start_seq)
+        .map(|entries| sum_turn_cost(&entries, pricing))
+        .map_err(|e| e.to_string())
 }
 
 // `LoopRunState` moved to the wasm-clean `aivyx-ipc` crate (Chapter M.2b) so
@@ -949,11 +965,20 @@ pub async fn run_loop_driver(
                 audit_log.as_ref(),
                 budget_start_seq,
             );
+            // Chapter K — the priced run-window spend for the dollar cap.
+            let spent_usd = read_run_cost(audit_log.as_ref(), budget_start_seq, &pricing);
+            if let Some(reason) =
+                spend_unreadable(&tokens_used, max_run_tokens, &spent_usd, max_run_usd)
+            {
+                shared.finish_run(&reason);
+                eprintln!("aivyx-pa loop: run ended — {reason}");
+                break;
+            }
+            let (tokens_used, spent_usd) =
+                (tokens_used.unwrap_or_default(), spent_usd.unwrap_or_default());
             // Phase 177 — surface the live run-window spend so
             // `aivyx-pa loop status` can show it approaching the cap.
             shared.record_tokens(tokens_used);
-            // Chapter K — the priced run-window spend for the dollar cap.
-            let spent_usd = read_run_cost(audit_log.as_ref(), budget_start_seq, &pricing);
             shared.record_cost(spent_usd);
             let decision = decide(
                 shared.is_active(),
@@ -1019,7 +1044,9 @@ pub async fn run_loop_driver(
                                 // mission's result against the story's acceptance
                                 // criteria before accepting it (the same gate solo
                                 // `loop.complete` gets). A rejection is treated as
-                                // a failed delegation (retry/skip), not a done.
+                                // a failed delegation (retry/skip), not a done;
+                                // one the judge couldn't check is done, and
+                                // its note says so.
                                 let verdict = if let Some(j) = &completion_judge {
                                     let result = svc
                                         .snapshot(&mid)
@@ -1033,23 +1060,27 @@ pub async fn run_loop_driver(
                                         .unwrap_or_default();
                                     let v = j.verify(&story.title, &story.body, &result).await;
                                     eprintln!(
-                                        "aivyx-pa loop: delegated completion verdict for '{}' — {}: {}",
+                                        "aivyx-pa loop: delegated completion verdict for '{}' — {v}",
                                         story.title,
-                                        if v.passed { "ACCEPTED" } else { "REJECTED" },
-                                        v.reason,
                                     );
-                                    v.passed
+                                    Some(v)
                                 } else {
-                                    true
+                                    None
                                 };
-                                if verdict {
+                                if !matches!(verdict, Some(Verdict::Rejected(_))) {
+                                    let unchecked = match verdict {
+                                        Some(Verdict::NotChecked(why)) => {
+                                            format!(" (the result couldn't be checked: {why})")
+                                        }
+                                        _ => String::new(),
+                                    };
                                     let _ = backlog
                                         .mark_done(story.id.clone(), now_unix_ms())
                                         .await;
                                     write_progress_note(
                                         memory.as_ref(),
                                         &format!(
-                                            "delegated story '{}' to team mission {mid} → done",
+                                            "delegated story '{}' to team mission {mid} → done{unchecked}",
                                             story.title
                                         ),
                                     )
@@ -1412,6 +1443,22 @@ mod tests {
         assert_eq!(bl.remaining_count(), 1);
     }
 
+    /// The agent never said the story was done, so a judge that couldn't
+    /// answer leaves nobody who did.
+    #[tokio::test]
+    async fn a_story_nobody_could_judge_stays_open() {
+        let (bl, id, _dir) = backlog_with_one_pending().await;
+        let candidate = bl.next_pending().unwrap();
+        let closed =
+            verify_and_close(&bl, &judge_returning("Let me have a look."), &candidate, None).await;
+        assert_ne!(closed, CloseResult::Closed);
+        assert_ne!(closed, CloseResult::JudgedIncomplete, "no verdict isn't a rejection");
+        assert!(matches!(
+            bl.get(&id).unwrap().status,
+            aivyx_ipc::backlog::StoryStatus::Pending
+        ));
+    }
+
     #[tokio::test]
     async fn verify_and_close_is_noop_when_already_resolved() {
         // The agent DID call loop.complete → the story is already Done → the
@@ -1607,6 +1654,20 @@ mod tests {
             LoopDecision::StopBudgetUsd { cents: 500 }.stop_reason(),
             Some("reached max_run_usd dollar-budget cap")
         );
+    }
+
+    #[test]
+    fn a_capped_run_stops_when_its_spending_cant_be_read() {
+        let broke = || "it broke".to_string();
+        let (tokens, usd) = (Err(broke()), Err(broke()));
+        assert_eq!(spend_unreadable(&tokens, None, &usd, None), None);
+        assert_eq!(spend_unreadable(&Ok(1), Some(9), &Ok(1.0), Some(9.0)), None);
+        for reason in [
+            spend_unreadable(&tokens, Some(9), &Ok(0.0), Some(9.0)),
+            spend_unreadable(&Ok(0), None, &usd, Some(9.0)),
+        ] {
+            assert!(reason.unwrap().contains("it broke"));
+        }
     }
 
     #[test]

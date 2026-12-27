@@ -37,7 +37,7 @@ pub async fn check_provider_for_init() -> Result<bool, String> {
     Ok(match cfg.provider.value {
         ProviderKind::Ollama => check_ollama(&cfg).await,
         ProviderKind::Lemonade => check_lemonade(&cfg).await,
-        ProviderKind::Broker => check_broker(&cfg).await,
+        ProviderKind::Broker => check_broker(&cfg, &mut Vec::new()).await,
         ProviderKind::MistralRs => check_mistralrs(&cfg),
         local @ (ProviderKind::LlamaCpp | ProviderKind::Jan | ProviderKind::OpenAi) => {
             check_local_openai_server(local, &cfg).await
@@ -145,13 +145,15 @@ pub async fn run_doctor() -> Result<(), String> {
     }
     println!();
 
+    // What a check couldn't find out, for the last line.
+    let mut unchecked: Vec<String> = Vec::new();
     // The provider and memory checks talk to those URLs, so they wait
     // until every one is local.
     let (provider_ok, memory_ok) = if local_ok {
         let provider_ok = match cfg.provider.value {
             ProviderKind::Ollama => check_ollama(&cfg).await,
             ProviderKind::Lemonade => check_lemonade(&cfg).await,
-            ProviderKind::Broker => check_broker(&cfg).await,
+            ProviderKind::Broker => check_broker(&cfg, &mut unchecked).await,
             ProviderKind::MistralRs => check_mistralrs(&cfg),
             local @ (ProviderKind::LlamaCpp | ProviderKind::Jan | ProviderKind::OpenAi) => {
                 check_local_openai_server(local, &cfg).await
@@ -217,7 +219,7 @@ pub async fn run_doctor() -> Result<(), String> {
     check_checkpoints(&cfg).await;
 
     println!();
-    let summary = doctor_summary(all_ok, role_fix.as_deref());
+    let summary = doctor_summary(all_ok, role_fix.as_deref(), &unchecked);
     if let Ok(line) = &summary {
         println!("{line}");
     }
@@ -225,11 +227,20 @@ pub async fn run_doctor() -> Result<(), String> {
 }
 
 /// The doctor's last line: ready only when every check passed and the
-/// config names a role pa can start in. A missing start role is blocking
+/// config names a role pa can start in; what no check could find out
+/// (`unchecked`) is named instead of being called good. A missing start role is blocking
 /// (plain `aivyx-pa` fails to load the config), unlike the advisory config
 /// warnings, so the summary says so and repeats the line to add.
-fn doctor_summary(all_ok: bool, role_fix: Option<&str>) -> Result<String, String> {
+fn doctor_summary(
+    all_ok: bool,
+    role_fix: Option<&str>,
+    unchecked: &[String],
+) -> Result<String, String> {
     match (all_ok, role_fix) {
+        (true, None) if !unchecked.is_empty() => Ok(format!(
+            "✓ Nothing wrong with what was checked. Run `aivyx-pa` to start.\n  not checked: {}",
+            unchecked.join("; ")
+        )),
         (true, None) => Ok("✓ Looks good — your agent is ready. Run `aivyx-pa` to start.".into()),
         (_, Some(role)) => Err(format!(
             "not ready: aivyx-pa won't start until the config names its role. Add this line \
@@ -278,7 +289,7 @@ fn local_only_section(
 /// The `[team]` pack's local-only failure, if any: the pack is loaded
 /// through `aivyx_team::load_team`, which refuses a member `base_url` that
 /// isn't local, and the refusal (naming the member and the reason) is
-/// returned. Other load failures are `check_team_pack`'s, not this row's.
+/// returned, as is a pack that can't be loaded, whose URLs nobody has seen.
 /// May do blocking DNS.
 fn team_pack_local_failure(toml_text: &str, toml_path: &Path) -> Option<String> {
     let doc: toml_edit::DocumentMut = toml_text.parse().ok()?;
@@ -301,7 +312,8 @@ fn team_pack_local_failure(toml_text: &str, toml_path: &Path) -> Option<String> 
         Err(e) if e.to_string().contains("is not local") => {
             Some(format!("[team] pack `{rel}`: {e}"))
         }
-        _ => None,
+        Err(e) => Some(format!("[team] pack `{rel}` couldn't be checked: {e}")),
+        Ok(_) => None,
     }
 }
 
@@ -462,7 +474,7 @@ fn check_service() {
                 Some(false) => println!(
                     "  ⚠ installed but not running\n     → start it: `aivyx-pa daemon install`"
                 ),
-                None => {}
+                None => println!("  • couldn't find out whether it is running"),
             }
         }
         None => {
@@ -752,6 +764,23 @@ fn has_model(models: &[String], model: &str) -> bool {
     models.iter().any(|m| m == model || m.strip_suffix(":latest") == Some(model))
 }
 
+/// Why Ollama at `base_url` can't be shown to have `model`, with what to do;
+/// `Ok` when it has. Not being able to list the models isn't the model
+/// missing.
+async fn ollama_model_problem(base_url: &str, model: &str) -> Result<(), (String, String)> {
+    match crate::init::list_ollama_models(base_url).await {
+        Err(e) => Err((
+            format!("the downloaded models couldn't be listed: {e}"),
+            "Check that this is Ollama's address, and Ollama's log.".into(),
+        )),
+        Ok(models) if !has_model(&models, model) => Err((
+            format!("model `{model}` is not downloaded"),
+            format!("Pull it with `ollama pull {model}` (or `aivyx-pa init` to pick/pull a model)."),
+        )),
+        Ok(_) => Ok(()),
+    }
+}
+
 /// Run the local-Ollama checks. Returns `true` iff every check passed.
 async fn check_ollama(cfg: &AivyxConfig) -> bool {
     let base_url = cfg
@@ -773,14 +802,8 @@ async fn check_ollama(cfg: &AivyxConfig) -> bool {
     pass("Ollama is running");
 
     // 2. The configured model is pulled.
-    let models = crate::init::list_ollama_models(&base_url)
-        .await
-        .unwrap_or_default();
-    if !has_model(&models, &model) {
-        fail(
-            &format!("model `{model}` is not downloaded"),
-            &format!("Pull it with `ollama pull {model}` (or `aivyx-pa init` to pick/pull a model)."),
-        );
+    if let Err((problem, hint)) = ollama_model_problem(&base_url, &model).await {
+        fail(&problem, &hint);
         return false;
     }
     pass(&format!("model `{model}` is available"));
@@ -1173,17 +1196,18 @@ async fn check_local_openai_server_at(
 /// aivyx-broker checks: the broker answers `GET /status`, and the
 /// llama-server it proxies to answers `GET /health` (a running broker in
 /// front of a stopped llama-server is the likely failure). Returns `true`
-/// iff both answered.
-async fn check_broker(cfg: &AivyxConfig) -> bool {
+/// iff both answered; a llama-server the broker doesn't name goes into
+/// `unchecked`.
+async fn check_broker(cfg: &AivyxConfig, unchecked: &mut Vec<String>) -> bool {
     let base_url = cfg
         .broker_base_url
         .clone()
         .unwrap_or_else(|| crate::DEFAULT_BROKER_BASE_URL.to_string());
     println!("Provider: broker (model `{}`, {base_url})\n", cfg.model.value);
-    check_broker_at(&base_url).await
+    check_broker_at(&base_url, unchecked).await
 }
 
-async fn check_broker_at(base_url: &str) -> bool {
+async fn check_broker_at(base_url: &str, unchecked: &mut Vec<String>) -> bool {
     let client = match aivyx_llm::local_only::model_client_builder().build() {
         Ok(c) => c,
         Err(e) => {
@@ -1221,7 +1245,8 @@ async fn check_broker_at(base_url: &str) -> bool {
     };
     pass("aivyx-broker is running");
     let Some(upstream) = status.get("llama_server_url").and_then(|v| v.as_str()) else {
-        println!("  (the broker did not say which llama-server it fronts)");
+        println!("  • the broker did not say which llama-server it fronts");
+        unchecked.push("the llama-server behind the broker".into());
         return true;
     };
     let upstream = upstream.trim_end_matches('/');
@@ -1317,9 +1342,8 @@ fn check_mistralrs(cfg: &AivyxConfig) -> bool {
 }
 
 /// Chapter Engram — the semantic-memory readiness section. Reports the
-/// embedding provider + active profile, and (on the local path) checks the
-/// embedding model is actually pulled — the most common "configured but dark"
-/// failure. A config with no `[embedding]` is valid (semantic recall is simply
+/// embedding provider + active profile, and asks the server for one real
+/// vector: a missing model is the most common "configured but dark" failure. A config with no `[embedding]` is valid (semantic recall is simply
 /// off), so that path notes how to enable it and does **not** fail.
 async fn check_memory(cfg: &AivyxConfig) -> bool {
     println!("\nMemory:");
@@ -1370,32 +1394,18 @@ async fn check_memory(cfg: &AivyxConfig) -> bool {
     );
     println!("  profile: {profile}");
 
-    // On the local path, confirm the embedding model is pulled and the server
-    // is up — without that, recall is silently dark.
-    if is_local_base_url(&emb.base_url) {
-        if !crate::init::detect_ollama(&emb.base_url).await {
-            fail(
-                &format!("embedding server not reachable at {}", emb.base_url),
-                "Start it with `ollama serve`.",
-            );
-            return false;
-        }
-        let models = crate::init::list_ollama_models(&emb.base_url)
-            .await
-            .unwrap_or_default();
-        if !has_model(&models, &emb.model) {
-            fail(
-                &format!("embedding model `{}` is not downloaded", emb.model),
-                &format!("Pull it with `ollama pull {}`.", emb.model),
-            );
-            return false;
-        }
-        pass(&format!("embedding model `{}` is available", emb.model));
-    } else {
-        // A local server elsewhere on the network (the local-only row passed):
-        // not probed here, just confirm it's wired.
-        pass("embedding provider configured (on your network; not probed)");
+    if let Some(problem) = embedding_problem(emb).await {
+        fail(
+            &format!("no embedding from {}: {problem}", emb.base_url),
+            &format!(
+                "Check that the server runs and has the model (with Ollama: `ollama serve`, \
+                 `ollama pull {}`).",
+                emb.model
+            ),
+        );
+        return false;
     }
+    pass(&format!("embedding model `{}` answers", emb.model));
 
     if matches!(cfg.memory_profile, MemoryProfile::Off) {
         println!(
@@ -1406,15 +1416,36 @@ async fn check_memory(cfg: &AivyxConfig) -> bool {
     true
 }
 
-/// Heuristic: does this embedding `base_url` point at a local server (Ollama)?
-/// Used only to decide whether the doctor can cheaply verify the model is
-/// pulled; a false negative just downgrades to the "configured" note.
-fn is_local_base_url(url: &str) -> bool {
-    url.contains("localhost")
-        || url.contains("127.0.0.1")
-        || url.contains("0.0.0.0")
-        || url.contains(":11434")
+/// Why recall by meaning wouldn't work with this embedding server, from one
+/// real request (the first one may load the model).
+async fn embedding_problem(emb: &aivyx_config::EmbeddingConfig) -> Option<String> {
+    let cfg = emb.clone();
+    // Blocking DNS in the constructor.
+    let built = tokio::task::spawn_blocking(move || {
+        aivyx_channel::memory_embedding::build_embedding_provider(&cfg)
+    })
+    .await;
+    let provider = match built {
+        Ok(Ok(provider)) => provider,
+        Ok(Err(e)) => return Some(e),
+        Err(e) => return Some(e.to_string()),
+    };
+    match tokio::time::timeout(EMBEDDING_TIMEOUT, provider.embed(&["OK".to_string()])).await {
+        Err(_) => Some(format!("no answer within {}s", EMBEDDING_TIMEOUT.as_secs())),
+        Ok(Err(e)) => Some(e.to_string()),
+        Ok(Ok(vectors)) => {
+            let size = vectors.first().map_or(0, Vec::len);
+            (size != emb.dimensions).then(|| {
+                format!(
+                    "it has {size} dimensions, and `[embedding] dimensions` says {}",
+                    emb.dimensions
+                )
+            })
+        }
+    }
 }
+
+const EMBEDDING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// `~/.aivyx-pa/tool-processes/kitchen/config.toml` (or instance-specific path) —
 /// the kitchen vertical's presence marker. `Some(path)` iff the file exists (the vertical is installed).
@@ -1647,12 +1678,12 @@ mod tests {
     /// never "ready" with it, and repeats the line to add.
     #[test]
     fn a_missing_start_role_means_not_ready() {
-        assert!(doctor_summary(true, None).unwrap().contains("ready"));
+        assert!(doctor_summary(true, None, &[]).unwrap().contains("ready"));
         for all_ok in [true, false] {
-            let err = doctor_summary(all_ok, Some("coder")).unwrap_err();
+            let err = doctor_summary(all_ok, Some("coder"), &[]).unwrap_err();
             assert!(err.contains("not ready") && err.contains("role = \"coder\""), "{err}");
         }
-        assert!(doctor_summary(false, None).unwrap_err().contains("checks failed"));
+        assert!(doctor_summary(false, None, &[]).unwrap_err().contains("checks failed"));
     }
 
     /// Task 5c item 10: doctor lists every config warning, warning-level.
@@ -2021,18 +2052,6 @@ mod tests {
         assert!(unused_cloud_key_notes(&cfg, false, false).is_empty());
     }
 
-    #[test]
-    fn is_local_base_url_recognizes_local_endpoints() {
-        // Chapter Engram — only local endpoints get the cheap model-pulled check.
-        assert!(is_local_base_url("http://localhost:11434"));
-        assert!(is_local_base_url("http://127.0.0.1:11434"));
-        assert!(is_local_base_url("http://0.0.0.0:11434"));
-        // Non-default-port local Ollama still recognized via the port.
-        assert!(is_local_base_url("http://my-box:11434"));
-        // Cloud endpoints are not local.
-        assert!(!is_local_base_url("https://api.openai.com"));
-    }
-
     fn lemonade_model(id: &str) -> aivyx_route::DiscoveredModel {
         aivyx_route::DiscoveredModel {
             id: id.to_string(),
@@ -2159,9 +2178,65 @@ mod tests {
         assert!(!check_local_openai_server_at(ProviderKind::LlamaCpp, &broken, "m", None).await);
     }
 
+    /// A model list that can't be read says nothing about what is there.
+    #[tokio::test]
+    async fn an_unreadable_model_list_is_not_a_missing_model() {
+        let base = serve_canned(vec![
+            ("200 OK", "Ollama is running".to_string()),
+            ("500 Internal Server Error", "{}".to_string()),
+        ])
+        .await;
+        let why = ollama_model_problem(&base, "m").await.unwrap_err();
+        assert!(why.0.contains("couldn't be listed"), "{why:?}");
+    }
+
+    #[test]
+    fn the_summary_names_what_was_not_checked() {
+        let line = doctor_summary(true, None, &["the broker's llama-server".into()]).unwrap();
+        assert!(line.contains("not checked: the broker's llama-server"), "{line}");
+        assert!(!line.contains("Looks good"), "{line}");
+        assert!(doctor_summary(true, None, &[]).unwrap().contains("Looks good"));
+    }
+
+    #[tokio::test]
+    async fn an_embedding_server_is_asked_for_a_vector() {
+        let emb = |base_url: String| aivyx_config::EmbeddingConfig {
+            base_url,
+            dimensions: 3,
+            ..embedding_config()
+        };
+        let reply = |v: &str| {
+            ("200 OK", format!(r#"{{"data":[{{"index":0,"embedding":{v}}}]}}"#))
+        };
+        let good = serve_canned(vec![reply("[0.1,0.2,0.3]")]).await;
+        assert_eq!(embedding_problem(&emb(good)).await, None);
+        let other_size = serve_canned(vec![reply("[0.1,0.2]")]).await;
+        assert!(embedding_problem(&emb(other_size)).await.unwrap().contains("dimensions"));
+        assert!(embedding_problem(&emb("http://127.0.0.1:1".into())).await.is_some());
+    }
+
+    fn embedding_config() -> aivyx_config::EmbeddingConfig {
+        let toml = "[agent]\nprovider = \"llamacpp\"\nmodel = \"m\"\n\n[embedding]\n\
+                    base_url = \"http://127.0.0.1:1\"\nmodel = \"e\"\ndimensions = 3\n";
+        let path = tempfile_dir("doctor-embedding").join("aivyx-pa.toml");
+        std::fs::write(&path, toml).unwrap();
+        let mut opts = inspection_opts(None);
+        opts.toml_path = Some(path);
+        AivyxConfig::load_for_diagnostics(&opts).unwrap().embedding.unwrap()
+    }
+
+    /// A pack that can't be read may hold any URL.
+    #[test]
+    fn a_team_pack_that_cant_be_read_fails_the_local_only_row() {
+        let cfg_path = tempfile_dir("doctor-nopack").join("aivyx-pa.toml");
+        let failure =
+            team_pack_local_failure("[team]\nroster_path = \"gone.toml\"\n", &cfg_path).unwrap();
+        assert!(failure.contains("couldn't be checked"), "{failure}");
+    }
+
     #[tokio::test]
     async fn check_broker_fails_when_the_broker_is_unreachable() {
-        assert!(!check_broker_at("http://127.0.0.1:1").await);
+        assert!(!check_broker_at("http://127.0.0.1:1", &mut Vec::new()).await);
     }
 
     #[tokio::test]
@@ -2171,7 +2246,7 @@ mod tests {
             r#"{"llama_server_url":"http://127.0.0.1:1","queue_depth":0}"#.to_string(),
         )])
         .await;
-        assert!(!check_broker_at(&base).await);
+        assert!(!check_broker_at(&base, &mut Vec::new()).await);
     }
 
     #[tokio::test]
@@ -2182,7 +2257,7 @@ mod tests {
             format!(r#"{{"llama_server_url":"{upstream}","queue_depth":0}}"#),
         )])
         .await;
-        assert!(check_broker_at(&base).await);
+        assert!(check_broker_at(&base, &mut Vec::new()).await);
     }
 
     #[test]

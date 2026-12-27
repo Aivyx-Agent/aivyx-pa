@@ -164,10 +164,10 @@ impl LineUi {
                 }
                 None => self.looked(&id, payload, now),
             },
-            DaemonEnvelope::PersonaProposalResolved { id, ok, error, .. } => {
+            DaemonEnvelope::PersonaProposalResolved { id, ok, success, error } => {
                 if let Some(Asked::Give { strip, answer, .. }) = self.asked.remove(&id) {
                     let why = || error.unwrap_or_else(|| "it was not accepted".into());
-                    self.desk.gave(strip, answer, if ok { Told::Done(None) } else { Told::NotTaken(why()) });
+                    self.desk.gave(strip, answer, if ok { Told::Done(success.and_then(|s| s.note)) } else { Told::NotTaken(why()) });
                 }
                 self.look(now)
             }

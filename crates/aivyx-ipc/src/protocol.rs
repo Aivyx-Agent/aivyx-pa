@@ -3330,6 +3330,10 @@ pub enum DaemonMessage {
 pub struct PersonaProposalResolveSuccess {
     pub proposal_status: String,
     pub applied_seq: Option<u64>,
+    /// Something to tell the operator along with it, such as a check that
+    /// nobody could make. Older daemons don't send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// Phase 65 — success payload for [`DaemonMessage::PersonaImportResolved`].
@@ -4702,6 +4706,7 @@ mod tests {
                 success: Some(PersonaProposalResolveSuccess {
                     proposal_status: "Approved".into(),
                     applied_seq: Some(42),
+                    note: None,
                 }),
                 error: None,
             },
@@ -4711,6 +4716,7 @@ mod tests {
                 success: Some(PersonaProposalResolveSuccess {
                     proposal_status: "Rejected".into(),
                     applied_seq: None,
+                    note: None,
                 }),
                 error: None,
             },

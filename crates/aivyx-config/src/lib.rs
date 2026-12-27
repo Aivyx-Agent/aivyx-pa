@@ -3689,8 +3689,8 @@ pub struct LoopConfig {
     /// `summary` against the story's acceptance criteria (its `body`) and a FAIL
     /// keeps the story `Pending` (the agent is told why) instead of trusting the
     /// self-report. Costs one extra LLM call per completion and judges a summary
-    /// (stack `gate_command` for artifact-grounded truth). Fails open on a judge
-    /// outage. Default `false` (opt-in).
+    /// (stack `gate_command` for artifact-grounded truth). When the judge
+    /// can't say, the story is done but marked as not checked. Default `false` (opt-in).
     pub verify_completion: bool,
     /// Chapter Foreman — deterministic auto-delegation threshold. `Some(n)` ⇒
     /// before each solo turn the loop scores the next pending story (a pure

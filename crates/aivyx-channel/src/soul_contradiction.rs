@@ -11,8 +11,8 @@
 //! encouraging").
 //!
 //! One batched LLM call, on demand (`aivyx-pa persona conflicts` / the Studio),
-//! zero background cost, no config. Best-effort: a parse/LLM failure yields no
-//! conflicts, never an error. This module only *finds*; resolution removes the
+//! zero background cost, no config. A model that can't be asked or understood is
+//! an error, never "no conflicts". This module only *finds*; resolution removes the
 //! losing facet via a normal `RemoveList` persona delta (operator-authored,
 //! revertible), which lives in the daemon handler.
 
@@ -289,15 +289,17 @@ impl SoulContradictionDetector {
     /// the snapshot WITH the candidate added and returns the first conflict that
     /// involves the candidate (else `None`). Only the five soft-list categories
     /// are checked; a scalar / constraint / skill category returns `None`
-    /// (nothing to gate). Best-effort — an LLM failure yields `None`.
+    /// (nothing to gate). An error means nobody could look.
     pub async fn detect_for_candidate(
         &self,
         persona: &EffectivePersona,
         category: aivyx_ipc::persona::PersonaDeltaCategory,
         value: &str,
-    ) -> Option<SoulConflict> {
+    ) -> Result<Option<SoulConflict>, String> {
         use aivyx_ipc::persona::PersonaDeltaCategory as Cat;
-        let label = soft_label(category)?;
+        let Some(label) = soft_label(category) else {
+            return Ok(None);
+        };
         // Already present ⇒ no new contradiction the accretion introduces.
         let mut snap = persona.clone();
         let list = match category {
@@ -306,16 +308,16 @@ impl SoulContradictionDetector {
             Cat::BehavioralPreferences => &mut snap.behavioral_preferences,
             Cat::LearnedContext => &mut snap.learned_context,
             Cat::RelationshipMilestones => &mut snap.relationship_milestones,
-            _ => return None,
+            _ => return Ok(None),
         };
         if list.iter().any(|v| v == value) {
-            return None;
+            return Ok(None);
         }
         list.push(value.to_string());
-        self.detect(&snap).await.ok()?.into_iter().find(|c| {
+        Ok(self.detect(&snap).await?.into_iter().find(|c| {
             (c.a.category == label && c.a.value == value)
                 || (c.b.category == label && c.b.value == value)
-        })
+        }))
     }
 }
 
@@ -425,11 +427,13 @@ mod tests {
         assert!(det
             .detect_for_candidate(&persona(), Cat::AssistantName, "Jeeves")
             .await
+            .unwrap()
             .is_none());
         // A facet already present introduces no NEW contradiction → None, no call.
         assert!(det
             .detect_for_candidate(&persona(), Cat::CharacterTraits, "communicate concisely")
             .await
+            .unwrap()
             .is_none());
     }
 

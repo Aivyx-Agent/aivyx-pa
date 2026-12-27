@@ -244,11 +244,11 @@ fn render_mission_status(record: &TeamMissionRecord) -> String {
             record.id
         ));
     }
-    // Chapter Belay — when halted, show *why* (budget cap vs operator abort).
-    if record.phase == TeamMissionPhase::Halted {
-        if let Some(reason) = &record.halt_reason {
-            out.push_str(&format!("  reason: {reason}\n"));
-        }
+    // Chapter Belay — why it halted (budget cap vs operator abort) or was
+    // rejected, or that a finished one couldn't be checked.
+    if let Some(reason) = &record.halt_reason {
+        let label = if record.phase == TeamMissionPhase::Done { "note" } else { "reason" };
+        out.push_str(&format!("  {label}: {reason}\n"));
     }
     // Chapter Mission Control — a paused mission's next move is resume,
     // mirroring the `gate:` hint above.

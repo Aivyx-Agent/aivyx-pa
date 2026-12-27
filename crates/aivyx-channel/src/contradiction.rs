@@ -11,8 +11,9 @@
 //! or the Studio asks) rather than on a cron — so there is zero
 //! background cost and no new config surface. One batched call classifies
 //! every multi-entry non-internal topic's recent entries and returns the
-//! pairs that assert *incompatible* facts about the same subject. Purely
-//! best-effort: a parse/LLM failure yields no conflicts, never an error.
+//! pairs that assert *incompatible* facts about the same subject. "None
+//! found" is only said when everything was looked at: a model that can't be
+//! asked or understood, or memories that can't be read, is an error.
 //!
 //! Resolution lives elsewhere (the daemon deletes the losing entry via
 //! [`aivyx_memory::Memory::delete_entry`] and audits it as a `Forget`);
@@ -169,11 +170,14 @@ impl ContradictionDetector {
     }
 
     /// Gather the candidate topics (non-internal, with entries), newest
-    /// first by entry count, bounded by the config. Pure over a snapshot.
-    async fn candidates(&self, memory: &dyn Memory) -> Vec<(String, Vec<MemoryEntry>)> {
-        let Ok(topics) = memory.list_topics().await else {
-            return Vec::new();
-        };
+    /// first by entry count, bounded by the config, and the topics that
+    /// couldn't be read. Pure over a snapshot.
+    async fn candidates(
+        &self,
+        memory: &dyn Memory,
+    ) -> Result<(Vec<(String, Vec<MemoryEntry>)>, Vec<String>), String> {
+        let topics = memory.list_topics().await.map_err(|e| e.to_string())?;
+        let mut unreadable = Vec::new();
         let mut out: Vec<(String, Vec<MemoryEntry>)> = Vec::new();
         for topic in topics {
             if is_internal_topic(&topic) {
@@ -183,6 +187,7 @@ impl ContradictionDetector {
                 .peek_recent(&topic, self.config.max_entries_per_topic)
                 .await
             else {
+                unreadable.push(topic);
                 continue;
             };
             if !entries.is_empty() {
@@ -196,7 +201,7 @@ impl ContradictionDetector {
         if out.iter().map(|(_, entries)| entries.len()).sum::<usize>() < 2 {
             out.clear();
         }
-        out
+        Ok((out, unreadable))
     }
 
     /// Validate raw conflicts against the candidate snapshot: both seqs
@@ -266,13 +271,25 @@ impl ContradictionDetector {
     }
 
     /// Run one on-demand detection pass. An error means the model couldn't be
-    /// asked or understood, so nothing is known.
+    /// asked or understood, so nothing is known, or that it found nothing but
+    /// some topics couldn't be read.
     pub async fn detect(&self, memory: &dyn Memory) -> Result<Vec<MemoryConflict>, String> {
-        let candidates = self.candidates(memory).await;
+        let (candidates, unreadable) = self.candidates(memory).await?;
+        let found = self.conflicts_in(&candidates).await?;
+        if found.is_empty() && !unreadable.is_empty() {
+            return Err(format!("these topics couldn't be read: {}", unreadable.join(", ")));
+        }
+        Ok(found)
+    }
+
+    async fn conflicts_in(
+        &self,
+        candidates: &[(String, Vec<MemoryEntry>)],
+    ) -> Result<Vec<MemoryConflict>, String> {
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
-        let user = Self::user_prompt(&candidates, self.config.max_entry_chars);
+        let user = Self::user_prompt(candidates, self.config.max_entry_chars);
         let messages = vec![LlmMessage::User {
             content: vec![ContentBlock::Text { text: user }],
         }];
@@ -291,7 +308,7 @@ impl ContradictionDetector {
         no_thinking: true,
         };
         let raws = ask_for_array(&self.provider, request).await?;
-        Ok(Self::validate(&candidates, raws, self.config.max_conflicts))
+        Ok(Self::validate(candidates, raws, self.config.max_conflicts))
     }
 }
 
@@ -342,6 +359,57 @@ mod tests {
         assert_eq!(got[0].topic_a, "t");
         assert_eq!(got[0].topic_b, "t");
         assert_eq!((got[0].seq_a, got[0].seq_b), (1, 2));
+    }
+
+    /// Finds nothing, whatever it is asked.
+    struct FindsNothing;
+    #[async_trait::async_trait]
+    impl LlmProvider for FindsNothing {
+        async fn chat_stream(
+            &self,
+            _request: LlmRequest<'_>,
+            _cancel: &CancellationToken,
+        ) -> Result<Box<dyn aivyx_llm::LlmStream>, aivyx_llm::LlmError> {
+            Ok(Box::new(Empty))
+        }
+    }
+    struct Empty;
+    #[async_trait::async_trait]
+    impl aivyx_llm::LlmStream for Empty {
+        async fn next_event(
+            &mut self,
+        ) -> Result<Option<aivyx_llm::LlmStreamEvent>, aivyx_llm::LlmError> {
+            Ok(None)
+        }
+        async fn finish(self: Box<Self>) -> Result<LlmStepEnd, aivyx_llm::LlmError> {
+            Ok(LlmStepEnd::FinalMessage { text: "[]".into(), usage: Default::default() })
+        }
+    }
+
+    /// "None found" covers every topic, or it isn't said.
+    #[tokio::test]
+    async fn memories_that_cant_be_read_are_not_free_of_conflicts() {
+        use aivyx_storage::{KeyDomain, RedbStorage, Storage, StorageConfig};
+        let dir = std::env::temp_dir().join(format!("aivyx-concord-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let storage: Arc<dyn Storage> = RedbStorage::open(
+            StorageConfig::new(dir.join("s.redb")),
+            aivyx_crypto::MasterKey::from_raw([7u8; 32]),
+        )
+        .await
+        .unwrap();
+        let memory = aivyx_memory::RedbMemory::open(Arc::clone(&storage)).await.unwrap();
+        for body in ["home is Perth", "home is Sydney"] {
+            memory.put("home", body).await.unwrap();
+        }
+        let detector = ContradictionDetector::new(Arc::new(FindsNothing), "m");
+        assert!(detector.detect(memory.as_ref()).await.unwrap().is_empty());
+        let mut key = b"e\x00family\x00".to_vec();
+        key.extend(9u64.to_be_bytes());
+        storage.domain(KeyDomain::Memory).put(&key, b"not an entry").await.unwrap();
+        let why = detector.detect(memory.as_ref()).await.unwrap_err();
+        assert!(why.contains("family"), "{why}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -462,7 +530,7 @@ mod tests {
             Arc::new(DummyProvider),
             "m",
         );
-        let cands = det.candidates(&mem).await;
+        let cands = det.candidates(&mem).await.unwrap().0;
         let topics: Vec<&str> = cands.iter().map(|(t, _)| t.as_str()).collect();
         assert_eq!(topics, ["operator-note", "lonely"]);
     }
@@ -513,6 +581,6 @@ mod tests {
         memory.put("travel", "Flies from Perth.").await.unwrap();
         assert!(detector.detect(&memory).await.unwrap().is_empty(), "nothing to compare");
         memory.put("home-airport", "Sydney.").await.unwrap();
-        assert_eq!(detector.candidates(&memory).await.len(), 2);
+        assert_eq!(detector.candidates(&memory).await.unwrap().0.len(), 2);
     }
 }

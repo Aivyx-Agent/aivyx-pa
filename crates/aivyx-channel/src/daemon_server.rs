@@ -2439,14 +2439,17 @@ fn conflict_check_failed(why: &str) -> QueryResponsePayload {
 }
 
 /// Memories that contradict each other, without the pairs the operator said
-/// are both right. Needs a memory and a model; without either there are none.
+/// are both right. None without a memory; without a model nobody can look.
 async fn memory_conflicts(
     memory: Option<&Arc<dyn aivyx_memory::Memory>>,
     llm: Option<&SeedDraftLlm>,
     dismissals: Option<&Arc<crate::conflict_dismissals::PersistentConflictDismissals>>,
 ) -> QueryResponsePayload {
-    let (Some(memory), Some(llm)) = (memory, llm) else {
+    let Some(memory) = memory else {
         return QueryResponsePayload::MemoryConflicts { conflicts: Vec::new() };
+    };
+    let Some(llm) = llm else {
+        return conflict_check_failed("no model is set up");
     };
     let detector =
         crate::contradiction::ContradictionDetector::new(Arc::clone(&llm.provider), llm.model.clone());
@@ -2467,9 +2470,11 @@ async fn soul_conflicts(
     llm: Option<&SeedDraftLlm>,
     dismissals: Option<&Arc<crate::conflict_dismissals::PersistentConflictDismissals>>,
 ) -> QueryResponsePayload {
-    let snapshot = persona.read().ok().map(|p| p.clone());
-    let (Some(snapshot), Some(llm)) = (snapshot, llm) else {
-        return QueryResponsePayload::SoulConflicts { conflicts: Vec::new() };
+    let Some(snapshot) = persona.read().ok().map(|p| p.clone()) else {
+        return conflict_check_failed("the character couldn't be read");
+    };
+    let Some(llm) = llm else {
+        return conflict_check_failed("no model is set up");
     };
     let detector = crate::soul_contradiction::SoulContradictionDetector::new(
         Arc::clone(&llm.provider),
@@ -4208,7 +4213,8 @@ async fn serve_connection(
                             // approve a facet that would contradict the Soul,
                             // unless the operator dismissed that pair. Keeps the
                             // Soul from ever accreting a contradiction.
-                            if let Some(block) = persona_approve_coherence_block(
+                            let mut note = None;
+                            match persona_approve_coherence_block(
                                 persona_proposal_log.as_deref(),
                                 &shared_persona,
                                 seed_draft_llm.as_ref(),
@@ -4218,14 +4224,23 @@ async fn serve_connection(
                             )
                             .await
                             {
-                                let resp = DaemonMessage::PersonaProposalResolved {
-                                    id,
-                                    ok: false,
-                                    success: None,
-                                    error: Some(block),
-                                };
-                                writer.write_all(&encode_frame(&resp)?).await?;
-                                continue;
+                                Coherence::Fine => {}
+                                Coherence::NotChecked(why) => {
+                                    note = Some(format!(
+                                        "nobody could check whether it contradicts the \
+                                         character: {why}"
+                                    ));
+                                }
+                                Coherence::Conflict(block) => {
+                                    let resp = DaemonMessage::PersonaProposalResolved {
+                                        id,
+                                        ok: false,
+                                        success: None,
+                                        error: Some(block),
+                                    };
+                                    writer.write_all(&encode_frame(&resp)?).await?;
+                                    continue;
+                                }
                             }
                             let resp = match resolve_persona_proposal(
                                 persona_proposal_log.as_deref(),
@@ -4240,7 +4255,10 @@ async fn serve_connection(
                                 Ok(success) => DaemonMessage::PersonaProposalResolved {
                                     id,
                                     ok: true,
-                                    success: Some(success),
+                                    success: Some(crate::daemon_ipc::PersonaProposalResolveSuccess {
+                                        note,
+                                        ..success
+                                    }),
                                     error: None,
                                 },
                                 Err(reason) => DaemonMessage::PersonaProposalResolved {
@@ -9487,18 +9505,22 @@ fn gate_state_label(state: mission::GateState) -> &'static str {
     }
 }
 
-/// Phase 70 — daemon-side proposal resolution handler. On
-/// `Approve` / `ApproveWithEdit` it validates the applied op,
-/// appends a `PersonaDelta` to the persona chain, then appends
-/// an `Approved` entry to the proposal chain bound to the
-/// delta's seq, and recomputes the shared persona snapshot. On
-/// `Reject` it just appends a `Rejected` entry.
+/// What [`persona_approve_coherence_block`] found.
+#[derive(Debug, PartialEq, Eq)]
+enum Coherence {
+    Fine,
+    /// Blocks the approval, with what to do about it.
+    Conflict(String),
+    /// Nobody could look, and why.
+    NotChecked(String),
+}
+
 /// Chapter Accord prevent-at-write — block approving a persona proposal whose
 /// NEW facet would contradict the current Soul, unless the operator dismissed
-/// that specific pair. Returns `Some(message)` to block, `None` to allow.
-/// Best-effort: no LLM, no proposal, not an `AppendList`, or an already-
-/// dismissed pair ⇒ `None` (allow). The dismiss set IS the override — reusing
-/// Accord's "keep both" so a false positive is never an unescapable lockout.
+/// that specific pair. The dismiss set IS the override — reusing Accord's
+/// "keep both" so a false positive is never an unescapable lockout. For the
+/// same reason a check nobody could make doesn't block: the approval goes
+/// through and says so.
 async fn persona_approve_coherence_block(
     proposal_log: Option<&crate::persona_proposal::PersistentPersonaProposalLog>,
     shared_persona: &crate::persona::SharedEffectivePersona,
@@ -9506,39 +9528,55 @@ async fn persona_approve_coherence_block(
     dismissals: Option<&crate::conflict_dismissals::PersistentConflictDismissals>,
     proposal_id: &str,
     resolution: &crate::daemon_ipc::PersonaProposalResolution,
-) -> Option<String> {
-    let llm = contradiction_llm?;
-    let dismissals = dismissals?;
+) -> Coherence {
     // Only Approve / ApproveWithEdit reach the Soul; resolve the op to apply.
     let op = match resolution {
         crate::daemon_ipc::PersonaProposalResolution::ApproveWithEdit { edited_op } => {
             edited_op.clone()
         }
         crate::daemon_ipc::PersonaProposalResolution::Approve => {
-            proposal_log?.get(proposal_id)?.proposed_op
+            // An unknown proposal is the resolver's to refuse.
+            match proposal_log.and_then(|log| log.get(proposal_id)) {
+                Some(view) => view.proposed_op,
+                None => return Coherence::Fine,
+            }
         }
-        _ => return None, // Reject
+        _ => return Coherence::Fine, // Reject
     };
     // Only a brand-new list facet can introduce a contradiction.
     let value = match &op.op {
         aivyx_ipc::persona::PersonaDeltaOp::AppendList { value } => value.clone(),
-        _ => return None,
+        _ => return Coherence::Fine,
     };
-    let snapshot = shared_persona.read().ok()?.clone();
+    let Some(llm) = contradiction_llm else {
+        return Coherence::NotChecked("no model is set up".into());
+    };
+    let Some(snapshot) = shared_persona.read().ok().map(|p| p.clone()) else {
+        return Coherence::NotChecked("the character couldn't be read".into());
+    };
     let detector = crate::soul_contradiction::SoulContradictionDetector::new(
         Arc::clone(&llm.provider),
         llm.model.clone(),
     );
-    let conflict = detector
+    let conflict = match detector
         .detect_for_candidate(&snapshot, op.category, &value)
-        .await?;
+        .await
+    {
+        Ok(Some(conflict)) => conflict,
+        Ok(None) => return Coherence::Fine,
+        Err(why) => return Coherence::NotChecked(why),
+    };
+    // Without the store the override can't be given, so nothing blocks.
+    let Some(dismissals) = dismissals else {
+        return Coherence::Fine;
+    };
     // Operator already said "keep both" for this pair → allow.
     if dismissals
         .is_soul_dismissed(&conflict.id)
         .await
         .unwrap_or(false)
     {
-        return None;
+        return Coherence::Fine;
     }
     // Name the EXISTING facet (the side that isn't the candidate).
     let existing = if conflict.a.value == value {
@@ -9546,7 +9584,7 @@ async fn persona_approve_coherence_block(
     } else {
         &conflict.a
     };
-    Some(format!(
+    Coherence::Conflict(format!(
         "coherence: approving \"{value}\" would contradict existing {} \"{}\" — {}. \
          Reject it, resolve the existing facet (`aivyx-pa persona resolve {id}`), or \
          accept the tension with `aivyx-pa persona dismiss {id}` then re-approve.",
@@ -9557,6 +9595,12 @@ async fn persona_approve_coherence_block(
     ))
 }
 
+/// Phase 70 — daemon-side proposal resolution handler. On
+/// `Approve` / `ApproveWithEdit` it validates the applied op,
+/// appends a `PersonaDelta` to the persona chain, then appends
+/// an `Approved` entry to the proposal chain bound to the
+/// delta's seq, and recomputes the shared persona snapshot. On
+/// `Reject` it just appends a `Rejected` entry.
 async fn resolve_persona_proposal(
     persona_proposal_log: Option<&crate::persona_proposal::PersistentPersonaProposalLog>,
     persona_log: Option<&crate::persona::PersistentPersonaLog>,
@@ -9597,6 +9641,7 @@ async fn resolve_persona_proposal(
             Ok(crate::daemon_ipc::PersonaProposalResolveSuccess {
                 proposal_status: "Rejected".into(),
                 applied_seq: None,
+                note: None,
             })
         }
         crate::daemon_ipc::PersonaProposalResolution::Approve
@@ -9642,6 +9687,7 @@ async fn resolve_persona_proposal(
             Ok(crate::daemon_ipc::PersonaProposalResolveSuccess {
                 proposal_status: "Approved".into(),
                 applied_seq: Some(applied_seq),
+                note: None,
             })
         }
     }
@@ -10725,6 +10771,24 @@ system_prompt = "You are a custom role."
     }
 
     #[tokio::test]
+    async fn without_a_model_nobody_looked_for_contradictions() {
+        let memory: Arc<dyn aivyx_memory::Memory> = Arc::new(aivyx_memory::InMemoryMemory::new());
+        let persona = crate::persona::shared_effective_persona(Default::default());
+        for answer in [
+            memory_conflicts(Some(&memory), None, None).await,
+            soul_conflicts(&persona, None, None).await,
+        ] {
+            assert!(
+                matches!(&answer, QueryResponsePayload::QueryError { code, .. } if code == "conflict_check_failed"),
+                "{answer:?}"
+            );
+        }
+        // Without a memory there is nothing to look through.
+        let answer = memory_conflicts(None, None, None).await;
+        assert!(matches!(answer, QueryResponsePayload::MemoryConflicts { .. }), "{answer:?}");
+    }
+
+    #[tokio::test]
     async fn approve_gate_blocks_contradiction_then_dismiss_overrides() {
         let (_persona_log, proposal_log, _shared) = open_phase_70_test_logs("accord-gate").await;
         // Existing Soul facet: "communicate concisely".
@@ -10780,7 +10844,9 @@ system_prompt = "You are a custom role."
             &crate::daemon_ipc::PersonaProposalResolution::Approve,
         )
         .await;
-        let msg = block.expect("contradiction must block approval");
+        let Coherence::Conflict(msg) = block else {
+            panic!("contradiction must block approval: {block:?}");
+        };
         assert!(msg.contains("coherence"), "{msg}");
         assert!(
             msg.contains("communicate concisely"),
@@ -10799,6 +10865,7 @@ system_prompt = "You are a custom role."
             candidate,
         )
         .await
+        .unwrap()
         .expect("detector finds the candidate conflict");
         dismissals.dismiss_soul(&conflict.id, 1).await.unwrap();
         let after = persona_approve_coherence_block(
@@ -10810,10 +10877,23 @@ system_prompt = "You are a custom role."
             &crate::daemon_ipc::PersonaProposalResolution::Approve,
         )
         .await;
-        assert!(
-            after.is_none(),
-            "a dismissed pair must not block re-approval"
-        );
+        assert_eq!(after, Coherence::Fine, "a dismissed pair must not block re-approval");
+
+        // 3) A model that can't answer doesn't lock the operator out, and
+        // the approval says that nobody looked.
+        let broken = SeedDraftLlm { provider: Arc::new(AccordFakeProvider("[{")), ..llm };
+        for llm in [Some(&broken), None] {
+            let unknown = persona_approve_coherence_block(
+                Some(proposal_log.as_ref()),
+                &shared,
+                llm,
+                Some(&dismissals),
+                "pp-x",
+                &crate::daemon_ipc::PersonaProposalResolution::Approve,
+            )
+            .await;
+            assert!(matches!(unknown, Coherence::NotChecked(_)), "{unknown:?}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

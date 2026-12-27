@@ -28,6 +28,20 @@ All notable changes to Aivyx are recorded here. This project adheres to
 - Two user messages in a row, as after a failed turn, are sent as one: strict
   chat templates (Gemma, Mistral) refused them.
 - A tool call with a very high number could use up all memory.
+- When the model that checks whether work is really done can't be reached, or
+  gives no clear answer, the work no longer counts as checked. A story nobody
+  reported as done stays open. One the assistant reported as done, and a team
+  mission, are done and say that the result couldn't be checked, and why.
+- Memory and the character no longer show "no contradictions" when there is no
+  model to look, or when some memories couldn't be read. Approving a change to
+  the character says when nobody could check it against the rest.
+- With a spending limit set, a turn that costs money is refused, and a loop
+  stops, when what was spent so far can't be read. It counted as nothing spent.
+- `aivyx-pa doctor` names what it couldn't check in its last line instead of
+  saying "Looks good". It asks the embedding server for a real embedding, also
+  one that isn't Ollama; tells a model list it couldn't read from a missing
+  model; and no longer calls every model address local when a team pack couldn't
+  be loaded.
 
 ### Removed
 

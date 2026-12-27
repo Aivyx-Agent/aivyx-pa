@@ -16,9 +16,12 @@
 //! where a genuinely-complete research story was rejected three times because
 //! its summary was terse, even though the note was sitting in memory. The
 //! summary alone could still be fabricated for artifact types the judge can't
-//! see (files, test runs) — stack `gate_command` for those. The judge is a
-//! quality layer, not a security gate, so it **fails open**: a judge LLM outage
-//! logs and allows the completion rather than wedging the loop.
+//! see (files, test runs) — stack `gate_command` for those.
+//!
+//! A judge that can't be asked or understood says so ([`Verdict::NotChecked`]);
+//! it is never a pass. Each caller decides what that means: work the agent
+//! itself reports as done is accepted and marked as unchecked, so an outage
+//! doesn't wedge the loop, while work nobody reported as done stays open.
 
 use std::sync::Arc;
 
@@ -58,11 +61,28 @@ const EVIDENCE_FILE_CHARS: usize = 600;
 /// the verdict.
 const EVIDENCE_SCAN_CAP: usize = 2000;
 
-/// The judge's decision.
+/// The judge's decision, each with its reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Verdict {
-    pub passed: bool,
-    pub reason: String,
+pub enum Verdict {
+    /// The work meets the criteria.
+    Accepted(String),
+    /// It doesn't.
+    Rejected(String),
+    /// The judge couldn't be asked, or its answer couldn't be read: nothing
+    /// is known about the work.
+    NotChecked(String),
+}
+
+/// For the log: `ACCEPTED: …`.
+impl std::fmt::Display for Verdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (word, reason) = match self {
+            Verdict::Accepted(r) => ("ACCEPTED", r),
+            Verdict::Rejected(r) => ("REJECTED", r),
+            Verdict::NotChecked(r) => ("NOT CHECKED", r),
+        };
+        write!(f, "{word}: {reason}")
+    }
 }
 
 /// An LLM acceptance judge. Owns its own provider + model (the binary builds it
@@ -121,14 +141,16 @@ impl CompletionJudge {
     }
 
     /// Judge whether `summary` satisfies the story's `title` + `criteria`.
-    /// Fails **open**: an LLM error → `passed: true` (a judge outage must not
-    /// wedge the loop), with the error noted in `reason`.
+    /// Evidence that can't be read is [`Verdict::NotChecked`] too: judged
+    /// without it, finished work looks undone.
     pub async fn verify(&self, title: &str, criteria: &str, summary: &str) -> Verdict {
         let mut evidence_block = String::new();
-        if let Some(e) = self.gather_memory_evidence().await {
-            evidence_block.push_str(&format!(
+        match self.gather_memory_evidence().await {
+            Ok(Some(e)) => evidence_block.push_str(&format!(
                 "\n\n## Recent memory the agent wrote (ground-truth evidence)\n{e}"
-            ));
+            )),
+            Ok(None) => {}
+            Err(e) => return Verdict::NotChecked(format!("the memory couldn't be read: {e}")),
         }
         if let Some(f) = self.gather_file_evidence() {
             evidence_block.push_str(&format!(
@@ -143,8 +165,8 @@ impl CompletionJudge {
         // PASS would eventually arrive. When the goal names ≥2 uppercase
         // identifiers and the MAJORITY of them appear nowhere in the summary
         // or the grounded evidence, no LLM opinion is needed: the deliverable
-        // is about something else. Runs BEFORE the provider call, so this
-        // class can't slip through the fail-open path either.
+        // is about something else. Runs BEFORE the provider call, so it
+        // holds with the model down too.
         let identifiers =
             extract_goal_identifiers(&format!("{title} {criteria}"));
         if identifiers.len() >= 2 {
@@ -156,17 +178,14 @@ impl CompletionJudge {
                 .filter(|i| !haystack.contains(*i))
                 .collect();
             if missing.len() * 2 > identifiers.len() {
-                return Verdict {
-                    passed: false,
-                    reason: format!(
-                        "identifier check (deterministic): the goal names \
-                         {} but the deliverable and evidence never mention \
-                         {} — the artifact appears to address something \
-                         else entirely",
-                        identifiers.join(", "),
-                        missing.join(", "),
-                    ),
-                };
+                return Verdict::Rejected(format!(
+                    "identifier check (deterministic): the goal names \
+                     {} but the deliverable and evidence never mention \
+                     {} — the artifact appears to address something \
+                     else entirely",
+                    identifiers.join(", "),
+                    missing.join(", "),
+                ));
             }
         }
         let user = format!(
@@ -202,35 +221,40 @@ impl CompletionJudge {
                 while let Ok(Some(_)) = stream.next_event().await {}
                 match stream.finish().await {
                     Ok(LlmStepEnd::FinalMessage { text, .. }) => text,
-                    Ok(_) => return fail_open("judge returned no final message"),
-                    Err(e) => return fail_open(&format!("judge LLM error: {e}")),
+                    Ok(_) => return Verdict::NotChecked("the judge gave no answer".into()),
+                    Err(e) => return Verdict::NotChecked(format!("the judge failed: {e}")),
                 }
             }
-            Err(e) => return fail_open(&format!("judge LLM error: {e}")),
+            Err(e) => return Verdict::NotChecked(format!("the judge couldn't be asked: {e}")),
         };
         parse_verdict(&text)
     }
 
     /// Snapshot the most-recent memory entries across all (non-internal)
-    /// topics as ground-truth evidence for the judge. Best-effort: no memory
-    /// handle, a store error, or an empty store ⇒ `None` (the judge falls
-    /// back to summary-only). Newest-first, deduped nothing, bounded.
-    async fn gather_memory_evidence(&self) -> Option<String> {
-        let memory = self.memory.as_ref()?;
-        let topics = memory.list_topics().await.ok()?;
+    /// topics as ground-truth evidence for the judge. No memory handle or an
+    /// empty store ⇒ `None` (the judge falls back to summary-only).
+    /// Newest-first, deduped nothing, bounded.
+    async fn gather_memory_evidence(&self) -> Result<Option<String>, aivyx_memory::MemoryError> {
+        let Some(memory) = &self.memory else {
+            return Ok(None);
+        };
+        let topics = memory.list_topics().await?;
         let mut entries: Vec<MemoryEntry> = Vec::new();
+        // Named, so that what isn't shown doesn't read as never written.
+        let mut unreadable: Vec<String> = Vec::new();
         for topic in topics {
             if is_internal_topic(&topic) {
                 continue;
             }
             // A few newest per topic; the global sort+truncate below keeps the
             // overall most-recent set.
-            if let Ok(mut es) = memory.peek_recent(&topic, 3).await {
-                entries.append(&mut es);
+            match memory.peek_recent(&topic, 3).await {
+                Ok(mut es) => entries.append(&mut es),
+                Err(_) => unreadable.push(topic),
             }
         }
-        if entries.is_empty() {
-            return None;
+        if entries.is_empty() && unreadable.is_empty() {
+            return Ok(None);
         }
         // Most-recent first (global insertion order = seq; created_at breaks ties).
         entries.sort_by(|a, b| {
@@ -248,7 +272,10 @@ impl CompletionJudge {
             };
             out.push_str(&format!("- [{}] {}\n", e.topic, body.replace('\n', " ")));
         }
-        Some(out)
+        for topic in unreadable {
+            out.push_str(&format!("- [{topic}] (has entries that couldn't be read)\n"));
+        }
+        Ok(Some(out))
     }
 
     /// Snapshot the most-recently-modified files under the workspace as
@@ -362,14 +389,8 @@ fn extract_goal_identifiers(text: &str) -> Vec<String> {
     out
 }
 
-fn fail_open(reason: &str) -> Verdict {
-    eprintln!("aivyx-pa loop: completion judge unavailable — allowing ({reason})");
-    Verdict { passed: true, reason: format!("not verified ({reason})") }
-}
-
 /// Parse the judge's reply. The first non-empty line decides: a leading `FAIL`
-/// → reject; a leading `PASS` → accept; anything else **fails open** (accept)
-/// so a malformed verdict never blocks the loop. Pure + tested.
+/// → reject; a leading `PASS` → accept; anything else is no verdict.
 pub fn parse_verdict(text: &str) -> Verdict {
     let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
     let upper = line.to_uppercase();
@@ -377,15 +398,14 @@ pub fn parse_verdict(text: &str) -> Verdict {
         let reason = line.trim_start_matches(|c: char| c.is_alphabetic())
             .trim_start_matches([' ', '—', '-', ':'])
             .trim();
-        Verdict {
-            passed: false,
-            reason: if reason.is_empty() { line.to_string() } else { reason.to_string() },
-        }
+        Verdict::Rejected(if reason.is_empty() { line } else { reason }.to_string())
     } else if upper.starts_with("PASS") {
-        Verdict { passed: true, reason: line.to_string() }
+        Verdict::Accepted(line.to_string())
+    } else if line.is_empty() {
+        Verdict::NotChecked("the judge gave no answer".into())
     } else {
-        // Ambiguous → fail open (don't block on a confused judge).
-        Verdict { passed: true, reason: format!("unparseable verdict: {line}") }
+        let line: String = line.chars().take(200).collect();
+        Verdict::NotChecked(format!("the judge answered neither PASS nor FAIL: {line}"))
     }
 }
 
@@ -481,8 +501,7 @@ mod tests {
         assert_eq!(extract_goal_identifiers("You MUST cover YPJT"), ["YPJT"]);
     }
 
-    // With 256 tokens a thinking model never reaches its verdict, and no
-    // verdict counts as a pass. Looking at the memories for evidence isn't a
+    // With 256 tokens a thinking model never reaches its verdict. Looking at the memories for evidence isn't a
     // use of them either.
     #[tokio::test]
     async fn the_judge_answers_without_thinking_and_leaves_memories_unread() {
@@ -501,7 +520,8 @@ mod tests {
         let memory = Arc::new(InMemoryMemory::new());
         memory.put("fares", "three fares").await.unwrap();
         let judge = CompletionJudge::new(Arc::new(NoThinking), "m").with_memory(memory.clone());
-        assert!(!judge.verify("Fares", "three fares", "did it").await.passed);
+        let verdict = judge.verify("Fares", "three fares", "did it").await;
+        assert!(matches!(verdict, Verdict::Rejected(_)), "{verdict}");
         assert_eq!(memory.peek_recent("fares", 1).await.unwrap()[0].last_read_at_secs, 0);
     }
 
@@ -524,9 +544,9 @@ mod tests {
         let summary = "## Conditions Brief\nKJFK: VFR, 10 SM. KLAX: IFR. \
                        KORD: VFR, broken 4000-6000.";
         let verdict = judge.verify(goal, goal, summary).await;
-        assert!(!verdict.passed, "must reject: {}", verdict.reason);
-        assert!(verdict.reason.contains("YPJT"), "{}", verdict.reason);
-        // The provider was never consulted (fail-open can't rescue fiction).
+        assert!(matches!(verdict, Verdict::Rejected(_)), "must reject: {verdict}");
+        assert!(verdict.to_string().contains("YPJT"), "{verdict}");
+        // The provider was never consulted (a model that is down can't rescue fiction).
         assert!(seen.lock().unwrap().is_empty());
     }
 
@@ -547,7 +567,7 @@ mod tests {
         let summary = "YPJT VFR ceiling 4500; YMML VFR scattered 3400; \
                        YSSY showers, METAR retrieved for all three.";
         let verdict = judge.verify(goal, goal, summary).await;
-        assert!(verdict.passed, "{}", verdict.reason);
+        assert!(matches!(verdict, Verdict::Accepted(_)), "{verdict}");
         assert!(!seen.lock().unwrap().is_empty(), "LLM judge consulted");
     }
 
@@ -578,7 +598,7 @@ mod tests {
                 "added two approaches", // terse — would fail summary-only
             )
             .await;
-        assert!(v.passed, "verdict: {v:?}");
+        assert!(matches!(v, Verdict::Accepted(_)), "{v}");
         // The judge actually saw the memory artifact as evidence.
         let prompt = seen.lock().unwrap().clone();
         assert!(prompt.contains("ground-truth evidence"), "evidence block present");
@@ -617,7 +637,7 @@ mod tests {
                 "did the audit", // terse — would fail summary-only
             )
             .await;
-        assert!(v.passed, "verdict: {v:?}");
+        assert!(matches!(v, Verdict::Accepted(_)), "{v}");
         let prompt = seen.lock().unwrap().clone();
         assert!(prompt.contains("workspace files"), "file evidence block present");
         assert!(prompt.contains("workspace-audit.md"), "file name in evidence");
@@ -674,28 +694,29 @@ mod tests {
     #[test]
     fn parses_fail_with_reason() {
         let v = parse_verdict("FAIL — the summary gives no evidence the file changed.");
-        assert!(!v.passed);
-        assert_eq!(v.reason, "the summary gives no evidence the file changed.");
+        let reason = "the summary gives no evidence the file changed.".to_string();
+        assert_eq!(v, Verdict::Rejected(reason));
     }
 
     #[test]
     fn parses_pass() {
-        assert!(parse_verdict("PASS — looks complete, criteria met.").passed);
-        assert!(parse_verdict("pass").passed);
+        for text in ["PASS — looks complete, criteria met.", "pass"] {
+            assert_eq!(parse_verdict(text), Verdict::Accepted(text.into()));
+        }
     }
 
     #[test]
     fn fails_only_on_a_leading_fail() {
         // "fail" in the reason of a PASS must not flip it.
-        assert!(parse_verdict("PASS — no failures found").passed);
+        assert!(matches!(parse_verdict("PASS — no failures found"), Verdict::Accepted(_)));
         // leading FAIL (any case) rejects.
-        assert!(!parse_verdict("fail: nope").passed);
+        assert!(matches!(parse_verdict("fail: nope"), Verdict::Rejected(_)));
     }
 
     #[test]
-    fn ambiguous_fails_open() {
-        // A judge that didn't follow the format must not block the loop.
-        assert!(parse_verdict("I think it is probably fine").passed);
-        assert!(parse_verdict("").passed);
+    fn no_clear_answer_is_no_verdict() {
+        for text in ["I think it is probably fine", "", "\n \n"] {
+            assert!(matches!(parse_verdict(text), Verdict::NotChecked(_)), "{text:?}");
+        }
     }
 }

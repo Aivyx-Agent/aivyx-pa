@@ -2630,8 +2630,12 @@ async fn read_task(
                     let mut a = agents.write();
                     a.refresh_tick += 1;
                     a.notice = Some(if ok {
-                        let approved = success.is_some_and(|s| s.proposal_status.eq_ignore_ascii_case("approved"));
-                        (true, if approved { "Approved. It holds from the next reply." } else { "Turned down." }.to_string())
+                        let approved = success.as_ref().is_some_and(|s| s.proposal_status.eq_ignore_ascii_case("approved"));
+                        let mut said = if approved { "Approved. It holds from the next reply." } else { "Turned down." }.to_string();
+                        if let Some(note) = success.and_then(|s| s.note) {
+                            said.push_str(&format!(" Note: {note}."));
+                        }
+                        (true, said)
                     } else {
                         (false, error.unwrap_or_else(|| "resolve failed".to_string()))
                     });

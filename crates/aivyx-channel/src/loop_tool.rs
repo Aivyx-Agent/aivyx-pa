@@ -26,6 +26,7 @@ use serde_json::{json, Value};
 use aivyx_capability::Scope;
 use aivyx_core::{AivyxError, Tool, ToolContext, ToolId, ToolOutcome, Verification};
 
+use crate::completion_judge::Verdict;
 use crate::loop_backlog::{PersistentLoopBacklog, StoryStatus};
 
 /// Shared handle to the backlog the tools read/write. The binary
@@ -299,7 +300,10 @@ impl Tool for LoopCompleteTool {
         // Chapter Verdict — when an acceptance judge is wired, it must accept the
         // agent's `summary` against the story's criteria before we mark it Done.
         // A FAIL leaves the story Pending and returns the reason (no error — the
-        // agent reads it and keeps working). Fails open on a judge outage.
+        // agent reads it and keeps working). When the judge can't say, the
+        // agent's word stands (an outage mustn't wedge the loop), but the
+        // answer and the audit entry say that nobody checked it.
+        let mut not_checked = None;
         if let Some(judge) = self.judge.get() {
             let summary = input
                 .get("summary")
@@ -312,35 +316,44 @@ impl Tool for LoopCompleteTool {
             // rejection only goes back to the agent). Log every verdict so a
             // watcher sees *why* a completion was accepted or held.
             eprintln!(
-                "aivyx-pa loop: completion verdict for '{}' — {}: {}",
+                "aivyx-pa loop: completion verdict for '{}' — {verdict}",
                 story.title,
-                if verdict.passed { "ACCEPTED" } else { "REJECTED" },
-                verdict.reason,
             );
-            if !verdict.passed {
-                return ToolOutcome::Completed {
-                    output: json!({
-                        "accepted": false,
-                        "story_id": story_id,
-                        "reason": verdict.reason,
-                        "guidance": "the story was NOT marked done — your summary \
-                                     does not yet satisfy its acceptance criteria. \
-                                     Do the remaining work, then call loop.complete \
-                                     again with a summary that addresses the reason.",
-                    }),
-                    verified: Verification::NotApplicable,
-                };
+            match verdict {
+                Verdict::Accepted(_) => {}
+                Verdict::NotChecked(why) => not_checked = Some(why),
+                Verdict::Rejected(reason) => {
+                    return ToolOutcome::Completed {
+                        output: json!({
+                            "accepted": false,
+                            "story_id": story_id,
+                            "reason": reason,
+                            "guidance": "the story was NOT marked done — your summary \
+                                         does not yet satisfy its acceptance criteria. \
+                                         Do the remaining work, then call loop.complete \
+                                         again with a summary that addresses the reason.",
+                        }),
+                        verified: Verification::NotApplicable,
+                    };
+                }
             }
         }
 
         match backlog.mark_done(story_id.clone(), now_unix_ms()).await {
-            Ok(_) => ToolOutcome::Completed {
-                output: json!({
+            Ok(_) => {
+                let mut output = json!({
                     "completed": story_id,
                     "remaining": backlog.remaining_count(),
-                }),
-                verified: Verification::NotApplicable,
-            },
+                });
+                let verified = match not_checked {
+                    None => Verification::NotApplicable,
+                    Some(why) => {
+                        output["not_checked"] = why.into();
+                        Verification::Unverified
+                    }
+                };
+                ToolOutcome::Completed { output, verified }
+            }
             Err(e) => ToolOutcome::Failed(AivyxError::Tool {
                 tool: self.id,
                 detail: format!("loop.complete failed: {e}"),
@@ -922,6 +935,28 @@ mod tests {
             }
             other => panic!("expected Completed, got {other:?}"),
         }
+        assert!(matches!(bl.get("s").unwrap().status, StoryStatus::Done { .. }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A judge that is down doesn't hold up the loop, but the story isn't
+    /// passed off as checked.
+    #[tokio::test]
+    async fn a_completion_nobody_could_judge_says_so() {
+        let (bl, dir) = backlog().await;
+        bl.add_story("s".into(), 1, 1, "Ship X".into(), "X must be done".into())
+            .await
+            .unwrap();
+        let done = LoopCompleteTool::new();
+        assert!(done.set_backlog(Arc::clone(&bl)).is_ok());
+        assert!(done.set_judge(judge_returning("Let me have a look.")).is_ok());
+        let (ch, audit) = ctx_parts();
+        let ctx = make_ctx(&ch, &audit);
+        let out = done.execute(json!({ "story_id": "s", "summary": "Did X" }), &ctx).await;
+        let ToolOutcome::Completed { output, verified } = out else { panic!("{out:?}") };
+        assert_eq!(output["completed"], "s");
+        assert!(output["not_checked"].as_str().unwrap().contains("Let me have a look"), "{output}");
+        assert!(matches!(verified, Verification::Unverified), "{verified:?}");
         assert!(matches!(bl.get("s").unwrap().status, StoryStatus::Done { .. }));
         let _ = std::fs::remove_dir_all(&dir);
     }

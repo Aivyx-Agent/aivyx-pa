@@ -39,6 +39,7 @@ use aivyx_team::{
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 
+use crate::completion_judge::Verdict;
 use crate::team_mission::{
     list_team_missions, save_team_mission, TeamMissionPhase, TeamMissionRecord,
 };
@@ -793,21 +794,28 @@ pub async fn drive_registered(
             return Ok(phase);
         }
         // Chapter Keystone — grade the deliverable against the goal.
-        let rejected = verify_mission_artifact(shared, deps, id).await;
+        let verdict = verify_mission_artifact(shared, deps, id).await;
+        let rejected = matches!(verdict, Some(Verdict::Rejected(_)));
         // Failed verifications so far, INCLUDING this one.
         let attempts = shared
             .snapshot(id)
             .map(|r| r.verify_attempts)
             .unwrap_or(0)
             .saturating_add(1);
-        if rejected.is_none() || attempts >= MAX_MISSION_ATTEMPTS {
+        if !rejected || attempts >= MAX_MISSION_ATTEMPTS {
             let record = shared
                 .transition(id, |r| {
-                    r.phase = match rejected {
-                        None => TeamMissionPhase::Done,
-                        Some(_) => TeamMissionPhase::Rejected,
+                    (r.phase, r.halt_reason) = match verdict {
+                        None | Some(Verdict::Accepted(_)) => (TeamMissionPhase::Done, None),
+                        Some(Verdict::Rejected(why)) => (
+                            TeamMissionPhase::Rejected,
+                            Some(format!("deliverable not verified: {why}")),
+                        ),
+                        Some(Verdict::NotChecked(why)) => (
+                            TeamMissionPhase::Done,
+                            Some(format!("the result couldn't be checked: {why}")),
+                        ),
                     };
-                    r.halt_reason = rejected;
                     Ok(())
                 })
                 .await?;
@@ -846,14 +854,14 @@ async fn reset_mission_for_retry(
 }
 
 /// Chapter Keystone — grade a just-completed mission against its goal, grounded
-/// on the artifacts it produced. `None` if the judge accepts (or can't run —
-/// best-effort fails open), the reason if the deliverable isn't there. A
-/// reject lands on the audit chain; the caller settles the record.
+/// on the artifacts it produced. `None` when there is nothing to ground a
+/// verdict on. A reject lands on the audit chain; the caller settles the
+/// record.
 async fn verify_mission_artifact(
     shared: &SharedMissionState,
     deps: &TeamRunDeps,
     id: &str,
-) -> Option<String> {
+) -> Option<Verdict> {
     // Need a snapshot + at least one grounding source; else accept.
     let record = shared.snapshot(id)?;
     if deps.memory.is_none() && deps.workspace_root.is_none() {
@@ -878,20 +886,16 @@ async fn verify_mission_artifact(
         .join("\n\n");
     let verdict = judge.verify(&record.goal, &record.goal, &result).await;
     eprintln!(
-        "aivyx-pa team: mission {id} artifact verdict — {}: {}",
-        if verdict.passed { "ACCEPTED" } else { "REJECTED" },
-        verdict.reason,
+        "aivyx-pa team: mission {id} artifact verdict — {verdict}",
     );
-    if verdict.passed {
-        return None;
+    if let Verdict::Rejected(why) = &verdict {
+        deps.audit.on_event(AuditTag::HeadlessRefusal {
+            run_id: id.to_string(),
+            step: "<artifact-gate>".to_string(),
+            reason: format!("team mission rejected — deliverable not verified: {why}"),
+        });
     }
-    let reason = format!("deliverable not verified: {}", verdict.reason);
-    deps.audit.on_event(AuditTag::HeadlessRefusal {
-        run_id: id.to_string(),
-        step: "<artifact-gate>".to_string(),
-        reason: format!("team mission rejected — {reason}"),
-    });
-    Some(reason)
+    Some(verdict)
 }
 
 /// Chapter Herald — render a mission's result-worth-notifying phase into a
@@ -902,9 +906,15 @@ async fn verify_mission_artifact(
 /// remaining phases are never passed in (see that function's own guard).
 fn render_mission_notify_body(record: &TeamMissionRecord) -> String {
     match record.phase {
-        TeamMissionPhase::Done => {
-            format!("Mission done: {}", record.goal)
-        }
+        TeamMissionPhase::Done => format!(
+            "Mission done: {}{}",
+            record.goal,
+            record
+                .halt_reason
+                .as_ref()
+                .map(|r| format!(" — {r}"))
+                .unwrap_or_default()
+        ),
         TeamMissionPhase::Rejected => format!(
             "Mission rejected: {}{}",
             record.goal,
@@ -2690,7 +2700,7 @@ pub(crate) mod tests {
             .completion_judge()
             .verify("Note sleep tips", "memory has a sleep note", "did it")
             .await;
-        assert!(v.passed, "delegated verdict grounded on memory: {v:?}");
+        assert!(matches!(v, Verdict::Accepted(_)), "delegated verdict grounded on memory: {v}");
         let prompt = seen.lock().unwrap().clone();
         assert!(prompt.contains("ground-truth evidence"), "evidence block present");
         assert!(prompt.contains("Melatonin"), "artifact reached the delegated judge");
@@ -3257,6 +3267,23 @@ pub(crate) mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("deliverable not verified"));
+    }
+
+    #[tokio::test]
+    async fn a_mission_nobody_could_judge_is_done_but_says_so() {
+        let shared = SharedMissionState::new(team_domain().await);
+        let mut deps = deps("Let me have a look.");
+        deps.verify_missions = true;
+        deps.workspace_root = Some(std::env::temp_dir());
+        let id = team_run(&shared, &deps, default_nonagon(), artifact_plan(), "m2")
+            .await
+            .unwrap();
+        let rec = shared.snapshot(&id).unwrap();
+        assert_eq!(rec.phase, TeamMissionPhase::Done);
+        let why = rec.halt_reason.clone().unwrap_or_default();
+        assert!(why.contains("couldn't be checked"), "{why:?}");
+        let body = render_mission_notify_body(&rec);
+        assert!(body.contains("couldn't be checked"), "{body}");
     }
 
     // The board takes a mission's `Done` as final; one whose deliverable is

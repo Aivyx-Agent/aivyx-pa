@@ -410,6 +410,9 @@ pub async fn run_persona_proposals_approve(proposal_id: &str) -> Result<(), Stri
             .map(|s| s.to_string())
             .unwrap_or_else(|| "<unknown>".to_string()),
     );
+    if let Some(note) = &success.note {
+        eprintln!("  note: {note}");
+    }
     Ok(())
 }
 
