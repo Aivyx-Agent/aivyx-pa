@@ -569,6 +569,7 @@ fn build_web_extract_for_channel(
 // structure and per-section teaching commentary.
 
 fn main() -> ExitCode {
+    aivyx_channel::daemon_client::this_program_is_aivyx_pa();
     // Parse and strip --instance flag at the very top, before any thread or
     // runtime starts. std::env::set_var is unsafe in edition 2024.
     let raw: Vec<String> = std::env::args().skip(1).collect();

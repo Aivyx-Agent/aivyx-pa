@@ -2437,6 +2437,15 @@ fn upgraded_program(exe: PathBuf) -> PathBuf {
     }
 }
 
+/// Whether this process is `aivyx-pa` itself, whose `daemon run` is the daemon.
+static CAN_BE_THE_DAEMON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `aivyx-pa` says so first thing in `main`. [`spawn_daemon_and_wait`] starts
+/// this process's own program, and refuses in any other.
+pub fn this_program_is_aivyx_pa() {
+    CAN_BE_THE_DAEMON.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Spawn a daemon process in the background and wait for its socket
 /// to appear. Returns the socket path on success.
 ///
@@ -2453,13 +2462,14 @@ pub async fn spawn_daemon_and_wait(
     socket_path: &Path,
     timeout: Duration,
 ) -> Result<PathBuf, DaemonError> {
-    let exe = current_program()?;
     // In a test, this program is the test runner. It takes `daemon run` as
     // name filters and runs those tests again, each of which gets here again:
-    // without end, until the machine is out of memory.
-    if exe.parent().is_some_and(|dir| dir.ends_with("deps")) {
-        return Err(DaemonError::Internal("a test program can't be started as the daemon".into()));
+    // without end, until the machine is out of memory. Where cargo puts test
+    // programs changes (Rust 1.101 moved them), so don't go by the path.
+    if !CAN_BE_THE_DAEMON.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(DaemonError::Internal("only aivyx-pa can be started as the daemon, not a test program".into()));
     }
+    let exe = current_program()?;
 
     let (stdout, stderr) = daemon_log_stdio(socket_path);
     let mut command = tokio::process::Command::new(&exe);
