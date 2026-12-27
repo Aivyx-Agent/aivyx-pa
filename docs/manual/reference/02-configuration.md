@@ -2,7 +2,7 @@
 
 Every section and key `aivyx-pa.toml` accepts. This page is generated from
 the config structs in `crates/aivyx-config` by
-`scripts/gen-config-reference.py` — edit the code or the script, not this
+`aivyx-refdoc` — edit the code or `docs/reference-pages/config.toml`, not this
 page. For a ready-to-copy, commented example, see
 [`examples/aivyx-pa.toml`](https://github.com/Aivyx-Agent/aivyx-pa/blob/main/examples/aivyx-pa.toml);
 the **Example** column below comes from it.

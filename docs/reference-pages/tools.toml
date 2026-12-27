@@ -1,0 +1,140 @@
+# The hand-written parts of the tools reference. The rest comes from the code's
+# `impl Tool for` blocks. How to rewrite the page is in the test,
+# `reference_pages.rs`: a page that is out of date fails it.
+
+preamble = '''
+# Tools
+
+Every tool Aivyx PA can give the agent, with the description the model
+itself reads. This page is generated from the code by
+`aivyx-refdoc` — edit the tool, not this page.
+
+## How the agent gets tools
+
+- **Built in** — file, shell, web, memory, workspace and the agent's own
+  machinery. Always there; what each may touch is set by your
+  [access level](../../guide/08-access-and-settings.md).
+- **Integrations** — separate, sandboxed tool processes. Gmail, Calendar,
+  Drive and Contacts are set up with `aivyx-pa connect <name>`
+  ([Chat apps and accounts](../../guide/13-chat-apps-and-accounts.md)); the
+  others (Notion, Obsidian, n8n, the toolkit, images) are added as a
+  `[[tool_process]]` in your config.
+- **MCP servers** — any `[[mcp_server]]` in your config. Their tools keep
+  the server's own names and need the `mcp.call:<server>:<tool>` capability.
+- **Your own tool processes** — any `[[tool_process]]`, in any language
+  ([Tool processes](../developer/04-tool-processes.md)).
+
+## Who decides what runs
+
+Each tool call needs a **capability** (its scope). A role grants
+capabilities; the channel's **trust tier** caps them, so a chat app can
+never get more than its tier allows. Before anything irreversible —
+deleting, overwriting, sending, a destructive shell command — the agent
+asks you, according to your [autonomy level](../../guide/15-autonomy-and-routines.md)
+and `[access] confirm_destructive`. Every call is recorded in the audit log.
+
+For each tool's capability scope and lowest trust tier, see
+[`docs/TOOLS.md`](https://github.com/Aivyx-Agent/aivyx-pa/blob/main/docs/TOOLS.md).
+`aivyx-pa --print-role` shows what the active role can use, and the agent
+can list its own tools with `tools.list`.
+'''
+# A second sentence that starts like this is left out of the table.
+drop_second = ['Args', 'Input', 'Returns']
+
+# Crates whose `impl Tool` blocks are test fixtures or wrappers, not tools.
+ignored_crates = ['aivyx-cli', 'aivyx-discord', 'aivyx-mcp', 'aivyx-slack', 'aivyx-tool']
+
+[[group]]
+crate = 'aivyx-core'
+title = 'Built in'
+intro = "Always available, subject to your access level and the role's capabilities."
+
+[[group]]
+crate = 'aivyx-memory'
+title = 'Memory'
+intro = 'Long-term memory. See [Memory](../../guide/05-memory.md).'
+
+[[group]]
+crate = 'aivyx-dataread'
+title = 'Documents and spreadsheets'
+intro = 'Read and write CSV, Excel and PDF files, within the same file access as `fs.read` / `fs.write`.'
+
+[[group]]
+crate = 'aivyx-channel'
+title = 'Agent machinery'
+intro = 'Missions, routines, reminders, skills, reflection and the like — the agent managing its own work.'
+
+# Names built at run time, so the code can't be read for them: keep the text in
+# step with each tool's `description()`.
+[[group]]
+title = 'Federation (preview)'
+intro = 'Talk to your other Aivyx PA instances. Only in the daemon, and only when a peer is configured (`aivyx-pa federation peer add`). See [FEDERATION_SETUP.md](https://github.com/Aivyx-Agent/aivyx-pa/blob/main/docs/FEDERATION_SETUP.md).'
+[group.written]
+"federation.chat" = "Send a chat message to another of your operator's own Aivyx PA instances (a federation peer) and return its reply. The peer answers with no tools."
+"federation.search" = "Search another of your operator's own Aivyx PA instances (a federation peer) for learned skills matching a query; returns one JSON result per line (name, trigger, procedure)."
+"federation.task" = "Ask another of your operator's own Aivyx PA instances (a federation peer) to do a task, and return its result. The peer's operator approves the task first, and the peer works only within the scopes its operator granted."
+
+[[group]]
+crate = 'aivyx-toolkit'
+title = 'Toolkit'
+intro = 'Everyday utilities — tasks, budget, dates, units, health checks. A tool process: install `aivyx-toolkit` and add it as a `[[tool_process]]` (see [INSTALL.md](https://github.com/Aivyx-Agent/aivyx-pa/blob/main/docs/INSTALL.md)).'
+
+[[group]]
+crate = 'aivyx-gmail'
+title = 'Gmail'
+intro = 'Needs `aivyx-pa connect gmail`.'
+
+[[group]]
+crate = 'aivyx-signal'
+title = 'Signal'
+intro = 'Needs your signal-cli daemon and `aivyx-pa connect signal`, then the `aivyx-signal` `[[tool_process]]`. See [Chat apps and accounts](../../guide/13-chat-apps-and-accounts.md).'
+
+[[group]]
+crate = 'aivyx-proton'
+title = 'Proton Mail'
+intro = 'Needs Proton Mail Bridge and `aivyx-pa connect proton`, then the `aivyx-proton` `[[tool_process]]`. See [Chat apps and accounts](../../guide/13-chat-apps-and-accounts.md).'
+
+[[group]]
+crate = 'aivyx-calendar'
+title = 'Google Calendar'
+intro = 'Needs `aivyx-pa connect calendar`.'
+
+[[group]]
+crate = 'aivyx-drive'
+title = 'Google Drive'
+intro = 'Needs `aivyx-pa connect drive`.'
+
+[[group]]
+crate = 'aivyx-contacts'
+title = 'Google Contacts'
+intro = 'Needs `aivyx-pa connect contacts`.'
+
+[[group]]
+crate = 'aivyx-notion'
+title = 'Notion'
+intro = 'A tool process: add it as a `[[tool_process]]` with your Notion integration token (see [INSTALL.md](https://github.com/Aivyx-Agent/aivyx-pa/blob/main/docs/INSTALL.md)).'
+
+[[group]]
+crate = 'aivyx-obsidian'
+title = 'Obsidian'
+intro = 'A tool process over your vault folder: add it as a `[[tool_process]]` (see [INSTALL.md](https://github.com/Aivyx-Agent/aivyx-pa/blob/main/docs/INSTALL.md)).'
+
+[[group]]
+crate = 'aivyx-n8n'
+title = 'n8n'
+intro = 'A tool process for your n8n instance: add it as a `[[tool_process]]` (see [INSTALL.md](https://github.com/Aivyx-Agent/aivyx-pa/blob/main/docs/INSTALL.md)).'
+
+[[group]]
+crate = 'aivyx-apps'
+title = 'Desktop apps'
+intro = 'Linux/X11 only; off unless `[applications] enabled = true`.'
+
+[[group]]
+crate = 'aivyx-vision'
+title = 'Images'
+intro = 'A tool process: add `aivyx-vision` as a `[[tool_process]]`. `vision.generate_image` needs an image backend configured.'
+
+[[group]]
+crate = 'aivyx-kitchen-toolkit'
+title = 'Kitchen pack (example vertical)'
+intro = 'Only with the kitchen vertical pack installed.'

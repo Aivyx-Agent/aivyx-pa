@@ -304,7 +304,7 @@ mod tests {
         assert_eq!(
             listed, expected,
             "docs/manual/reference/02-configuration.md's Deprecated spellings table \
-             (POSTAMBLE in scripts/gen-config-reference.py) is out of step with DEPRECATED_KEYS"
+             (`postamble` in docs/reference-pages/config.toml) is out of step with DEPRECATED_KEYS"
         );
     }
 

@@ -83,6 +83,8 @@ globset = { workspace = true }
 aivyx-route = { workspace = true }
 
 [dev-dependencies]
+# Writes the configuration and tools pages of the manual (reference_pages.rs).
+aivyx-refdoc = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
 
 # Tests that round-trip through a real encrypted store need crypto +

@@ -1,24 +1,18 @@
 //! MCP client adapter integration tests — Phase 23 Task 3.
 //!
 //! Exercises the full stdio transport path against a mock MCP server
-//! (`mock_mcp_server.py`). The mock implements `initialize`, `tools/list`,
+//! (`src/bin/mock_mcp_server.rs`). The mock implements `initialize`, `tools/list`,
 //! and `tools/call` for two tools: `echo` and `add`.
-
-use std::path::PathBuf;
 
 use aivyx_mcp::McpServerBridge;
 
-fn mock_server_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("mock_mcp_server.py")
-}
+const MOCK_SERVER: &str = env!("CARGO_BIN_EXE_mock_mcp_server");
 
 #[tokio::test]
 async fn bridge_discovers_tools_from_mock_server() {
     let bridge = McpServerBridge::start(
-        "python3",
-        &[mock_server_path().to_str().unwrap()],
+        MOCK_SERVER,
+        &[],
         "mock",
     )
     .await
@@ -37,8 +31,8 @@ async fn bridge_discovers_tools_from_mock_server() {
 #[tokio::test]
 async fn bridge_lists_tool_schemas() {
     let bridge = McpServerBridge::start(
-        "python3",
-        &[mock_server_path().to_str().unwrap()],
+        MOCK_SERVER,
+        &[],
         "mock",
     )
     .await
@@ -57,8 +51,8 @@ async fn bridge_lists_tool_schemas() {
 #[tokio::test]
 async fn bridge_calls_echo_tool() {
     let bridge = McpServerBridge::start(
-        "python3",
-        &[mock_server_path().to_str().unwrap()],
+        MOCK_SERVER,
+        &[],
         "mock",
     )
     .await
@@ -79,8 +73,8 @@ async fn bridge_calls_echo_tool() {
 #[tokio::test]
 async fn bridge_calls_add_tool() {
     let bridge = McpServerBridge::start(
-        "python3",
-        &[mock_server_path().to_str().unwrap()],
+        MOCK_SERVER,
+        &[],
         "mock",
     )
     .await
@@ -100,8 +94,8 @@ async fn bridge_calls_add_tool() {
 #[tokio::test]
 async fn bridge_unknown_tool_returns_error() {
     let bridge = McpServerBridge::start(
-        "python3",
-        &[mock_server_path().to_str().unwrap()],
+        MOCK_SERVER,
+        &[],
         "mock",
     )
     .await
@@ -129,8 +123,8 @@ async fn proxy_tool_implements_trait_correctly() {
     use aivyx_capability::Scope;
 
     let bridge = McpServerBridge::start(
-        "python3",
-        &[mock_server_path().to_str().unwrap()],
+        MOCK_SERVER,
+        &[],
         "mock",
     )
     .await
@@ -191,8 +185,8 @@ async fn proxy_tool_execute_returns_completed() {
     }
 
     let bridge = McpServerBridge::start(
-        "python3",
-        &[mock_server_path().to_str().unwrap()],
+        MOCK_SERVER,
+        &[],
         "mock",
     )
     .await
@@ -231,8 +225,8 @@ async fn proxy_tool_execute_returns_completed() {
 #[tokio::test]
 async fn server_name_accessible() {
     let bridge = McpServerBridge::start(
-        "python3",
-        &[mock_server_path().to_str().unwrap()],
+        MOCK_SERVER,
+        &[],
         "test-server",
     )
     .await
@@ -253,7 +247,7 @@ async fn server_name_accessible() {
 ///
 /// Equivalent to running:
 ///
-///     env AIVYX_PA_MCP_SANDBOX_PROBE=1 python3 mock_mcp_server.py
+///     env AIVYX_PA_MCP_SANDBOX_PROBE=1 mock_mcp_server
 ///
 /// — i.e., set a probe env var, then exec the real MCP server.
 /// The bridge handshake (initialize) + tool discovery must work
@@ -267,8 +261,8 @@ async fn bridge_handshakes_through_env_sandbox_wrapper() {
         args: vec!["AIVYX_PA_MCP_SANDBOX_PROBE=1".into()],
     };
     let bridge = aivyx_mcp::McpServerBridge::start_with_sandbox(
-        "python3",
-        &[mock_server_path().to_str().unwrap()],
+        MOCK_SERVER,
+        &[],
         &[],
         Some(&sandbox),
         None,
@@ -302,8 +296,8 @@ async fn sandboxed_bridge_preserves_server_name() {
         args: vec![],
     };
     let bridge = aivyx_mcp::McpServerBridge::start_with_sandbox(
-        "python3",
-        &[mock_server_path().to_str().unwrap()],
+        MOCK_SERVER,
+        &[],
         &[],
         Some(&sandbox),
         None,
@@ -333,8 +327,8 @@ async fn env_reaches_child_process() {
         "s3cr3t-conduit".to_string(),
     )];
     let bridge = aivyx_mcp::McpServerBridge::start_with_sandbox(
-        "python3",
-        &[mock_server_path().to_str().unwrap()],
+        MOCK_SERVER,
+        &[],
         &env,
         None, // no sandbox
         None, // no stderr capture needed here

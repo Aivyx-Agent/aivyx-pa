@@ -73,13 +73,17 @@ Another way to keep a test agent apart is a
 
 ## Generated documentation
 
-Two reference pages are generated from the code; re-run the scripts after
-changing the config schema or adding a tool, and commit the result:
+Two reference pages, [Configuration](../reference/02-configuration.md) and
+[Tools](../reference/03-tools.md), are generated from the code, and a test
+fails when one is out of date. After changing the config schema or adding a
+tool, write them again and commit the result:
 
 ```sh
-python3 scripts/gen-config-reference.py > docs/manual/reference/02-configuration.md
-python3 scripts/gen-tools-reference.py  > docs/manual/reference/03-tools.md
+UPDATE_REFERENCE_PAGES=1 cargo test -p aivyx-config --test reference_pages
 ```
+
+What the code doesn't say (section intros, plain meanings) is in
+`docs/reference-pages/`.
 
 The CLI reference is hand-written, but a test fails if a command in
 `help.rs` has no section in it, and another fails if a guide page in

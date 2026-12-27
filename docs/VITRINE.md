@@ -809,7 +809,7 @@ editing.
 
 **Verified:** synthesized "studio" target confirmed live over IPC
 (`is_default: true`); Notifications screen renders live target +
-history data; 10/10 Studio screens pass `scripts/studio_sweep.py`
+history data; 10/10 Studio screens pass the Studio sweep script (removed 2026-12-27)
 (added "Notifications" to its permanent click list). 19 new/updated
 tests; full workspace suite + clippy green.
 

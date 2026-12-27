@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 // The descriptions the model reads. Literal copies of the crate's text so
-// `scripts/gen-tools-reference.py` can render them into the tools reference;
+// `aivyx-refdoc` can render them into the tools reference;
 // `descriptions_match_the_crate` keeps them in step.
 const READ_DESCRIPTION: &str = "Read the operator-approved field notes (facts such as addresses, users and paths) for one target listed under Field notes in your instructions.";
 const PROPOSE_DESCRIPTION: &str = "Propose a fact about a target for the operator to approve. Give the value exactly as a tool output in this session showed it. It is not a fact until the operator approves it. Proposing a fact's current value, as a tool output just showed it, refreshes its check date. Never put a secret value here; use its {{secret:NAME}} handle.";

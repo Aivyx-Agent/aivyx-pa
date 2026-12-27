@@ -180,7 +180,7 @@ impl Tool for PlaybookRunTool {
 
     fn name(&self) -> &str {
         // A literal (= `aivyx_core::PLAYBOOK_RUN_TOOL`, pinned by a test) so
-        // `scripts/gen-tools-reference.py` can read it.
+        // `aivyx-refdoc` can read it.
         "playbook.run"
     }
 

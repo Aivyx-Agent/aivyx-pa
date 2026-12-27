@@ -2,7 +2,7 @@
 
 Every tool Aivyx PA can give the agent, with the description the model
 itself reads. This page is generated from the code by
-`scripts/gen-tools-reference.py` — edit the tool, not this page.
+`aivyx-refdoc` — edit the tool, not this page.
 
 ## How the agent gets tools
 

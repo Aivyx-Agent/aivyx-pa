@@ -140,7 +140,7 @@ config-parsing + interpolation edge cases dominate; price **~25–35 new tests**
   (no `aivyx-ipc` protocol change). Live runtime state (post-`list_changed`) is out of
   scope; revisit with an IPC query only if a use case needs it.
 - **OQ-5 — live-verify target (CD.5).** ✅ **Resolved: the mock server, env-gated.**
-  Rather than depend on a real PAT, the existing `mock_mcp_server.py` grew an
+  Rather than depend on a real PAT, the existing `mock_mcp_server` grew an
   `env_probe` tool advertised only when `AIVYX_PA_MCP_ENV_PROBE` is set — a credential-
   free, deterministic, CI-able proof that `env` reaches the child. The GitHub recipe
   is documented in `MCP_RECIPES.md` for the real-token path.
