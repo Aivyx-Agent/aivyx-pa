@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use aivyx_vertical_sdk::capability::Scope;
 use aivyx_vertical_sdk::tool::{AivyxError, Tool, ToolContext, ToolId, ToolOutcome};
 
-use super::{kitchen_write_scope, run_write};
+use super::{kitchen_write_scope, optional, optional_text, run_write};
 use crate::client::KitchenClient;
 
 const BATCH_START_FN: &str = "start_production_batch";
@@ -162,11 +162,8 @@ fn batch_start_params(input: &Value) -> Result<Value, String> {
         return Err("`quantity` must be greater than 0".to_string());
     }
     let mut params = json!({ "p_recipe_id": recipe_id, "p_quantity": quantity });
-    if let Some(notes) = input.get("notes").and_then(|v| v.as_str()) {
-        let n = notes.trim();
-        if !n.is_empty() {
-            params["p_notes"] = json!(n);
-        }
+    if let Some(notes) = optional_text(input, "notes")? {
+        params["p_notes"] = json!(notes);
     }
     Ok(params)
 }
@@ -181,7 +178,7 @@ fn batch_complete_params(input: &Value) -> Result<Value, String> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "`batch_id` is required (a non-empty string)".to_string())?;
     let mut params = json!({ "p_batch_id": batch_id });
-    if let Some(y) = input.get("actual_yield") {
+    if let Some(y) = optional(input, "actual_yield") {
         let n = y
             .as_f64()
             .ok_or_else(|| "`actual_yield` must be a number".to_string())?;
@@ -244,5 +241,12 @@ mod tests {
         assert_eq!(f.name(), "kitchen.batch.complete");
         assert_eq!(s.required_scope(&json!({})).to_string(), "kitchen.write");
         assert_eq!(f.required_scope(&json!({})).to_string(), "kitchen.write");
+    }
+
+    #[test]
+    fn optional_fields_take_null_and_refuse_a_wrong_type() {
+        assert!(batch_start_params(&json!({"recipe_id": "R", "quantity": 1, "notes": null})).is_ok());
+        assert!(batch_start_params(&json!({"recipe_id": "R", "quantity": 1, "notes": 5})).is_err());
+        assert!(batch_complete_params(&json!({"batch_id": "B", "actual_yield": null})).is_ok());
     }
 }

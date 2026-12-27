@@ -366,6 +366,20 @@ All notable changes to Aivyx are recorded here. This project adheres to
   sleeping computer and pick up a changed sign-in token.
 - "Open setup" tries the next terminal when one fails to start, and knows more of
   them.
+- The kitchen pack works as `pack install` sets it up: its tools can read their
+  settings, and `connect kitchen` no longer adds the same tools a second time.
+- A kitchen order whose database function returns nothing is no longer reported
+  as failed, which led to sending it again. When the answer is lost, the agent is
+  told to check before it tries again.
+- A kitchen tool that was given a note of the wrong type says so. It used to
+  leave it out, also from food-safety records.
+- The kitchen tools give up on a connection that has died, and name a setting
+  that is empty.
+- A wrong admin PIN for a security key says how many tries are left, and which of
+  the two PINs was wrong or is blocked.
+- A linked instance that stops reading no longer holds a connection for ever.
+- Two programs that make the federation keys at the same moment end up with the
+  same ones, and a crash can't leave half a key behind.
 
 ### Security
 
@@ -423,6 +437,13 @@ All notable changes to Aivyx are recorded here. This project adheres to
   with `127.0.0.1` or `localhost`, such as `localhost.example.org`.
 - A mission's words can't add links or formatting to a desktop notification, and
   the daemon's log written by the desktop app is readable by you only.
+- An error in a settings file names the line and the setting without showing the
+  line. The text went to
+  the log, and the line can be the one with the key or password.
+- The Google Calendar, Drive and Contacts, toolkit and kitchen settings files,
+  which hold keys, are closed to other users when they are read, as Gmail's was.
+- The kitchen tools follow no redirects, which would have handed the database key
+  to another server.
 
 ## [2.6.0] - 2026-12-26
 

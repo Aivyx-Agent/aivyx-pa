@@ -33,6 +33,39 @@ pub enum KitchenError {
     Parse { function: String, reason: String },
 }
 
+impl KitchenError {
+    /// Whether KitchenDB may have done what was asked although the call
+    /// failed: the request left and no usable answer came back. Asking again
+    /// could then do it twice.
+    pub fn may_have_happened(&self) -> bool {
+        match self {
+            KitchenError::BadParams { .. } => false,
+            KitchenError::Http { source, .. } => !source.is_connect() && !source.is_builder(),
+            // From a proxy in front of it, not from KitchenDB.
+            KitchenError::Status { status, .. } => matches!(status, 502 | 504),
+            KitchenError::Parse { .. } => true,
+        }
+    }
+}
+
+/// The most of an error answer that is passed on.
+const MAX_ERROR_CHARS: usize = 1_000;
+
+/// The HTTP client for the KitchenDB at `base_url`. It follows no redirects
+/// (reqwest would hand the `apikey` header to wherever it is sent), sends
+/// nothing for a local address through a proxy, and gives up after two
+/// minutes of silence so a dead connection doesn't hold a call for ever.
+pub fn http_client(base_url: &str) -> Client {
+    let mut builder = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .read_timeout(std::time::Duration::from_secs(120));
+    if aivyx_route::url_is_local(base_url) {
+        builder = builder.no_proxy();
+    }
+    builder.build().expect("the TLS backend is built in")
+}
+
 /// A connection to one KitchenDB (PostgREST) tenant.
 #[derive(Clone)]
 pub struct KitchenClient {
@@ -101,8 +134,12 @@ impl KitchenClient {
             return Err(KitchenError::Status {
                 function: function.to_string(),
                 status: status.as_u16(),
-                body: text,
+                body: text.chars().take(MAX_ERROR_CHARS).collect(),
             });
+        }
+        // A Postgres function that returns nothing answers 204, no body.
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
         }
         serde_json::from_str(&text).map_err(|e| KitchenError::Parse {
             function: function.to_string(),
@@ -267,5 +304,86 @@ mod tests {
     fn new_trims_trailing_slash_from_base_url() {
         let c = KitchenClient::new(Client::new(), "https://k/rest/v1/", "K", "ORG");
         assert_eq!(c.base_url, "https://k/rest/v1");
+    }
+
+    /// Answers one request with `response` as it is; an empty one just hangs up.
+    async fn raw(response: String) -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16 * 1024];
+            let n = sock.read(&mut buf).await.unwrap();
+            sock.write_all(response.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&buf[..n]).to_string()
+        });
+        (base, seen)
+    }
+
+    /// Core audit round 18: a Postgres function that returns nothing answers
+    /// 204 with no body. The order was sent; calling that a failure makes the
+    /// agent send it again.
+    #[tokio::test]
+    async fn a_function_that_returns_nothing_is_a_success() {
+        let (base, _seen) = raw("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".into()).await;
+        let client = KitchenClient::new(http_client(&base), base, "K", "ORG");
+        let out = client.call_rpc("send_purchase_order", json!({})).await.expect("204 is a success");
+        assert_eq!(out, Value::Null);
+    }
+
+    /// reqwest passes the `apikey` header on to whatever host it is sent to.
+    #[tokio::test]
+    async fn the_key_never_follows_a_redirect() {
+        let (other, seen) = raw("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]".into()).await;
+        let (base, _) = raw(format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: {other}/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ))
+        .await;
+        let client = KitchenClient::new(http_client(&base), base, "SECRET-KEY", "ORG");
+        let out = client.call_rpc("get_suppliers", json!({})).await;
+        let followed = tokio::time::timeout(std::time::Duration::from_millis(300), seen).await;
+        assert!(followed.is_err(), "the other host was called: {followed:?}");
+        assert!(matches!(out, Err(KitchenError::Status { status: 307, .. })), "{out:?}");
+    }
+
+    /// The request left and no answer came: it may have been carried out.
+    #[tokio::test]
+    async fn a_lost_answer_is_told_apart_from_a_refusal() {
+        let (base, _seen) = raw(String::new()).await;
+        let client = KitchenClient::new(http_client(&base), base, "K", "ORG");
+        let lost = client.call_rpc("send_purchase_order", json!({})).await.unwrap_err();
+        assert!(lost.may_have_happened(), "{lost}");
+
+        let (base, _seen) = raw("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\noops".into()).await;
+        let client = KitchenClient::new(http_client(&base), base, "K", "ORG");
+        let odd = client.call_rpc("send_purchase_order", json!({})).await.unwrap_err();
+        assert!(odd.may_have_happened(), "{odd}");
+
+        for (status, unknown) in [(400, false), (404, false), (500, false), (502, true), (504, true)] {
+            let (base, _seen) =
+                raw(format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")).await;
+            let client = KitchenClient::new(http_client(&base), base, "K", "ORG");
+            let e = client.call_rpc("send_purchase_order", json!({})).await.unwrap_err();
+            assert_eq!(e.may_have_happened(), unknown, "{e}");
+        }
+
+        let client = KitchenClient::new(http_client("http://127.0.0.1:9"), "http://127.0.0.1:9", "K", "ORG");
+        let refused = client.call_rpc("send_purchase_order", json!({})).await.unwrap_err();
+        assert!(!refused.may_have_happened(), "{refused}");
+    }
+
+    /// A proxy's whole error page is not something to hand to the model.
+    #[tokio::test]
+    async fn a_long_error_page_is_cut() {
+        let page = "é".repeat(20_000);
+        let (base, _seen) = raw(format!(
+            "HTTP/1.1 500 X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+            page.len()
+        ))
+        .await;
+        let client = KitchenClient::new(http_client(&base), base, "K", "ORG");
+        let e = client.call_rpc("x", json!({})).await.unwrap_err().to_string();
+        assert!(e.chars().count() < 1_500, "{}", e.chars().count());
     }
 }

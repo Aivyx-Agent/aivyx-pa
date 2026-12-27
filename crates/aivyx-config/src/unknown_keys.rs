@@ -409,4 +409,19 @@ mod tests {
         assert_eq!(keys.len(), 3);
         assert_eq!(format!("{with:?}"), format!("{plain:?}"));
     }
+
+    /// Core audit round 18: `aivyx-pa.toml` may hold bot tokens and API keys;
+    /// its parse errors go to the daemon's log.
+    #[test]
+    fn a_broken_config_line_is_named_but_never_shown() {
+        let path = std::env::temp_dir().join(format!("aivyx-badcfg-{}.toml", std::process::id()));
+        std::fs::write(&path, "[telegram]\ntoken = \"SECRET-VALUE\n").unwrap();
+        let read = crate::load_toml(Some(&path)).map(|_| ()).expect_err("unclosed string").to_string();
+        let written = crate::config_write::parse_for_test(&path);
+        let _ = std::fs::remove_file(&path);
+        for shown in [read, written] {
+            assert!(!shown.contains("SECRET-VALUE"), "{shown}");
+            assert!(shown.contains("line 2"), "{shown}");
+        }
+    }
 }

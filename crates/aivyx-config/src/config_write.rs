@@ -1550,10 +1550,19 @@ fn load_document(path: &Path) -> Result<DocumentMut, ConfigWriteError> {
     let mut doc = original
         .parse::<DocumentMut>()
         .map_err(|e| ConfigWriteError::Parse {
-            reason: format!("{} is not valid TOML: {e}", path.display()),
+            reason: format!(
+                "{} is not valid TOML: {}",
+                path.display(),
+                aivyx_instance::toml_problem(&original, e.message(), e.span())
+            ),
         })?;
     spell_out_sections(doc.as_table_mut());
     Ok(doc)
+}
+
+#[cfg(test)]
+pub(crate) fn parse_for_test(path: &Path) -> String {
+    load_document(path).expect_err("a broken file").to_string()
 }
 
 fn save(path: &Path, mut doc: DocumentMut) -> Result<(), ConfigWriteError> {

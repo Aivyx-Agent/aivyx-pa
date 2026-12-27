@@ -78,10 +78,13 @@ pub fn load_oauth_config(path: &Path) -> Result<OAuthConfig, ConfigFileError> {
             });
         }
     };
+    // It holds the client secret, pasted in by hand. A file that can't be
+    // closed (an unusual file system) still loads.
+    let _ = aivyx_instance::close_to_others(path);
     let mut cfg: OAuthConfig =
         toml::from_str(&body).map_err(|e| ConfigFileError::Parse {
             path: path.to_path_buf(),
-            reason: e.to_string(),
+            reason: aivyx_instance::toml_problem(&body, e.message(), e.span()),
         })?;
     // Phase 129 OAuth lift: substrate yields empty scopes
     // on absence; populate contacts default here.
@@ -218,5 +221,28 @@ redirect_uri = "http://localhost:0/cb"
             p,
             PathBuf::from("/home/user/.aivyx-pa/instances/research/tool-processes/contacts/config.toml")
         );
+    }
+
+    /// Core audit round 18: this error reaches the daemon's log, and TOML's
+    /// own text quotes the line that is wrong.
+    #[test]
+    fn a_parse_error_names_the_line_but_never_shows_it() {
+        let path = scratch_dir().join("config.toml");
+        std::fs::write(&path, "client_id = \"id\"\nclient_secret = \"SECRET-VALUE\n").unwrap();
+        let shown = load_oauth_config(&path).expect_err("unclosed string").to_string();
+        assert!(!shown.contains("SECRET-VALUE"), "{shown}");
+        assert!(shown.contains("line 2"), "{shown}");
+    }
+
+    /// The file holds the client secret.
+    #[cfg(unix)]
+    #[test]
+    fn loading_closes_the_file_to_other_users() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = scratch_dir().join("config.toml");
+        std::fs::write(&path, "client_id = \"id\"\nclient_secret = \"s\"\nredirect_uri = \"http://127.0.0.1:1/callback\"\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        load_oauth_config(&path).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
     }
 }

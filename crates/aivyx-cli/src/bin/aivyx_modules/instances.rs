@@ -82,9 +82,7 @@ fn studio_port_in(doc: &toml_edit::DocumentMut) -> Option<u16> {
 pub(crate) fn write_port(config: &Path, port: u16) -> Result<(), String> {
     let text = std::fs::read_to_string(config)
         .map_err(|e| format!("read {}: {e}", config.display()))?;
-    let mut doc: toml_edit::DocumentMut = text
-        .parse()
-        .map_err(|e| format!("parse {}: {e}", config.display()))?;
+    let mut doc = super::connect::parse_config(config, &text)?;
     if doc.get("studio").is_none() {
         doc["studio"] = toml_edit::Item::Table(toml_edit::Table::new());
     }

@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use aivyx_vertical_sdk::capability::Scope;
 use aivyx_vertical_sdk::tool::{AivyxError, ToolContext, ToolId, ToolOutcome, Verification};
 
-use crate::client::KitchenClient;
+use crate::client::{KitchenClient, KitchenError};
 
 mod batch;
 mod haccp;
@@ -74,9 +74,37 @@ pub(crate) async fn run_write(
         },
         Err(e) => ToolOutcome::Failed(AivyxError::Tool {
             tool: tool_id,
-            detail: format!("kitchen: {e}"),
+            detail: write_failure(&e),
         }),
     }
+}
+
+/// What a failed write says. When it may have gone through all the same, the
+/// model must look before it tries again: a second try can be a second order.
+fn write_failure(e: &KitchenError) -> String {
+    if e.may_have_happened() {
+        format!(
+            "kitchen: {e}. KitchenDB may have carried this out all the same: check there, or ask \
+             the operator, before trying again"
+        )
+    } else {
+        format!("kitchen: {e}")
+    }
+}
+
+/// An optional text field, trimmed: `None` when it is left out, `null` or
+/// blank, an error when it isn't text.
+pub(crate) fn optional_text<'a>(input: &'a Value, field: &str) -> Result<Option<&'a str>, String> {
+    match input.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.trim()).filter(|s| !s.is_empty())),
+        Some(_) => Err(format!("`{field}` must be a string")),
+    }
+}
+
+/// Any other optional field: `null` counts as left out.
+pub(crate) fn optional<'a>(input: &'a Value, field: &str) -> Option<&'a Value> {
+    input.get(field).filter(|v| !v.is_null())
 }
 
 /// Run a read RPC and build the tool outcome. A successful array response is
@@ -118,6 +146,13 @@ pub(crate) fn shape_rows(value: Value, key: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_write_that_may_have_gone_through_says_to_check_first() {
+        let status = |status| KitchenError::Status { function: "send_purchase_order".into(), status, body: String::new() };
+        assert!(write_failure(&status(504)).contains("before trying again"));
+        assert!(!write_failure(&status(400)).contains("before trying again"));
+    }
 
     #[test]
     fn shape_rows_wraps_an_array_with_count() {

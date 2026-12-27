@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use aivyx_vertical_sdk::capability::Scope;
 use aivyx_vertical_sdk::tool::{AivyxError, Tool, ToolContext, ToolId, ToolOutcome};
 
-use super::{kitchen_read_scope, kitchen_write_scope, run_read, run_write};
+use super::{kitchen_read_scope, kitchen_write_scope, optional_text, run_read, run_write};
 use crate::client::KitchenClient;
 
 const INVENTORY_LIST_FN: &str = "get_inventory";
@@ -235,11 +235,8 @@ fn inventory_adjust_params(input: &Value) -> Result<Value, String> {
         .and_then(Value::as_f64)
         .ok_or_else(|| "`delta` is required (a signed number)".to_string())?;
     let mut params = json!({ "p_sku": sku, "p_quantity_delta": delta });
-    if let Some(reason) = input.get("reason").and_then(|v| v.as_str()) {
-        let r = reason.trim();
-        if !r.is_empty() {
-            params["p_reason"] = json!(r);
-        }
+    if let Some(reason) = optional_text(input, "reason")? {
+        params["p_reason"] = json!(reason);
     }
     Ok(params)
 }
@@ -331,5 +328,11 @@ mod tests {
         let t = InventoryAdjust::new(c);
         assert_eq!(t.name(), "kitchen.inventory.adjust");
         assert_eq!(t.required_scope(&json!({})).to_string(), "kitchen.write");
+    }
+
+    #[test]
+    fn a_reason_of_the_wrong_type_is_refused_not_dropped() {
+        assert!(inventory_adjust_params(&json!({"sku": "X", "delta": 1, "reason": 5})).is_err());
+        assert!(inventory_adjust_params(&json!({"sku": "X", "delta": 1, "reason": null})).is_ok());
     }
 }

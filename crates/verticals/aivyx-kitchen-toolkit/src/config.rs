@@ -40,6 +40,8 @@ pub enum ConfigFileError {
     Parse { path: PathBuf, reason: String },
     #[error("config file at {path:?} is missing the [kitchen_db] section — the kitchen tools cannot reach KitchenDB without it")]
     MissingKitchenDb { path: PathBuf },
+    #[error("`{key}` is empty in the config file at {path:?}")]
+    Blank { path: PathBuf, key: &'static str },
     #[error("$HOME is unset; cannot resolve default config path")]
     NoHome,
 }
@@ -101,13 +103,23 @@ pub fn load_config(path: &Path) -> Result<KitchenDbConfig, ConfigFileError> {
             return Err(ConfigFileError::Io { path: path.to_path_buf(), source: e });
         }
     };
+    // It holds the database key, pasted in by hand.
+    let _ = aivyx_instance::close_to_others(path);
     let parsed: KitchenConfig = toml::from_str(&body).map_err(|e| ConfigFileError::Parse {
         path: path.to_path_buf(),
-        reason: e.to_string(),
+        reason: aivyx_instance::toml_problem(&body, e.message(), e.span()),
     })?;
-    parsed
+    let db = parsed
         .kitchen_db
-        .ok_or_else(|| ConfigFileError::MissingKitchenDb { path: path.to_path_buf() })
+        .ok_or_else(|| ConfigFileError::MissingKitchenDb { path: path.to_path_buf() })?;
+    for (key, value) in
+        [("base_url", &db.base_url), ("api_key", &db.api_key), ("organization_id", &db.organization_id)]
+    {
+        if value.trim().is_empty() {
+            return Err(ConfigFileError::Blank { path: path.to_path_buf(), key });
+        }
+    }
+    Ok(db)
 }
 
 #[cfg(test)]
@@ -214,5 +226,42 @@ mod tests {
             p,
             PathBuf::from("/home/user/.aivyx-pa/instances/research/tool-processes/kitchen/config.toml")
         );
+    }
+
+    /// Core audit round 18: TOML's own error text quotes the wrong line,
+    /// which here can be the one with the secret.
+    #[test]
+    fn a_parse_error_names_the_line_but_never_shows_it() {
+        let path = scratch_dir().join("config.toml");
+        std::fs::write(&path, "[kitchen_db]\napi_key = \"SECRET-VALUE\n").unwrap();
+        let shown = load_config(&path).expect_err("unclosed string").to_string();
+        assert!(!shown.contains("SECRET-VALUE"), "{shown}");
+        assert!(shown.contains("line 2"), "{shown}");
+    }
+
+    /// The file holds a key.
+    #[cfg(unix)]
+    #[test]
+    fn loading_closes_the_file_to_other_users() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = scratch_dir().join("config.toml");
+        std::fs::write(&path, "[kitchen_db]\nbase_url = \"http://k\"\napi_key = \"k\"\norganization_id = \"o\"\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        load_config(&path).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_blank_value_is_named_instead_of_failing_at_the_first_call() {
+        let path = scratch_dir().join("config.toml");
+        for (key, text) in [
+            ("base_url", "base_url = \" \"\napi_key = \"k\"\norganization_id = \"o\"\n"),
+            ("api_key", "base_url = \"http://k\"\napi_key = \"\"\norganization_id = \"o\"\n"),
+            ("organization_id", "base_url = \"http://k\"\napi_key = \"k\"\norganization_id = \"\"\n"),
+        ] {
+            std::fs::write(&path, format!("[kitchen_db]\n{text}")).unwrap();
+            let shown = load_config(&path).expect_err(key).to_string();
+            assert!(shown.contains(key), "{shown}");
+        }
     }
 }

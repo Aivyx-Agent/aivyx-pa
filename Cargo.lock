@@ -691,6 +691,7 @@ dependencies = [
  "aivyx-core",
  "aivyx-instance",
  "aivyx-kitchen",
+ "aivyx-route",
  "aivyx-tool",
  "aivyx-vertical-sdk",
  "async-trait",

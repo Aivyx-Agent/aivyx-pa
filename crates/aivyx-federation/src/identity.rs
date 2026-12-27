@@ -15,6 +15,7 @@
 //! `0o600` key-file permissions, and `instance_id` charset validation — *key
 //! material is never logged* (FED.0 §7).
 
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -77,13 +78,10 @@ pub struct SignedHeader {
 /// replay window for every nonce recorded before the restart (an attacker
 /// who captured a request just before a restart can replay it right after
 /// one). Deliberately out of scope for the 2026-09-16 security-audit fix
-/// that hardened this guard's in-memory eviction/skew/cap logic — this
-/// primitive isn't wired into any shipped transport yet (see
-/// `docs/FEDERATION.md` §2). **Revisit this before wiring `ReplayGuard`
-/// into a real transport** — either persist the seen-set (e.g. a small
-/// on-disk/redb-backed table, since the window is short enough that only
-/// recent entries matter) or accept the restart-reopens-the-window
-/// limitation explicitly in that transport's own threat model.
+/// that hardened this guard's in-memory eviction/skew/cap logic. Accepted for
+/// the transport that uses it since A19 (`aivyx-federation-net`): a request
+/// travels inside an encrypted link that only the peer's own transport key can
+/// open, so nobody else can capture one, and nobody else could send it again.
 pub struct ReplayGuard {
     /// nonce -> the header's own `timestamp` field (**not** the wall-clock
     /// instant this guard happened to record it at). Keying off the
@@ -518,27 +516,37 @@ impl Identity {
             .derive_subkey(KEY_WRAP_INFO)
             .map_err(|e| FederationError::Identity(format!("derive identity wrap key: {e}")))?;
 
-        if key_path.exists() {
-            let data = std::fs::read(key_path)
-                .map_err(|e| FederationError::Identity(format!("read federation key: {e}")))?;
-            if data.len() != ENCRYPTED_KEY_LEN {
-                return Err(FederationError::Identity(format!(
-                    "federation key file has unexpected size {} (expected {ENCRYPTED_KEY_LEN})",
-                    data.len()
-                )));
+        let read = || match std::fs::read(key_path) {
+            Ok(data) => Ok(Some(data)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(FederationError::Identity(format!("read federation key: {e}"))),
+        };
+        let mut found = read()?;
+        if found.is_none() {
+            let identity = Self::generate(instance_id.clone())?;
+            match identity.save_sealed(key_path, &subkey) {
+                Ok(()) => return Ok(identity),
+                // Another process made one just now: that is the key.
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => found = read()?,
+                Err(e) => {
+                    return Err(FederationError::Identity(format!("write federation key: {e}")));
+                }
             }
-            let plaintext = subkey
-                .open(&data[..NONCE_LEN], KEY_WRAP_AAD, &data[NONCE_LEN..])
-                .map_err(|_| FederationError::Identity("federation key decryption failed".into()))?;
-            let key_bytes: [u8; 32] = plaintext
-                .try_into()
-                .map_err(|_| FederationError::Identity("decrypted key is not 32 bytes".into()))?;
-            Self::new(instance_id, SigningKey::from_bytes(&key_bytes))
-        } else {
-            let identity = Self::generate(instance_id)?;
-            identity.save_sealed(key_path, &subkey)?;
-            Ok(identity)
         }
+        let data = found.ok_or_else(|| FederationError::Identity("the federation key is gone".into()))?;
+        if data.len() != ENCRYPTED_KEY_LEN {
+            return Err(FederationError::Identity(format!(
+                "federation key file has unexpected size {} (expected {ENCRYPTED_KEY_LEN})",
+                data.len()
+            )));
+        }
+        let plaintext = subkey
+            .open(&data[..NONCE_LEN], KEY_WRAP_AAD, &data[NONCE_LEN..])
+            .map_err(|_| FederationError::Identity("federation key decryption failed".into()))?;
+        let key_bytes: [u8; 32] = plaintext
+            .try_into()
+            .map_err(|_| FederationError::Identity("decrypted key is not 32 bytes".into()))?;
+        Self::new(instance_id, SigningKey::from_bytes(&key_bytes))
     }
 
     /// Seal the signing key under `subkey` and write `nonce||ciphertext` at
@@ -550,24 +558,17 @@ impl Identity {
         &self,
         key_path: &Path,
         subkey: &aivyx_crypto::SubKey,
-    ) -> Result<(), FederationError> {
-        let signing_key = self.signer.as_software()?;
-        if let Some(parent) = key_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| FederationError::Identity(format!("create key dir: {e}")))?;
-        }
+    ) -> std::io::Result<()> {
+        let signing_key = self.signer.as_software().map_err(std::io::Error::other)?;
         let mut nonce = [0u8; NONCE_LEN];
         rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce);
         let ciphertext = subkey
             .seal(&nonce, KEY_WRAP_AAD, &signing_key.to_bytes())
-            .map_err(|e| FederationError::Identity(format!("seal federation key: {e}")))?;
+            .map_err(|e| std::io::Error::other(format!("seal: {e}")))?;
         let mut file_data = Vec::with_capacity(ENCRYPTED_KEY_LEN);
         file_data.extend_from_slice(&nonce);
         file_data.extend_from_slice(&ciphertext);
-        std::fs::write(key_path, &file_data)
-            .map_err(|e| FederationError::Identity(format!("write federation key: {e}")))?;
-        set_file_permissions_600(key_path)?;
-        Ok(())
+        crate::key_file::write_new(key_path, &file_data)
     }
 }
 
@@ -587,20 +588,6 @@ fn signed_message(recipient: &str, sender: &str, timestamp: u64, body_hash: &str
 fn sha256_hex(data: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(data))
-}
-
-/// Owner-only (`0o600`) on Unix; no-op elsewhere — keeps the private key
-/// unreadable by other users on the host.
-#[cfg(unix)]
-fn set_file_permissions_600(path: &Path) -> Result<(), FederationError> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| FederationError::Identity(format!("set key file permissions: {e}")))
-}
-
-#[cfg(not(unix))]
-fn set_file_permissions_600(_path: &Path) -> Result<(), FederationError> {
-    Ok(())
 }
 
 /// Instance ids appear in signed headers, audit payloads, and logs — restrict
@@ -1202,5 +1189,33 @@ mod tests {
         assert!(Identity::generate(String::new()).is_err());
         assert!(Identity::generate("bad id/slash".into()).is_err());
         assert!(Identity::generate("good-id_42".into()).is_ok());
+    }
+
+    /// The daemon and a `federation` command starting together must end up
+    /// with the one key that is on disk, and leave nothing else there.
+    #[test]
+    fn starting_twice_at_once_gives_one_key() {
+        for _ in 0..20 {
+            let master = std::sync::Arc::new(aivyx_crypto::MasterKey::from_raw([7u8; 32]));
+            let path = tmp_key_path("race");
+            let start = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let keys: Vec<_> = (0..8)
+                .map(|_| {
+                    let (master, path, start) = (master.clone(), path.clone(), start.clone());
+                    std::thread::spawn(move || {
+                        start.wait();
+                        Identity::load_or_generate("enc".into(), &path, &master).map(|k| k.public_key_base64()).map_err(|e| e.to_string())
+                    })
+                })
+                .collect();
+            let keys: Vec<_> = keys.into_iter().map(|t| t.join().unwrap()).collect();
+            let on_disk = Identity::load_or_generate("enc".into(), &path, &master).unwrap().public_key_base64();
+            for key in keys {
+                assert_eq!(key, Ok(on_disk.clone()));
+            }
+            let dir = path.parent().unwrap();
+            assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+            std::fs::remove_dir_all(dir).ok();
+        }
     }
 }

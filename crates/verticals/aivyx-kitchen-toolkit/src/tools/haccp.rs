@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use aivyx_vertical_sdk::capability::Scope;
 use aivyx_vertical_sdk::tool::{AivyxError, Tool, ToolContext, ToolId, ToolOutcome};
 
-use super::{kitchen_haccp_scope, run_write};
+use super::{kitchen_haccp_scope, optional, optional_text, run_write};
 use crate::client::KitchenClient;
 
 const HACCP_LOG_FN: &str = "log_haccp_record";
@@ -115,19 +115,16 @@ fn haccp_params(input: &Value) -> Result<Value, String> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "`check_type` is required (a non-empty string)".to_string())?;
     let mut params = json!({ "p_check_type": check_type });
-    if let Some(v) = input.get("value") {
+    if let Some(v) = optional(input, "value") {
         let n = v.as_f64().ok_or_else(|| "`value` must be a number".to_string())?;
         params["p_value"] = json!(n);
     }
     for (field, key) in [("unit", "p_unit"), ("location", "p_location"), ("notes", "p_notes")] {
-        if let Some(s) = input.get(field).and_then(|v| v.as_str()) {
-            let t = s.trim();
-            if !t.is_empty() {
-                params[key] = json!(t);
-            }
+        if let Some(text) = optional_text(input, field)? {
+            params[key] = json!(text);
         }
     }
-    if let Some(p) = input.get("passed") {
+    if let Some(p) = optional(input, "passed") {
         let b = p.as_bool().ok_or_else(|| "`passed` must be a boolean".to_string())?;
         params["p_passed"] = json!(b);
     }
@@ -178,5 +175,25 @@ mod tests {
         let t = HaccpLog::new(c);
         assert_eq!(t.name(), "kitchen.haccp.log");
         assert_eq!(t.required_scope(&json!({})).to_string(), "kitchen.haccp.log");
+    }
+
+    /// A food-safety record must never lose what it was given in silence.
+    #[test]
+    fn a_field_of_the_wrong_type_is_refused_not_dropped() {
+        for field in ["notes", "unit", "location"] {
+            let mut input = json!({"check_type": "x"});
+            input[field] = json!(5);
+            let e = haccp_params(&input).expect_err(field);
+            assert!(e.contains(field), "{e}");
+        }
+    }
+
+    /// Models often fill an optional field with `null`.
+    #[test]
+    fn a_null_field_counts_as_left_out() {
+        let p = haccp_params(&json!({
+            "check_type": "x", "value": null, "unit": null, "location": null, "passed": null, "notes": null
+        }));
+        assert_eq!(p.unwrap(), json!({"p_check_type": "x"}));
     }
 }

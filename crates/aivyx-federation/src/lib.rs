@@ -82,6 +82,7 @@ pub enum FederationError {
 
 pub mod consent;
 pub mod identity;
+pub mod key_file;
 pub mod received;
 pub mod relay;
 pub mod trust;

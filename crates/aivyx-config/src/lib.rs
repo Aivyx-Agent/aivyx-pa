@@ -11964,7 +11964,9 @@ fn load_toml(
     // (R8), after deprecated spellings are moved to their new keys.
     unknown_keys::parse_reporting::<RawToml>(&contents).map_err(|e| ConfigError::TomlParse {
         path: path.to_path_buf(),
-        reason: e.to_string(),
+        // Not the error's own text: it quotes the line, and this file may
+        // hold tokens.
+        reason: aivyx_instance::toml_problem(&contents, e.message(), e.span()),
     })
 }
 

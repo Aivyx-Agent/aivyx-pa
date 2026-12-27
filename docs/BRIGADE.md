@@ -142,7 +142,7 @@ proxies its `kitchen.*` tools into the live tool list:
 
 ```toml
 [[tool_process]]
-name = "kitchen"
+name = "kitchen"  # `pack install` calls it "kitchen-toolkit"; keep only one
 command = "aivyx-kitchen-toolkit"
 # Operator CAN narrow, never widen. A read-only deployment, for example,
 # drops the write/order/haccp scopes so only the kitchen.read tools surface:

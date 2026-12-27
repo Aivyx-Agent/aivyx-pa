@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use aivyx_vertical_sdk::capability::Scope;
 use aivyx_vertical_sdk::tool::{AivyxError, Tool, ToolContext, ToolId, ToolOutcome};
 
-use super::{kitchen_order_send_scope, kitchen_write_scope, run_write};
+use super::{kitchen_order_send_scope, kitchen_write_scope, optional, optional_text, run_write};
 use crate::client::KitchenClient;
 
 const SEND_PO_FN: &str = "send_purchase_order";
@@ -103,7 +103,7 @@ impl Tool for OrderDraft {
 /// auto-drafts from low-stock).
 fn order_draft_params(input: &Value) -> Result<Value, String> {
     let mut params = json!({});
-    if let Some(items) = input.get("items") {
+    if let Some(items) = optional(input, "items") {
         let arr = items.as_array().ok_or_else(|| "`items` must be an array".to_string())?;
         let mut out = Vec::with_capacity(arr.len());
         for (i, it) in arr.iter().enumerate() {
@@ -124,11 +124,8 @@ fn order_draft_params(input: &Value) -> Result<Value, String> {
         }
         params["p_items"] = json!(out);
     }
-    if let Some(notes) = input.get("notes").and_then(|v| v.as_str()) {
-        let n = notes.trim();
-        if !n.is_empty() {
-            params["p_notes"] = json!(n);
-        }
+    if let Some(notes) = optional_text(input, "notes")? {
+        params["p_notes"] = json!(notes);
     }
     Ok(params)
 }
@@ -229,6 +226,8 @@ fn decide_order(input: &Value) -> Result<OrderDecision, String> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "`purchase_order_id` is required (a non-empty string)".to_string())?;
 
+    let notes = optional_text(input, "notes")?;
+
     let confirmed = input.get("confirmed").and_then(|v| v.as_bool()) == Some(true);
     if !confirmed {
         return Ok(OrderDecision::Escalate(format!(
@@ -239,11 +238,8 @@ fn decide_order(input: &Value) -> Result<OrderDecision, String> {
     }
 
     let mut params = json!({ "p_purchase_order_id": po });
-    if let Some(notes) = input.get("notes").and_then(|v| v.as_str()) {
-        let n = notes.trim();
-        if !n.is_empty() {
-            params["p_notes"] = json!(n);
-        }
+    if let Some(notes) = notes {
+        params["p_notes"] = json!(notes);
     }
     Ok(OrderDecision::Send(params))
 }
@@ -335,5 +331,13 @@ mod tests {
         assert_eq!(t.name(), "kitchen.order.draft");
         // Drafting is a normal write, NOT the confirm-first order.send power.
         assert_eq!(t.required_scope(&json!({})).to_string(), "kitchen.write");
+    }
+
+    #[test]
+    fn optional_fields_take_null_and_refuse_a_wrong_type() {
+        assert_eq!(order_draft_params(&json!({"items": null, "notes": null})).unwrap(), json!({}));
+        assert!(order_draft_params(&json!({"notes": 5})).is_err());
+        // Before the operator is asked, not after they said yes.
+        assert!(decide_order(&json!({"purchase_order_id": "P", "notes": 5})).is_err());
     }
 }

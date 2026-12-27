@@ -97,3 +97,19 @@ The loop is one task that hears typed lines in every phase. The microphone, the
 speaker and the terminal are passed in, so all of it is tested without them.
 `run_voice_loop` replaces `run_push_to_talk_loop`. A gated action is approved with
 the next message, as in the chat apps.
+
+## Settings files with secrets
+
+- An error about a TOML file gives the line, the column, the key and TOML's message
+  (`aivyx_instance::toml_problem`), never the line itself or a value of the wrong
+  type.
+- A tool program closes its settings file to other users when it reads it
+  (`aivyx_instance::close_to_others`). It never adds a permission.
+
+## Federation
+
+One chunk may stay unread for 30 seconds; then the link is given up. Both key
+files are written through `aivyx_federation::key_file::write_new`: whole or not at
+all, never over an existing one. The replay guard still forgets at a restart. That
+is accepted: a request travels inside the encrypted link, so only the peer that
+made it could send it again.

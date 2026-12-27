@@ -121,35 +121,14 @@ pub fn load_toml<T: DeserializeOwned>(path: &Path) -> Result<T, ConfigFileError>
     let _ = enforce_secure_permissions(path);
     toml::from_str(&body).map_err(|e| ConfigFileError::Parse {
         path: path.to_path_buf(),
-        reason: e.to_string(),
+        reason: aivyx_instance::toml_problem(&body, e.message(), e.span()),
     })
 }
 
-/// Tighten `path` to `0600` on Unix if its current mode is
-/// wider. No-op (`Ok(())`) on non-Unix targets — matches
-/// `write_secure`'s own Unix-only enforcement in
-/// aivyx-google-oauth's storage.rs, documented there as
-/// best-effort on Windows since its ACL model is different.
-///
-/// `pub` so consumers that don't route through [`load_toml`]
-/// (`aivyx-gmail`'s `config_file.rs` parses independently, to
-/// apply its own default-scopes fallback) can still reuse this
-/// exact enforcement rather than reimplementing it.
+/// Close `path` to other users if it is open to them
+/// ([`aivyx_instance::close_to_others`]).
 pub fn enforce_secure_permissions(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(path)?.permissions().mode() & 0o777;
-        if mode != 0o600 {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        }
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Ok(())
-    }
+    aivyx_instance::close_to_others(path)
 }
 
 #[cfg(test)]
@@ -299,5 +278,37 @@ max_retries = 5"#,
         };
         assert!(e.to_string().contains("expected `=`"));
         assert!(e.to_string().contains("/a.toml"));
+    }
+
+    /// Core audit round 18: this text reaches the daemon's log and `auth
+    /// status`, and TOML's own error quotes the line that is wrong.
+    #[test]
+    fn a_parse_error_names_the_line_but_never_shows_it() {
+        for (body, line) in [
+            ("max_retries = 1\napi_key = \"SECRET-VALUE\n", "line 2"),
+            ("api_key = SECRET-VALUE\n", "line 1"),
+            ("max_retries = \"SECRET-VALUE\"\napi_key = \"k\"\n", "line 1"),
+        ] {
+            let path = tmpfile(body);
+            let shown = load_toml::<FakeConfig>(&path).expect_err("must error").to_string();
+            assert!(!shown.contains("SECRET-VALUE"), "{shown}");
+            assert!(shown.contains(line), "{shown}");
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// A file its owner made read-only stays read-only.
+    #[cfg(unix)]
+    #[test]
+    fn tightening_never_adds_a_permission() {
+        use std::os::unix::fs::PermissionsExt;
+        for (before, after) in [(0o400, 0o400), (0o444, 0o400), (0o640, 0o600)] {
+            let path = tmpfile("api_key = \"k\"");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(before)).unwrap();
+            enforce_secure_permissions(&path).unwrap();
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, after, "from {before:o}");
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }

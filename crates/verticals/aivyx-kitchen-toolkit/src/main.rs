@@ -14,7 +14,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use aivyx_kitchen_toolkit::config::{default_config_path, load_config};
-use aivyx_kitchen_toolkit::{all_tools, run_multi_tool_subprocess, KitchenClient};
+use aivyx_kitchen_toolkit::{all_tools, http_client, run_multi_tool_subprocess, KitchenClient};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -33,7 +33,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    let http = reqwest::Client::new();
+    let http = http_client(&db.base_url);
     let client = Arc::new(KitchenClient::new(
         http,
         db.base_url,

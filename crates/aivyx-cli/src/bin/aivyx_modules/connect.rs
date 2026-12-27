@@ -390,8 +390,7 @@ pub fn tool_data_dirs(entry: &str, command: &str) -> Vec<PathBuf> {
     let Ok(paths) = InstancePaths::current() else {
         return Vec::new();
     };
-    let own = program_name(command).and_then(|t| t.strip_prefix("aivyx-"));
-    let own = own.filter(|t| first_party_tool(command).is_some() || *t == "vision");
+    let own = own_folder(command);
     let mut dirs: Vec<PathBuf> =
         std::iter::once(entry).chain(own).filter_map(|n| paths.tool_process_dir(n)).collect();
     dirs.dedup();
@@ -404,6 +403,15 @@ pub fn tool_data_dirs(entry: &str, command: &str) -> Vec<PathBuf> {
         dirs.extend(settings.and_then(|dir| vision_output(&paths, &dir)));
     }
     dirs
+}
+
+/// The folder in `tool-processes/` a program of ours keeps its settings in.
+fn own_folder(command: &str) -> Option<&str> {
+    let own = program_name(command)?.strip_prefix("aivyx-")?;
+    if own == "kitchen-toolkit" {
+        return Some("kitchen");
+    }
+    (first_party_tool(command).is_some() || own == "vision").then_some(own)
 }
 
 /// The folder `aivyx-vision` puts its images in, by its settings in `dir`, made
@@ -676,6 +684,25 @@ pub fn tool_process_present(doc: &toml_edit::DocumentMut, name: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether a `[[tool_process]]` runs `binary`, whatever the entry is called
+/// and wherever the program is: a pack names its entries itself.
+pub fn tool_program_present(doc: &toml_edit::DocumentMut, binary: &str) -> bool {
+    doc.get("tool_process").and_then(|i| i.as_array_of_tables()).is_some_and(|entries| {
+        entries.iter().any(|t| {
+            t.get("command").and_then(|v| v.as_str()).and_then(program_name) == Some(binary)
+        })
+    })
+}
+
+/// `text`, read from the `aivyx-pa.toml` at `path`, to edit. The error names
+/// the line without quoting it: the file may hold tokens.
+pub(crate) fn parse_config(path: &Path, text: &str) -> Result<toml_edit::DocumentMut, String> {
+    text.parse().map_err(|e: toml_edit::TomlError| {
+        let problem = aivyx_instance::toml_problem(text, e.message(), e.span());
+        format!("parse {}: {problem}", path.display())
+    })
+}
+
 /// Append a `[[tool_process]]` entry (name + command) to the doc,
 /// preserving everything else. Caller checks
 /// [`tool_process_present`] first.
@@ -712,9 +739,7 @@ fn offer_tool_process_wiring(
 
     let body = std::fs::read_to_string(&toml_path)
         .map_err(|e| format!("read {}: {e}", toml_path.display()))?;
-    let mut doc: toml_edit::DocumentMut = body
-        .parse()
-        .map_err(|e| format!("parse {}: {e}", toml_path.display()))?;
+    let mut doc = parse_config(&toml_path, &body)?;
     if tool_process_present(&doc, svc.key) {
         writeln!(
             writer,
@@ -1104,5 +1129,16 @@ mod tests {
         assert_eq!(obsidian_vault(dir.path()), Some(vault));
         std::fs::write(dir.path().join("config.toml"), "vault_path = \"notes\"\n").unwrap();
         assert_eq!(obsidian_vault(dir.path()), None);
+    }
+
+    /// The sandbox hides every folder it isn't told about. The kitchen pack's
+    /// entry is called `kitchen-toolkit`, its settings are in `kitchen`.
+    #[test]
+    fn each_program_sees_the_folder_its_settings_are_in() {
+        assert_eq!(own_folder("/usr/bin/aivyx-drive"), Some("drive"));
+        assert_eq!(own_folder("aivyx-vision"), Some("vision"));
+        assert_eq!(own_folder("/packs/kitchen/1/bin/aivyx-kitchen-toolkit"), Some("kitchen"));
+        assert_eq!(own_folder("/usr/bin/someone-elses"), None);
+        assert_eq!(own_folder("/usr/bin/aivyx-someone-elses"), None);
     }
 }

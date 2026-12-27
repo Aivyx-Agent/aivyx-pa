@@ -16,10 +16,11 @@ use std::path::{Path, PathBuf};
 
 use aivyx_instance::InstancePaths;
 use aivyx_kitchen::KITCHEN_BOH_TOML;
-use aivyx_kitchen_toolkit::KitchenClient;
+use aivyx_kitchen_toolkit::{KitchenClient, http_client};
 
 use super::connect::{
-    append_tool_process, find_aivyx_toml, prompt_line, tool_process_present, write_file_at_0600,
+    append_tool_process, find_aivyx_toml, parse_config, prompt_line, tool_process_present,
+    tool_program_present, write_file_at_0600,
 };
 
 const KITCHEN_BINARY: &str = "aivyx-kitchen-toolkit";
@@ -121,7 +122,7 @@ pub async fn probe_kitchen_db(
     api_key: &str,
     organization_id: &str,
 ) -> Result<usize, String> {
-    let client = KitchenClient::new(reqwest::Client::new(), base_url, api_key, organization_id);
+    let client = KitchenClient::new(http_client(base_url), base_url, api_key, organization_id);
     match client.call_rpc(PROBE_FN, serde_json::json!({})).await {
         Ok(serde_json::Value::Array(rows)) => Ok(rows.len()),
         Ok(_) => Ok(0), // reachable, non-array body (still a successful round-trip)
@@ -201,6 +202,13 @@ pub async fn run_connect_kitchen(
     }
 }
 
+/// Whether the toolkit is wired: by this command (`kitchen`), or by
+/// `pack install` under the pack's own name for it. Two would each offer the
+/// same tools.
+pub(crate) fn toolkit_wired(doc: &toml_edit::DocumentMut) -> bool {
+    tool_process_present(doc, "kitchen") || tool_program_present(doc, KITCHEN_BINARY)
+}
+
 /// Plant the pack + wire `[[tool_process]]` + `[team] roster_path` into the
 /// found `aivyx-pa.toml`, idempotently. The pack is written beside it.
 fn wire_aivyx_toml(toml_path: &Path, home: &Path, writer: &mut dyn Write) -> Result<(), String> {
@@ -216,11 +224,9 @@ fn wire_aivyx_toml(toml_path: &Path, home: &Path, writer: &mut dyn Write) -> Res
 
     let body = std::fs::read_to_string(toml_path)
         .map_err(|e| format!("read {}: {e}", toml_path.display()))?;
-    let mut doc: toml_edit::DocumentMut = body
-        .parse()
-        .map_err(|e| format!("parse {}: {e}", toml_path.display()))?;
+    let mut doc = parse_config(toml_path, &body)?;
 
-    if tool_process_present(&doc, "kitchen") {
+    if toolkit_wired(&doc) {
         writeln!(
             writer,
             "aivyx-pa.toml already wires the `kitchen` tool process."
@@ -344,5 +350,21 @@ mod tests {
             p,
             PathBuf::from("/home/user/.aivyx-pa/instances/research/tool-processes/kitchen")
         );
+    }
+
+    /// Core audit round 18: `pack install` wires the toolkit as
+    /// `kitchen-toolkit`, by its path in the pack. `connect kitchen` (the next
+    /// step in INSTALL.md) added a second one that isn't on the `PATH`.
+    #[test]
+    fn a_toolkit_the_pack_wired_is_not_wired_again() {
+        let dir = std::env::temp_dir().join(format!("kitchen-wired-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let toml = dir.join("aivyx-pa.toml");
+        let pack = "[[tool_process]]\nname = \"kitchen-toolkit\"\ncommand = \"/packs/kitchen/1.0.0/bin/aivyx-kitchen-toolkit\"\n";
+        std::fs::write(&toml, pack).unwrap();
+        wire_aivyx_toml(&toml, &dir, &mut Vec::new()).unwrap();
+        let after = std::fs::read_to_string(&toml).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(after.matches("[[tool_process]]").count(), 1, "{after}");
     }
 }

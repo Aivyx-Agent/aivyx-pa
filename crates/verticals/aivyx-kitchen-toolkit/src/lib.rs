@@ -25,7 +25,7 @@ use std::sync::Arc;
 use aivyx_vertical_sdk::tool::Tool;
 
 pub use aivyx_vertical_sdk::tool::run_multi_tool_subprocess;
-pub use client::{KitchenClient, KitchenError};
+pub use client::{http_client, KitchenClient, KitchenError};
 pub use config::{default_config_path, load_config, KitchenConfig, KitchenDbConfig};
 
 /// The full `kitchen.*` tool surface, in one place so the binary and the

@@ -128,9 +128,11 @@ pub fn load_config(path: &Path) -> Result<ToolkitConfig, ConfigFileError> {
             });
         }
     };
+    // It holds the search key, pasted in by hand.
+    let _ = aivyx_instance::close_to_others(path);
     toml::from_str::<ToolkitConfig>(&body).map_err(|e| ConfigFileError::Parse {
         path: path.to_path_buf(),
-        reason: e.to_string(),
+        reason: aivyx_instance::toml_problem(&body, e.message(), e.span()),
     })
 }
 
@@ -280,5 +282,28 @@ mod tests {
             p,
             PathBuf::from("/home/user/.aivyx-pa/instances/research/tool-processes/toolkit")
         );
+    }
+
+    /// Core audit round 18: TOML's own error text quotes the wrong line,
+    /// which here can be the one with the secret.
+    #[test]
+    fn a_parse_error_names_the_line_but_never_shows_it() {
+        let path = scratch_dir().join("config.toml");
+        std::fs::write(&path, "[brave]\napi_key = \"SECRET-VALUE\n").unwrap();
+        let shown = load_config(&path).expect_err("unclosed string").to_string();
+        assert!(!shown.contains("SECRET-VALUE"), "{shown}");
+        assert!(shown.contains("line 2"), "{shown}");
+    }
+
+    /// The file holds a key.
+    #[cfg(unix)]
+    #[test]
+    fn loading_closes_the_file_to_other_users() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = scratch_dir().join("config.toml");
+        std::fs::write(&path, "[brave]\napi_key = \"k\"\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        load_config(&path).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
     }
 }

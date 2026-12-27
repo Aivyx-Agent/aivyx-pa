@@ -2,6 +2,7 @@
 //! under a subkey of the storage [`MasterKey`], exactly like the Ed25519
 //! federation identity (`Identity::load_or_generate`).
 
+use std::io::ErrorKind;
 use std::path::Path;
 
 use aivyx_crypto::{MasterKey, NONCE_LEN};
@@ -68,45 +69,47 @@ impl TransportKey {
             .derive_subkey(KEY_WRAP_INFO)
             .map_err(|e| NetError::Key(format!("derive transport wrap key: {e}")))?;
 
-        if path.exists() {
-            let data = std::fs::read(path)
-                .map_err(|e| NetError::Key(format!("read transport key: {e}")))?;
-            if data.len() != ENCRYPTED_KEY_LEN {
-                return Err(NetError::Key(format!(
-                    "transport key file has unexpected size {} (expected {ENCRYPTED_KEY_LEN})",
-                    data.len()
-                )));
-            }
-            let mut plaintext = subkey
-                .open(&data[..NONCE_LEN], KEY_WRAP_AAD, &data[NONCE_LEN..])
-                .map_err(|_| NetError::Key("transport key decryption failed".into()))?;
-            let private: Result<[u8; 32], _> = plaintext.as_slice().try_into();
-            plaintext.zeroize();
-            let private =
-                private.map_err(|_| NetError::Key("decrypted key is not 32 bytes".into()))?;
-            Self::from_private(private)
-        } else {
+        let read = || match std::fs::read(path) {
+            Ok(data) => Ok(Some(data)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(NetError::Key(format!("read transport key: {e}"))),
+        };
+        let mut found = read()?;
+        if found.is_none() {
             let key = Self::generate()?;
-            key.save_sealed(path, &subkey)?;
-            Ok(key)
+            match key.save_sealed(path, &subkey) {
+                Ok(()) => return Ok(key),
+                // Another process made one just now: that is the key.
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => found = read()?,
+                Err(e) => return Err(NetError::Key(format!("write transport key: {e}"))),
+            }
         }
+        let data = found.ok_or_else(|| NetError::Key("the transport key is gone".into()))?;
+        if data.len() != ENCRYPTED_KEY_LEN {
+            return Err(NetError::Key(format!(
+                "transport key file has unexpected size {} (expected {ENCRYPTED_KEY_LEN})",
+                data.len()
+            )));
+        }
+        let mut plaintext = subkey
+            .open(&data[..NONCE_LEN], KEY_WRAP_AAD, &data[NONCE_LEN..])
+            .map_err(|_| NetError::Key("transport key decryption failed".into()))?;
+        let private: Result<[u8; 32], _> = plaintext.as_slice().try_into();
+        plaintext.zeroize();
+        let private = private.map_err(|_| NetError::Key("decrypted key is not 32 bytes".into()))?;
+        Self::from_private(private)
     }
 
-    fn save_sealed(&self, path: &Path, subkey: &aivyx_crypto::SubKey) -> Result<(), NetError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| NetError::Key(format!("create key dir: {e}")))?;
-        }
+    fn save_sealed(&self, path: &Path, subkey: &aivyx_crypto::SubKey) -> std::io::Result<()> {
         let mut nonce = [0u8; NONCE_LEN];
         rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce);
         let ciphertext = subkey
             .seal(&nonce, KEY_WRAP_AAD, &self.private)
-            .map_err(|e| NetError::Key(format!("seal transport key: {e}")))?;
+            .map_err(|e| std::io::Error::other(format!("seal: {e}")))?;
         let mut data = Vec::with_capacity(ENCRYPTED_KEY_LEN);
         data.extend_from_slice(&nonce);
         data.extend_from_slice(&ciphertext);
-        write_new_private_file(path, &data)?;
-        set_file_permissions_600(path)
+        aivyx_federation::key_file::write_new(path, &data)
     }
 
     /// The X25519 public key.
@@ -135,37 +138,6 @@ impl Drop for TransportKey {
         // the life of each handshake/transport state, and does not zero it.
         self.private.zeroize();
     }
-}
-
-/// Create `path` (refusing to overwrite) and write `data`. On Unix the file
-/// is created `0o600`, so the sealed key is never briefly world-readable.
-fn write_new_private_file(path: &Path, data: &[u8]) -> Result<(), NetError> {
-    use std::io::Write as _;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts
-        .open(path)
-        .map_err(|e| NetError::Key(format!("create transport key file: {e}")))?;
-    file.write_all(data)
-        .and_then(|()| file.sync_all())
-        .map_err(|e| NetError::Key(format!("write transport key: {e}")))
-}
-
-#[cfg(unix)]
-fn set_file_permissions_600(path: &Path) -> Result<(), NetError> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| NetError::Key(format!("set key file permissions: {e}")))
-}
-
-#[cfg(not(unix))]
-fn set_file_permissions_600(_path: &Path) -> Result<(), NetError> {
-    Ok(())
 }
 
 #[cfg(test)]
@@ -197,5 +169,33 @@ mod tests {
     fn debug_never_shows_the_private_key() {
         let k = TransportKey::generate().unwrap();
         assert!(!format!("{k:?}").contains(&hex::encode(k.private_bytes())));
+    }
+
+    /// The daemon and a `federation` command starting together must end up
+    /// with the one key that is on disk, and leave nothing else there.
+    #[test]
+    fn starting_twice_at_once_gives_one_key() {
+        for _ in 0..20 {
+            let master = std::sync::Arc::new(aivyx_crypto::MasterKey::from_raw([7u8; 32]));
+            let path = std::env::temp_dir().join(format!("fednet-{}", uuid::Uuid::new_v4())).join("transport.key");
+            let start = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let keys: Vec<_> = (0..8)
+                .map(|_| {
+                    let (master, path, start) = (master.clone(), path.clone(), start.clone());
+                    std::thread::spawn(move || {
+                        start.wait();
+                        TransportKey::load_or_generate(&path, &master).map(|k| k.public()).map_err(|e| e.to_string())
+                    })
+                })
+                .collect();
+            let keys: Vec<_> = keys.into_iter().map(|t| t.join().unwrap()).collect();
+            let on_disk = TransportKey::load_or_generate(&path, &master).unwrap().public();
+            for key in keys {
+                assert_eq!(key, Ok(on_disk));
+            }
+            let dir = path.parent().unwrap();
+            assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+            std::fs::remove_dir_all(dir).ok();
+        }
     }
 }

@@ -103,7 +103,10 @@ pub fn load(path: &Path) -> Result<Option<BridgeCredentials>, String> {
     let text = String::from_utf8(bytes).map_err(|e| format!("read {}: {e}", path.display()))?;
     toml::from_str(&text)
         .map(Some)
-        .map_err(|e| format!("read {}: {e}", path.display()))
+        .map_err(|e| {
+            let problem = aivyx_instance::toml_problem(&text, e.message(), e.span());
+            format!("read {}: {problem}", path.display())
+        })
 }
 
 /// Creates the folder (`0700`) and writes the file `0600` via a temporary
@@ -234,5 +237,19 @@ mod tests {
         assert_eq!(d.smtp_pin, [0x11u8; 32]);
         let bad = BridgeCredentials { imap_pin: "zz".into(), ..creds() };
         assert!(bad.dial().is_err());
+    }
+
+    /// Core audit round 18: TOML's own error text quotes the wrong line,
+    /// which here can be the one with the secret.
+    #[test]
+    fn a_parse_error_names_the_line_but_never_shows_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("proton-bad-{}.toml", std::process::id()));
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&path, "username = \"u\"\npassword = \"SECRET-VALUE\n").unwrap();
+        let shown = load(&path).expect_err("unclosed string").to_string();
+        assert!(!shown.contains("SECRET-VALUE"), "{shown}");
+        assert!(shown.contains("line 2"), "{shown}");
     }
 }

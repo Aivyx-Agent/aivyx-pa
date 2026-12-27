@@ -1458,7 +1458,7 @@ async fn check_kitchen(home: &Path) -> bool {
             .and_then(|b| b.parse::<toml_edit::DocumentMut>().ok())
         {
             Some(doc) => {
-                if crate::connect::tool_process_present(&doc, "kitchen") {
+                if crate::connect_kitchen::toolkit_wired(&doc) {
                     pass("[[tool_process]] kitchen is wired");
                 } else {
                     fail(

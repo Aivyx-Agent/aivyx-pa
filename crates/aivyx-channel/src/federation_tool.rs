@@ -80,7 +80,7 @@ pub fn relay_request(verb: FederationVerb, text: &str) -> RelayRequest {
 fn net_failure(peer: &FederationPeer, e: &NetError) -> &'static str {
     let reason = match e {
         NetError::Io(_) => UNREACHABLE,
-        NetError::Timeout("reply") => NO_REPLY,
+        NetError::Timeout("reply" | "send") => NO_REPLY,
         NetError::Timeout(_) | NetError::Handshake(_) => HANDSHAKE_FAILED,
         NetError::UnknownPeer { .. } => KEY_MISMATCH,
         NetError::Frame(_) => BAD_REPLY,

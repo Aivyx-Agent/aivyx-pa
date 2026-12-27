@@ -215,7 +215,7 @@ pub fn load_config_with(
     })?;
     let raw: RawVisionConfig = toml::from_str(&raw_text).map_err(|e| ConfigFileError::Parse {
         path: path.to_path_buf(),
-        reason: e.to_string(),
+        reason: aivyx_instance::toml_problem(&raw_text, e.message(), e.span()),
     })?;
 
     let provider_error = |reason: String| ConfigFileError::Provider {

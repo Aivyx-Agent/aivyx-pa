@@ -6,6 +6,9 @@
 
 use std::path::PathBuf;
 
+mod settings_file;
+pub use settings_file::{close_to_others, toml_problem};
+
 pub const ENV_INSTANCE: &str = "AIVYX_PA_INSTANCE";
 pub const DEFAULT_INSTANCE: &str = "default";
 

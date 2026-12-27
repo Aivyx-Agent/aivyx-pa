@@ -279,7 +279,7 @@ fn parse_proposal_as_profile_hint(
 fn extract_profile_section_for_edit(original_text: &str) -> Result<String, String> {
     let document: toml_edit::DocumentMut = original_text
         .parse()
-        .map_err(|e: toml_edit::TomlError| e.to_string())?;
+        .map_err(|e: toml_edit::TomlError| aivyx_instance::toml_problem(original_text, e.message(), e.span()))?;
     Ok(match document.get("profile") {
         Some(item) => {
             let mut doc = toml_edit::DocumentMut::new();
@@ -304,7 +304,10 @@ fn merge_edited_profile_into_aivyx_toml(
 ) -> Result<String, String> {
     let mut document: toml_edit::DocumentMut = original_text
         .parse()
-        .map_err(|e: toml_edit::TomlError| format!("original config is malformed: {e}"))?;
+        .map_err(|e: toml_edit::TomlError| {
+            let problem = aivyx_instance::toml_problem(original_text, e.message(), e.span());
+            format!("original config is malformed: {problem}")
+        })?;
 
     let edited_document: toml_edit::DocumentMut =
         edited_text.parse().map_err(|e: toml_edit::TomlError| {

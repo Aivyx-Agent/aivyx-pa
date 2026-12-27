@@ -297,7 +297,7 @@ fn parse_document(path: &Path, text: &str) -> Result<toml_edit::DocumentMut, Tom
     text.parse::<toml_edit::DocumentMut>()
         .map_err(|e| TomlApplyError::Parse {
             path: path.display().to_string(),
-            reason: e.to_string(),
+            reason: aivyx_instance::toml_problem(text, e.message(), e.span()),
         })
 }
 

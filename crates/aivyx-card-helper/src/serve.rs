@@ -26,6 +26,41 @@ fn error(e: &YubiError, tries_left: Option<u8>) -> Reply {
     }
 }
 
+/// The reply to a PIN the card refused, saying which PIN it was (making a key
+/// asks for both) and how many tries are left. The card's counter is cached
+/// when it is opened, so it is opened again to read it.
+fn refused_pin(e: &YubiError, which: &str, open: &OpenCard<'_>, serial: &str) -> Reply {
+    if let YubiError::PinBlocked { .. } = e {
+        // The card doesn't say which PIN it means; the caller knows.
+        return Reply::Error {
+            kind: ErrorKind::PinBlocked,
+            message: format!(
+                "The card's {which} PIN is blocked: too many wrong tries. A blocked admin PIN \
+                 can only be undone by resetting the card, which erases its keys."
+            ),
+            tries_left: Some(0),
+        };
+    }
+    if !matches!(e, YubiError::PinIncorrect) {
+        return error(e, None);
+    }
+    let left = open(Some(serial)).ok().and_then(|mut card| {
+        let mut tx = card.transaction().ok()?;
+        let (user, admin) = pin::pin_retries(&mut tx).ok()?;
+        Some(if which == "admin" { admin } else { user })
+    });
+    let tries = match left {
+        Some(1) => ": 1 try left".to_string(),
+        Some(n) => format!(": {n} tries left"),
+        None => String::new(),
+    };
+    Reply::Error {
+        kind: ErrorKind::WrongPin,
+        message: format!("Wrong {which} PIN{tries}"),
+        tries_left: left,
+    }
+}
+
 pub fn handle(
     req: Request,
     open: &OpenCard<'_>,
@@ -69,8 +104,14 @@ pub fn handle(
                 let mut tx = card
                     .transaction()
                     .map_err(|e| error(&YubiError::from(e), None))?;
+                let checked = tx.verify_admin_pin(admin_pin.into_secret());
+                if let Err(e) = checked.map_err(YubiError::from) {
+                    drop(tx);
+                    drop(card);
+                    return Err(refused_pin(&e, "admin", open, &serial));
+                }
                 let mut admin = tx
-                    .as_admin_card(admin_pin.into_secret())
+                    .as_admin_card(None)
                     .map_err(|e| error(&YubiError::from(e), None))?;
                 let public =
                     decrypt::generate_decryption_key(&mut admin).map_err(|e| error(&e, None))?;
@@ -97,15 +138,9 @@ pub fn handle(
                         secret: encode_key(s.as_bytes()).into(),
                     }),
                     Err(e @ YubiError::PinIncorrect) => {
-                        // The card's retry counter is cached when the card is
-                        // opened, so re-open to read the post-failure value.
                         drop(tx);
                         drop(card);
-                        let left = open(Some(&serial)).ok().and_then(|mut c| {
-                            let mut t = c.transaction().ok()?;
-                            pin::pin_retries(&mut t).ok().map(|(pw1, _)| pw1)
-                        });
-                        Err(error(&e, left))
+                        Err(refused_pin(&e, "user", open, &serial))
                     }
                     Err(e) => Err(error(&e, None)),
                 }
@@ -223,5 +258,45 @@ mod tests {
     #[test]
     fn an_unknown_request_is_refused() {
         assert!(serde_json::from_slice::<Request>(br#"{"op":"format_disk"}"#).is_err());
+    }
+
+    /// Three wrong admin PINs lock the card for good: say how many are left.
+    #[test]
+    fn a_wrong_admin_pin_reports_the_tries_left() {
+        let req = Request::Generate {
+            serial: "x".into(),
+            admin_pin: "00000000".into(),
+        };
+        let reply = handle(req, &opener(FakeCard::new()), &no_list);
+        assert!(
+            matches!(
+                reply,
+                Reply::Error {
+                    kind: ErrorKind::WrongPin,
+                    tries_left: Some(2),
+                    ref message,
+                } if message == "Wrong admin PIN: 2 tries left"
+            ),
+            "{reply:?}"
+        );
+    }
+
+    /// The unlock text for a blocked PIN says to reset it with the admin PIN:
+    /// a blocked admin PIN must say which one it is.
+    #[test]
+    fn a_blocked_admin_pin_says_it_is_the_admin_pin() {
+        let fake = FakeCard::new();
+        let ask = || Request::Generate {
+            serial: "x".into(),
+            admin_pin: "00000000".into(),
+        };
+        for _ in 0..3 {
+            handle(ask(), &opener(fake.clone()), &no_list);
+        }
+        let reply = handle(ask(), &opener(fake), &no_list);
+        assert!(
+            matches!(&reply, Reply::Error { kind: ErrorKind::PinBlocked, message, .. } if message.starts_with("The card's admin PIN is blocked")),
+            "{reply:?}"
+        );
     }
 }

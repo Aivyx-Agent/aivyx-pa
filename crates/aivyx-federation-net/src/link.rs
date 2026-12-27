@@ -42,6 +42,10 @@ pub struct Link {
     plain: Vec<u8>,
 }
 
+/// How long the other side may leave one chunk unread. Without it a peer that
+/// stops reading holds the connection, and its place in the listener, for ever.
+const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 impl std::fmt::Debug for Link {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Link")
@@ -223,7 +227,9 @@ impl Link {
             .transport
             .write_message(plain, &mut self.msg)
             .map_err(|e| NetError::Frame(format!("encrypt: {e}")))?;
-        write_msg(&mut self.stream, &self.msg[..n]).await
+        tokio::time::timeout(SEND_TIMEOUT, write_msg(&mut self.stream, &self.msg[..n]))
+            .await
+            .map_err(|_| NetError::Timeout("send"))?
     }
 
     /// Read and decrypt one chunk into `self.plain`; returns its length.
@@ -452,5 +458,35 @@ mod tests {
             assert!(res.is_err());
             drop(raw);
         }
+    }
+
+    /// A peer that stops reading must not hold a connection for ever.
+    #[tokio::test]
+    async fn sending_to_a_peer_that_never_reads_gives_up() {
+        let server = TransportKey::generate().unwrap();
+        let client = TransportKey::generate().unwrap();
+        let (l, addr) = listener().await;
+        let spub = server.public();
+        let (accepted, link) = tokio::join!(
+            async {
+                let (s, _) = l.accept().await.unwrap();
+                Link::accept(s, &server, |_| true).await.unwrap()
+            },
+            Link::connect(&addr, &client, spub)
+        );
+        let _never_reads = link.unwrap();
+        let mut sender = accepted;
+        tokio::time::pause();
+        let big = vec![0u8; MAX_FRAME];
+        let sent = tokio::time::timeout(std::time::Duration::from_secs(3600), async {
+            loop {
+                if let Err(e) = sender.send(&big).await {
+                    break e;
+                }
+            }
+        })
+        .await
+        .expect("send waited an hour");
+        assert!(matches!(sent, NetError::Timeout("send")), "{sent:?}");
     }
 }
