@@ -5,6 +5,8 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ## [Unreleased]
 
+## [2.8.1] - 2026-12-28
+
 ### Security
 
 - On Linux, another program in the same desktop session could break a call to
