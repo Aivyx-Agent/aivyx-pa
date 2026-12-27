@@ -42,7 +42,7 @@ tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 futures-util = { workspace = true }
 serde_json = { workspace = true }
-notify-rust = "4"                            # dbus desktop notifications
+notify-rust = "4.19.1"                       # dbus desktop notifications
 
 # Global hotkey to summon the window + launch-on-login. global-hotkey uses X11
 # on Linux (best-effort — a Wayland-only session can't grab globally); the

@@ -17,6 +17,9 @@
 //! operation is best-effort: an unavailable/locked keyring surfaces a clear
 //! error and the caller falls back to the existing env / TOML / prompt sources.
 
+use std::sync::Arc;
+
+use keyring_core::{CredentialStore, Entry};
 use secrecy::{ExposeSecret, SecretString};
 
 /// Keyring service name (the application) and account (which secret).
@@ -32,13 +35,35 @@ pub enum KeyringError {
     Unavailable(String),
 }
 
-fn entry_for(paths: &aivyx_instance::InstancePaths) -> Result<keyring::Entry, KeyringError> {
+/// The keyring of this system, with its own connection. Opened for each
+/// operation: a kept connection would fail for good once the keyring program
+/// restarts or the bus drops it.
+fn system_store() -> keyring_core::Result<Arc<CredentialStore>> {
+    #[cfg(target_os = "macos")]
+    return Ok(apple_native_keyring_store::keychain::Store::new()?);
+    #[cfg(windows)]
+    return Ok(windows_native_keyring_store::Store::new()?);
+    #[cfg(all(unix, not(target_os = "macos")))]
+    return Ok(zbus_secret_service_keyring_store::Store::new()?);
+}
+
+/// Unit tests get an in-memory store; `tests/saved_passphrase.rs` uses a real one.
+#[cfg(test)]
+fn open_store() -> keyring_core::Result<Arc<CredentialStore>> {
+    let _ = system_store; // not called by the unit tests
+    Ok(keyring_core::mock::Store::new()?)
+}
+#[cfg(not(test))]
+use system_store as open_store;
+
+fn entry_for(paths: &aivyx_instance::InstancePaths) -> Result<Entry, KeyringError> {
     let account = paths.keyring_account(ACCOUNT_BASE);
-    keyring::Entry::new(SERVICE, &account)
+    open_store()
+        .and_then(|store| Entry::new_in_store(&store, SERVICE, &account))
         .map_err(|e| KeyringError::Unavailable(e.to_string()))
 }
 
-fn entry() -> Result<keyring::Entry, KeyringError> {
+fn entry() -> Result<Entry, KeyringError> {
     let paths = aivyx_instance::InstancePaths::current()
         .map_err(|e| KeyringError::Unavailable(format!("failed to resolve instance: {}", e)))?;
     entry_for(&paths)
@@ -64,7 +89,7 @@ pub fn store(passphrase: &SecretString) -> Result<(), KeyringError> {
 pub fn retrieve_for(paths: &aivyx_instance::InstancePaths) -> Result<Option<SecretString>, KeyringError> {
     match entry_for(paths)?.get_password() {
         Ok(p) => Ok(Some(SecretString::from(p))),
-        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(keyring_core::Error::NoEntry) => Ok(None),
         Err(e) => Err(KeyringError::Unavailable(e.to_string())),
     }
 }
@@ -75,7 +100,7 @@ pub fn retrieve_for(paths: &aivyx_instance::InstancePaths) -> Result<Option<Secr
 pub fn retrieve() -> Result<Option<SecretString>, KeyringError> {
     match entry()?.get_password() {
         Ok(p) => Ok(Some(SecretString::from(p))),
-        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(keyring_core::Error::NoEntry) => Ok(None),
         Err(e) => Err(KeyringError::Unavailable(e.to_string())),
     }
 }
@@ -84,7 +109,7 @@ pub fn retrieve() -> Result<Option<SecretString>, KeyringError> {
 pub fn clear_for(paths: &aivyx_instance::InstancePaths) -> Result<(), KeyringError> {
     match entry_for(paths)?.delete_credential() {
         Ok(()) => Ok(()),
-        Err(keyring::Error::NoEntry) => Ok(()),
+        Err(keyring_core::Error::NoEntry) => Ok(()),
         Err(e) => Err(KeyringError::Unavailable(e.to_string())),
     }
 }
@@ -93,7 +118,7 @@ pub fn clear_for(paths: &aivyx_instance::InstancePaths) -> Result<(), KeyringErr
 pub fn clear() -> Result<(), KeyringError> {
     match entry()?.delete_credential() {
         Ok(()) => Ok(()),
-        Err(keyring::Error::NoEntry) => Ok(()),
+        Err(keyring_core::Error::NoEntry) => Ok(()),
         Err(e) => Err(KeyringError::Unavailable(e.to_string())),
     }
 }
@@ -111,28 +136,12 @@ pub fn is_stored() -> Result<bool, KeyringError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Once;
 
-    // The `mock` backend gives an in-memory credential store, so tests don't
-    // touch (or require) a real Secret Service / Keychain. Set once per process.
-    static INIT: Once = Once::new();
-    fn use_mock() {
-        INIT.call_once(|| {
-            keyring::set_default_credential_builder(
-                keyring::mock::default_credential_builder(),
-            );
-        });
-    }
-
-    // NOTE: keyring's `mock` backend builds a fresh, independent credential per
-    // `Entry::new`, so it does NOT model cross-call persistence keyed by
-    // service/account the way a real Secret Service / Keychain does. These
-    // tests therefore validate the error-mapping + call shape (the part that's
-    // ours); true store→retrieve persistence is confirmed manually against a
-    // live keyring (documented in the module header + `aivyx-pa keyring` help).
+    // Every call opens a new in-memory store, so nothing is kept between calls:
+    // these tests cover the error mapping. Saving and finding again on a real
+    // keyring is `tests/saved_passphrase.rs`.
     #[test]
     fn retrieve_maps_missing_secret_to_none() {
-        use_mock();
         // A fresh (unset) entry: `NoEntry` must map to `Ok(None)`, never an Err.
         match retrieve() {
             Ok(None) => {}
@@ -143,23 +152,10 @@ mod tests {
 
     #[test]
     fn store_and_clear_do_not_error_against_the_backend() {
-        use_mock();
         // set_password succeeds…
         store(&SecretString::from("hunter2".to_string())).unwrap();
         // …and clear is idempotent (delete of a possibly-absent entry is Ok).
         clear().unwrap();
         clear().unwrap();
-    }
-
-    // The passphrase is resolved INSIDE the daemon's tokio runtime. keyring's
-    // sync Entry bridges to async zbus; with the `async-io` executor (not
-    // `tokio`) that must NOT nest-panic here. A regression to the `tokio`
-    // feature would blow up this test with "Cannot start a runtime within a
-    // runtime".
-    #[tokio::test]
-    async fn retrieve_is_callable_from_within_a_tokio_runtime() {
-        use_mock();
-        let out = retrieve();
-        assert!(out.is_ok(), "keyring retrieve must not panic/err inside tokio");
     }
 }

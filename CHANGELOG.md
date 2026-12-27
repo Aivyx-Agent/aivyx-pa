@@ -5,6 +5,13 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ## [Unreleased]
 
+### Security
+
+- On Linux, another program in the same desktop session could break a call to
+  the system keyring or a notification of the desktop app (RUSTSEC-2026-0724 in
+  `zbus`). It could read nothing this way. The fixed `zbus` is in now. A
+  passphrase saved in the keyring is found as before.
+
 ## [2.8.0] - 2026-12-27
 
 ### Security

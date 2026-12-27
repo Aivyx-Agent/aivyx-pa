@@ -102,7 +102,7 @@ zeroize = "1.8"
 # Pinned to `^7` (today 7.4.0) to match the current stable line.
 rpassword = "7"
 # Chapter Keyring — OS credential store for the master passphrase.
-keyring = { workspace = true }
+keyring-core = { workspace = true }
 
 # Phase 68 — SMTP transport for the email notify backend.
 # Workspace dep with `default-features = false` + explicit
@@ -248,6 +248,15 @@ toml = "0.8"
 # Cargo.lock entry.
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-native-keyring-store = { workspace = true }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+zbus-secret-service-keyring-store = { workspace = true }
 
 [dev-dependencies]
 aivyx-core = { path = "../aivyx-core", features = ["test-support"] }

@@ -184,14 +184,17 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 url = "2"
 # Bearer token wrapper — prevents accidental Debug/logging of API keys
 secrecy = { version = "0.10", features = ["serde"] }
-# Chapter Keyring — OS credential store for the master passphrase. Pure-Rust
-# feature selection (sync-secret-service = zbus, crypto-rust = RustCrypto) so it
-# builds on musl-static without C libsecret/openssl; native backends on
-# macOS/Windows. `mock` provides an in-memory backend for tests.
-# `async-io` (not `tokio`) executor: keyring's sync Entry bridges to the async
-# zbus backend via async-io/smol, so it's safe to call from *inside* our tokio
-# runtime (a tokio bridge would nest-panic). Pure Rust ⇒ still musl-safe.
-keyring = { version = "3", default-features = false, features = ["async-secret-service", "crypto-rust", "async-io", "apple-native", "windows-native"] }
+# Chapter Keyring — OS credential store for the master passphrase: the common
+# API and one store per system, each the successor of what `keyring` 3 used
+# there, so saved passphrases are found. The `keyring` crate itself isn't used:
+# 4.2.0 still brings in zbus 5 (RUSTSEC-2026-0724). The Linux store is pure Rust
+# (`crypto-rust`, zbus), so it builds on musl-static without C
+# libsecret/openssl. Keep `rt-default`, not `rt-tokio`: the calls are sync and
+# made from inside our tokio runtime, where a tokio bridge would panic.
+keyring-core = "1.1.1"
+zbus-secret-service-keyring-store = { version = "2.0.0", default-features = false, features = ["crypto-rust", "rt-default"] }
+apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
+windows-native-keyring-store = { version = "1.1.0", default-features = false }
 # Byte stream utilities used by the SSE parser
 futures-util = "0.3"
 bytes = "1"
