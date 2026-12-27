@@ -42,7 +42,7 @@ recommended-providers = ["provider-mistral-rs"]
 # behind aivyx-voice's own feature flags).
 channel-voice = ["dep:aivyx-voice"]
 # Convenience: bundle the recommended ASR + TTS engines
-# (whisper-rs + Piper) on top of the bare voice channel.
+# (whisper-rs + Kokoro) on top of the bare voice channel.
 # `cargo install --features channel-voice-full aivyx-channel`
 # is the one-liner install. Operators on lean builds use
 # `--features channel-voice` alone and wire their own

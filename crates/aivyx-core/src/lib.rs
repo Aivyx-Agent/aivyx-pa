@@ -325,7 +325,7 @@ pub enum ChannelPlatform {
     Rest,
     /// Phase 135 — Voice I/O channel. Operator speaks
     /// through the microphone (Whisper STT); agent
-    /// responds through the speakers (Piper TTS).
+    /// responds through the speakers (Kokoro TTS).
     /// In-process on the operator's machine —
     /// trust posture matches `Local`.
     Voice,

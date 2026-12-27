@@ -105,6 +105,9 @@ mod audit_export;
 mod autonomy;
 #[path = "aivyx_modules/connect.rs"]
 mod connect;
+#[cfg(feature = "channel-voice-full")]
+#[path = "aivyx_modules/voice.rs"]
+mod voice;
 #[path = "aivyx_modules/chat_daemon.rs"]
 mod chat_daemon;
 #[path = "aivyx_modules/connect_kitchen.rs"]
@@ -13209,22 +13212,7 @@ async fn run_async(
             .await
             .map(|_report| ())
         }
-        // Phase 135 — Voice channel dispatch. The
-        // substrate (aivyx-voice crate) is feature-
-        // gated through aivyx-channel; without the
-        // feature, this arm surfaces an actionable
-        // error pointing the operator at the right
-        // `cargo install --features` invocation.
-        // With the feature, the arm constructs the
-        // VoiceChannel and calls into the substrate's
-        // push-to-talk loop driver, which in Phase
-        // 135 returns a documented "loop not yet
-        // implemented" error (real audio I/O wiring
-        // is operator-validation work — see
-        // PHASE_135.md). The arm is structured so
-        // Phase 136+ replaces the inner call with the
-        // real cpal + rodio loop without changing
-        // the dispatch shape.
+        // Voice: in this process, in a build with `channel-voice-full`.
         ChannelKind::Voice => {
             // `channel-voice-full` (defined in this crate's
             // Cargo.toml) bundles `channel-voice` plus the
@@ -13239,12 +13227,10 @@ async fn run_async(
             {
                 use aivyx_voice::asr::whisper_rs::WhisperRsEngine;
                 use aivyx_voice::tts::kokoro;
-                use aivyx_voice::{
-                    VoiceChannel, VoiceChannelConfig, run_push_to_talk_loop_streaming,
-                };
+                use aivyx_voice::{VoiceChannel, run_voice_loop};
 
                 eprintln!(
-                    "aivyx-pa {} — voice channel (Phase 138 streaming TTS)\n\
+                    "aivyx-pa {} — voice channel\n\
                      fs sandbox: {}\n\
                      audit: persistent ({} events verified from disk)",
                     env!("CARGO_PKG_VERSION"),
@@ -13352,6 +13338,7 @@ async fn run_async(
                 // Build the voice channel + engines from
                 // [voice] config.
                 let v = &config_voice_options;
+                voice::check_engines(v)?;
                 let asr_cfg = aivyx_voice::asr::AsrConfig {
                     model_path: v.asr_model_path.clone(),
                     language: v.asr_language.clone(),
@@ -13359,19 +13346,6 @@ async fn run_async(
                 };
                 let asr_engine = WhisperRsEngine::new(asr_cfg)
                     .map_err(|e| format!("voice: build WhisperRsEngine: {e}"))?;
-                // Chapter Timbre — the TTS engine is the permissive
-                // Kokoro stack. `[voice] tts_engine` may be unset or
-                // "kokoro"; any other value is rejected (Piper was
-                // removed in TB.3).
-                if let Some(other) = v.tts_engine.as_deref() {
-                    if other != "kokoro" {
-                        return Err(format!(
-                            "voice: [voice] tts_engine = {other:?} is not supported — \
-                             the only TTS engine is \"kokoro\" (set tts_engine = \"kokoro\" \
-                             or leave it unset)"
-                        ));
-                    }
-                }
                 let tts_cfg = aivyx_voice::tts::TtsConfig {
                     model_dir: v.tts_model_dir.clone(),
                     voice_name: v.tts_voice_name.clone(),
@@ -13383,28 +13357,11 @@ async fn run_async(
                     .map_err(|e| format!("voice: build KokoroEngine: {e}"))?;
                 let tts_dyn: Arc<dyn aivyx_voice::tts::TtsEngine> = Arc::new(kokoro_engine);
 
-                let channel_cfg = VoiceChannelConfig {
-                    asr_engine: v.asr_engine.clone(),
-                    tts_engine: v.tts_engine.clone(),
-                    asr: aivyx_voice::asr::AsrConfig {
-                        model_path: v.asr_model_path.clone(),
-                        language: v.asr_language.clone(),
-                        beam_size: v.asr_beam_size,
-                    },
-                    tts: tts_cfg.clone(),
-                    input_device: v.input_device.clone(),
-                    output_device: v.output_device.clone(),
-                    capture_debug_path: None,
-                    // VAD / image / abort knobs keep their documented
-                    // defaults here (operators tune them via the
-                    // daemon `[voice]` config, not this CLI loop).
-                    ..Default::default()
-                };
-                let channel = Arc::new(VoiceChannel::new(channel_cfg));
+                let channel = Arc::new(VoiceChannel::new(voice::channel_config(v)));
 
                 let asr_dyn: Arc<dyn aivyx_voice::asr::AsrEngine> = Arc::new(asr_engine);
 
-                run_push_to_talk_loop_streaming(agent, channel, asr_dyn, tts_dyn)
+                run_voice_loop(agent, channel, asr_dyn, tts_dyn)
                     .await
                     .map_err(|e| format!("voice loop: {e}"))
             }
@@ -13414,10 +13371,10 @@ async fn run_async(
                 Err(
                     "aivyx-pa voice: this binary was built without the `channel-voice-full` \
                      feature (which bundles channel-voice + whisper-rs ASR + Kokoro TTS). \
-                     Rebuild with `cargo install --features \
-                     aivyx-channel/channel-voice-full aivyx-channel`. See INSTALL.md \
-                     for the voice prerequisites (the Kokoro model files) and the \
-                     integrated loop."
+                     Build it from a clone of the repository with `cargo install --locked \
+                     --path crates/aivyx-cli --features channel-voice-full`. The voice \
+                     section of docs/INSTALL.md lists what the build needs and the model \
+                     files."
                         .to_string(),
                 )
             }

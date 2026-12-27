@@ -16,6 +16,9 @@ path = "src/main.rs"
 
 [dependencies]
 aivyx-instance = { path = "../aivyx-instance" }
+# The Studio's address: from `AIVYX_PA_STUDIO_URL`, or `[studio]` in the config.
+url = "2"
+toml = "0.8"
 # Windowing + event loop (the tauri-ecosystem winit fork; pairs with wry and the
 # tray-icon / global-hotkey crates which integrate with its event loop).
 tao = "0.37.2"
@@ -33,8 +36,10 @@ png = "0.17"
 # daemon for missions awaiting approval (the same TeamMissionList the Studio
 # polls) and fires an OS notification on each new gate.
 aivyx-ipc = { path = "../aivyx-ipc" }        # the shared wire protocol (native-clean)
-tokio = { workspace = true, features = ["net"] }
-tokio-tungstenite = "0.29"
+tokio = { workspace = true, features = ["net", "macros", "time"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+# Two of rustls's crypto providers are linked in, so one has to be named.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 futures-util = { workspace = true }
 serde_json = { workspace = true }
 notify-rust = "4"                            # dbus desktop notifications
@@ -44,6 +49,9 @@ notify-rust = "4"                            # dbus desktop notifications
 # autostart entry is a `~/.config/autostart/*.desktop` file on Linux.
 global-hotkey = "0.8"
 auto-launch = "0.6"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util"] }
 
 # Excluded from `dist` — the desktop shell links a system webview, so it can't be
 # the musl-static release artifact the CLI uses. It's packaged separately

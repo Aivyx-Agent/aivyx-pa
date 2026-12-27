@@ -11,7 +11,8 @@
 - **The Studio bundle only:** the `wasm32-unknown-unknown` target and the
   Dioxus CLI (`rustup target add wasm32-unknown-unknown`,
   `cargo install dioxus-cli`), plus [`just`](https://github.com/casey/just).
-- **Voice only:** a C++ compiler (for `whisper-rs`).
+- **Voice only:** CMake, a C++ compiler and libclang (for `whisper-rs`), and on
+  Linux the ALSA headers.
 
 ## Build and run
 

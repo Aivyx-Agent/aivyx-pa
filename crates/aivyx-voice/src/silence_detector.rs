@@ -277,6 +277,8 @@ pub struct SilenceDetector {
     /// frame either adds `frame_size` to this (if
     /// silent) or resets it to 0 (if loud).
     consecutive_silent_samples: usize,
+    /// Samples in frames at or above the threshold.
+    speech_samples: usize,
     /// Total samples observed since the most
     /// recent `reset()`. Used by the PTT loop's
     /// `min_speech_secs` and `max_capture_secs`
@@ -292,6 +294,7 @@ impl SilenceDetector {
             frame_size,
             pending: Vec::with_capacity(frame_size * 2),
             consecutive_silent_samples: 0,
+            speech_samples: 0,
             total_samples: 0,
         }
     }
@@ -315,9 +318,15 @@ impl SilenceDetector {
                     .consecutive_silent_samples
                     .saturating_add(self.frame_size);
             } else {
+                self.speech_samples = self.speech_samples.saturating_add(self.frame_size);
                 self.consecutive_silent_samples = 0;
             }
         }
+    }
+
+    /// How much of the recording was louder than the threshold.
+    pub fn speech(&self) -> Duration {
+        samples_to_duration(self.speech_samples, self.config.sample_rate)
     }
 
     /// How long has silence been sustained since
@@ -337,6 +346,7 @@ impl SilenceDetector {
     /// before starting each new PTT capture.
     pub fn reset(&mut self) {
         self.pending.clear();
+        self.speech_samples = 0;
         self.consecutive_silent_samples = 0;
         self.total_samples = 0;
     }
@@ -369,6 +379,18 @@ fn samples_to_duration(samples: usize, sample_rate: u32) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speech_counts_only_what_is_loud() {
+        let mut det = SilenceDetector::new(SilenceDetectorConfig::for_sample_rate(16_000));
+        det.observe(&vec![0.0; 16_000]);
+        assert_eq!(det.speech(), Duration::ZERO);
+        det.observe(&vec![0.3; 16_000]);
+        det.observe(&vec![0.0; 8_000]);
+        assert!((det.speech().as_secs_f32() - 1.0).abs() < 0.05, "{:?}", det.speech());
+        det.reset();
+        assert_eq!(det.speech(), Duration::ZERO);
+    }
 
     fn detector_16k() -> SilenceDetector {
         SilenceDetector::new(SilenceDetectorConfig::for_sample_rate(16_000))

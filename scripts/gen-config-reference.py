@@ -155,6 +155,11 @@ INTROS = {
 # key's doc comment (use it where the comment is written for developers); a
 # "*.<tail>" entry is only a fallback for keys with no doc comment anywhere.
 MEANINGS = {
+    "agent.reasoning_effort": "How hard the model reasons: `off`, `low`, `medium`, `high` or `max`, which pa maps onto the values your model's chat template accepts (Qwen4-35B-A3B has no `medium`, so `medium` sends `high`), or one of the model's own values. Unset: pa sends nothing and the server's default applies. A value the model doesn't accept stops pa at start-up and lists the valid ones; `aivyx-pa doctor` shows what is sent. Also settable with `AIVYX_PA_REASONING_EFFORT`. Only the OpenAI-compatible providers (`openai`, `llamacpp`, `jan`, `lemonade`, `broker`) send it, not `ollama` or `mistralrs`. A model whose registry entry has no effort setting is sent nothing, and pa says so at start-up and in `doctor`. Applies to the `[agent]` model only: other models that routing sends to the same server get no effort.",
+    "agent.model_entry": "The model registry entry to use when the server's model ID isn't one the registry knows. Models and overrides go in `$XDG_CONFIG_HOME/aivyx/models.toml` (default `~/.config/aivyx/models.toml`, on every platform; in the container image `/root/.aivyx-pa/config/aivyx/models.toml`).",
+    "agent.context_window": "The model's context window in tokens (at least 2048). Unset: Aivyx PA asks the model server, and uses 16384 until it answers. Set it for a server that doesn't report its size, or to use less of it. Older conversation is dropped when it gets close to full.",
+    "openai.api_key": "Optional API key, only if your local server wants one. Prefer the encrypted store or `AIVYX_PA_OPENAI_API_KEY`; `AIVYX_PA_OPENAI_API_KEY_FILE` reads it from a file (a container secret) when that is unset.",
+    "sandbox.allow_unix_sockets": "Let confined commands reach local daemons (Unix sockets). Any daemon that runs commands (D-Bus, docker) is then a way out of the sandbox, and so is pa's own daemon socket: the model could then approve field notes and change secrets as the operator (`docs/THREAT_MODEL.md` §5.11).",
     "*.enabled": "Turn this on or off.",
     "*.name": "A unique name for this entry.",
     "*.role": "The role the prompt runs as. Unset: the active role (`--role`, `AIVYX_PA_ROLE` or `[agent] role`, else `default`).",
@@ -162,7 +167,6 @@ MEANINGS = {
     "*.wrap_mission": "Record each run as a mission (visible in missions and the Studio).",
     "*.auto_accept_confidence_threshold": "Apply a proposal without asking when the judge's confidence is at least this (0–1).",
     "anthropic.api_key": "Unused since 2.0. A stored key is kept, never deleted.",
-    "openai.api_key": "Optional API key, only if your local server wants one. Prefer the encrypted store or `AIVYX_PA_OPENAI_API_KEY`.",
     "agent.model": "The model id, as the provider names it (e.g. `qwen3:14b`).",
     "agent.system_prompt": "Extra instructions added to the agent's system prompt.",
     "agent.provider": "Which backend serves the model.",
@@ -245,7 +249,6 @@ MEANINGS = {
     "routing.endpoints.locality": "`shared` labels a server less trusted (say, a box other people use on your network): a conversation only escalates to it with your consent (`/allow-shared`), and never when it is sensitive. `\"cloud\"` is the old name for `shared` and still works until 3.0. `local` lets a LAN box with a DNS name that isn't local by spelling count as local, and only once a lookup at load confirms every address it resolves to is local. Neither makes a non-local URL usable: aivyx is local-only.",
     "routing.tasks.tier": "The tier this task prefers. Keyed by task name (`chat`, `code_edit`, `plan`, `judge`, `summarize`, `compact`, `classify`, `embed`).",
     "routing.tasks.strengths": "Strengths this task prefers in a model.",
-    "sandbox.allow_unix_sockets": "Let confined commands reach local daemons (Unix sockets). Any daemon that runs commands (D-Bus, docker) is then a way out of the sandbox.",
     "sandbox.allow_leaving_process_group": "Allow `setsid`/`setpgid` (job control, some test runners). A process that leaves survives the call.",
     "sandbox.share_system_tmp": "Give confined commands read and write on the shared `/tmp`, including other programs' temp files.",
     "persona_lifecycle.signal_consolidate": "Merge near-duplicate Persona facets.",

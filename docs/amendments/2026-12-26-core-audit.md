@@ -81,3 +81,19 @@ and no other program does:
   what its name resolves to and for each redirect.
 - The `[applications]` program gets the address of the display. It runs without
   a sandbox and acts only through `app.*` calls, as before.
+
+## The desktop app
+
+- One runs per user, found by a socket in the runtime directory that only knows
+  "show yourself". A second start raises the first one's window.
+- Whether a Studio is this machine's own, which decides if it gets the local token
+  and if the app may start a daemon, comes from the parsed host.
+- Only the app's own pages may ask it to open setup or try again. The Studio is a
+  web page and can't.
+
+## Voice
+
+The loop is one task that hears typed lines in every phase. The microphone, the
+speaker and the terminal are passed in, so all of it is tested without them.
+`run_voice_loop` replaces `run_push_to_talk_loop`. A gated action is approved with
+the next message, as in the chat apps.

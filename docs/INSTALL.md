@@ -148,13 +148,12 @@ system webview runs the exact same UI), not a separate interface.
 ![The Studio, which the desktop app shows in its own window](images/studio-line.png)
 
 Features: a tray / menu-bar icon (Open Studio · Restart daemon · Start at login ·
-Quit), hide-to-tray on close, native approval-gate notifications, and a global
+Quit), hide-to-tray on close (without a tray, closing quits), native approval-gate notifications, and a global
 hotkey (`Ctrl+Shift+A`) to summon the window.
 
 ### Install it and open it for the first time
 
-1. **Get a model running first** (unless you'll use a cloud account): for
-   example Ollama, Lemonade, llama.cpp, Jan or Docker Model Runner. Setup
+1. **Get a model running first**: for example Ollama, Lemonade, llama.cpp, Jan or Docker Model Runner. Setup
    finds it.
 2. **Download the app** from the
    [latest release](https://github.com/Aivyx-Agent/aivyx-pa/releases/latest):
@@ -179,7 +178,7 @@ The shell links the system webview + tray libraries, so a Linux machine needs:
 | Dependency | Provides | Debian/Ubuntu | Arch |
 |---|---|---|---|
 | WebKitGTK | the webview | `libwebkit2gtk-4.1-0` | `webkit2gtk-4.1` |
-| Ayatana AppIndicator | the tray | `libayatana-appindicator3-1` | `libayatana-appindicator` |
+| Ayatana AppIndicator | the tray (optional) | `libayatana-appindicator3-1` | `libayatana-appindicator` |
 | libxdo | window activation | `libxdo3` | `xdotool` |
 
 macOS uses the system WKWebView (no extra deps). **Windows is not supported yet**
@@ -203,6 +202,14 @@ match), else `PATH`. The daemon's output goes to
 welcome page above instead of starting the daemon. If the daemon can't start
 for another reason, the window shows what it said, how to fix it, and a **Try
 again** button, instead of a connection error.
+
+The app opens the Studio at the port in your config (`[studio] port`), or at
+`AIVYX_PA_STUDIO_URL` when that is set, which may be a Studio on another machine
+(`http://nas:7843`, or an `https://` address).
+
+**The window stays blank on Linux:** WebKitGTK and some graphics drivers don't get
+along ("Failed to create GBM buffer" in a terminal is the sign). Start the app
+with `WEBKIT_DISABLE_DMABUF_RENDERER=1`.
 
 ### Packaging (installer)
 
@@ -2114,714 +2121,151 @@ working sets.
   NVIDIA box). Phase 135+ codifies operator-reported
   empirical signal.
 
-## Voice channel: talk to the agent, agent talks back (Phase 135)
+## Voice: talk to your assistant, and hear it answer
 
-Aivyx PA ships **voice I/O** — its eighth channel adapter.
-The operator speaks into the microphone; Whisper
-transcribes; the agent runs the turn; **Kokoro**
-synthesizes the response; the operator hears it through
-the speakers. **Everything runs in-process on the
-operator's machine; zero outbound network calls during
-inference.** Same local-privacy posture as the embedded
-LLM, extended end-to-end.
+`aivyx-pa --channel voice` records you through the microphone, turns the
+recording into text with **Whisper**, runs the turn like any other, and reads
+the reply aloud with **Kokoro** while it is still being written. Both engines run
+inside `aivyx-pa` on your machine; no sound leaves it.
 
-> **Permissive voice (Chapter Timbre, `docs/TIMBRE.md`).** The TTS engine is the
-> Apache/MIT **Kokoro** stack (Kokoro-82M via `ort` + `voice-g2p`). The earlier
-> GPL-3.0 Piper engine — which dragged in espeak-ng and required system ONNX
-> runtime headers — was removed. Voice no longer needs any espeak-ng or
-> ONNX-headers prerequisites: `ort` fetches a prebuilt ONNX Runtime at build
-> time.
+Voice is a build-time feature: the released binaries don't have it.
 
-### Building with the voice channel
+### Build it
 
-A build from source, from a clone of this repository (no Aivyx crate is
-on crates.io):
+From a clone of this repository:
 
 ```bash
-# Voice channel with the bundled whisper-rs (STT) + Kokoro (TTS) engines:
-$ cargo install --locked --path crates/aivyx-cli --features channel-voice-full
-
-# Bare voice channel (no engines), for wiring an alternative engine yourself:
-$ cargo install --locked --path crates/aivyx-cli --features channel-voice
+cargo install --locked --path crates/aivyx-cli --features channel-voice-full
 ```
 
-### Build prerequisites
+Whisper is compiled from its C++ source, so the build needs:
 
-| Component | What it needs | Per-OS install |
+| | Debian/Ubuntu | Arch | macOS |
+|---|---|---|---|
+| CMake and a C++ compiler | `cmake build-essential` | `cmake base-devel` | `cmake` (Homebrew) and the Xcode command line tools |
+| libclang | `libclang-dev` | `clang` | in the Xcode command line tools |
+| ALSA headers | `libasound2-dev pkg-config` | `alsa-lib` | not needed |
+
+The ONNX Runtime that Kokoro needs is downloaded during the build.
+
+### Get the models
+
+A Whisper model, from
+[ggerganov/whisper.cpp](https://huggingface.co/ggerganov/whisper.cpp/tree/main):
+
+```bash
+mkdir -p ~/models && cd ~/models
+wget https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin
+```
+
+| Model | File | For |
 |---|---|---|
-| `whisper-rs` (STT) | C++ compiler | usually pre-installed; Linux: `apt install build-essential` |
-| `ort` (Kokoro TTS) | nothing extra | `ort`'s default `download-binaries` fetches a prebuilt ONNX Runtime at build time — **no system ONNX headers, no espeak-ng** |
-| `cpal` + `rodio` | OS audio API | always installed (ALSA / PipeWire / CoreAudio / WASAPI come with the OS) |
+| `base.en` | ~150 MB | English; a good start |
+| `base` | ~150 MB | 99 languages |
+| `small.en` | ~500 MB | English, more accurate |
+| `medium.en` | ~1.5 GB | English, the most accurate of these; wants a fast CPU |
 
-### `aivyx-pa.toml` snippet
+The Kokoro model (Apache-2.0) and its voices, both in one directory:
+
+```bash
+mkdir -p ~/models/kokoro && cd ~/models/kokoro
+wget https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx
+wget https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin
+```
+
+Kokoro speaks English only.
+
+### Configure it
 
 ```toml
-[agent]
-provider = "ollama"  # or "mistralrs" / "openai" / etc.
-model    = "qwen3:32b"
-
 [voice]
-# Pick the ASR engine — currently "whisper-rs" is the
-# only working option. Phase 136+ may add
-# whisper-cpp-plus once upstream is unstuck (see
-# Phase 135 exit doc).
-asr_engine = "whisper-rs"
-
-# Pick the TTS engine — "kokoro" (the permissive
-# default; unset also selects Kokoro).
-tts_engine = "kokoro"
-
-# Optional cpal input/output device override. Empty
-# = system default.
-# input_device = "USB Mic"
-# output_device = "Default"
-
-[voice.asr]
-# REQUIRED — absolute path to a Whisper .bin model.
-model_path = "/home/operator/models/ggml-base.en.bin"
-# Optional — language code. Defaults to "en". Use
-# "auto" for automatic detection.
-language = "en"
-# Optional — beam search width. Higher = more
-# accurate, slower. Defaults to 5.
-beam_size = 5
-
-[voice.tts]
-# REQUIRED — absolute path to the Kokoro model
-# directory. It must hold the Kokoro `.onnx` model and
-# a `voices-*.bin` archive (and may hold a config.json
-# with the phoneme vocab; a built-in vocab is used
-# otherwise).
-model_dir = "/home/operator/models/kokoro"
-# Optional — voice name (an entry in voices-*.bin).
-# Defaults to "af_heart".
-voice_name = "af_heart"
-# Optional — speaking-rate multiplier. Defaults to 1.0.
-speed = 1.0
+asr_model_path = "/home/you/models/ggml-base.en.bin"   # required
+tts_model_dir  = "/home/you/models/kokoro"             # required
+# asr_language   = "en"          # or "auto", with a model that isn't ".en"
+# asr_beam_size  = 5             # 1 to 8; higher is more accurate and slower
+# tts_voice_name = "af_heart"    # a voice in voices-*.bin
+# tts_speed      = 1.0           # 0.5 to 2.0
+# input_device   = "USB Mic"     # default: the system's choice
+# output_device  = "Headphones"
 ```
 
-### Recommended models
+A device name that doesn't exist is answered with the names that do.
 
-#### Whisper STT models
-
-| Model | Size (Q5_1) | RAM | Languages | When to pick |
-|---|---|---|---|---|
-| **whisper-base.en** | ~150MB | ~500MB | English only | Recommended starting point. Good accuracy, fast. |
-| **whisper-base** | ~150MB | ~500MB | 99 languages | Multilingual operators. |
-| **whisper-small.en** | ~500MB | ~1.2GB | English only | Materially better accuracy than base; still real-time on CPU. |
-| **whisper-medium.en** | ~1.5GB | ~2.7GB | English only | Highest accuracy at reasonable speed; needs a beefier CPU. |
-
-Download from [HuggingFace ggerganov/whisper.cpp](https://huggingface.co/ggerganov/whisper.cpp/tree/main):
-```bash
-$ wget https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin
-```
-
-#### Kokoro TTS model + voices
-
-Kokoro-82M is **Apache-2.0** licensed (model + weights), neural quality, 24 kHz,
-English. The voice channel needs two files in the `model_dir`:
-
-| File | What it is | Note |
-|---|---|---|
-| `kokoro*.onnx` | the acoustic model | fp32 (~330 MB) or a quantized export (~80–170 MB); either works |
-| `voices-*.bin` | the bundled voices (e.g. `af_heart`, `bf_emma`) | ~26 voices in one archive |
-
-Download both into one directory and point `model_dir` at it, for example from the
-ONNX community release of Kokoro
-([hexgrad/Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) and the
-`kokoro-onnx` releases):
-```bash
-$ mkdir -p ~/models/kokoro && cd ~/models/kokoro
-$ wget https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx
-$ wget https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin
-```
-
-> G2P (grapheme→phoneme) is done by the bundled MIT `voice-g2p` — **no espeak-ng
-> install required**. Kokoro is English-only today (parity with the old Piper
-> English default).
-
-### Running it
-
-```bash
-$ aivyx-pa --channel voice
-```
-
-**Phase 156 closed Phase 154's three honest-
-debts in one bundle:**
-
-- **Multi-image queue.** Operator can type
-  `/image foo.png` then `/image bar.png` then
-  `/image baz.jpg` before recording — all
-  three attach to the next turn as
-  `MessageContent::Mixed`. Pre-156 the second
-  command replaced the first.
-- **URL source.** `/image <path-or-url>` —
-  when the argument starts with `http://` or
-  `https://`, the loop fetches via reqwest +
-  infers media type from the response's
-  `Content-Type` header (falling back to
-  URL-path extension if the header is
-  absent). Operator can attach any public
-  image URL without manual download.
-- **Client-side size cap.** Files or URL
-  responses exceeding the cap (default 10MB,
-  Phase 161-tunable) are rejected at attach
-  time. Matches Phase 129's Drive
-  `CONTENT_INLINE_CAP_BYTES` for cross-
-  substrate consistency.
-
-**Phase 161 + 162 closed Phase 156's full debt
-ledger.** Phase 161 brought operator-tunable
-knobs to size cap, URL timeout, and HEAD pre-
-fetch; Phase 162 added PDF / SVG / TIFF support
-and authenticated URL fetch via a TOML header
-map.
+When a pause ends the recording is set in `[voice.vad]`. These are the defaults:
 
 ```toml
-[voice.image]
-size_cap_mb       = 10     # Default 10. Replaces the hardcoded MAX_IMAGE_SIZE_BYTES.
-url_timeout_secs  = 30     # Default 30. Per-request timeout on `/image <url>` fetches.
-head_precheck     = true   # Default true. Refuses over-cap URLs before download
-                           # when Content-Length is advertised.
-
-# Phase 162 — operator-supplied HTTP headers applied to both the
-# HEAD pre-check and the GET when fetching `/image <url>`. Each
-# `key = "value"` entry becomes one HTTP header. Defaults to empty;
-# unauthenticated URLs work without this block.
-[voice.image.url_headers]
-Authorization = "Bearer xxx"
-Cookie        = "session=yyy"
-Origin        = "https://example.com"
+[voice.vad]
+threshold_rms    = 0.01   # quieter than this is silence; raise it in a noisy room
+dwell_secs       = 1.5    # a pause this long sends the recording
+min_speech_secs  = 0.5    # but not before this much has been recorded
+max_capture_secs = 30.0   # the longest recording
 ```
 
-All fields have defaults that match Phase 156
-behavior, so operators with no `[voice.image]`
-section see unchanged behavior. The HEAD pre-
-check falls through to GET on 405 Method Not
-Allowed, on chunked-transfer responses (no
-Content-Length), and on HEAD transport failures
-— operators with HEAD-hostile origins don't
-lose access.
+Every key is in the
+[configuration reference](manual/reference/02-configuration.md).
 
-**Phase 162 supported image types:** Phase 156
-shipped png / jpg / jpeg / gif / webp. Phase 162
-extends with **pdf** (`application/pdf`), **svg**
-(`image/svg+xml`), and **tif / tiff**
-(`image/tiff`).
+### Use it
 
-> **2.0:** the Anthropic provider was removed, so the Anthropic-specific
-> paragraphs in Phases 163–166 below (document blocks, the model-version
-> guard, the PDF page cap and `AIVYX_PA_ANTHROPIC_PDF_PAGE_CAP`) are history.
+```bash
+aivyx-pa --channel voice
+```
 
-**Phase 163 (amendment A13) — PDF document
-routing.** PDFs no longer surface as image
-blocks. The voice substrate routes
-`application/pdf` through
-`ContentPart::Document`, which the Anthropic
-provider emits as a native document content
-block (Claude 3.5+). On OpenAI / Ollama /
-mistral_rs, document blocks are dropped with a
-one-line warning to stderr (those providers
-don't have a document content block in their
-chat APIs — OpenAI has a separate Files API
-flow). See
-[`docs/amendments/2026-06-04-content-part-document.md`](amendments/2026-06-04-content-part-document.md)
-for the contract change.
+It keeps its own process and its own conversation, so stop a running daemon first
+(`aivyx-pa daemon stop`).
 
-**Phase 164 — Anthropic document model-version
-guard.** When operators attach a document block
-and their configured Anthropic model is pre-
-Claude-3.5, the substrate refuses client-side
-with a clear `LlmError::Config` ("model 'X'
-does not support document blocks; document
-content blocks require Claude 3.5 or newer") —
-no API call. Supported prefixes:
-`claude-3-5-*`, `claude-3-7-*`,
-`claude-opus-4-*`, `claude-sonnet-4-*`,
-`claude-haiku-4-*`. New variants released after
-Phase 164 with a different prefix fail-closed
-until the substrate adds the prefix (the fix
-is a one-line PR).
+| You type | When | What happens |
+|---|---|---|
+| Enter | at the prompt | recording starts; it ends when you pause |
+| Enter | while recording | it is sent as it is |
+| Enter | while it thinks or speaks | the reply stops |
+| `/image <file or address>` | at the prompt or while recording | the file goes with what you say; repeat it for more |
+| `/image clipboard` | the same | the picture on the clipboard (Linux: `wl-paste` or `xclip`) |
+| `quit` | any time | it ends |
 
-**Phase 164 — DOCX inference.** Files with
-`.docx` extension or `application/vnd.
-openxmlformats-officedocument.
-wordprocessingml.document` Content-Type now
-route through the `Document` variant.
-Anthropic's document blocks accept PDF only as
-of writing; DOCX attached to Anthropic
-surfaces as a 400 from the API.
+The reply is shown as well as spoken. Code is shown and only mentioned aloud.
+When an action needs your approval, the reply says so, and your next message
+answers it.
 
-**Phase 165 — five more Office formats.**
-`.doc` (`application/msword`), `.rtf`
-(`application/rtf` or `text/rtf`), `.odt`
-(`application/vnd.oasis.opendocument.text`),
-`.pptx`
-(`application/vnd.openxmlformats-officedocument.presentationml.presentation`),
-and `.xlsx`
-(`application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`)
-extend the Phase 164 set. All five route as
-Document; same provider-side caveats as DOCX.
-Phase 165 also corrects Phase 164's
-content-type conflation: `application/msword`
-now maps to DOC (legacy binary format) rather
-than DOCX.
+If a stray Enter keeps cutting replies short, ask for two:
 
-**Phase 165 — per-URL header presets.**
-Operators with multiple authenticated origins
-can now switch header bundles per `/image`
-attach instead of being locked to one global
-set. Configure named presets:
+```toml
+[voice]
+abort_requires_double_enter  = true
+abort_double_enter_window_ms = 800
+```
+
+### Attachments
+
+`/image` takes PNG, JPEG, GIF, WebP, SVG and TIFF pictures, and PDF and Office
+documents, up to 10 MB each. What the model can read of these depends on the
+model: pictures need one with vision, and many local servers take no documents.
+
+An address that needs a sign-in can have its own set of headers:
 
 ```toml
 [voice.image.url_header_presets.work]
-Authorization = "Bearer work-token"
-"X-Workspace" = "production"
-
-[voice.image.url_header_presets.personal]
-Cookie = "session=personal-yyy"
+Authorization = "Bearer ..."
 ```
 
-Select with the `--headers <preset-name>` flag:
-
 ```
-/image https://intranet.work.example/diagram.png --headers work
-/image https://photos.personal.example/a.png --headers personal
+/image https://intranet.example/diagram.png --headers work
 ```
 
-Without `--headers`, the global
-`[voice.image.url_headers]` block applies
-(unchanged Phase 162 behavior). Unknown
-preset names produce a clear error listing
-the available presets; an empty preset name
-or whitespace-containing name is rejected at
-parse time.
+`[voice.image.url_headers]` is for headers that go with **every** address, so keep
+credentials out of it. Headers of either kind aren't sent on when a server
+redirects to another one. They are stored in the config file as written, so keep
+that file private (`chmod 600`).
 
-**Phase 165 — best-effort PDF page-count cap
-on Anthropic.** When operators attach a PDF
-to a document-capable Anthropic model, the
-substrate byte-scans for `/Type /Page`
-markers and refuses if the count exceeds
-the cap. Honest caveat: PDFs using FlateDecode
-object streams (common in modern Acrobat
-output) hide their page-object headers from
-the byte-scan; those fall through to
-Anthropic's server-side cap enforcement. The
-client-side check provides additive defense
-for uncompressed PDFs (older tools, command-
-line generators, scanned documents) where the
-markers are visible.
+`[voice.image]` also sets the size limit, time limits and retries.
 
-**Phase 166 — operator-tunable Anthropic PDF
-page cap.** The cap defaults to 100 (matching
-Anthropic's documented limit) but operators
-with custom plans can override two ways:
+### When it doesn't work
 
-- **Builder method:**
-  `AnthropicConfig::new(...).with_pdf_page_cap(250)`.
-- **Environment variable:**
-  `AIVYX_PA_ANTHROPIC_PDF_PAGE_CAP=250 aivyx-pa ...`.
-  Invalid values (non-numeric, zero) fall back
-  to the default. Set per-process; affects all
-  aivyx-pa instances in the shell.
-
-**Phase 168 — catalog-aware PDF page count.**
-Phase 165's byte-scan counted `/Type /Page`
-markers in the PDF body — accurate for
-uncompressed PDFs but missed pages inside
-FlateDecode object streams (modern Acrobat
-output). Phase 168 augments the count with a
-catalog-aware scan that picks up the root
-`/Type /Pages /Count N` declared total (which
-typically remains visible even when individual
-page objects are compressed). The cap check
-now uses `max(per_page_scan, declared_count)`.
-Honest caveat: if the catalog itself is inside
-a compressed object stream (PDF 1.5+ full-
-document compression), both approaches miss
-and Anthropic's server-side cap handles.
-
-**Phase 170 — mid-recording `/image`.** Pre-
-Phase-170 any line typed during recording
-stopped capture. Phase 170 changes this: lines
-starting with `/image <path>` now queue the
-attachment AND continue recording. Empty Enter
-still stops; `quit` still exits. Useful for
-the "I want to describe AND show this thing"
-flow without breaking the turn.
-
-**Phase 170 + 171 — `/image clipboard`.** Reads
-from the platform clipboard tool:
-- Linux/Wayland: `wl-paste --type image/png`
-- Linux/X11: `xclip -selection clipboard -t image/png -o`
-- macOS: `pbpaste -Prefer raw` (best-effort
-  — macOS clipboard image flow is
-  historically fragile)
-
-Recognizes PNG (`0x89 50 4E 47`), JPEG
-(`0xFF D8`), GIF (`GIF`), and WebP (`RIFF`
-+ size + `WEBP`) byte signatures (Phase 171
-added GIF and WebP). Operators without the
-platform tool installed see a clear "spawn
-failed" error pointing at the missing binary.
-
-**Phase 170 — voice abort UX knob.** Phase
-146's mid-synthesis single-Enter abort gets a
-double-press guard so a stray Enter doesn't
-kill a long reply:
-
-```toml
-[voice]
-abort_requires_double_enter      = true   # Default false.
-abort_double_enter_window_ms     = 800    # Default 800ms.
-```
-
-When `abort_requires_double_enter` is true,
-the first empty-Enter primes a window and
-prints `[voice] press Enter again within
-800ms to abort`; a second Enter within the
-window aborts as before. `quit` and other
-non-empty inputs still abort immediately
-regardless of the toggle.
-
-**Phase 166 — URL fetch retry on transient
-timeout.** `[voice.image]` adds two knobs:
-
-```toml
-[voice.image]
-url_retry_count       = 3      # Default 0. Number of retries on
-                               # client-side transient errors.
-url_retry_backoff_ms  = 500    # Default 500. Base backoff; doubles
-                               # per retry (500, 1000, 2000, 4000 ms).
-```
-
-Retries fire on `reqwest::is_timeout()` and
-`is_connect()` (client-side) PLUS HTTP 503
-Service Unavailable and 429 Too Many Requests
-(server-side transient, added Phase 169).
-Other 4xx (auth / content) and other 5xx
-(genuine server errors) are operator-fixable
-and do NOT retry. Default `url_retry_count = 0`
-preserves Phase 161 single-attempt behavior.
-
-**Phase 169 — backoff jitter.** Add ±jitter
-randomization to defeat thundering-herd
-patterns when multiple operators retry against
-the same flapping origin:
-
-```toml
-[voice.image]
-url_retry_jitter_ms = 250  # Default 0 = deterministic.
-```
-
-Each backoff delay is offset by a random value
-in `[-jitter_ms, +jitter_ms]`. PRNG source is
-stdlib `SystemTime::subsec_nanos` — not
-cryptographic but fine for desynchronizing
-retries. Default 0 preserves Phase 166's
-deterministic backoff.
-
-**Phase 168 — read-stalled-bytes timeout.**
-Phase 161's `url_timeout_secs` catches the
-total wall-clock; it does NOT catch a server
-that trickles 1 byte per second forever.
-Phase 168 adds a per-chunk stall check:
-
-```toml
-[voice.image]
-url_read_stall_secs = 5  # Default 0 = disabled.
-```
-
-When set, the body read aborts if no chunk
-arrives within the configured window —
-defeating slow-trickle attacks. Default 0
-preserves Phase 161's single-`bytes()` shape.
-
-**Phase 166 — drive walk min_concurrent
-floor.** `drive.recent_files` and
-`drive.recent_changes` gain
-`walk_min_concurrent` (cap 16, mirrors Phase
-158 calendar). Composes with
-`walk_max_concurrent` ceiling; min ≤ max
-validated at parse time. The floor doesn't
-manufacture work — a floor of 8 on a 3-folder
-level still fires 3 futures (same posture as
-Phase 158 calendar's min_concurrent).
-
-SVG and TIFF still route as image blocks; most
-vision LLMs reject them, and the rejection
-surfaces as a per-attach error from the
-provider. The voice substrate doesn't try to
-guess which providers accept which formats.
-
-**Phase 162 security note for `url_headers`:**
-The TOML config file is the only place these
-credentials live. If your `aivyx-pa.toml` ends up
-checked into version control or world-readable,
-the bearer tokens / cookies leak. Standard
-hygiene applies:
-
-```bash
-chmod 600 ~/.config/aivyx-pa/aivyx-pa.toml
-```
-
-Phase 165+ candidate for a secret-store
-integration so `url_headers` can reference an
-OS keychain entry instead of inline plaintext.
-
-**Phase 154 added multimodal input — image
-attachment via voice.** Operator types `/image
-<path-or-url>` at the start-of-iteration prompt
-(instead of pressing Enter to record). The PTT
-loop loads the file or fetches the URL, infers
-the media type, and queues it on the channel.
-The next recording iteration's turn sends the
-image(s) alongside the transcribed prompt as
-either `Message::text_with_image` (single) or
-`MessageContent::Mixed` (multi-image). The
-agent — running on a vision-capable LLM —
-describes the image(s) via TTS.
-
-Supported extensions: `.png`, `.jpg`/`.jpeg`,
-`.gif`, `.webp`. Unsupported extensions
-(`.pdf`, `.svg`, etc.) error out with a clear
-"unsupported image extension" message; Phase
-155+ candidate for widening.
-
-Operator-side prereqs: a vision-capable LLM
-must be configured as the agent's planner.
-Tested with Qwen-VL via mistral.rs or Ollama;
-should work with any vision-capable model served by
-a local OpenAI-compatible server via the existing
-provider plumbing.
-
-The queued image is consumed on the next turn
-and cleared, so the operator never
-accidentally re-sends. Operators can type
-`/image` multiple times before recording — the
-last one wins.
-
-**Phase 152 closed three voice carry-overs in
-one bundle.**
-
-1. **Aggressive abort.** The mid-synthesis abort
-   keybind (Enter during a reply) now stops audio
-   instantly (within OS audio buffer time —
-   typically ~10ms) instead of letting the
-   currently-playing word finish naturally. Sharper
-   UX; the trade-off is no graceful tail.
-
-2. **Partial-text preservation on abort.** When
-   the operator aborts mid-reply, the agent's
-   partial response (whatever it had emitted
-   through `stream_event` before cancellation)
-   is now surfaced as `[voice] agent had said:
-   ...` instead of silently lost. The agent can
-   include this in subsequent reasoning or
-   audit; the operator sees what was said up to
-   the abort.
-
-3. **VAD config bounded-range validation.**
-   `[voice.vad]` config fields are now checked
-   at PTT loop entry. Out-of-range values
-   (negative `threshold_rms`, zero `dwell_secs`,
-   `max_capture_secs` > 1 hour, etc.) surface as
-   a configuration error rather than silently
-   producing nonsense behavior. The full bounds
-   table:
-   - `threshold_rms` ∈ `[0.0, 10.0]`
-   - `frame_secs` ∈ `(0.0, 1.0]`
-   - `dwell_secs` ∈ `(0.0, 60.0]`
-   - `min_speech_secs` ∈ `[0.0, 60.0]`
-   - `max_capture_secs` ∈ `(0.0, 3600.0]`
-   - `poll_interval_ms` ∈ `[1, 5000]`
-   Operators with valid configs (including
-   Phase 139's defaults) are unaffected.
-
-**Phase 146 closed Phase 138's longest-running
-voice debt: mid-synthesis abort UX.** Operator
-can now press Enter (or the Enter key on
-"quit") *while the agent is replying* to:
-- Cancel the agent's in-flight LLM call.
-- Halt all queued TTS playback immediately.
-- Iterate back to the recording prompt (Enter)
-  or exit the REPL ("quit" + Enter).
-
-Symmetric to Phase 140's recording-side abort.
-Four total keybinds:
-- Enter             — start recording.
-- Enter mid-record  — stop capture + dispatch
-  partial.
-- Enter mid-reply   — abort agent + playback.
-- `quit` + Enter    — exit (any time).
-
-Honest scope: the currently-playing audio
-sample may finish its current ~50-100ms chunk
-before silence (rodio Player::clear semantics).
-For typical sentence-length playback the
-operator may hear the rest of the current word
-before silence. Aggressive abort via dropping
-the cpal stream entirely is a Phase 147+
-candidate.
-
-**Phase 140 closed Phase 139's debt: VAD is now
-operator-tunable via `[voice.vad]` TOML AND
-manual abort works again mid-recording.**
-
-Operator tuning via TOML:
-```toml
-[voice.vad]
-threshold_rms     = 0.01   # RMS silence cutoff (lower = stricter)
-dwell_secs        = 1.5    # pause to dispatch
-min_speech_secs   = 0.5    # ignore auto-stop before this
-max_capture_secs  = 30.0   # hard cap
-frame_secs        = 0.030  # per-frame RMS window
-poll_interval_ms  = 100    # PTT loop poll tick
-```
-
-All fields are optional; omitted fields take the
-defaults shown above (= Phase 139's hardcoded
-values). Operators in a quieter room with a
-sensitive mic can drop `threshold_rms` to 0.005;
-in a noisier room raise it to 0.02 or higher.
-Operators who want longer breath-pauses
-mid-utterance without auto-stop can raise
-`dwell_secs` to 2.5 or 3.0.
-
-Manual abort recovered: during recording, the
-operator can press Enter to stop mid-utterance.
-Whatever samples are captured at that point
-still dispatch to the agent (the operator may
-have started a thought worth completing).
-Aborting before any audio captures skips the
-turn with a heads-up.
-
-**Phase 139 added silence-detection auto-stop.**
-PTT no longer requires pressing Enter twice. The
-operator hits Enter once to start recording,
-speaks, then pauses — the mic auto-stops after
-1.5 seconds of detected silence (RMS below
-threshold) and dispatches the turn. A 0.5s
-minimum-speech gate prevents instant auto-stop
-before the operator has started talking; a 30s
-hard cap protects against a stuck mic recording
-forever.
-
-Thresholds are hardcoded in Phase 139 (frame
-30ms, RMS 0.01, dwell 1.5s, min-speech 0.5s,
-max-capture 30s). Operators in noisy
-environments may need ML VAD (Phase 140+
-candidate) or a `[voice.vad]` TOML knob (also
-Phase 140+ if demand surfaces).
-
-The trade-off vs Phase 138: no manual abort
-mid-recording. If the operator wants to abandon
-a half-spoken message, they need to wait 1.5s in
-silence (which dispatches a partial-transcription
-turn).
-
-**Phase 138 collapsed voice latency with streaming
-TTS.** The agent's reply is pipelined through the
-TTS engine on sentence boundaries — the operator
-hears sentence one while the LLM is still
-generating sentence three. A long reply (~200
-words, ~15 seconds of synthesized audio) drops
-from ~15 seconds of dead silence-before-playback
-to roughly the latency of the first sentence
-(typically 1-2 seconds).
-
-How it works: a serial consumer task pulls
-sentences from a `tokio::mpsc` queue as the agent
-streams text; each sentence is synthesized and
-played in order. Any final partial sentence
-(text that didn't end with a trailing space) is
-flushed after the agent finishes. On Linux +
-Windows this works out-of-the-box; macOS may hit
-a Send-safety constraint and need the Phase 139+
-platform-aware variant.
-
-**Phase 137 brought voice to full feature parity
-with the Local channel** — voice agents now get
-role overrides (Phase 30), per-turn Persona refresh
-(Phase 60), context window pruning (Phase 43),
-memory prune sinks (Phase 43 Task 4), auto-recall
-from memory (Phase 76), and the adaptive Persona +
-tool/skill relevance system prompt refiner (Phases
-79 + 117). What you can do in `--channel local` you
-can now do in `--channel voice`.
-
-**Phase 136 closed out Phase 135's audio-I/O
-deferral.** The push-to-talk loop now runs end-to-
-end:
-
-1. Aivyx PA prints `[voice] press Enter to record (or
-   \`quit\`)`.
-2. Operator hits Enter → cpal opens the configured
-   mic, starts capturing.
-3. Operator speaks; hits Enter again to stop.
-4. Whisper transcribes the captured PCM.
-5. Aivyx PA prints `[voice] you said: <transcript>`,
-   dispatches the agent turn.
-6. As the agent streams text back, Aivyx PA buffers it.
-7. On turn completion, Aivyx PA chunks the response at
-   sentence boundaries; Kokoro synthesizes each
-   sentence to PCM; rodio queues them on the
-   speakers.
-8. Aivyx PA waits for playback to finish, then loops.
-
-**Operator validation is still where end-to-end
-audio gets stress-tested.** The substrate is unit-
-tested with stub agent / ASR / TTS engines; the
-real-mic + real-speaker path needs an operator on
-hardware with mic + speakers + the model files
-downloaded. If you hit issues, the most common
-shapes are:
-
-- **No input device:** OS audio passthrough disabled
-  (Linux containers, WSL without PulseAudio bridge).
-  Errors as
-  `audio device error: input: no default input
-  device — check OS audio settings`.
-- **Kokoro model dir wrong / incomplete:** engine
-  construction fails when `[voice.tts] model_dir`
-  is unset or doesn't hold a `.onnx` + a
-  `voices-*.bin`. Errors as
-  `failed to build KokoroEngine: …no .onnx model
-  found…` / `…no voices-*.bin…`; double-check
-  `[voice.tts] model_dir`.
-- **Whisper model wrong format:** `whisper-rs`
-  surfaces this from the `.bin` parse. Errors as
-  `failed to build WhisperRsEngine: ASR model load
-  failed: ...`.
-
-### What Phase 135 / 136 deliberately don't ship
-
-- ~~**The cpal + rodio audio I/O loop.**~~ **Shipped
-  in Phase 136.** See "Running it" above.
-- **whisper-cpp-plus alternative ASR engine.** The
-  Q2c sign-off picked both engines, but published
-  `whisper-cpp-plus = "0.1.4"` doesn't build
-  against current whisper.cpp (40 errors against
-  `whisper_full_params` struct shape). Feature flag
-  is wired for future re-enablement; stub module
-  documents the deferral. Phase 137+ revisits when
-  upstream is unstuck or we swap to a different
-  binding.
-- **Streaming TTS during LLM generation.** Phase
-  135 buffers the agent's full response, then chunks
-  into sentences for synthesis. Streaming
-  pipelined-with-LLM is Phase 136+.
-- **Wake-word activation.** "Hey Aivyx PA" style
-  always-on listening is Phase 136+ (would add
-  Porcupine or Silero-wakeword as a new dep).
-- **Voice activity detection.** Silero VAD for
-  trim-on-silence push-to-talk is Phase 136+
-  (we'd need to pick a non-GPL Rust binding; the
-  `silero` and `voice_activity_detector` crates are
-  candidates).
-- **Multimodal output.** Spoken descriptions of
-  images (via the LLM's vision capability) are
-  Phase 136+; voice in Phase 135 is text-only.
+- **No microphone or speaker:** the message names what is missing. In a container
+  or in WSL there may be no sound device at all.
+- **A model can't be loaded:** the message names the setting (`asr_model_path` or
+  `tts_model_dir`) and what was wrong with it.
+- **It never stops recording by itself:** the room is louder than
+  `threshold_rms`; raise it.
 
 ### Phase 120 substrate uniformity
 

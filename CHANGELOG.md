@@ -14,6 +14,9 @@ All notable changes to Aivyx are recorded here. This project adheres to
   another day.
 - `data.csv` and `data.xlsx` read long files in parts (`skip_rows`), `data.pdf`
   a range of pages (`first_page`, `last_page`).
+- Voice settings that were documented but did nothing now work: `[voice.vad]`,
+  `[voice.image]` and `abort_requires_double_enter`.
+- Starting the desktop app again brings its window back.
 
 ### Changed
 
@@ -28,6 +31,8 @@ All notable changes to Aivyx are recorded here. This project adheres to
   and stopping services.
 - Each turn has its own per-turn tool limits. A call you approved counts once.
 - `[rate_limit]` also covers team missions and `role.switch`, which skipped it.
+- In voice, the reply is also shown on the screen while it is read aloud. Code is
+  shown but not read, and headings, links and lists are read as plain words.
 
 ### Fixed
 
@@ -342,6 +347,25 @@ All notable changes to Aivyx are recorded here. This project adheres to
   their images.
 - `vision.generate_svg` no longer spends its answer on thinking, says when a
   drawing was cut off, and stops with the turn.
+- Voice: Enter and `quit` work while the assistant thinks and speaks. A sound
+  device or a sentence that fails no longer ends the program, and a reply that
+  failed, timed out or needs your approval says so.
+- Voice understands more: sound is converted without distortion, a stereo
+  microphone no longer cuts you off twice as early, and silence is no longer taken
+  for a word. `output_device` is used, and a wrong device name lists the right ones.
+- The voice section of the install guide named settings that were never read, and
+  left out that the build needs CMake.
+- The desktop app opens on a Linux computer without the tray library; it crashed.
+  Closing the window then quits.
+- The desktop app finds a Studio on the port set in `[studio]`, and one given as
+  `localhost`, by name, without a port or with `https://`. One that doesn't answer
+  gets a page that says so.
+- "Restart daemon" also restarts one the app didn't start. Quitting lets the
+  daemon finish what it is writing, and the window no longer freezes meanwhile.
+- Approval notifications come once, not again after each reconnect, survive a
+  sleeping computer and pick up a changed sign-in token.
+- "Open setup" tries the next terminal when one fails to start, and knows more of
+  them.
 
 ### Security
 
@@ -393,6 +417,12 @@ All notable changes to Aivyx are recorded here. This project adheres to
   an `[access] allow_egress_hosts` list covers health checks too.
 - Screenshots were readable by other users of the computer and stayed in `/tmp`.
   They are in a private folder now, and the newest 20 are kept.
+- `/image` in voice sent your `url_headers`, with any key in them, on to another
+  server when the first one redirected there.
+- The desktop app sent the local sign-in token to a Studio address that only began
+  with `127.0.0.1` or `localhost`, such as `localhost.example.org`.
+- A mission's words can't add links or formatting to a desktop notification, and
+  the daemon's log written by the desktop app is readable by you only.
 
 ## [2.6.0] - 2026-12-26
 

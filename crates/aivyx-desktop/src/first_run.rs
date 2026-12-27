@@ -19,6 +19,8 @@ pub enum SetupProblem {
     Exited { log_tail: String, log_path: PathBuf },
     /// The daemon is still running but never started serving.
     NoAnswer { log_path: PathBuf },
+    /// `AIVYX_PA_STUDIO_URL` names another machine, and nothing answers there.
+    RemoteUnreachable { url: String },
 }
 
 /// The `aivyx-pa` to drive: `AIVYX_PA_BIN` when set, else the one installed
@@ -38,7 +40,7 @@ pub fn config_file(env_override: Option<String>, standard: Option<PathBuf>) -> O
 
 /// `bin init` in a terminal window that stays open when setup ends, as
 /// the programs to try in order. macOS uses Terminal; Linux tries the
-/// distribution's default terminal, then the common ones.
+/// default terminal, then the common ones.
 pub fn setup_terminal_commands(bin: &str, macos: bool) -> Vec<(String, Vec<String>)> {
     let quoted = format!("'{}'", bin.replace('\'', r"'\''"));
     let script = format!(
@@ -62,15 +64,63 @@ pub fn setup_terminal_commands(bin: &str, macos: bool) -> Vec<(String, Vec<Strin
         args.extend(["sh".to_string(), "-c".to_string(), script.clone()]);
         args
     };
-    vec![
-        ("x-terminal-emulator".to_string(), sh("-e")),
-        ("gnome-terminal".to_string(), sh("--")),
-        ("konsole".to_string(), sh("-e")),
-        ("xfce4-terminal".to_string(), sh("-x")),
-        ("kitty".to_string(), sh("")),
-        ("alacritty".to_string(), sh("-e")),
-        ("xterm".to_string(), sh("-e")),
+    [
+        ("xdg-terminal-exec", ""),
+        ("x-terminal-emulator", "-e"),
+        ("gnome-terminal", "--"),
+        ("ptyxis", "--"),
+        ("kgx", "-e"),
+        ("konsole", "-e"),
+        ("xfce4-terminal", "-x"),
+        ("kitty", ""),
+        ("ghostty", "-e"),
+        ("alacritty", "-e"),
+        ("foot", ""),
+        ("wezterm", "start --"),
+        ("xterm", "-e"),
     ]
+    .map(|(program, flag)| (program.to_string(), sh(flag)))
+    .into()
+}
+
+/// Start the first of `commands` that works. One that ends with an error
+/// right away (no display, an option it doesn't know) didn't; one that ends
+/// well handed the window to a terminal that was already running.
+pub fn open_terminal(commands: Vec<(String, Vec<String>)>) -> bool {
+    use std::process::{Command, Stdio};
+    commands.into_iter().any(|(program, args)| {
+        let started = Command::new(&program)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        let Ok(mut child) = started else { return false };
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if let Ok(Some(status)) = child.try_wait() {
+                return status.success();
+            }
+        }
+        std::thread::spawn(move || child.wait());
+        true
+    })
+}
+
+/// The daemon's log, started afresh and readable by its owner only.
+pub fn open_log(path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(path)?;
+    // One an earlier version made keeps its old mode otherwise.
+    #[cfg(unix)]
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    Ok(file)
 }
 
 /// Where the daemon this app starts writes its output:
@@ -166,6 +216,14 @@ pub fn setup_page_html(problem: &SetupProblem) -> String {
              <li>Then choose <b>Try again</b>.</li>"
                 .to_string(),
         ),
+        SetupProblem::RemoteUnreachable { url } => (
+            "Your assistant's Studio on the other machine doesn't answer.".to_string(),
+            format!("Tried <code>{}</code>, from <code>AIVYX_PA_STUDIO_URL</code>.", escape(url)),
+            "<li>Check that the machine is on and that this one can reach it.</li>\
+             <li>Check the address, and that Aivyx PA is running there.</li>\
+             <li>Then choose <b>Try again</b>.</li>"
+                .to_string(),
+        ),
     };
     format!(
         r#"<!doctype html>
@@ -181,6 +239,18 @@ pub fn setup_page_html(problem: &SetupProblem) -> String {
 <button id="retry" class="do" onclick="this.disabled=true;this.textContent='Trying…';window.ipc.postMessage('retry')">Try again</button>
 </div>
 </div></main></body></html>"#
+    )
+}
+
+/// Shown while the daemon starts.
+pub fn starting_page_html() -> String {
+    format!(
+        r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Aivyx PA</title>
+<style>{STYLE}</style></head>
+<body><main>
+<div class="strip"><span>Start</span><h1>Starting your assistant…</h1></div>
+</main></body></html>"#
     )
 }
 
@@ -303,7 +373,7 @@ mod tests {
     #[test]
     fn setup_opens_in_a_terminal_that_runs_init() {
         let linux = setup_terminal_commands("/usr/bin/aivyx-pa", false);
-        assert_eq!(linux[0].0, "x-terminal-emulator");
+        assert_eq!(linux[0].0, "xdg-terminal-exec");
         assert!(linux.iter().any(|(prog, _)| prog == "gnome-terminal"));
         for (_, args) in &linux {
             assert!(args.join(" ").contains("'/usr/bin/aivyx-pa' init"), "{args:?}");
@@ -348,6 +418,43 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "init");
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_file(&marker).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_terminal_that_fails_at_once_is_not_the_one() {
+        let sh = |script: &str| ("sh".to_string(), vec!["-c".to_string(), script.to_string()]);
+        let missing = ("/nope/term".to_string(), vec![]);
+        assert!(!open_terminal(vec![missing.clone(), sh("exit 1")]));
+        let marker = std::env::temp_dir().join(format!("desk-term-{}", std::process::id()));
+        let good = sh(&format!("echo x >> '{}'; exec sleep 2", marker.display()));
+        assert!(open_terminal(vec![missing, sh("exit 1"), good.clone(), good]));
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "x\n", "one window, not two");
+        std::fs::remove_file(&marker).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_log_is_the_owners_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("desk-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sub/daemon.log");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        open_log(&path).unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        assert_eq!((meta.permissions().mode() & 0o777, meta.len()), (0o600, 0));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_studio_elsewhere_that_is_down_is_named() {
+        let page = setup_page_html(&SetupProblem::RemoteUnreachable { url: "http://nas:7843/<x>".into() });
+        assert!(page.contains("http://nas:7843/&lt;x&gt;"), "{page}");
+        assert!(page.contains("AIVYX_PA_STUDIO_URL"));
+        assert!(!page.contains("aivyx-pa init"), "nothing to set up here");
     }
 
     #[test]

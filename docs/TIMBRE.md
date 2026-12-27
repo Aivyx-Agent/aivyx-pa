@@ -159,11 +159,9 @@ The one step that needs a human (a microphone, speakers, and the model files):
    [voice]
    asr_engine = "whisper-rs"
    tts_engine = "kokoro"
-   [voice.asr]
-   model_path = "/home/<you>/models/ggml-base.en.bin"
-   [voice.tts]
-   model_dir  = "/home/<you>/models/kokoro"
-   voice_name = "af_heart"
+   asr_model_path = "/home/<you>/models/ggml-base.en.bin"
+   tts_model_dir  = "/home/<you>/models/kokoro"
+   tts_voice_name = "af_heart"
    ```
 3. **Build with voice + run** (this machine builds it clean — ort fetches its own
    ONNX Runtime, no espeak/ONNX-headers needed):

@@ -715,16 +715,43 @@ The voice channel (`--channel voice`): speech recognition and text-to-speech eng
 
 | Key | Type | Example | Meaning |
 |---|---|---|---|
-| `asr_engine` | string |  | `"whisper-rs"` (default) or `"whisper-cpp-plus"`. |
-| `tts_engine` | string |  | Currently `"piper"`. |
+| `asr_engine` | string |  | `"whisper-rs"`, the default and the only speech recognition engine. |
+| `tts_engine` | string |  | `"kokoro"`, the default and the only text-to-speech engine. |
 | `asr_model_path` | path |  | Absolute path to the Whisper `.bin` model. Required when `--channel voice`. |
 | `asr_language` | string |  | ASR language code (`"en"`, `"auto"`, etc.). |
-| `asr_beam_size` | integer |  | ASR beam search width. Higher = more accurate, slower. |
+| `asr_beam_size` | integer |  | Speech recognition beam width, from 1 to 8. Higher is more accurate and slower. |
 | `tts_model_dir` | path |  | Kokoro model directory (holds the `.onnx` model + `voices-*.bin` + optional `config.json`). Required when `--channel voice`. |
 | `tts_voice_name` | string |  | Kokoro voice name (e.g. `af_heart`). |
-| `tts_speed` | number |  | Kokoro speaking-rate multiplier (1.0 = normal). Optional; defaults to 1.0. |
+| `tts_speed` | number |  | Speaking rate, from 0.5 to 2.0. Defaults to 1.0. |
 | `input_device` | string |  | Optional cpal input device name override. |
-| `output_device` | string |  | Optional cpal output device name override. |
+| `output_device` | string |  | The speaker's name. Defaults to the system's own choice. |
+| `abort_requires_double_enter` | bool |  | Stopping a reply takes two presses of Enter, so a stray one doesn't. |
+| `abort_double_enter_window_ms` | integer |  | How close together the two presses must be, in milliseconds. Defaults to 800. |
+
+#### `[voice.vad]`
+
+| Key | Type | Example | Meaning |
+|---|---|---|---|
+| `threshold_rms` | number |  | Loudness (RMS, 0 to 1) below which it is silence. Defaults to 0.01; raise it in a noisy room, lower it for a quiet microphone. |
+| `dwell_secs` | number |  | How long a pause sends the recording, in seconds. Defaults to 1.5. |
+| `min_speech_secs` | number |  | A recording is never sent by a pause before this many seconds. Defaults to 0.5. |
+| `max_capture_secs` | number |  | The longest recording, in seconds. Defaults to 30. |
+| `frame_secs` | number |  | The length of sound each loudness measurement covers, in seconds. Defaults to 0.03. |
+| `poll_interval_ms` | integer |  | How often the recording is checked, in milliseconds. Defaults to 100. |
+
+#### `[voice.image]`
+
+| Key | Type | Example | Meaning |
+|---|---|---|---|
+| `size_cap_mb` | integer |  | The largest attachment, in megabytes. Defaults to 10. |
+| `url_timeout_secs` | integer |  | How long one download may take, in seconds. Defaults to 30. |
+| `head_precheck` | bool |  | Ask a server for the size before downloading. Defaults to true. |
+| `url_headers` | table of string |  | Headers sent with **every** `/image <url>`, whatever the host. For a credential, use a preset. |
+| `url_header_presets` | table of table of string |  | Named sets of headers, used with `/image <url> --headers <name>`. |
+| `url_retry_count` | integer |  | How often a download that failed in passing is tried again. Defaults to 0. |
+| `url_retry_backoff_ms` | integer |  | The wait before the first retry, in milliseconds; it doubles each time. Defaults to 500. |
+| `url_retry_jitter_ms` | integer |  | Random variation of that wait, in milliseconds. Defaults to 0. |
+| `url_read_stall_secs` | integer |  | Give up on a download that sends nothing for this many seconds. Defaults to 0: no limit but `url_timeout_secs`. |
 
 ### `[email]`
 
@@ -997,7 +1024,7 @@ The daemon's webhook listener. (The Studio's settings were `web_ui*` keys here; 
 
 | Key | Type | Example | Meaning |
 |---|---|---|---|
-| `webhook_port` | integer |  | Port for the localhost-only webhook HTTP listener. |
+| `webhook_port` | integer |  | The webhook listener's port, on this machine only. Defaults to 7842. |
 
 ### `[studio]`
 

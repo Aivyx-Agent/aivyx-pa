@@ -39,7 +39,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use ndarray::Array2;
@@ -100,7 +100,7 @@ impl KokoroTtsConfig {
 pub fn config_from_generic(generic: &TtsConfig) -> Result<KokoroTtsConfig, TtsError> {
     let model_dir = generic.model_dir.clone().ok_or_else(|| {
         TtsError::ModelLoad(
-            "[voice.tts] model_dir missing — set the absolute path to the Kokoro model \
+            "`tts_model_dir` missing under [voice] — set the absolute path to the Kokoro model \
              directory (the folder holding the .onnx model + voices-*.bin)"
                 .to_string(),
         )
@@ -116,7 +116,12 @@ pub fn config_from_generic(generic: &TtsConfig) -> Result<KokoroTtsConfig, TtsEr
 }
 
 /// `TtsEngine` backed by Kokoro-82M over ONNX Runtime.
-pub struct KokoroEngine {
+///
+/// A handle: synthesis runs on a blocking thread with its own.
+#[derive(Clone)]
+pub struct KokoroEngine(Arc<Inner>);
+
+struct Inner {
     session: Mutex<Session>,
     voices: VoiceStore,
     vocab: HashMap<char, i64>,
@@ -132,6 +137,13 @@ pub struct KokoroEngine {
 impl KokoroEngine {
     /// Load the model + voices + vocab from a [`KokoroTtsConfig`].
     pub fn new(config: KokoroTtsConfig) -> Result<Self, TtsError> {
+        // The usable range of the model; also keeps a zero or a NaN out of it.
+        if !(0.5..=2.0).contains(&config.speed) {
+            return Err(TtsError::ModelLoad(format!(
+                "`tts_speed` must be from 0.5 to 2.0; got {}",
+                config.speed
+            )));
+        }
         let onnx_path = find_onnx_file(&config.model_dir)?;
         let session = init_session(&onnx_path)?;
 
@@ -156,7 +168,7 @@ impl KokoroEngine {
             hardcoded_vocab()
         };
 
-        Ok(KokoroEngine {
+        Ok(KokoroEngine(Arc::new(Inner {
             session: Mutex::new(session),
             voices,
             vocab,
@@ -164,7 +176,21 @@ impl KokoroEngine {
             speed_is_int32,
             voice_name: config.voice_name,
             speed: config.speed,
-        })
+        })))
+    }
+}
+
+impl Inner {
+    fn speak(&self, text: &str) -> Result<Vec<f32>, TtsError> {
+        let ids = self.text_to_token_ids(text)?;
+        if ids.is_empty() {
+            return Err(TtsError::Input(format!("no phoneme tokens produced for {text:?}")));
+        }
+        let mut samples = Vec::new();
+        for chunk in split_chunks(&ids) {
+            samples.extend(self.synthesize_chunk(&chunk)?);
+        }
+        Ok(samples)
     }
 
     /// Phonemize `text` (via `voice-g2p`) and map to Kokoro token
@@ -234,11 +260,6 @@ impl KokoroEngine {
             .map_err(|e| TtsError::Synthesis(format!("extract waveform: {e}")))?;
         Ok(waveform.as_slice().unwrap_or(&[]).to_vec())
     }
-
-    /// Available voice names (sorted).
-    pub fn voices(&self) -> Vec<&str> {
-        self.voices.list_voices()
-    }
 }
 
 #[async_trait]
@@ -247,18 +268,13 @@ impl TtsEngine for KokoroEngine {
         if text.trim().is_empty() {
             return Err(TtsError::Input("empty text — TTS skipped".to_string()));
         }
-        let ids = self.text_to_token_ids(text)?;
-        if ids.is_empty() {
-            return Err(TtsError::Input(format!(
-                "no phoneme tokens produced for {text:?}"
-            )));
-        }
-
-        let mut samples = Vec::new();
-        for chunk in split_chunks(&ids) {
-            let audio = self.synthesize_chunk(&chunk)?;
-            samples.extend_from_slice(&audio);
-        }
+        let engine = Arc::clone(&self.0);
+        let text = text.to_string();
+        // Busy for up to seconds: on a blocking thread, so the loop still
+        // hears Enter and `quit`.
+        let samples = tokio::task::spawn_blocking(move || engine.speak(&text))
+            .await
+            .map_err(|e| TtsError::Synthesis(format!("the synthesis stopped: {e}")))??;
         Ok(TtsAudio::new(samples, SAMPLE_RATE))
     }
 
@@ -627,7 +643,6 @@ mod tests {
             model_dir: Some("/m".into()),
             voice_name: Some("bf_emma".to_string()),
             speed: Some(1.25),
-            ..Default::default()
         };
         let cfg = config_from_generic(&generic).expect("ok");
         assert_eq!(cfg.voice_name, "bf_emma");

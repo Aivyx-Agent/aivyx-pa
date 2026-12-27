@@ -16,7 +16,8 @@
 //! downmixing to mono, and resampling to 16 kHz
 //! before calling the engine.
 
-use std::sync::Mutex;
+
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use whisper_rs::{
@@ -28,6 +29,10 @@ use crate::asr::{AsrConfig, AsrEngine, AsrError};
 const DEFAULT_LANGUAGE: &str = "en";
 const DEFAULT_BEAM_SIZE: usize = 5;
 
+/// Above this, Whisper itself takes a segment for one without speech
+/// (whisper.cpp's own threshold).
+const NO_SPEECH: f32 = 0.6;
+
 /// `AsrEngine` impl backed by whisper-rs / whisper.cpp.
 ///
 /// Wraps the `WhisperContext` in a `Mutex` so the
@@ -37,7 +42,7 @@ const DEFAULT_BEAM_SIZE: usize = 5;
 /// thread-safe; one transcription at a time is what
 /// the channel's push-to-talk loop wants anyway.
 pub struct WhisperRsEngine {
-    context: Mutex<WhisperContext>,
+    context: Arc<WhisperContext>,
     language: String,
     beam_size: usize,
 }
@@ -56,7 +61,7 @@ impl WhisperRsEngine {
     pub fn new(config: AsrConfig) -> Result<Self, AsrError> {
         let model_path = config.model_path.as_ref().ok_or_else(|| {
             AsrError::ModelLoad(
-                "[voice.asr] model_path missing — set the absolute path to a Whisper .bin file"
+                "`asr_model_path` missing under [voice] — set the absolute path to a Whisper .bin file"
                     .to_string(),
             )
         })?;
@@ -67,6 +72,32 @@ impl WhisperRsEngine {
                     "model_path is not valid UTF-8: {model_path:?}"
                 ))
             })?;
+        // whisper.cpp says why on stderr only, so the common reasons are
+        // checked here and its pages of loading output are turned off.
+        let mut magic = [0; 4];
+        std::fs::File::open(model_path)
+            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic))
+            .map_err(|e| AsrError::ModelLoad(format!("{path_str:?}: {e}")))?;
+        if &magic != b"lmgg" {
+            return Err(AsrError::ModelLoad(format!(
+                "{path_str:?} is not a Whisper GGML model (a `ggml-*.bin` file)"
+            )));
+        }
+        let beam_size = config.beam_size.unwrap_or(DEFAULT_BEAM_SIZE);
+        // whisper.cpp keeps a decoder per beam and has room for eight.
+        if !(1..=8).contains(&beam_size) {
+            return Err(AsrError::ModelLoad(format!(
+                "`asr_beam_size` must be from 1 to 8; got {beam_size}"
+            )));
+        }
+        let language = config.language.unwrap_or_else(|| DEFAULT_LANGUAGE.to_string());
+        if language != "auto" && (language.contains('\0') || whisper_rs::get_lang_id(&language).is_none()) {
+            return Err(AsrError::ModelLoad(format!(
+                "`asr_language` {language:?} is not a language Whisper knows (use a code such \
+                 as \"en\" or \"de\", or \"auto\")"
+            )));
+        }
+        whisper_rs::install_logging_hooks();
         let ctx = WhisperContext::new_with_params(
             path_str,
             WhisperContextParameters::default(),
@@ -77,11 +108,9 @@ impl WhisperRsEngine {
             ))
         })?;
         Ok(WhisperRsEngine {
-            context: Mutex::new(ctx),
-            language: config
-                .language
-                .unwrap_or_else(|| DEFAULT_LANGUAGE.to_string()),
-            beam_size: config.beam_size.unwrap_or(DEFAULT_BEAM_SIZE),
+            context: Arc::new(ctx),
+            language,
+            beam_size,
         })
     }
 
@@ -94,6 +123,10 @@ impl WhisperRsEngine {
     fn collect_segments(state: &whisper_rs::WhisperState) -> String {
         let mut out = String::new();
         for segment in state.as_iter() {
+            // Whisper writes something even for silence ("You", "Thank you.").
+            if segment.no_speech_probability() > NO_SPEECH {
+                continue;
+            }
             let s = segment.to_string();
             let trimmed = s.trim();
             if trimmed.is_empty() {
@@ -117,27 +150,16 @@ impl AsrEngine for WhisperRsEngine {
             ));
         }
 
-        // Run inference on a blocking-pool task. Whisper's
-        // FFI is sync + CPU-heavy; running it on the tokio
-        // runtime's regular worker would block other
-        // concurrent tasks (the audit-emit task, the
-        // cancellation watcher, etc.).
-        let samples_owned: Vec<f32> = samples.to_vec();
+        // Whisper is synchronous and busy for seconds: on a blocking thread,
+        // so the loop still hears Enter and `quit`.
+        let samples = samples.to_vec();
+        let context = Arc::clone(&self.context);
         let language = self.language.clone();
         let beam_size = self.beam_size;
-        // SAFETY: WhisperContext is Sync (internally
-        // Mutex-protected). Spawning blocking moves a
-        // reference clone into the closure via this
-        // crate's Arc-shared handle pattern; we use a
-        // boxed closure pattern here that copies the
-        // Mutex pointer.
-        let result = {
-            let context = self.context.lock().map_err(|_| {
-                AsrError::Inference("whisper context mutex poisoned".to_string())
-            })?;
-            let mut state = context.create_state().map_err(|e| {
-                AsrError::Inference(format!("create_state: {e}"))
-            })?;
+        let result = tokio::task::spawn_blocking(move || {
+            let mut state = context
+                .create_state()
+                .map_err(|e| AsrError::Inference(format!("create_state: {e}")))?;
             let mut params = FullParams::new(SamplingStrategy::BeamSearch {
                 beam_size: beam_size as i32,
                 patience: -1.0,
@@ -148,11 +170,14 @@ impl AsrEngine for WhisperRsEngine {
             params.set_print_realtime(false);
             params.set_print_timestamps(false);
 
+            params.set_suppress_nst(true);
             state
-                .full(params, &samples_owned)
+                .full(params, &samples)
                 .map_err(|e| AsrError::Inference(format!("whisper.full: {e}")))?;
-            Self::collect_segments(&state)
-        };
+            Ok(super::without_annotations(&Self::collect_segments(&state)))
+        })
+        .await
+        .map_err(|e| AsrError::Inference(format!("the transcription stopped: {e}")))??;
 
         if result.is_empty() {
             Err(AsrError::Empty)
@@ -161,12 +186,6 @@ impl AsrEngine for WhisperRsEngine {
         }
     }
 }
-
-// Phase 136 — `resample_to_16k` and `downmix_to_mono`
-// were lifted from this module up to `asr/mod.rs` so
-// `audio_in.rs` (always-on, no engine feature gate)
-// can use them. They live there alongside the
-// `WHISPER_SAMPLE_RATE` constant.
 
 #[cfg(test)]
 mod tests {
@@ -202,7 +221,7 @@ mod tests {
             beam_size: Some(5),
         };
         match WhisperRsEngine::new(cfg) {
-            Err(AsrError::ModelLoad(_)) => {}
+            Err(AsrError::ModelLoad(msg)) => assert!(msg.contains("No such file"), "{msg}"),
             Err(other) => panic!("expected ModelLoad, got {other:?}"),
             Ok(_) => panic!("must not return Ok with nonexistent path"),
         }

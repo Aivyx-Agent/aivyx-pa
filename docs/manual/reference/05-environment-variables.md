@@ -78,7 +78,7 @@ server, not by Aivyx PA — pass them through the server's `env` table.
 | Variable | Effect |
 |---|---|
 | `AIVYX_PA_BIN` | The `aivyx-pa` binary the app drives. Default: the one installed beside the app, else `aivyx-pa` on `PATH`. |
-| `AIVYX_PA_STUDIO_URL` | Open a Studio somewhere else (e.g. a home server) instead of the local one. |
+| `AIVYX_PA_STUDIO_URL` | Open a Studio somewhere else (e.g. a home server) instead of the local one, which is found from `[studio]` in the config. |
 | `AIVYX_PA_STUDIO_TOKEN` | The sign-in token for that Studio. Default: the local automatic token. |
 | `XDG_STATE_HOME` | Where the app writes the output of a daemon it starts. |
 

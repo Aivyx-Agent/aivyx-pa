@@ -317,7 +317,7 @@ impl AgentStackSpec {
 ///
 /// Returns an `Arc<dyn Agent>` ready for any channel
 /// adapter to drive — `run_session` for the REPL,
-/// `aivyx_voice::run_push_to_talk_loop` for voice,
+/// `aivyx_voice::run_voice_loop` for voice,
 /// future web/REST adapters likewise.
 ///
 /// The planner factory closure captures the

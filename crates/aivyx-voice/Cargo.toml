@@ -65,7 +65,7 @@ aivyx-capability = { path = "../aivyx-capability" }
 
 # Async + trait infrastructure.
 async-trait = { workspace = true }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "io-std", "process"] }
+tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "process"] }
 
 # Config + error handling.
 serde = { workspace = true }
@@ -99,7 +99,7 @@ uuid = { workspace = true }
 # stability. rodio sits on top of cpal for playback.
 cpal = "0.17"
 # rodio defaults pull in decoders (flac, mp3, mp4, vorbis, wav)
-# we don't need — Piper outputs PCM samples directly into a
+# we don't need — Kokoro outputs PCM samples directly into a
 # SamplesBuffer. We need exactly the `playback` feature for
 # the cpal-backed output sink.
 rodio = { version = "0.22", default-features = false, features = ["playback"] }
@@ -132,7 +132,7 @@ zip = { version = "9", optional = true, default-features = false, features = ["d
 voice-g2p = { version = "0.2", optional = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "net", "io-util", "test-util"] }
 # Used by config-deserialization tests to verify the
 # `[voice]` section round-trips through TOML.
 toml = "0.8"

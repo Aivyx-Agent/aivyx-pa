@@ -4693,6 +4693,7 @@ struct RawToml {
 /// (the old spellings are deprecated aliases, `deprecated_keys`).
 #[derive(Debug, Default, Deserialize)]
 struct RawDaemon {
+    /// The webhook listener's port, on this machine only. Defaults to 7842.
     webhook_port: Option<u16>,
 }
 
@@ -6517,13 +6518,10 @@ struct RawProviders {
 /// round-trip through TOML.
 #[derive(Debug, Default, Deserialize, Clone)]
 pub struct VoiceOptions {
-    /// `"whisper-rs"` (default) or `"whisper-cpp-plus"`
-    /// (Phase 135 Q2c alternative; currently a
-    /// stub-only feature flag).
+    /// `"whisper-rs"`, the default and the only speech recognition engine.
     #[serde(default)]
     pub asr_engine: Option<String>,
-    /// Currently `"piper"` (the only Phase 135 TTS
-    /// engine).
+    /// `"kokoro"`, the default and the only text-to-speech engine.
     #[serde(default)]
     pub tts_engine: Option<String>,
     /// Absolute path to the Whisper `.bin` model.
@@ -6533,8 +6531,8 @@ pub struct VoiceOptions {
     /// ASR language code (`"en"`, `"auto"`, etc.).
     #[serde(default)]
     pub asr_language: Option<String>,
-    /// ASR beam search width. Higher = more accurate,
-    /// slower. Defaults to 5.
+    /// Speech recognition beam width, from 1 to 8. Higher is more accurate
+    /// and slower. Defaults to 5.
     #[serde(default)]
     pub asr_beam_size: Option<usize>,
     /// Chapter Timbre — Kokoro model directory (holds the
@@ -6546,18 +6544,88 @@ pub struct VoiceOptions {
     /// Optional; defaults to the engine's default voice.
     #[serde(default)]
     pub tts_voice_name: Option<String>,
-    /// Chapter Timbre — Kokoro speaking-rate multiplier
-    /// (1.0 = normal). Optional; defaults to 1.0.
+    /// Speaking rate, from 0.5 to 2.0. Defaults to 1.0.
     #[serde(default)]
     pub tts_speed: Option<f32>,
     /// Optional cpal input device name override.
     #[serde(default)]
     pub input_device: Option<String>,
-    /// Optional cpal output device name override.
-    /// Phase 137+ candidate — rodio's device-by-name
-    /// API differs from cpal's.
+    /// The speaker's name. Defaults to the system's own choice.
     #[serde(default)]
     pub output_device: Option<String>,
+    /// Stopping a reply takes two presses of Enter, so a stray one doesn't.
+    #[serde(default)]
+    pub abort_requires_double_enter: bool,
+    /// How close together the two presses must be, in milliseconds. Defaults
+    /// to 800.
+    #[serde(default)]
+    pub abort_double_enter_window_ms: Option<u64>,
+    #[serde(default)]
+    pub vad: VoiceVadOptions,
+    #[serde(default)]
+    pub image: VoiceImageOptions,
+}
+
+/// `[voice.vad]`: when a recording counts as finished.
+#[derive(Debug, Default, Deserialize, Clone)]
+pub struct VoiceVadOptions {
+    /// Loudness (RMS, 0 to 1) below which it is silence. Defaults to 0.01;
+    /// raise it in a noisy room, lower it for a quiet microphone.
+    #[serde(default)]
+    pub threshold_rms: Option<f32>,
+    /// How long a pause sends the recording, in seconds. Defaults to 1.5.
+    #[serde(default)]
+    pub dwell_secs: Option<f32>,
+    /// A recording is never sent by a pause before this many seconds.
+    /// Defaults to 0.5.
+    #[serde(default)]
+    pub min_speech_secs: Option<f32>,
+    /// The longest recording, in seconds. Defaults to 30.
+    #[serde(default)]
+    pub max_capture_secs: Option<f32>,
+    /// The length of sound each loudness measurement covers, in seconds.
+    /// Defaults to 0.03.
+    #[serde(default)]
+    pub frame_secs: Option<f32>,
+    /// How often the recording is checked, in milliseconds. Defaults to 100.
+    #[serde(default)]
+    pub poll_interval_ms: Option<u64>,
+}
+
+/// `[voice.image]`: how `/image` loads what it attaches.
+#[derive(Debug, Default, Deserialize, Clone)]
+pub struct VoiceImageOptions {
+    /// The largest attachment, in megabytes. Defaults to 10.
+    #[serde(default)]
+    pub size_cap_mb: Option<usize>,
+    /// How long one download may take, in seconds. Defaults to 30.
+    #[serde(default)]
+    pub url_timeout_secs: Option<u64>,
+    /// Ask a server for the size before downloading. Defaults to true.
+    #[serde(default)]
+    pub head_precheck: Option<bool>,
+    /// Headers sent with **every** `/image <url>`, whatever the host. For a
+    /// credential, use a preset.
+    #[serde(default)]
+    pub url_headers: BTreeMap<String, aivyx_capability::display::SecretString>,
+    /// Named sets of headers, used with `/image <url> --headers <name>`.
+    #[serde(default)]
+    pub url_header_presets: BTreeMap<String, BTreeMap<String, aivyx_capability::display::SecretString>>,
+    /// How often a download that failed in passing is tried again. Defaults
+    /// to 0.
+    #[serde(default)]
+    pub url_retry_count: Option<u32>,
+    /// The wait before the first retry, in milliseconds; it doubles each
+    /// time. Defaults to 500.
+    #[serde(default)]
+    pub url_retry_backoff_ms: Option<u64>,
+    /// Random variation of that wait, in milliseconds. Defaults to 0.
+    #[serde(default)]
+    pub url_retry_jitter_ms: Option<u64>,
+    /// Give up on a download that sends nothing for this many seconds.
+    /// Defaults to 0: no limit but `url_timeout_secs`.
+    #[serde(default)]
+    pub url_read_stall_secs: Option<u64>,
 }
 
 /// Rust-native provider. Carries the GGUF model path + tuning

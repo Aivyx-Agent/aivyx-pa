@@ -104,30 +104,62 @@ pub const WHISPER_SAMPLE_RATE: u32 = 16_000;
 // them and is always-on inside aivyx-voice.
 // ---------------------------------------------------------------------------
 
-/// Resample an f32 PCM buffer from `src_rate` to 16 kHz
-/// (Whisper's expected rate). Linear interpolation;
-/// quick + adequate for speech content. Phase 137+
-/// could swap in a higher-fidelity resampler
-/// (`rubato`) if the channel loop surfaces quality
-/// issues.
-///
-/// `src_rate == 16_000` is a no-op fast path.
+/// Resample an f32 PCM buffer from `src_rate` to 16 kHz (Whisper's expected
+/// rate) with a windowed sinc. Going down it filters out what 16 kHz can't
+/// carry: left in, a hiss at 11 kHz comes back as a tone in the middle of the
+/// speech.
 pub fn resample_to_16k(samples: &[f32], src_rate: u32) -> Vec<f32> {
-    if src_rate == WHISPER_SAMPLE_RATE || samples.is_empty() {
+    use std::f64::consts::PI;
+    /// Zero crossings of the sinc on each side.
+    const LOBES: f64 = 16.0;
+    if src_rate == WHISPER_SAMPLE_RATE || src_rate == 0 || samples.is_empty() {
         return samples.to_vec();
     }
     let ratio = WHISPER_SAMPLE_RATE as f64 / src_rate as f64;
-    let out_len = ((samples.len() as f64) * ratio).round() as usize;
-    let mut out = Vec::with_capacity(out_len);
-    for i in 0..out_len {
-        let src_idx_f = i as f64 / ratio;
-        let src_idx = src_idx_f as usize;
-        let frac = src_idx_f - src_idx as f64;
-        let a = samples[src_idx.min(samples.len() - 1)];
-        let b = samples[(src_idx + 1).min(samples.len() - 1)];
-        out.push(a + (b - a) * frac as f32);
+    let cutoff = ratio.min(1.0) * 0.94;
+    let reach = LOBES / cutoff;
+    let last = samples.len() as f64 - 1.0;
+    let out_len = (samples.len() as f64 * ratio).round() as usize;
+    (0..out_len)
+        .map(|i| {
+            let at = i as f64 / ratio;
+            let (mut sum, mut weights) = (0.0, 0.0);
+            let first = (at - reach).ceil().max(0.0) as usize;
+            let near = &samples[first..=(at + reach).floor().min(last) as usize];
+            for (j, sample) in near.iter().enumerate() {
+                let d = (first + j) as f64 - at;
+                let x = PI * d * cutoff;
+                let sinc = if x.abs() < 1e-9 { 1.0 } else { x.sin() / x };
+                let weight = sinc * (0.5 + 0.5 * (PI * d / reach).cos());
+                sum += *sample as f64 * weight;
+                weights += weight;
+            }
+            if weights.abs() < 1e-9 { 0.0 } else { (sum / weights) as f32 }
+        })
+        .collect()
+}
+
+/// A transcript without the notes Whisper writes for sounds that aren't
+/// speech (`[BLANK_AUDIO]`, `(wind blowing)`, `*coughs*`, `♪`). Empty when
+/// there was nothing else.
+pub fn without_annotations(transcript: &str) -> String {
+    let mut out = String::new();
+    let mut rest = transcript;
+    while let Some(c) = rest.chars().next() {
+        let close = match c {
+            '[' => Some(']'),
+            '(' => Some(')'),
+            '*' => Some('*'),
+            _ => None,
+        };
+        rest = &rest[c.len_utf8()..];
+        match close.and_then(|close| rest.find(close)) {
+            Some(end) => rest = &rest[end + 1..],
+            None if matches!(c, '♪' | '♫') => {}
+            None => out.push(c),
+        }
     }
-    out
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Downmix interleaved multi-channel PCM to mono by
@@ -146,23 +178,35 @@ pub fn downmix_to_mono(samples: &[f32], channels: u16) -> Vec<f32> {
         .collect()
 }
 
-/// Convenience: downmix to mono then resample to
-/// 16 kHz. The exact transform audio_in.rs applies
-/// before handing samples to the ASR engine; lifted
-/// to a single function so the channel loop calls
-/// once.
-pub fn stereo_to_mono_into_16k(
-    samples: &[f32],
-    src_rate: u32,
-    channels: u16,
-) -> Vec<f32> {
-    let mono = downmix_to_mono(samples, channels);
-    resample_to_16k(&mono, src_rate)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tone(hz: f32, rate: u32) -> Vec<f32> {
+        (0..rate).map(|i| (std::f32::consts::TAU * hz * i as f32 / rate as f32).sin()).collect()
+    }
+
+    #[test]
+    fn notes_about_sounds_are_not_what_was_said() {
+        for nothing in ["[BLANK_AUDIO]", " (wind blowing) ", "*coughs* ♪ ♪", "[ Silence ]"] {
+            assert_eq!(without_annotations(nothing), "", "{nothing}");
+        }
+        assert_eq!(without_annotations("[MUSIC] Turn it  off, 2 * 3."), "Turn it off, 2 * 3.");
+    }
+
+    fn rms(samples: &[f32]) -> f32 {
+        (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn a_tone_whisper_cannot_hear_does_not_fold_into_speech() {
+        for rate in [44_100, 48_000] {
+            let out = resample_to_16k(&tone(11_000.0, rate), rate);
+            assert!(rms(&out) < 0.03, "{rate}: {}", rms(&out));
+            let kept = rms(&resample_to_16k(&tone(1_000.0, rate), rate));
+            assert!((kept - 0.707).abs() < 0.02, "{rate}: {kept}");
+        }
+    }
 
     #[test]
     fn whisper_sample_rate_is_16k() {
@@ -272,27 +316,5 @@ beam_size = 5
         // chunks_exact semantic.
         let stereo = vec![1.0, 3.0, 5.0]; // 1.5 frames
         assert_eq!(downmix_to_mono(&stereo, 2), vec![2.0]);
-    }
-
-    #[test]
-    fn stereo_to_mono_into_16k_composes_downmix_and_resample() {
-        // 8k stereo, 200 samples = 100 frames mono.
-        // Then 8k→16k 2x → ~200 samples.
-        let stereo_8k = vec![0.4f32; 200];
-        let out = stereo_to_mono_into_16k(&stereo_8k, 8_000, 2);
-        // 100 frames after downmix, doubled to ~200 after resample.
-        assert!(
-            (198..=202).contains(&out.len()),
-            "got {} samples (expected ~200)",
-            out.len(),
-        );
-    }
-
-    #[test]
-    fn stereo_to_mono_into_16k_native_format_is_passthrough() {
-        // 16k mono input — no conversion needed.
-        let mono_16k = vec![0.1f32; 1000];
-        let out = stereo_to_mono_into_16k(&mono_16k, 16_000, 1);
-        assert_eq!(out, mono_16k);
     }
 }
