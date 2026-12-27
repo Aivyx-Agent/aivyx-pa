@@ -571,6 +571,9 @@ mod tests {
 
     #[test]
     fn cache_ttl_default_matches_constant() {
+        // Reads the key the env tests below set for a moment, so it needs their
+        // lock too.
+        let _lock = env_lock();
         let client = make_client();
         // Field is private to the impl; pin
         // via the env-helper that new() uses.
