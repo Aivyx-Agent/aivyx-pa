@@ -23,9 +23,17 @@ impl Rig {
     fn program(&self, name: &str, body: &str) -> &Self {
         let path = self.dir.path().join(name);
         let log = self.dir.path().join("log");
-        std::fs::write(&path, format!("#!/bin/sh\necho \"$@\" >> {}\n{body}\n", log.display()))
+        let text = format!("#!/bin/sh\necho \"$@\" >> {}\n{body}\n", log.display());
+        // Another process writes it. A program this one has open for writing
+        // can be inherited by a test that starts something at that moment, and
+        // then can't be run ("Text file busy").
+        let written = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"printf %s "$2" > "$1" && chmod 755 "$1""#, "sh"])
+            .arg(&path)
+            .arg(text)
+            .status()
             .unwrap();
-        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+        assert!(written.success());
         self
     }
     fn desktop(&self) -> Arc<Desktop> {
