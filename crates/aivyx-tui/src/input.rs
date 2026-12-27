@@ -17,6 +17,7 @@ const fn command(name: &'static str, args: Option<&'static str>, about: &'static
 pub(crate) const COMMANDS: &[Command] = &[
     command("/mission", Some("goal"), "Give a job to the team; it runs beside the conversation"),
     command("/record", None, "What was done, from the audit trail (/record older goes back)"),
+    command("/image", Some("path, and what to ask about it"), "Send a picture from this machine"),
     command("/tools", None, "The tools it can use, and how often each has run"),
     command("/done", None, "Tick off the open reminder"),
     command("/snooze", None, "Put the open reminder off for an hour"),

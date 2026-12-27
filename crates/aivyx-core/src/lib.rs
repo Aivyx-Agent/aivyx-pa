@@ -37,6 +37,7 @@ pub mod confirm;
 pub mod egress;
 pub mod gate_policy;
 pub mod llm_planner;
+pub mod operator_stores;
 pub mod planner;
 pub mod relevance;
 pub mod schema;
@@ -63,6 +64,7 @@ pub use gate_policy::GatePolicy;
 /// (`bwrap --clearenv`) drops it (`docs/THREAT_MODEL.md` §5.11).
 pub const NO_FIELD_NOTES_ENV: &str = "AIVYX_CODER_NO_FIELD_NOTES";
 pub use llm_planner::{LlmPlanner, LlmPlannerConfig, PruneSink};
+pub use operator_stores::{OperatorStores, PromptBlock};
 pub use planner::{
     NextStep, StepObservation, ToolCallRequest, ToolRegistry, TurnPlanner, VecPlanner,
 };

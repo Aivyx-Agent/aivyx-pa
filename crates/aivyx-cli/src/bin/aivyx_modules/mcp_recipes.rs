@@ -16,10 +16,8 @@
 //!
 //! Append a new `Recipe { ... }` literal to `RECIPES` and add
 //! a matching section to `docs/MCP_RECIPES.md`. The
-//! `recipes_doc_and_module_stay_in_sync` test pins that
-//! every entry in `RECIPES` has a matching `## ` heading in
-//! the markdown doc — a forced-coupling that catches the
-//! "module updated but doc didn't" failure mode.
+//! `the_document_and_the_command_show_the_same_recipe` test
+//! compares each entry with the TOML under its heading there.
 
 // ---------------------------------------------------------------------------
 // Recipe type
@@ -75,9 +73,9 @@ pub const RECIPES: &[Recipe] = &[
     Recipe {
         name: "filesystem",
         description: "Read/write files inside a configured directory. Official npm package.",
-        toml_snippet: r#"# Filesystem MCP server — read/write inside a single directory.
-# The path argument scopes the server; the sandbox config is
-# what *enforces* that scope at the OS level.
+        toml_snippet: r#"# Filesystem MCP server: read/write inside a single directory.
+# The path argument scopes the server; the sandbox is what
+# *enforces* that scope.
 #
 # Required env: none.
 # Capability scopes the agent gets: mcp.call:fs-local:*
@@ -88,129 +86,144 @@ command = "npx"
 args = ["-y", "@modelcontextprotocol/server-filesystem", "/home/me/projects"]
 
 [mcp_server.sandbox]
-# bubblewrap binds the same path the server is told about so a
-# typo in the args can't escape into $HOME.
+# The same path the server is told about: nothing else of yours is in here.
+# `npx` downloads the server each time it starts, so the network stays on.
 wrapper = "bwrap"
 args = [
-    "--ro-bind", "/usr", "/usr",
+    "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+    "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
     "--ro-bind", "/etc", "/etc",
+    "--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve",
+    "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+    "--unshare-pid", "--die-with-parent",
     "--bind", "/home/me/projects", "/home/me/projects",
-    "--dev", "/dev", "--proc", "/proc",
-    "--unshare-net",   # filesystem server does not need network
     "--",
 ]
 "#,
     },
     Recipe {
         name: "github",
-        description: "Read/write GitHub repos, issues, PRs via the GitHub REST API.",
-        toml_snippet: r#"# GitHub MCP server — issue / PR / repo operations.
+        description: "GitHub repos, issues and PRs (npm package no longer maintained).",
+        toml_snippet: r#"# GitHub MCP server: issue / PR / repo operations.
+# Its authors have stopped maintaining this package; it still works.
+# GitHub's own server: https://github.com/github/github-mcp-server
 #
-# Required env: GITHUB_PERSONAL_ACCESS_TOKEN with the scopes
-# the agent needs (typically `repo` for private + `read:org`).
+# Required env: GITHUB_TOKEN with the scopes the agent needs
+# (typically `repo` for private + `read:org`).
 # Capability scopes the agent gets: mcp.call:github:*
 
 [[mcp_server]]
 name = "github"
 command = "npx"
 args = ["-y", "@modelcontextprotocol/server-github"]
+env = { GITHUB_PERSONAL_ACCESS_TOKEN = "${GITHUB_TOKEN}" }
 
 [mcp_server.sandbox]
-# Network-only sandbox: no filesystem access, network kept so
-# the server can reach api.github.com.
+# No files of yours are in here.
+# `npx` downloads the server each time it starts, so the network stays on.
 wrapper = "bwrap"
 args = [
-    "--ro-bind", "/usr", "/usr",
+    "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+    "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
     "--ro-bind", "/etc", "/etc",
-    "--ro-bind", "/etc/ssl", "/etc/ssl",
-    "--dev", "/dev", "--proc", "/proc",
-    "--setenv", "GITHUB_PERSONAL_ACCESS_TOKEN", "${GITHUB_PERSONAL_ACCESS_TOKEN}",
+    "--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve",
+    "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+    "--unshare-pid", "--die-with-parent",
     "--",
 ]
 "#,
     },
     Recipe {
         name: "gitlab",
-        description: "GitLab projects / issues / MRs via the GitLab REST API.",
-        toml_snippet: r#"# GitLab MCP server — symmetric to github above.
+        description: "GitLab projects, issues and MRs (npm package no longer maintained).",
+        toml_snippet: r#"# GitLab MCP server.
+# Its authors have stopped maintaining this package; it still works.
 #
-# Required env: GITLAB_PERSONAL_ACCESS_TOKEN, optional
-# GITLAB_API_URL (defaults to https://gitlab.com).
+# Required env: GITLAB_TOKEN. Self-hosted? Add
+# GITLAB_API_URL = "https://gitlab.example.com/api/v4" to `env`.
 # Capability scopes the agent gets: mcp.call:gitlab:*
 
 [[mcp_server]]
 name = "gitlab"
 command = "npx"
 args = ["-y", "@modelcontextprotocol/server-gitlab"]
+env = { GITLAB_PERSONAL_ACCESS_TOKEN = "${GITLAB_TOKEN}" }
 
 [mcp_server.sandbox]
+# No files of yours are in here.
+# `npx` downloads the server each time it starts, so the network stays on.
 wrapper = "bwrap"
 args = [
-    "--ro-bind", "/usr", "/usr",
+    "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+    "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
     "--ro-bind", "/etc", "/etc",
-    "--ro-bind", "/etc/ssl", "/etc/ssl",
-    "--dev", "/dev", "--proc", "/proc",
-    "--setenv", "GITLAB_PERSONAL_ACCESS_TOKEN", "${GITLAB_PERSONAL_ACCESS_TOKEN}",
+    "--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve",
+    "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+    "--unshare-pid", "--die-with-parent",
     "--",
 ]
 "#,
     },
     Recipe {
         name: "sqlite",
-        description: "Query / mutate a local SQLite database with safety prompts.",
-        toml_snippet: r#"# SQLite MCP server — point at a single .db file.
+        description: "Query and change one local SQLite database.",
+        toml_snippet: r#"# SQLite MCP server: point it at a single .db file.
+# A Python package, no longer maintained: it needs the 1.x MCP library.
 #
 # Required env: none.
 # Capability scopes the agent gets: mcp.call:sqlite:*
 
 [[mcp_server]]
 name = "sqlite"
-command = "npx"
-args = [
-    "-y",
-    "@modelcontextprotocol/server-sqlite",
-    "/home/me/data/notes.db",
-]
+command = "uvx"
+args = ["--with", "mcp<2", "mcp-server-sqlite", "--db-path", "/home/me/data/notes.db"]
 
 [mcp_server.sandbox]
-# Bind only the directory holding the db file; no network.
+# Only the directory holding the db file.
+# `uvx` downloads the server each time it starts, so the network stays on.
+# It needs uv installed under /usr (most distributions have a package).
 wrapper = "bwrap"
 args = [
-    "--ro-bind", "/usr", "/usr",
+    "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+    "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
     "--ro-bind", "/etc", "/etc",
+    "--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve",
+    "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+    "--unshare-pid", "--die-with-parent",
     "--bind", "/home/me/data", "/home/me/data",
-    "--dev", "/dev", "--proc", "/proc",
-    "--unshare-net",
     "--",
 ]
 "#,
     },
     Recipe {
         name: "postgres",
-        description: "Read-only Postgres queries against a configured connection.",
-        toml_snippet: r#"# Postgres MCP server — read-only query surface.
+        description: "Read-only Postgres queries (npm package no longer maintained).",
+        toml_snippet: r#"# Postgres MCP server: runs its queries in a read-only transaction.
+# Give it a database user that can only read as well.
+# Its authors have stopped maintaining this package; it still works.
 #
 # Required env: POSTGRES_CONNECTION_STRING (e.g.
 # "postgresql://user:pass@host:5432/dbname").
 # Capability scopes the agent gets: mcp.call:postgres:*
-#
-# The official server is read-only by design; even an
-# operator who grants write access at the database level
-# cannot get write tools through this server.
 
 [[mcp_server]]
 name = "postgres"
-command = "npx"
-args = ["-y", "@modelcontextprotocol/server-postgres"]
+# The server takes the address as an argument, not from its environment.
+command = "sh"
+args = ["-c", 'exec npx -y @modelcontextprotocol/server-postgres "$POSTGRES_CONNECTION_STRING"']
+env = { POSTGRES_CONNECTION_STRING = "${POSTGRES_CONNECTION_STRING}" }
 
 [mcp_server.sandbox]
+# No files of yours are in here.
+# `npx` downloads the server each time it starts, so the network stays on.
 wrapper = "bwrap"
 args = [
-    "--ro-bind", "/usr", "/usr",
+    "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+    "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
     "--ro-bind", "/etc", "/etc",
-    "--ro-bind", "/etc/ssl", "/etc/ssl",
-    "--dev", "/dev", "--proc", "/proc",
-    "--setenv", "POSTGRES_CONNECTION_STRING", "${POSTGRES_CONNECTION_STRING}",
+    "--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve",
+    "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+    "--unshare-pid", "--die-with-parent",
     "--",
 ]
 "#,
@@ -218,51 +231,60 @@ args = [
     Recipe {
         name: "time",
         description: "Timezone-aware date / time math (current time, conversion).",
-        toml_snippet: r#"# Time MCP server — small, no deps, no network.
+        toml_snippet: r#"# Time MCP server: a small Python package.
 #
 # Required env: none.
 # Capability scopes the agent gets: mcp.call:time:*
 
 [[mcp_server]]
 name = "time"
-command = "npx"
-args = ["-y", "@modelcontextprotocol/server-time"]
+command = "uvx"
+args = ["mcp-server-time"]
 
 [mcp_server.sandbox]
-# Pure-compute server: no filesystem, no network.
+# No files of yours are in here.
+# `uvx` downloads the server each time it starts, so the network stays on.
+# It needs uv installed under /usr (most distributions have a package).
 wrapper = "bwrap"
 args = [
-    "--ro-bind", "/usr", "/usr",
+    "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+    "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
     "--ro-bind", "/etc", "/etc",
-    "--dev", "/dev", "--proc", "/proc",
-    "--unshare-net",
+    "--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve",
+    "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+    "--unshare-pid", "--die-with-parent",
     "--",
 ]
 "#,
     },
     Recipe {
         name: "fetch",
-        description: "HTTP GET into clean markdown — robots.txt-respecting.",
-        toml_snippet: r#"# Fetch MCP server — HTTP GET with markdown conversion.
-# Mostly overlaps with Aivyx's first-party `web.fetch` tool;
-# use this when an agent wants the markdown-conversion path
-# rather than raw response bytes.
+        description: "HTTP GET into clean markdown; respects robots.txt.",
+        toml_snippet: r#"# Fetch MCP server: HTTP GET with markdown conversion, a Python package.
+# Mostly overlaps with Aivyx's first-party `web.fetch` tool; use this
+# when an agent wants markdown rather than raw response bytes.
+# It can also reach addresses on your own network.
 #
 # Required env: none.
 # Capability scopes the agent gets: mcp.call:fetch:*
 
 [[mcp_server]]
 name = "fetch"
-command = "npx"
-args = ["-y", "@modelcontextprotocol/server-fetch"]
+command = "uvx"
+args = ["mcp-server-fetch"]
 
 [mcp_server.sandbox]
+# No files of yours are in here.
+# `uvx` downloads the server each time it starts, so the network stays on.
+# It needs uv installed under /usr (most distributions have a package).
 wrapper = "bwrap"
 args = [
-    "--ro-bind", "/usr", "/usr",
+    "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+    "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
     "--ro-bind", "/etc", "/etc",
-    "--ro-bind", "/etc/ssl", "/etc/ssl",
-    "--dev", "/dev", "--proc", "/proc",
+    "--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve",
+    "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+    "--unshare-pid", "--die-with-parent",
     "--",
 ]
 "#,
@@ -271,29 +293,31 @@ args = [
         name: "brave-search",
         description: "Web + local search via the Brave Search API.",
         toml_snippet: r#"# Brave Search MCP server.
+# Its authors have stopped maintaining this package; it still works.
+#
+# Aivyx already ships a bundled `web-search` server that can use Brave
+# too; this one is for its exact tools (web search and local search).
 #
 # Required env: BRAVE_API_KEY (sign up at api.search.brave.com).
 # Capability scopes the agent gets: mcp.call:brave-search:*
-#
-# Aivyx already ships a bundled `web-search` MCP server with
-# its own Brave fallback (Phase 46); use this entry only if
-# you want the official Brave server's exact tool surface
-# (web_search + local_search) rather than the bundled
-# Aivyx surface.
 
 [[mcp_server]]
 name = "brave-search"
 command = "npx"
 args = ["-y", "@modelcontextprotocol/server-brave-search"]
+env = { BRAVE_API_KEY = "${BRAVE_API_KEY}" }
 
 [mcp_server.sandbox]
+# No files of yours are in here.
+# `npx` downloads the server each time it starts, so the network stays on.
 wrapper = "bwrap"
 args = [
-    "--ro-bind", "/usr", "/usr",
+    "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+    "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
     "--ro-bind", "/etc", "/etc",
-    "--ro-bind", "/etc/ssl", "/etc/ssl",
-    "--dev", "/dev", "--proc", "/proc",
-    "--setenv", "BRAVE_API_KEY", "${BRAVE_API_KEY}",
+    "--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve",
+    "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+    "--unshare-pid", "--die-with-parent",
     "--",
 ]
 "#,
@@ -301,31 +325,32 @@ args = [
     Recipe {
         name: "slack",
         description: "Read / post Slack messages via a bot token.",
-        toml_snippet: r#"# Slack MCP server — read channels, post messages.
+        toml_snippet: r#"# Slack MCP server: read channels, post messages.
+# Its authors have stopped maintaining this package; it still works.
+#
+# This lets the agent use Slack as a tool. To talk to Aivyx from
+# Slack, set up the Slack channel instead; the two work together.
 #
 # Required env: SLACK_BOT_TOKEN (xoxb-…) and SLACK_TEAM_ID.
 # Capability scopes the agent gets: mcp.call:slack:*
-#
-# Phase 108 (planned) lands a first-party Aivyx-Slack
-# channel adapter. The MCP server is the "agent calls into
-# Slack as a tool" surface; the Phase 108 adapter is the
-# "operator talks to Aivyx from Slack" surface — they
-# compose.
 
 [[mcp_server]]
 name = "slack"
 command = "npx"
 args = ["-y", "@modelcontextprotocol/server-slack"]
+env = { SLACK_BOT_TOKEN = "${SLACK_BOT_TOKEN}", SLACK_TEAM_ID = "${SLACK_TEAM_ID}" }
 
 [mcp_server.sandbox]
+# No files of yours are in here.
+# `npx` downloads the server each time it starts, so the network stays on.
 wrapper = "bwrap"
 args = [
-    "--ro-bind", "/usr", "/usr",
+    "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+    "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
     "--ro-bind", "/etc", "/etc",
-    "--ro-bind", "/etc/ssl", "/etc/ssl",
-    "--dev", "/dev", "--proc", "/proc",
-    "--setenv", "SLACK_BOT_TOKEN", "${SLACK_BOT_TOKEN}",
-    "--setenv", "SLACK_TEAM_ID", "${SLACK_TEAM_ID}",
+    "--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve",
+    "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+    "--unshare-pid", "--die-with-parent",
     "--",
 ]
 "#,
@@ -333,29 +358,32 @@ args = [
     Recipe {
         name: "memory",
         description: "Knowledge-graph memory the agent maintains across turns.",
-        toml_snippet: r#"# Memory MCP server — knowledge-graph persistence.
-# Distinct from Aivyx's first-party `memory.*` tools (which
-# write to encrypted KeyDomain::Memory in the redb store);
-# this MCP server keeps a JSON knowledge graph the agent can
-# walk by entity / relation.
+        toml_snippet: r#"# Memory MCP server: a knowledge graph in one file, unencrypted.
+# Distinct from Aivyx's first-party `memory.*` tools, which keep
+# theirs in the encrypted store.
 #
-# Required env: none. The server writes its graph to a JSON
-# file inside the sandbox path.
-# Capability scopes the agent gets: mcp.call:memory:*
+# Required env: none.
+# Capability scopes the agent gets: mcp.call:kg-memory:*
 
 [[mcp_server]]
 name = "kg-memory"
 command = "npx"
 args = ["-y", "@modelcontextprotocol/server-memory"]
+# Without this it writes inside the sandbox and forgets at every restart.
+env = { MEMORY_FILE_PATH = "/home/me/kg-memory/memory.jsonl" }
 
 [mcp_server.sandbox]
+# Make the directory first: mkdir ~/kg-memory
+# `npx` downloads the server each time it starts, so the network stays on.
 wrapper = "bwrap"
 args = [
-    "--ro-bind", "/usr", "/usr",
+    "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+    "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
     "--ro-bind", "/etc", "/etc",
-    "--bind", "/home/me/.aivyx-pa/kg-memory", "/home/me/.aivyx-pa/kg-memory",
-    "--dev", "/dev", "--proc", "/proc",
-    "--unshare-net",
+    "--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve",
+    "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+    "--unshare-pid", "--die-with-parent",
+    "--bind", "/home/me/kg-memory", "/home/me/kg-memory",
     "--",
 ]
 "#,
@@ -363,41 +391,38 @@ args = [
     Recipe {
         name: "puppeteer",
         description: "Headless-browser automation (navigate, screenshot, eval).",
-        toml_snippet: r#"# Puppeteer MCP server — browser automation. Higher
-# blast-radius than read-only servers — make sure the
-# sandbox really constrains what pages the headless browser
-# can be told to load.
+        toml_snippet: r#"# Puppeteer MCP server: browser automation. The agent can open any
+# page the machine can reach, your own network included.
+# Its authors have stopped maintaining this server; it still works.
 #
 # Required env: none.
 # Capability scopes the agent gets: mcp.call:puppeteer:*
 
 [[mcp_server]]
 name = "puppeteer"
-command = "npx"
-args = ["-y", "@modelcontextprotocol/server-puppeteer"]
+command = "node"
+args = ["dist/index.js"]
 
 [mcp_server.sandbox]
-# A container is a better fit than bwrap here — Chromium needs
-# more pieces than a bwrap one-liner cleanly carries. Rootless
-# Podman; Docker takes the same args (wrapper = "docker").
+# A container that brings its own browser. Rootless Podman; Docker takes
+# the same args (wrapper = "docker"). Fetch it once before the first
+# start: podman pull docker.io/mcp/puppeteer
 wrapper = "podman"
 args = [
-    "run", "--rm", "-i",
+    "run", "--rm", "-i", "--init",
     "--cap-drop=ALL",
     "--security-opt=no-new-privileges",
-    "--network=host",   # puppeteer needs to reach the internet
-    "docker.io/library/node:20-slim",   # full name: Podman won't guess a registry
-    "--",
+    "-e", "DOCKER_CONTAINER=true",
+    "--entrypoint", "",
+    "docker.io/mcp/puppeteer",   # full name: Podman won't guess a registry
 ]
 "#,
     },
     Recipe {
         name: "everything",
-        description: "Official reference / test server — useful to smoke-test setup.",
-        toml_snippet: r#"# Everything MCP server — the official reference / test
-# server that exposes one of each tool kind so an operator
-# can verify Aivyx's MCP wiring without paying for a
-# real-API setup. Useful first thing after `aivyx-pa init`.
+        description: "Official reference / test server, useful to smoke-test setup.",
+        toml_snippet: r#"# Everything MCP server: the official reference / test server, with
+# one of each kind of tool. Useful first thing after `aivyx-pa init`.
 #
 # Required env: none.
 # Capability scopes the agent gets: mcp.call:everything:*
@@ -408,12 +433,16 @@ command = "npx"
 args = ["-y", "@modelcontextprotocol/server-everything"]
 
 [mcp_server.sandbox]
+# No files of yours are in here.
+# `npx` downloads the server each time it starts, so the network stays on.
 wrapper = "bwrap"
 args = [
-    "--ro-bind", "/usr", "/usr",
+    "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+    "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
     "--ro-bind", "/etc", "/etc",
-    "--dev", "/dev", "--proc", "/proc",
-    "--unshare-net",
+    "--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve",
+    "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+    "--unshare-pid", "--die-with-parent",
     "--",
 ]
 "#,
@@ -449,25 +478,30 @@ args = [
 
 [[mcp_server]]
 name = "aivyx-coder"
-command = "aivyx-coder"
+# Where yours is: `command -v aivyx-coder`.
+command = "/home/me/.cargo/bin/aivyx-coder"
 args = ["--mcp-server"]
 
 [mcp_server.sandbox]
-# aivyx-coder inherits the daemon's own working directory when
-# spawned over stdio (there's no separate `cwd` field to point it
-# elsewhere) -- bind that same directory, read-write, so its
-# fs/shell tools can actually reach your project; substitute the
-# real path, matching wherever your aivyx-pa daemon runs. No
-# --unshare-net here (unlike filesystem/time/everything above):
-# aivyx-coder needs network to reach its own configured local LLM
-# backend (Ollama/vLLM/llama-server).
+# Your project is the working directory and the only one of your
+# directories it can change, besides aivyx-coder's own data (it can't
+# change its settings). Make those directories first if they aren't there.
+# The network stays on for its local model server.
 wrapper = "bwrap"
 args = [
-    "--ro-bind", "/usr", "/usr",
+    "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+    "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
     "--ro-bind", "/etc", "/etc",
-    "--ro-bind", "/home/me/.config/aivyx-coder", "/home/me/.config/aivyx-coder",
-    "--bind", "/home/me/projects", "/home/me/projects",
-    "--dev", "/dev", "--proc", "/proc",
+    "--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve",
+    "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+    "--unshare-pid", "--die-with-parent",
+    "--ro-bind", "/home/me/.cargo/bin/aivyx-coder", "/home/me/.cargo/bin/aivyx-coder",
+    "--bind", "/home/me/.config/aivyx-coder", "/home/me/.config/aivyx-coder",
+    "--ro-bind", "/home/me/.config/aivyx-coder/config.toml", "/home/me/.config/aivyx-coder/config.toml",
+    "--bind", "/home/me/.local/share/aivyx-coder", "/home/me/.local/share/aivyx-coder",
+    "--bind", "/home/me/.local/state/aivyx-coder", "/home/me/.local/state/aivyx-coder",
+    "--bind", "/home/me/projects/app", "/home/me/projects/app",
+    "--chdir", "/home/me/projects/app",
     "--",
 ]
 "#,
@@ -616,6 +650,98 @@ mod tests {
                 "recipe `{}` snippet missing [mcp_server.sandbox] block",
                 r.name,
             );
+        }
+    }
+
+    // -- Recipes that work -----------------------------------------------
+
+    fn server(toml: &str) -> toml::Value {
+        let parsed: toml::Value = toml::from_str(toml).unwrap();
+        parsed["mcp_server"].as_array().unwrap()[0].clone()
+    }
+
+    fn strings(v: &toml::Value) -> Vec<String> {
+        v.as_array().unwrap().iter().map(|a| a.as_str().unwrap().to_string()).collect()
+    }
+
+    /// The first TOML block under each recipe's heading in the document.
+    fn in_the_document(name: &str) -> toml::Value {
+        let doc = include_str!("../../../../../docs/MCP_RECIPES.md");
+        let at = doc.find(&format!("\n## {name}\n")).unwrap_or_else(|| panic!("no section for {name}"));
+        let section = &doc[at + 4..];
+        let section = &section[..section.find("\n## ").unwrap_or(section.len())];
+        let block = section.split("```toml\n").nth(1).unwrap_or_else(|| panic!("no TOML for {name}"));
+        server(block.split("```").next().unwrap())
+    }
+
+    #[test]
+    fn the_document_and_the_command_show_the_same_recipe() {
+        for r in RECIPES {
+            assert_eq!(server(r.toml_snippet), in_the_document(r.name), "{}", r.name);
+        }
+    }
+
+    /// Only `env` is filled in from the daemon's environment. Anywhere else
+    /// the server gets the text `${TOKEN}` for a token.
+    #[test]
+    fn a_token_is_only_asked_for_where_it_is_filled_in() {
+        for r in RECIPES {
+            let mut s = server(r.toml_snippet);
+            let env = s.as_table_mut().unwrap().remove("env");
+            assert!(!s.to_string().contains("${"), "{}: {s}", r.name);
+            let named = r.toml_snippet.contains("Required env: none.");
+            assert!(named || env.is_some(), "{}", r.name);
+        }
+    }
+
+    #[test]
+    fn the_scope_named_is_the_servers_own() {
+        for r in RECIPES {
+            let s = server(r.toml_snippet);
+            let scope = format!("mcp.call:{}:*", s["name"].as_str().unwrap());
+            assert!(r.toml_snippet.contains(&scope), "{}: {scope}", r.name);
+        }
+    }
+
+    /// `npx` and `uvx` fetch the server when it starts.
+    #[test]
+    fn a_server_that_is_fetched_has_a_network() {
+        for r in RECIPES {
+            let s = server(r.toml_snippet);
+            let fetched = matches!(s["command"].as_str().unwrap(), "npx" | "uvx" | "sh");
+            let args = strings(&s["sandbox"]["args"]);
+            assert!(!fetched || !args.contains(&"--unshare-net".to_string()), "{}", r.name);
+        }
+    }
+
+    /// With only `/usr` and `/etc` in it no program starts: the loader is
+    /// looked for in `/lib64`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn programs_start_in_every_sandbox_and_see_no_other_ones() {
+        let here = tempfile::tempdir().unwrap();
+        let home = here.path().display().to_string();
+        let probe = |args: &[String], script: &str| {
+            std::process::Command::new("bwrap").args(args).args(["/usr/bin/env", "sh", "-c", script]).output()
+        };
+        let plain: Vec<String> = ["--ro-bind", "/", "/", "--"].map(String::from).into();
+        if !probe(&plain, "true").is_ok_and(|o| o.status.success()) {
+            eprintln!("skipped: bubblewrap doesn't work here");
+            return;
+        }
+        for r in RECIPES {
+            let sandbox = server(r.toml_snippet)["sandbox"].clone();
+            if sandbox["wrapper"].as_str() != Some("bwrap") {
+                continue;
+            }
+            let args: Vec<String> = strings(&sandbox["args"]).iter().map(|a| a.replace("/home/me", &home)).collect();
+            for bound in args.iter().filter(|a| a.starts_with(&home)) {
+                std::fs::create_dir_all(bound).unwrap();
+            }
+            // Another program's environment can hold the passphrase.
+            let script = format!("test -w /tmp && ! grep -q . /proc/{}/environ 2>/dev/null", std::process::id());
+            let done = probe(&args, &script).unwrap();
+            assert!(done.status.success(), "{}: {}", r.name, String::from_utf8_lossy(&done.stderr));
         }
     }
 

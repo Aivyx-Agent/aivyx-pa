@@ -1141,6 +1141,7 @@ dependencies = [
  "futures-util",
  "ratatui",
  "serde_json",
+ "tempfile",
  "tokio",
  "tui-textarea-2",
 ]

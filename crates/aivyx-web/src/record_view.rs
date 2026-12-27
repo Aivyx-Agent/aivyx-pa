@@ -335,6 +335,7 @@ pub fn NotificationsPanel() -> Element {
                     div { class: "page",
                         NotifyTargetForm {
                             initial: None,
+                            taken: state.configs.iter().map(|c| c.name.clone()).chain(state.targets.iter().map(|t| t.name.clone())).collect::<Vec<_>>(),
                             on_save: move |entry| { ws.send(set_notify_target_query(entry)); open.set(None); },
                             on_delete: move |_| {},
                         }
@@ -468,7 +469,7 @@ fn TokenForm(tokens: Vec<(&'static str, bool)>, on_save: EventHandler<Vec<Option
             }
             div { class: "answers",
                 button {
-                    class: "answer first",
+                    class: "answer first", disabled: boxes[..count].iter().all(|b| b().trim().is_empty()),
                     onclick: move |_| {
                         let written = |b: &Signal<String>| Some(b.peek().trim().to_string()).filter(|t| !t.is_empty());
                         on_save.call(boxes[..count].iter().map(written).collect());
@@ -581,9 +582,25 @@ fn set_slack_config_query(bot_token: Option<String>, app_token: Option<String>, 
     }
 }
 
+/// Why a new place can't be saved under `name`. Saving under a name that is
+/// taken would replace that place.
+fn name_problem(name: &str, taken: &[String]) -> Option<&'static str> {
+    let name = name.trim();
+    if name.is_empty() {
+        Some("Give it a name.")
+    } else if taken.iter().any(|t| t == name) {
+        Some("There is already a place with this name. Open that one to change it.")
+    } else {
+        None
+    }
+}
+
 #[component]
 fn NotifyTargetForm(
     initial: Option<NotifyTargetConfigView>,
+    /// The names a new place can't have.
+    #[props(default)]
+    taken: Vec<String>,
     on_save: EventHandler<NotifyTargetConfigView>,
     on_delete: EventHandler<()>,
 ) -> Element {
@@ -609,12 +626,16 @@ fn NotifyTargetForm(
     let mut to = use_signal(|| seed.to.clone().unwrap_or_default());
     let mut enabled = use_signal(|| seed.enabled);
     let mut is_default = use_signal(|| seed.is_default);
+    let problem = (!editing_existing).then(|| name_problem(&name(), &taken)).flatten();
 
     rsx! {
         div { class: "page-main form",
             div { class: "field-row",
                 label { "Name" }
                 input { class: "input", value: "{name}", disabled: editing_existing, oninput: move |e| name.set(e.value()) }
+            }
+            if let Some(why) = problem.filter(|_| !name().is_empty()) {
+                p { class: "warning", role: "status", "{why}" }
             }
             div { class: "field-row",
                 label { "Kind" }
@@ -651,7 +672,7 @@ fn NotifyTargetForm(
             }
             div { class: "answers",
                 button {
-                    class: "answer first",
+                    class: "answer first", disabled: problem.is_some(),
                     onclick: move |_| {
                         let k = kind();
                         let entry = NotifyTargetConfigView {
@@ -827,6 +848,14 @@ mod tests {
         a.came(entries(20..120), 500);
         a.came(entries(450..500), 500);
         assert_eq!(held(&a), (450..500).collect::<Vec<_>>(), "no gap that looks like nothing happened");
+    }
+
+    #[test]
+    fn a_new_place_needs_a_name_nobody_has() {
+        let taken = ["phone".to_string(), "studio".to_string()];
+        assert_eq!(name_problem("tablet", &taken), None);
+        assert_eq!(name_problem(" phone ", &taken), Some("There is already a place with this name. Open that one to change it."));
+        assert_eq!(name_problem("  ", &taken), Some("Give it a name."));
     }
 
     #[test]

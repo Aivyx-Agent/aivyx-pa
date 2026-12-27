@@ -382,6 +382,28 @@ impl DocumentsState {
     fn go_to(&mut self, root: &str) {
         *self = DocumentsState { root: root.to_string(), ..Default::default() };
     }
+
+    /// How a change to a file or folder went.
+    fn settle(&mut self, id: &str, ok: bool, error: Option<String>) {
+        self.notice = Some(if ok {
+            let what = if id.contains("delete") {
+                "Deleted."
+            } else if id.contains("rename") {
+                "Renamed."
+            } else if id.contains("mkdir") {
+                "Folder created."
+            } else {
+                "Saved."
+            };
+            (true, what.to_string())
+        } else {
+            (false, error.unwrap_or_else(|| "Operation failed.".to_string()))
+        });
+        // Until then it stays open, with the name that was typed.
+        if ok && (id.contains("rename") || id.contains("delete")) {
+            self.file = None;
+        }
+    }
 }
 
 /// Read-only snapshots fanned in by `ws_task`.
@@ -2099,21 +2121,7 @@ async fn read_task(
                     id,
                     payload: QueryResponsePayload::FsMutation { ok, error },
                 } if id.starts_with("mc-docs") => {
-                    let mut d = documents.write();
-                    d.notice = Some(if ok {
-                        let what = if id.contains("delete") {
-                            "Deleted."
-                        } else if id.contains("rename") {
-                            "Renamed."
-                        } else if id.contains("mkdir") {
-                            "Folder created."
-                        } else {
-                            "Saved."
-                        };
-                        (true, what.to_string())
-                    } else {
-                        (false, error.unwrap_or_else(|| "Operation failed.".to_string()))
-                    });
+                    documents.write().settle(&id, ok, error);
                 }
                 // A denied path / read failure on the Documents screen (ids
                 // prefixed `mc-docs`) → a notice, leaving the listing intact.

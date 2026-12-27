@@ -876,6 +876,22 @@ async fn tier_attenuation_denies_shell_exec_through_real_telegram_channel() {
 // promptly and the spawned task returns cleanly.
 // ---------------------------------------------------------------------------
 
+thread_local! {
+    /// How often a turn asked the operator's stores what they hold.
+    static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Stores that count being asked. A test runs on one thread.
+fn counting_stores() -> aivyx_core::OperatorStores {
+    aivyx_core::OperatorStores {
+        secret_block: Some(Arc::new(|| {
+            ASKED.set(ASKED.get() + 1);
+            None
+        })),
+        ..Default::default()
+    }
+}
+
 #[tokio::test]
 async fn run_telegram_session_drives_two_scripted_turns() {
     use std::collections::VecDeque;
@@ -1065,6 +1081,7 @@ async fn run_telegram_session_drives_two_scripted_turns() {
         confirm_integration_writes: false,
         budget_gate: None,
         rate_gate: None,
+        operator: counting_stores(),
     };
 
     // ---- Drive the session loop under a bounded timeout ----------
@@ -1120,6 +1137,7 @@ async fn run_telegram_session_drives_two_scripted_turns() {
     .expect("run_telegram_session must return Ok");
 
     // ---- Assertions -----------------------------------------------
+    assert_eq!(ASKED.get(), 2, "each turn is told which secrets there are");
     assert_eq!(
         report.turns_run, 2,
         "two inbound messages for the target chat must each drive one turn"
@@ -1418,6 +1436,7 @@ async fn run_telegram_session_cancelled_turn_renders_and_continues() {
         confirm_integration_writes: false,
         budget_gate: None,
         rate_gate: None,
+        operator: Default::default(),
     };
 
     // ---- Watcher: cancel the per-turn token once the stall begins -
@@ -1891,6 +1910,7 @@ async fn run_telegram_session_two_chats_persistent_e2e() {
             confirm_integration_writes: false,
             budget_gate: None,
             rate_gate: None,
+            operator: Default::default(),
         };
         let config_b = TelegramSessionConfig {
             model: "claude-haiku-4-5-20251001".to_string(),
@@ -1909,6 +1929,7 @@ async fn run_telegram_session_two_chats_persistent_e2e() {
             confirm_integration_writes: false,
             budget_gate: None,
             rate_gate: None,
+            operator: Default::default(),
         };
 
         // ---- Per-chat watcher tasks --------------------------------
@@ -2380,6 +2401,7 @@ async fn run_telegram_session_in_band_cancel_cancels_current_turn() {
         confirm_integration_writes: false,
         budget_gate: None,
         rate_gate: None,
+        operator: Default::default(),
     };
 
     // ---- Watcher: push `/cancel` once the first turn has started
@@ -2644,6 +2666,7 @@ async fn run_telegram_session_scan_preserves_queued_normal_messages() {
         confirm_integration_writes: false,
         budget_gate: None,
         rate_gate: None,
+        operator: Default::default(),
     };
 
     // ---- Watcher A: push a *normal* (non-/cancel) follow-up message
@@ -2954,6 +2977,7 @@ async fn run_telegram_multi_session_three_chats_interleaved() {
             confirm_integration_writes: false,
             budget_gate: None,
             rate_gate: None,
+            operator: Default::default(),
         };
 
         // ---- Shutdown watcher --------------------------------------
@@ -3396,6 +3420,7 @@ async fn telegram_dispatched_mutating_tool_produces_a_checkpoint() {
         confirm_integration_writes: false,
         budget_gate: None,
         rate_gate: None,
+        operator: Default::default(),
     };
 
     let shutdown = CancellationToken::new();
@@ -3666,6 +3691,7 @@ async fn telegram_injection_scan_disabled_skips_escalation() {
         confirm_integration_writes: false,
         budget_gate: None,
         rate_gate: None,
+        operator: Default::default(),
     };
 
     let shutdown = CancellationToken::new();
@@ -4054,6 +4080,7 @@ mod manual_areas {
             confirm_integration_writes: false,
             budget_gate: None,
             rate_gate: None,
+            operator: Default::default(),
         };
         let provider: Arc<dyn LlmProvider> = Arc::new(Scripted { queue: StdMutex::new(steps()) });
         let audit: Arc<dyn AuditHook> = Arc::new(AuditBridge::new(HmacChainLog::new([42u8; 32].to_vec())));

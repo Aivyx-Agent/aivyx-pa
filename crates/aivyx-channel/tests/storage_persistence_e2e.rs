@@ -275,6 +275,7 @@ async fn run_one_turn(storage: Arc<dyn Storage>, audit_key_byte: u8, user_line: 
         conversation_history_turns: 0,
         budget_gate: None,
         rate_gate: None,
+        operator: Default::default(),
     };
 
     let report = run_session(provider, audit, None, None, config, channel, reader)

@@ -269,6 +269,7 @@ async fn scripted_session_drives_two_turns_end_to_end() {
         conversation_history_turns: 0,
         budget_gate: None,
         rate_gate: None,
+        operator: Default::default(),
     };
 
     // -- Drive the session.
@@ -437,6 +438,7 @@ async fn in_process_allow_shared_gets_a_local_reply_and_never_calls_the_model() 
             conversation_history_turns: 0,
             budget_gate: None,
             rate_gate: None,
+            operator: Default::default(),
         };
 
         let report = run_session(provider, audit_hook, None, None, config, channel, reader)
@@ -528,6 +530,7 @@ fn empty_session_config(storage: Arc<dyn Storage>) -> SessionConfig {
         conversation_history_turns: 0,
         budget_gate: None,
         rate_gate: None,
+        operator: Default::default(),
     }
 }
 

@@ -483,12 +483,22 @@ impl LiveSession {
         self.send(&FrontendMessage::SetApprovals { enabled: true }).await
     }
 
+    /// Sends a message. `/image <path> [caption]` sends the picture.
     pub async fn submit(&self, text: String) -> Result<(), DaemonError> {
+        let (text, attachments) = match crate::image_command::read(&text) {
+            Some(Ok(picture)) => {
+                let (text, attachment) = picture.for_the_daemon();
+                (text, vec![attachment])
+            }
+            // It was there when the message was written; the turn is owed.
+            Some(Err(e)) => (format!("{text}\n(The picture isn't attached: {e})"), Vec::new()),
+            None => (text, Vec::new()),
+        };
         self.send(&FrontendMessage::SubmitInput {
             session_id: self.session_id.clone(),
             text,
             mission_id: None,
-            attachments: vec![],
+            attachments,
             headless: false,
         })
         .await

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use aivyx_capability::CapabilitySet;
 use aivyx_core::{
-    agent::ConcreteAgent, llm_planner::LlmPlanner, planner::ToolRegistry, Agent, AgentId,
+    planner::ToolRegistry, Agent,
     AuditHook, CancellationToken, ChannelContext, LlmPlannerConfig, Message, SessionId,
 };
 use aivyx_llm::LlmProvider;
@@ -142,6 +142,8 @@ pub struct SignalSessionConfig {
     pub confirm_integration_writes: bool,
     pub budget_gate: Option<Arc<dyn aivyx_core::BudgetGate>>,
     pub rate_gate: Option<Arc<dyn aivyx_core::RateGate>>,
+    /// The operator's secrets, field notes and playbooks, as in the daemon.
+    pub operator: aivyx_core::OperatorStores,
     pub injection_scan_exempt: std::collections::BTreeSet<String>,
     /// Areas at `manual` autonomy (global or `[[autonomy.override]]`): every change in
     /// them asks the operator first. Without this the in-process fallback ran
@@ -161,24 +163,11 @@ fn build_agent(
     checkpointer: Option<Arc<aivyx_core::GitCheckpointer>>,
 ) -> impl Agent {
     let registry = config.tools;
-    let registry_for_factory = Arc::clone(&registry);
     let planner_config = LlmPlannerConfig::new(config.model)
         .with_system_prompt(config.system_prompt)
         .with_max_tokens(config.max_tokens)
         .with_tool_allowlist(config.tool_allowlist.clone());
-    let agent = ConcreteAgent::new(
-        AgentId::new(),
-        config.capabilities,
-        registry,
-        audit,
-        move || {
-            Box::new(LlmPlanner::new(
-                Arc::clone(&provider),
-                Arc::clone(&registry_for_factory),
-                planner_config.clone(),
-            ))
-        },
-    )
+    let agent = config.operator.agent(config.capabilities, registry, audit, provider, planner_config)
     .with_tool_allowlist(config.tool_allowlist)
     .with_memory_topic_prefix(config.memory_topic_prefix)
     .with_checkpointer(checkpointer)

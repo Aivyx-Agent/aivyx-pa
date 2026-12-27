@@ -309,6 +309,29 @@ fn a_note_goes_along_with_the_no() {
 }
 
 #[test]
+fn a_note_nobody_waits_for_any_more_is_not_lost() {
+    let mut t = T::waiting();
+    t.key('d');
+    t.app.event(Event::Paste("keep it".into()), t.now);
+    t.ended("completed");
+    let screen = t.screen();
+    assert_eq!(t.app.input.lines(), ["keep it"], "{screen}");
+    assert!(screen.contains("Your note is in the message box"), "{screen}");
+    assert!(!screen.contains("Why not?"), "{screen}");
+}
+
+#[test]
+fn a_note_written_while_the_connection_is_gone_stays() {
+    let mut t = T::waiting();
+    t.key('d');
+    t.app.event(Event::Paste("keep it".into()), t.now);
+    t.app.desk.connected = false;
+    assert_eq!(t.press(KeyCode::Enter), []);
+    let note = t.app.approval.as_ref().and_then(|a| a.note.clone());
+    assert_eq!(note.or(Some(t.app.input.lines().join(""))).as_deref(), Some("keep it"));
+}
+
+#[test]
 fn typing_when_it_arrives_is_not_an_answer() {
     let mut t = T::waiting();
     t.screen();
@@ -621,6 +644,16 @@ fn commands_are_done_here_or_sent_and_typos_are_neither() {
     assert!(t.screen().contains("goes back no further"));
     t.app.set_input("");
     assert_eq!(t.send("/models"), [Do::Submit("/models".into())]);
+    t.ended("completed");
+    assert_eq!(t.send("/image /gone.png what is it?"), []);
+    assert!(t.screen().contains("cannot read '/gone.png'"));
+    assert_eq!(t.app.input.lines(), ["/image /gone.png what is it?"], "not lost");
+    t.app.set_input("");
+    let dir = tempfile::tempdir().unwrap();
+    let line = format!("/image {} what is it?", dir.path().join("a.png").display());
+    std::fs::write(dir.path().join("a.png"), b"png").unwrap();
+    assert_eq!(t.send(&line), [Do::Submit(line.clone())]);
+    t.ended("completed");
     assert_eq!(t.send("/quit"), [Do::Quit]);
 }
 

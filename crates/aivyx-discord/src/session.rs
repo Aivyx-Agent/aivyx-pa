@@ -61,7 +61,7 @@ use tokio::task::JoinHandle;
 
 use aivyx_capability::CapabilitySet;
 use aivyx_core::{
-    agent::ConcreteAgent, llm_planner::LlmPlanner, planner::ToolRegistry, Agent, AgentId,
+    planner::ToolRegistry, Agent,
     AuditHook, CancellationToken, ChannelContext, LlmPlannerConfig, Message,
 };
 use aivyx_llm::LlmProvider;
@@ -128,6 +128,8 @@ pub struct DiscordSessionConfig {
     /// ungated.
     pub budget_gate: Option<std::sync::Arc<dyn aivyx_core::BudgetGate>>,
     pub rate_gate: Option<std::sync::Arc<dyn aivyx_core::RateGate>>,
+    /// The operator's secrets, field notes and playbooks, as in the daemon.
+    pub operator: aivyx_core::OperatorStores,
     /// `[agent] injection_scan_exempt` — per-tool-name exemption list for
     /// the active scan. See `aivyx_core::TurnSafety` for the full contract.
     pub injection_scan_exempt: std::collections::BTreeSet<String>,
@@ -214,26 +216,11 @@ where
     let registry = config.tools;
     let _storage = config.storage;
 
-    let provider_for_factory = Arc::clone(&provider);
-    let registry_for_factory = Arc::clone(&registry);
     let planner_config = LlmPlannerConfig::new(config.model)
         .with_system_prompt(config.system_prompt)
         .with_max_tokens(config.max_tokens)
         .with_tool_allowlist(config.tool_allowlist.clone());
-
-    let agent = ConcreteAgent::new(
-        AgentId::new(),
-        config.capabilities,
-        registry,
-        audit,
-        move || {
-            Box::new(LlmPlanner::new(
-                Arc::clone(&provider_for_factory),
-                Arc::clone(&registry_for_factory),
-                planner_config.clone(),
-            ))
-        },
-    )
+    let agent = config.operator.agent(config.capabilities, registry, audit, provider, planner_config)
     .with_tool_allowlist(config.tool_allowlist)
     .with_memory_topic_prefix(config.memory_topic_prefix)
     .with_checkpointer(checkpointer)

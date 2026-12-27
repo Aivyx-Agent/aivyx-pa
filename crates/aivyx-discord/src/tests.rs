@@ -167,6 +167,22 @@ async fn scratch_storage(suffix: &str) -> (Arc<dyn Storage>, PathBuf) {
     (storage, parent)
 }
 
+thread_local! {
+    /// How often a turn asked the operator's stores what they hold.
+    static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Stores that count being asked. A test runs on one thread.
+fn counting_stores() -> aivyx_core::OperatorStores {
+    aivyx_core::OperatorStores {
+        secret_block: Some(Arc::new(|| {
+            ASKED.set(ASKED.get() + 1);
+            None
+        })),
+        ..Default::default()
+    }
+}
+
 fn discord_session_config(storage: Arc<dyn Storage>) -> DiscordSessionConfig {
     DiscordSessionConfig {
         model: "claude-haiku-4-5-20251001".to_string(),
@@ -191,6 +207,7 @@ fn discord_session_config(storage: Arc<dyn Storage>) -> DiscordSessionConfig {
         confirm_integration_writes: false,
         budget_gate: None,
         rate_gate: None,
+        operator: counting_stores(),
     }
 }
 
@@ -271,6 +288,7 @@ async fn discord_session_smoke_e2e() {
     .expect("run_discord_session_with_transport must return Ok");
 
     // Two turns ran on channel 777.
+    assert_eq!(ASKED.get(), 2, "each turn is told which secrets there are");
     assert_eq!(
         report.total_turns(),
         2,

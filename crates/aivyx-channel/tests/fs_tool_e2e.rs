@@ -284,6 +284,7 @@ fn base_session_config(harness: &Harness, storage: Arc<dyn Storage>) -> SessionC
         conversation_history_turns: 0,
         budget_gate: None,
         rate_gate: None,
+        operator: Default::default(),
     }
 }
 
@@ -828,6 +829,7 @@ async fn scripted_withheld_scope_escalates_when_confirm_destructive_threads_from
         conversation_history_turns: 0,
         budget_gate: None,
         rate_gate: None,
+        operator: Default::default(),
     };
 
     let report = run_session(
@@ -952,6 +954,7 @@ async fn in_process_chat_asks_and_runs_the_approved_call() {
         conversation_history_turns: 0,
         budget_gate: None,
         rate_gate: None,
+        operator: Default::default(),
     };
 
     let report = run_session(

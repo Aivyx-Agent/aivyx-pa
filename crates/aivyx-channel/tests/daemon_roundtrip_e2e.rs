@@ -605,6 +605,85 @@ async fn run_daemon_session_renders_two_turns() {
         .expect("daemon task must not panic");
 }
 
+/// Keeps every message it is given.
+struct KeepingAgent {
+    id: AgentId,
+    caps: CapabilitySet,
+    got: std::sync::Mutex<Vec<aivyx_core::MessageContent>>,
+}
+
+#[async_trait]
+impl Agent for KeepingAgent {
+    fn id(&self) -> AgentId {
+        self.id
+    }
+    fn capabilities(&self) -> &CapabilitySet {
+        &self.caps
+    }
+    async fn turn(&self, message: Message, _channel: &dyn ChannelContext) -> TurnOutcome {
+        self.got.lock().unwrap().push(message.content);
+        TurnOutcome::Completed { final_message: "seen".into(), tool_calls_made: 0, duration: Duration::from_millis(1) }
+    }
+}
+
+#[tokio::test]
+async fn image_lines_reach_the_daemon_as_pictures() {
+    use aivyx_core::{ContentPart, MessageContent};
+    let scratch = ScratchDir::new();
+    let socket_path = scratch.socket_path();
+    let picture = scratch.path.join("a.png");
+    std::fs::write(&picture, b"png").unwrap();
+    let picture = picture.display();
+    let keeping = Arc::new(KeepingAgent { id: AgentId::new(), caps: CapabilitySet::empty(), got: Default::default() });
+    let (agent, socket): (Arc<dyn Agent>, _) = (keeping.clone(), socket_path.clone());
+    let shutdown = CancellationToken::new();
+    let stop = shutdown.clone();
+    let daemon = tokio::spawn(async move {
+        let channel = Arc::new(LocalChannel::new("daemon-test", Vec::<u8>::new()));
+        run_daemon_compat(&socket, agent, channel, stop).await.expect("daemon must complete successfully");
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // The plain chat.
+    let config = DaemonSessionConfig {
+        socket_path: socket_path.clone(),
+        role: None,
+        prompt: String::new(),
+        banner: None,
+        cancel_flag: None,
+        frontend_type: None,
+    };
+    let input = std::io::Cursor::new(format!("/image {picture} what is it?\n/image {picture}\n/image /gone.png\n"));
+    let mut output = Vec::<u8>::new();
+    let report = run_daemon_session(config, input, &mut output).await.unwrap();
+    let output = String::from_utf8(output).unwrap();
+    assert_eq!(report.turns_run, 2, "{output}");
+    assert!(output.contains("cannot read '/gone.png'"), "{output}");
+
+    // The terminal interface.
+    let session = aivyx_channel::daemon_client::DaemonSession::connect(&socket_path, None, None).await.unwrap();
+    let (live, mut messages) = session.live();
+    live.submit(format!("/image {picture} and this?")).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !matches!(messages.recv().await, Some(aivyx_channel::daemon_ipc::DaemonEnvelope::TurnComplete { .. })) {}
+    })
+    .await
+    .unwrap();
+
+    let image = || ("image/png".to_string(), b"png".to_vec());
+    let got = std::mem::take(&mut *keeping.got.lock().unwrap());
+    let with_text = |content: &MessageContent, said: &str| {
+        let MessageContent::Mixed(parts) = content else { panic!("{content:?}") };
+        assert!(parts.iter().any(|p| matches!(p, ContentPart::Text(t) if t == said)), "{parts:?}");
+        assert!(parts.iter().any(|p| matches!(p, ContentPart::Image { media_type, data } if (media_type.clone(), data.clone()) == image())), "{parts:?}");
+    };
+    with_text(&got[0], "what is it?");
+    assert!(matches!(&got[1], MessageContent::Image { media_type, data } if (media_type.clone(), data.clone()) == image()), "{:?}", got[1]);
+    with_text(&got[2], "and this?");
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(5), daemon).await.unwrap().unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // Phase 18 Task 2 — run_daemon_session banner-only test (empty input)
 // ---------------------------------------------------------------------------

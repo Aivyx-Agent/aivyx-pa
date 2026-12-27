@@ -246,7 +246,6 @@ fn NameForm(label: String, start: String, action: String, on_name: EventHandler<
 #[component]
 fn FilePage(file: DocFile, root: String, hold: Signal<bool>) -> Element {
     let ws = use_context::<Sender>();
-    let mut documents = use_context::<Signal<DocumentsState>>();
     let mut draft = use_context::<Signal<Draft>>();
     let mut hold = hold;
     let mut renaming = use_signal(|| false);
@@ -294,7 +293,8 @@ fn FilePage(file: DocFile, root: String, hold: Signal<bool>) -> Element {
             if hold() && dirty {
                 p { class: "warning", role: "alert", "You changed this file and haven't saved it. Save it, or drop the changes, first." }
             }
-            if renaming() {
+            // Renaming closes the file, so what was typed is saved first.
+            if renaming() && !dirty {
                 NameForm {
                     label: "New name", start: file.path.rsplit('/').next().unwrap_or_default(), action: "Rename",
                     on_name: {
@@ -302,7 +302,6 @@ fn FilePage(file: DocFile, root: String, hold: Signal<bool>) -> Element {
                         move |name: String| {
                             ws.send(rename_path_query(&r, &p, &join_doc_path(&folder, &name)));
                             ws.send(list_dir_refresh_query(&r, &folder));
-                            documents.write().file = None;
                         }
                     },
                     on_cancel: move |_| renaming.set(false),
@@ -342,7 +341,6 @@ fn FilePage(file: DocFile, root: String, hold: Signal<bool>) -> Element {
                                     }
                                     ws.send(delete_file_query(&r, &p));
                                     ws.send(list_dir_refresh_query(&r, &folder));
-                                    documents.write().file = None;
                                 }
                             },
                             if sure() { "Yes, delete it for good" } else { "Delete" }
@@ -382,5 +380,20 @@ mod tests {
         d.entries = serde_json::from_value(serde_json::json!([{"name":"plan.md","kind":"file","size_bytes":1}])).unwrap();
         d.go_to("fs");
         assert_eq!((d.root.as_str(), d.path.as_str(), d.entries.len(), d.loaded), ("fs", "", 0, false));
+    }
+
+    #[test]
+    fn a_file_stays_open_until_its_rename_or_delete_went_through() {
+        let file = DocFile { path: "a.md".into(), size_bytes: 2, content: Some("hi".into()), truncated: false, binary: false };
+        let after = |id: &str, ok: bool| {
+            let mut d = DocumentsState { file: Some(file.clone()), ..Default::default() };
+            d.settle(id, ok, (!ok).then(|| "already exists".to_string()));
+            (d.file.is_some(), d.notice.unwrap())
+        };
+        assert_eq!(after("mc-docs-rename", false), (true, (false, "already exists".into())));
+        assert_eq!(after("mc-docs-rename", true), (false, (true, "Renamed.".into())));
+        assert!(after("mc-docs-delete", false).0);
+        assert_eq!(after("mc-docs-delete", true), (false, (true, "Deleted.".into())));
+        assert_eq!(after("mc-docs-write", true), (true, (true, "Saved.".into())));
     }
 }

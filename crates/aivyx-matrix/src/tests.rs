@@ -141,6 +141,22 @@ use crate::policy::{MatrixPolicy, ASK_TO_VERIFY, CANT_DECRYPT};
 use crate::session::{run_matrix_session_with_transport, MatrixSessionConfig};
 use crate::transport::{Inbound, IncomingMessage, ScriptedTransport, TransportError};
 
+thread_local! {
+    /// How often a turn asked the operator's stores what they hold.
+    static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Stores that count being asked. A test runs on one thread.
+fn counting_stores() -> aivyx_core::OperatorStores {
+    aivyx_core::OperatorStores {
+        secret_block: Some(Arc::new(|| {
+            ASKED.set(ASKED.get() + 1);
+            None
+        })),
+        ..Default::default()
+    }
+}
+
 fn config(storage: Arc<dyn Storage>) -> MatrixSessionConfig {
     MatrixSessionConfig {
         model: "test-model".into(),
@@ -159,6 +175,7 @@ fn config(storage: Arc<dyn Storage>) -> MatrixSessionConfig {
         confirm_integration_writes: false,
         budget_gate: None,
         rate_gate: None,
+        operator: counting_stores(),
     }
 }
 
@@ -234,6 +251,7 @@ async fn the_verified_operator_gets_a_turn_and_strangers_get_nothing() {
     )
     .await
     .unwrap();
+    assert_eq!(ASKED.get(), 1, "each turn is told which secrets there are");
     assert_eq!(turns, 1);
     let sent = transport.sent().await;
     assert_eq!(sent.len(), 1);

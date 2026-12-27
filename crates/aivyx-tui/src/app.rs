@@ -452,6 +452,13 @@ impl App {
                 self.desk.board.show("help", "Commands and keys".into(), page.collect());
                 Vec::new()
             }
+            "/image" => {
+                if let Some(Err(why)) = aivyx_channel::image_command::read(text) {
+                    self.desk.board.notice = Some(why);
+                    return Vec::new();
+                }
+                self.desk.say(text)
+            }
             "/mission" if rest.is_empty() => {
                 self.desk.board.notice = Some("Say what for: /mission <goal>".into());
                 return Vec::new();
@@ -579,6 +586,8 @@ impl App {
         };
         if self.desk.connected {
             self.approval = None;
+        } else if let Some(a) = &mut self.approval {
+            a.note.clone_from(&note);
         }
         self.desk.answer(strip, signed, note)
     }
@@ -595,10 +604,17 @@ impl App {
         self.page.keep_up(&self.desk.board);
         let open = self.desk.board.line.signable().map(|s| s.id);
         let ask = open.and_then(|id| self.desk.board.ask_of(id).map(|ask| (id, ask)));
-        match (ask, &self.approval) {
-            (Some((id, ask)), Some(a)) if a.strip == id && a.ask == *ask => {}
-            (Some((id, ask)), _) => self.approval = Some(Approval::new(id, ask, now)),
-            (None, _) => self.approval = None,
+        if let (Some((id, ask)), Some(a)) = (ask, &self.approval)
+            && a.strip == id
+            && a.ask == *ask
+        {
+            return;
+        }
+        let next = ask.map(|(id, ask)| Approval::new(id, ask, now));
+        let gone = std::mem::replace(&mut self.approval, next);
+        if let Some(note) = gone.and_then(|a| a.note).filter(|n| !n.trim().is_empty()) {
+            self.put_back(vec![note]);
+            self.desk.board.notice = Some("That no longer waits for an answer. Your note is in the message box.".into());
         }
     }
 

@@ -360,6 +360,7 @@ fn base_session_config(harness: &MemoryHarness, storage: Arc<dyn Storage>) -> Se
         conversation_history_turns: 0,
         budget_gate: None,
         rate_gate: None,
+        operator: Default::default(),
     }
 }
 

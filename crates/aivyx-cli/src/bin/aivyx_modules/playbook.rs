@@ -152,7 +152,7 @@ pub(crate) fn parse(args: &[String]) -> Result<PlaybookCommand, String> {
 
 /// A file or report as lines, each neutralised (a control or disguising
 /// character shown as its escape), so what prints is what the text says.
-fn render_text(text: &str) -> String {
+pub(crate) fn render_text(text: &str) -> String {
     let mut out: String = text
         .lines()
         .map(neutralise)

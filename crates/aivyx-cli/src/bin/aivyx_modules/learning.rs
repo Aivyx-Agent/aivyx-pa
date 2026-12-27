@@ -8,6 +8,8 @@
 
 use std::path::Path;
 
+use crate::playbook::render_text;
+
 use aivyx_channel::cooccurrence_ledger::CooccurrencePatterns;
 use aivyx_channel::correction_consolidation::CorrectionConsolidationStat;
 use aivyx_channel::correction_ledger::AccumulatedCorrections;
@@ -134,7 +136,7 @@ fn render_insights(
     if let Some(true) = d.judgment_signal {
         out.push_str(
             "    signal source: judgment-driven \
-             (Phase 93 — augmenting structural)\n",
+             (added to the structural one)\n",
         );
     }
     out.push_str(&format!(
@@ -206,7 +208,7 @@ fn render_insights(
         .filter(|(_, s)| s.fired > 0 || s.skipped > 0)
         .collect();
     if !cadence_visible.is_empty() {
-        out.push_str("\nReflection cadence (Phase 95):\n");
+        out.push_str("\nReflection cadence:\n");
         for (name, stat) in &cadence_visible {
             out.push_str(&format!(
                 "  {name}: {} fired, {} skipped\n",
@@ -384,7 +386,7 @@ fn render_insights(
 
     if proposals.is_empty() {
         out.push_str("\nNo recall-driven Persona proposals in this window.\n");
-        return out;
+        return render_text(&out);
     }
     out.push_str("\nProposal provenance:\n");
     for p in proposals {
@@ -408,7 +410,7 @@ fn render_insights(
             ));
         }
     }
-    out
+    render_text(&out)
 }
 
 #[cfg(test)]
@@ -454,6 +456,16 @@ mod tests {
         assert!(out.contains("+5  project/x"));
         assert!(out.contains("-2  scratch"));
         assert!(out.contains("No recall-driven Persona proposals in this window."));
+    }
+
+    /// Topics are text the model or a page it read chose.
+    #[test]
+    fn a_topic_cannot_drive_the_terminal() {
+        let mut d = digest();
+        d.top_helpful = vec![("\u{1b}]0;gone\u{7}notes".into(), 5.0)];
+        let out = render_insights(&d, &[], None, None, None, None, None, None, None, None, &[], None, None, None);
+        assert!(!out.contains('\u{1b}') && !out.contains('\u{7}'), "{out:?}");
+        assert!(out.contains("notes\n") && out.contains("Most helpful topics:\n"), "{out:?}");
     }
 
     /// Phase 93 — the judgment-signal banner renders only
@@ -521,7 +533,7 @@ mod tests {
             None,
         );
         assert!(
-            out_on.contains("signal source: judgment-driven (Phase 93 — augmenting structural)")
+            out_on.contains("signal source: judgment-driven (added to the structural one)")
         );
     }
 
@@ -1057,7 +1069,7 @@ mod tests {
             None,
             None,
         );
-        assert!(out_mixed.contains("Reflection cadence (Phase 95):"));
+        assert!(out_mixed.contains("Reflection cadence:"));
         assert!(out_mixed.contains("nightly: 7 fired, 2 skipped"));
         assert!(
             !out_mixed.contains("hourly:"),

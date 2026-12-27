@@ -147,6 +147,22 @@ use crate::transport::{ScriptedTransport, TransportError, TrustLevel};
 
 const ME: &str = "+15550001111";
 
+thread_local! {
+    /// How often a turn asked the operator's stores what they hold.
+    static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Stores that count being asked. A test runs on one thread.
+fn counting_stores() -> aivyx_core::OperatorStores {
+    aivyx_core::OperatorStores {
+        secret_block: Some(Arc::new(|| {
+            ASKED.set(ASKED.get() + 1);
+            None
+        })),
+        ..Default::default()
+    }
+}
+
 fn config(storage: Arc<dyn Storage>) -> SignalSessionConfig {
     SignalSessionConfig {
         model: "test-model".into(),
@@ -165,6 +181,7 @@ fn config(storage: Arc<dyn Storage>) -> SignalSessionConfig {
         confirm_integration_writes: false,
         budget_gate: None,
         rate_gate: None,
+        operator: counting_stores(),
     }
 }
 
@@ -250,6 +267,7 @@ async fn run(transport: Arc<ScriptedTransport>, steps: Vec<ScriptedStep>, n: usi
 async fn the_verified_operator_gets_an_answer_with_typing_and_a_read_receipt() {
     let t = Arc::new(verified(vec![text(ME, "What's on tomorrow?", 7)]));
     let r = run(Arc::clone(&t), vec![final_step(&["Dentist at 9."], "Dentist at 9.")], 1).await;
+    assert_eq!(ASKED.get(), 1, "each turn is told which secrets there are");
     assert_eq!(r.result.unwrap().turns_run, 1);
     assert_eq!(t.sent().await, vec![(ME.to_string(), "Dentist at 9.".to_string())]);
     assert_eq!(t.receipts().await, vec![(ME.to_string(), 7)]);

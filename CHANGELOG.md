@@ -36,6 +36,24 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ### Fixed
 
+- Every `aivyx-pa mcp recipes` entry works when pasted. The sandbox couldn't
+  start any program, tokens arrived as the text `${...}`, `time`, `fetch` and
+  `sqlite` named packages that don't exist, and `postgres`, `memory` and
+  `puppeteer` were set up wrong. The sandbox also hides other programs now.
+- `/image` sends the picture in a chat through the daemon, where it was sent as
+  plain text. The terminal interface has it too.
+- Chats that run without the daemon (`--no-daemon` and the chat apps) fill in and
+  hide secrets, know the field notes and can run playbooks.
+- In the terminal interface, a note you were writing for a held action is kept
+  when the action stops waiting or the connection is gone.
+- In the Studio, a file stays open when its rename or delete is refused, renaming
+  can't lose unsaved text, "Add a place" no longer replaces a place with the same
+  name, and an empty token form can't be saved.
+- `aivyx-pa ... | head` ends quietly instead of with a crash message.
+- `aivyx-pa learning` can't be made to control the terminal by a topic's name.
+- Two MCP servers with the same name are refused at the start; one used to hide
+  the other. This includes two `[[mcp_server]]` entries.
+
 - A reply no longer fails when a network packet ends in the middle of a line.
 - A tool call is no longer lost when a server ends it with `stop`. One cut off
   by the length limit is named in the reply.

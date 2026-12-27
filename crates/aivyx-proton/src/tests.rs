@@ -150,6 +150,22 @@ use crate::transport::{InboxStatus, ScriptedTransport, TransportError};
 
 const PROTON_DMARC: &str = "mail.protonmail.ch; dmarc=pass (p=reject dis=none) header.from=example.com";
 
+thread_local! {
+    /// How often a turn asked the operator's stores what they hold.
+    static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Stores that count being asked. A test runs on one thread.
+fn counting_stores() -> aivyx_core::OperatorStores {
+    aivyx_core::OperatorStores {
+        secret_block: Some(Arc::new(|| {
+            ASKED.set(ASKED.get() + 1);
+            None
+        })),
+        ..Default::default()
+    }
+}
+
 fn config(storage: Arc<dyn Storage>) -> ProtonSessionConfig {
     ProtonSessionConfig {
         model: "test-model".into(),
@@ -168,6 +184,7 @@ fn config(storage: Arc<dyn Storage>) -> ProtonSessionConfig {
         confirm_integration_writes: false,
         budget_gate: None,
         rate_gate: None,
+        operator: counting_stores(),
     }
 }
 
@@ -272,6 +289,7 @@ async fn an_email_from_you_is_answered_in_its_thread_and_filed() {
             .in_sent_folder(vec!["pm10"]),
     );
     let r = run(Arc::clone(&t), vec![final_step(&["The usual place."], "The usual place.")], 1).await;
+    assert_eq!(ASKED.get(), 1, "each turn is told which secrets there are");
     assert_eq!(r.result.unwrap().answered, 1);
     let sent = t.sent().await;
     assert_eq!(sent.len(), 1);

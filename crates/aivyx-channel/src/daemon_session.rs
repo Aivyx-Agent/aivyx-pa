@@ -159,7 +159,19 @@ where
             flag.store(false, Ordering::Relaxed);
         }
 
-        let (events, outcome) = session.submit_input(input.to_string())
+        let (text, attachments) = match crate::image_command::read(input) {
+            Some(Ok(picture)) => {
+                let (text, attachment) = picture.for_the_daemon();
+                (text, vec![attachment])
+            }
+            Some(Err(e)) => {
+                writeln!(writer, "error: {e}").map_err(|e| format!("reply write: {e}"))?;
+                writer.flush().map_err(|e| format!("reply flush: {e}"))?;
+                continue;
+            }
+            None => (input.to_string(), Vec::new()),
+        };
+        let (events, outcome) = session.submit_input_with_attachments(text, attachments)
             .await
             .map_err(|e| e.to_string())?;
 

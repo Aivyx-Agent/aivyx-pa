@@ -593,6 +593,12 @@ fn main() -> ExitCode {
         }
     }
 
+    // The daemon has nobody to stop for: a reader that goes away is no
+    // reason to end it.
+    if stripped_args.first().is_none_or(|a| a != "daemon") {
+        end_quietly_on_a_closed_pipe();
+    }
+
     // Store stripped args in the static for use by parse_cli_args().
     let _ = CLI_ARGS.set(stripped_args.clone());
 
@@ -628,6 +634,30 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `aivyx-pa mcp recipes | head`: the first `println!` after the reader left
+/// panics. End there, with what a shell reports for a closed pipe.
+fn end_quietly_on_a_closed_pipe() {
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let said = info.payload().downcast_ref::<String>();
+        if said.is_some_and(|s| s.starts_with("failed printing to stdout") && s.contains("Broken pipe")) {
+            std::process::exit(141);
+        }
+        before(info);
+    }));
+}
+
+/// Their tools have the same names, so one of the servers would be hidden.
+fn two_mcp_servers(name: &str) -> String {
+    format!("two MCP servers are named `{name}`; give one of them another name")
+}
+
+/// The name two of the MCP servers given for this session share, if any.
+fn shared_mcp_name<'a>(mut names: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let mut seen = std::collections::BTreeSet::new();
+    names.find(|name| !seen.insert(*name))
 }
 
 /// A18 — replace this process with a fresh `aivyx-pa` run with the same
@@ -6450,6 +6480,11 @@ fn parse_cli_args_from(args: &[String]) -> Result<CliArgs, String> {
         }
     }
 
+    let given = mcp_servers.iter().map(|s| s.name.as_str()).chain(mcp_sse_servers.iter().map(|s| s.name.as_str()));
+    if let Some(name) = shared_mcp_name(given) {
+        return Err(two_mcp_servers(name));
+    }
+
     if verify_only && channel != ChannelKind::Local {
         return Err(
             "`--verify-only` is a forensic mode and cannot be combined with `--channel`. \
@@ -8051,6 +8086,10 @@ async fn run_async(
         // `routing_access` below and on into `wrap_with_routing`.
         routing_classifier: config_routing_classifier,
     } = config;
+    let given = cli_mcp_servers.iter().map(|s| s.name.as_str()).chain(cli_mcp_sse_servers.iter().map(|s| s.name.as_str()));
+    if let Some(name) = shared_mcp_name(mcp_servers.iter().map(|s| s.name.as_str()).chain(given)) {
+        return Err(two_mcp_servers(name));
+    }
     for cli in cli_mcp_servers {
         mcp_servers.push(aivyx_config::McpServerConfig {
             name: cli.name,
@@ -11104,6 +11143,20 @@ async fn run_async(
     // IPC change; planner factories read it per turn.
     let secret_catalog = aivyx_channel::user_secrets::SecretCatalog::default();
     secret_catalog.refresh(user_secrets.as_ref()).await;
+    // For every chat that runs without the daemon.
+    let operator_stores = aivyx_core::OperatorStores {
+        secrets: Some(Arc::clone(&user_secrets)),
+        secret_block: Some({
+            let catalog = secret_catalog.clone();
+            Arc::new(move || catalog.prompt_block())
+        }),
+        citations: Some(Arc::clone(&citation_log)),
+        notes_block: Some({
+            let catalog = notes_catalog.clone();
+            Arc::new(move || catalog.prompt_block())
+        }),
+        playbooks: Some(Arc::clone(&playbook_host)),
+    };
     let child_secret_catalog = secret_catalog.clone();
     let child_notes_catalog = notes_catalog.clone();
     let child_user_secrets = Arc::clone(&user_secrets);
@@ -12829,6 +12882,7 @@ async fn run_async(
                     max_reply_tokens,
                 ),
                 rate_gate: rate_gate.clone(),
+                operator: operator_stores.clone(),
             };
 
             let stdin = io::stdin();
@@ -12905,6 +12959,7 @@ async fn run_async(
                     max_reply_tokens,
                 ),
                 rate_gate: rate_gate.clone(),
+                operator: operator_stores.clone(),
             };
             run_telegram_multi_session(
                 "aivyx-telegram",
@@ -12979,6 +13034,7 @@ async fn run_async(
                     max_reply_tokens,
                 ),
                 rate_gate: rate_gate.clone(),
+                operator: operator_stores.clone(),
             };
             aivyx_discord::run_discord_session(
                 "aivyx-discord",
@@ -13026,6 +13082,7 @@ async fn run_async(
                     max_reply_tokens,
                 ),
                 rate_gate: rate_gate.clone(),
+                operator: operator_stores.clone(),
             };
             aivyx_matrix::run_matrix_session_with_transport(
                 transport, policy, matrix_config, provider, audit, checkpointer.clone(), shutdown,
@@ -13073,6 +13130,7 @@ async fn run_async(
                     max_reply_tokens,
                 ),
                 rate_gate: rate_gate.clone(),
+                operator: operator_stores.clone(),
             };
             aivyx_signal::run_signal_session_with_transport(
                 &transport, &policy, &state_dir, signal_config, provider, audit, checkpointer.clone(), shutdown,
@@ -13112,6 +13170,7 @@ async fn run_async(
                     max_reply_tokens,
                 ),
                 rate_gate: rate_gate.clone(),
+                operator: operator_stores.clone(),
             };
             aivyx_proton::run_proton_session_with_transport(
                 &transport, &policy, &state_dir, proton_config, provider, audit, checkpointer.clone(), shutdown,
@@ -13196,6 +13255,7 @@ async fn run_async(
                     max_reply_tokens,
                 ),
                 rate_gate: rate_gate.clone(),
+                operator: operator_stores.clone(),
             };
             aivyx_slack::run_slack_session(
                 "aivyx-slack",
@@ -13325,9 +13385,7 @@ async fn run_async(
                     // fs.write/fs.delete/git.commit gate.
                     confirm_integration_writes,
                     conversation_seeder: None,
-                    secrets: Some((Arc::clone(&user_secrets), secret_catalog.clone())),
-                    field_notes: Some((Arc::clone(&citation_log), notes_catalog.clone())),
-                    playbooks: Some(Arc::clone(&playbook_host)),
+                    operator: operator_stores.clone(),
                 };
                 let agent = aivyx_channel::build_agent_stack(
                     Arc::clone(&provider),
@@ -15777,6 +15835,18 @@ mod tests {
         assert_eq!(parsed.mcp_servers[0].name, "github");
         assert_eq!(parsed.mcp_servers[0].command, "npx");
         assert!(parsed.mcp_servers[0].args.is_empty());
+    }
+
+    #[test]
+    fn two_mcp_servers_cannot_share_a_name() {
+        for args in [
+            ["--mcp", "a:one", "--mcp", "a:two"],
+            ["--mcp", "a:one", "--mcp-sse", "a:http://h/sse"],
+            ["--mcp-sse", "a:http://h/sse", "--mcp-sse", "a:http://i/sse"],
+        ] {
+            let err = parse_cli_args_from(&argv(&args)).expect_err("one of them would be hidden");
+            assert!(err.contains("two MCP servers are named `a`"), "{err}");
+        }
     }
 
     #[test]
