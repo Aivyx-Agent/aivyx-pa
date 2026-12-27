@@ -3,8 +3,7 @@
 //! v1 shells out to the standard `xdotool` for window enumeration / focus /
 //! input, and a screenshot CLI for captures. The **argv builders and output
 //! parsers are pure** so they unit-test without a display (the dogfood rig and
-//! CI are headless); the `run_*` functions are the thin impure layer that
-//! actually spawns the commands.
+//! CI are headless); [`Desktop`] is the thin layer that runs the commands.
 //!
 //! ## Platform reality
 //! `xdotool` drives X11 and **Xwayland** windows. Native Wayland windows are
@@ -12,7 +11,10 @@
 //! limitation (see `docs/APPLICATIONS.md`). The tools surface a clear error
 //! rather than silently doing nothing when `xdotool` is missing.
 
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use serde::Serialize;
 use tokio::process::Command;
@@ -65,7 +67,7 @@ pub fn key_argv(combo: &str) -> Result<Vec<String>, String> {
 
 /// `xdotool` argv for a mouse click at `(x, y)`. `button`: 1=left, 2=middle,
 /// 3=right.
-pub fn click_argv(x: i64, y: i64, button: u8) -> Result<Vec<String>, String> {
+pub fn click_argv(x: i64, y: i64, button: i64) -> Result<Vec<String>, String> {
     if !(1..=3).contains(&button) {
         return Err(format!(
             "button must be 1 (left), 2 (middle), or 3 (right), got {button}"
@@ -116,117 +118,261 @@ pub fn parse_window_ids(stdout: &str) -> Vec<String> {
         .collect()
 }
 
-// ---- impure runners -----------------------------------------------------
+// ---- running the programs ----------------------------------------------
 
-/// Run `xdotool` with `args`, returning trimmed stdout. A missing binary is
-/// mapped to an actionable install hint.
-pub async fn run_xdotool(args: &[String]) -> Result<String, String> {
-    let out = Command::new("xdotool")
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                "`xdotool` is not installed — it is required for the \
+/// How long a command may take: a window that never comes to the front would
+/// keep `windowactivate --sync` waiting for ever.
+const TIME_LIMIT: Duration = Duration::from_secs(10);
+/// Added for each typed character; `xdotool type` takes 12 ms for one.
+const TIME_PER_CHARACTER: Duration = Duration::from_millis(50);
+
+/// The longest side of the picture of a screenshot the model sees, in pixels:
+/// enough to read a window by.
+const PREVIEW_EDGE: u32 = 1280;
+
+/// How many screenshots are kept.
+const KEPT_SHOTS: usize = 20;
+const SHOT_PREFIX: &str = "screenshot-";
+
+/// Screenshot programs tried in order (the whole screen, to a file): Wayland
+/// (`grim`), then X11.
+pub const SCREENSHOT_TOOLS: &[(&str, &[&str])] =
+    &[("grim", &[]), ("maim", &[]), ("scrot", &[]), ("import", &["-window", "root"])];
+
+/// The operator's desktop, reached through the programs above.
+pub struct Desktop {
+    /// Where screenshots are kept.
+    shots: PathBuf,
+    /// Another `PATH` for the programs (tests put stand-ins there).
+    search_path: Option<OsString>,
+}
+
+/// One captured screen.
+pub struct Screenshot {
+    pub path: PathBuf,
+    pub tool: &'static str,
+    pub width: u32,
+    pub height: u32,
+    /// A JPEG for the model, `scale` times smaller than the screen.
+    pub preview: Vec<u8>,
+    pub scale: f64,
+}
+
+enum RunError {
+    Missing,
+    Failed(String),
+}
+
+impl Desktop {
+    pub fn new(shots: PathBuf) -> Self {
+        Self { shots, search_path: None }
+    }
+
+    pub fn with_search_path(mut self, path: impl Into<OsString>) -> Self {
+        self.search_path = Some(path.into());
+        self
+    }
+
+    async fn run(
+        &self,
+        program: &str,
+        args: &[OsString],
+        limit: Duration,
+    ) -> Result<std::process::Output, RunError> {
+        let mut command = Command::new(program);
+        command.args(args).stdin(Stdio::null()).kill_on_drop(true);
+        if let Some(path) = &self.search_path {
+            command.env("PATH", path);
+        }
+        match tokio::time::timeout(limit, command.output()).await {
+            Ok(Ok(output)) => Ok(output),
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Err(RunError::Missing),
+            Ok(Err(e)) => Err(RunError::Failed(format!("{program}: {e}"))),
+            Err(_) => Err(RunError::Failed(format!(
+                "{program} didn't finish within {} seconds and was stopped",
+                limit.as_secs()
+            ))),
+        }
+    }
+
+    /// Run `xdotool` with `args`: its trimmed output, or `None` when it failed
+    /// without a word, which is how `search` says that nothing matched.
+    async fn ask(&self, args: &[String]) -> Result<Option<String>, String> {
+        let typed = match args.first().map(String::as_str) {
+            Some("type") => args.last().map_or(0, |text| text.chars().count()),
+            _ => 0,
+        };
+        let limit = TIME_LIMIT + TIME_PER_CHARACTER * u32::try_from(typed).unwrap_or(u32::MAX / 100);
+        let argv: Vec<OsString> = args.iter().map(Into::into).collect();
+        let output = self.run("xdotool", &argv, limit).await.map_err(|e| match e {
+            RunError::Failed(e) => e,
+            RunError::Missing => "`xdotool` is not installed — it is required for the \
                  applications tool process on Linux/X11 (install it via your \
                  package manager, e.g. `pacman -S xdotool` / `apt install \
                  xdotool`)"
-                    .to_string()
-            } else {
-                format!("failed to run xdotool: {e}")
-            }
+                .to_string(),
         })?;
-    if !out.status.success() {
-        return Err(format!(
-            "xdotool {} failed: {}",
-            args.first().map(String::as_str).unwrap_or(""),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        if output.status.success() {
+            return Ok(Some(String::from_utf8_lossy(&output.stdout).trim().to_string()));
+        }
+        let error = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if error.contains("DISPLAY") || error.contains("open display") {
+            return Err(format!(
+                "PA can't reach the screen: it was started outside the desktop session. The \
+                 operator can restart PA from a terminal on the desktop, or run `systemctl \
+                 --user import-environment DISPLAY XAUTHORITY WAYLAND_DISPLAY` there and restart \
+                 the service. ({error})"
+            ));
+        }
+        if error.is_empty() {
+            return Ok(None);
+        }
+        Err(format!("xdotool {} failed: {error}", args.first().map_or("", String::as_str)))
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
 
-/// Enumerate visible windows with titles + the active flag. N+1 xdotool calls
-/// (one search + one name lookup per window) — fine for a desktop's handful of
-/// windows. Windows whose name lookup fails (just closed) are skipped.
-pub async fn list_windows() -> Result<Vec<Window>, String> {
-    let ids = parse_window_ids(
-        &run_xdotool(&[
-            "search".into(),
-            "--onlyvisible".into(),
-            "--name".into(),
-            ".+".into(),
-        ])
-        .await?,
-    );
-    // Best-effort active id; an empty desktop has none.
-    let active = run_xdotool(&["getactivewindow".into()])
-        .await
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    let mut windows = Vec::with_capacity(ids.len());
-    for id in ids {
-        if let Ok(title) =
-            run_xdotool(&["getwindowname".into(), id.clone()]).await
-        {
-            let active = active.as_deref() == Some(id.as_str());
-            windows.push(Window { id, title, active });
+    /// Run `xdotool` with `args`, for what it does.
+    pub async fn act(&self, args: &[String]) -> Result<(), String> {
+        match self.ask(args).await? {
+            Some(_) => Ok(()),
+            None => Err(format!("xdotool {} failed", args.first().map_or("", String::as_str))),
         }
     }
-    Ok(windows)
-}
 
-/// Screenshot CLIs tried in order (full-screen capture to a file). The first
-/// one present on the system wins. Covers Wayland (`grim`) and X11
-/// (`maim`/`scrot`/ImageMagick `import`).
-pub const SCREENSHOT_TOOLS: &[(&str, &[&str])] = &[
-    ("grim", &[]),                      // grim <file>
-    ("maim", &[]),                      // maim <file>
-    ("scrot", &[]),                     // scrot <file>
-    ("import", &["-window", "root"]),   // import -window root <file>
-];
-
-/// Capture a full-screen screenshot to `out_path` using the first available
-/// tool. Returns the tool that succeeded. Errors (with an install hint) when
-/// none is present.
-pub async fn capture_screenshot(out_path: &std::path::Path) -> Result<String, String> {
-    let mut last_err = String::new();
-    for (cmd, fixed) in SCREENSHOT_TOOLS {
-        let mut args: Vec<std::ffi::OsString> =
-            fixed.iter().map(Into::into).collect();
-        args.push(out_path.as_os_str().to_owned());
-        match Command::new(cmd)
-            .args(&args)
-            .stdin(Stdio::null())
-            .output()
-            .await
-        {
-            Ok(o) if o.status.success() && out_path.exists() => {
-                return Ok((*cmd).to_string());
+    /// The visible windows with their titles. One search and one question per
+    /// window — fine for a desktop's handful. A window that closed meanwhile is
+    /// left out.
+    pub async fn windows(&self) -> Result<Vec<Window>, String> {
+        let search = ["search", "--onlyvisible", "--name", ".+"].map(String::from);
+        let ids = parse_window_ids(&self.ask(&search).await?.unwrap_or_default());
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        // An empty desktop has no active window.
+        let active = self.ask(&["getactivewindow".into()]).await.ok().flatten();
+        let mut windows = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Ok(Some(title)) = self.ask(&["getwindowname".into(), id.clone()]).await {
+                let active = active.as_deref() == Some(id.as_str());
+                windows.push(Window { id, title, active });
             }
-            Ok(o) => {
-                last_err = format!(
-                    "{cmd} failed: {}",
+        }
+        Ok(windows)
+    }
+
+    /// Capture the whole screen with the first program that can.
+    pub async fn screenshot(&self) -> Result<Screenshot, String> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        // The time first, so the names sort by age.
+        let path = self.shots.join(format!("{SHOT_PREFIX}{stamp:020}.png"));
+        // Only the operator may look at pictures of their screen. The file is
+        // there first, so the program fills it instead of making its own.
+        prepare(&self.shots, &path)
+            .map_err(|e| format!("couldn't make {}: {e}", path.display()))?;
+        let found = self.capture(&path).await;
+        let shot = match found {
+            Ok(tool) => {
+                let file = path.clone();
+                tokio::task::spawn_blocking(move || read_shot(file, tool))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|shot| shot)
+            }
+            Err(e) => Err(e),
+        };
+        if shot.is_err() {
+            let _ = std::fs::remove_file(&path);
+        }
+        forget_old_shots(&self.shots);
+        shot
+    }
+
+    async fn capture(&self, path: &Path) -> Result<&'static str, String> {
+        let mut errors = Vec::new();
+        for (program, fixed) in SCREENSHOT_TOOLS {
+            let mut args: Vec<OsString> = fixed.iter().map(Into::into).collect();
+            if *program == "scrot" {
+                // Else it makes a second file beside the one that is there.
+                args.push("--overwrite".into());
+            }
+            args.push(path.as_os_str().to_owned());
+            match self.run(program, &args, TIME_LIMIT).await {
+                Ok(o) if o.status.success() => return Ok(program),
+                Ok(o) => errors.push(format!(
+                    "{program}: {}",
                     String::from_utf8_lossy(&o.stderr).trim()
-                );
+                )),
+                Err(RunError::Missing) => {}
+                Err(RunError::Failed(e)) => errors.push(e),
             }
-            // NotFound → try the next tool.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => last_err = format!("{cmd}: {e}"),
         }
-    }
-    Err(format!(
-        "no screenshot tool available (tried grim / maim / scrot / import) — \
-         install one (e.g. `grim` on Wayland, `maim` or `scrot` on X11).{}",
-        if last_err.is_empty() {
-            String::new()
+        Err(if errors.is_empty() {
+            "no screenshot program found (tried grim, maim, scrot and import) — install one \
+             (e.g. `grim` on Wayland, `maim` or `scrot` on X11)"
+                .to_string()
         } else {
-            format!(" Last error: {last_err}")
-        }
-    ))
+            format!("the screen couldn't be captured. {}", errors.join("; "))
+        })
+    }
+}
+
+fn prepare(folder: &Path, file: &Path) -> std::io::Result<()> {
+    let mut dir = std::fs::DirBuilder::new();
+    let mut open = std::fs::OpenOptions::new();
+    dir.recursive(true);
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
+        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    }
+    dir.create(folder)?;
+    open.open(file).map(drop)
+}
+
+fn read_shot(path: PathBuf, tool: &'static str) -> Result<Screenshot, String> {
+    let unreadable = |e: &dyn std::fmt::Display| format!("{tool} made no readable picture: {e}");
+    let screen = image::ImageReader::open(&path)
+        .map_err(|e| unreadable(&e))?
+        .with_guessed_format()
+        .map_err(|e| unreadable(&e))?
+        .decode()
+        .map_err(|e| unreadable(&e))?;
+    let (width, height) = (screen.width(), screen.height());
+    let small = if width.max(height) > PREVIEW_EDGE {
+        screen.resize(PREVIEW_EDGE, PREVIEW_EDGE, image::imageops::FilterType::Triangle)
+    } else {
+        screen
+    };
+    let scale = f64::from(width) / f64::from(small.width());
+    let mut preview = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut preview, 80)
+        .encode_image(&small.to_rgb8())
+        .map_err(|e| unreadable(&e))?;
+    Ok(Screenshot { path, tool, width, height, preview, scale })
+}
+
+/// Pictures of someone's screen shouldn't pile up: the newest
+/// [`KEPT_SHOTS`] stay. Only files named as this program names them.
+fn forget_old_shots(folder: &Path) {
+    let Ok(files) = std::fs::read_dir(folder) else { return };
+    let mut shots: Vec<PathBuf> = files
+        .flatten()
+        .filter(|f| {
+            let name = f.file_name();
+            let digits = name
+                .to_str()
+                .and_then(|n| n.strip_prefix(SHOT_PREFIX))
+                .and_then(|n| n.strip_suffix(".png"));
+            digits.is_some_and(|d| d.len() >= 20 && d.chars().all(|c| c.is_ascii_digit()))
+        })
+        .map(|f| f.path())
+        .collect();
+    shots.sort();
+    for old in shots.iter().rev().skip(KEPT_SHOTS) {
+        let _ = std::fs::remove_file(old);
+    }
 }
 
 #[cfg(test)]

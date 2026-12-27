@@ -23,6 +23,20 @@ This synthesizes the `aivyx-apps` tool process (run **unsandboxed** on purpose �
 GUI control needs the host display) and grants the default agent the `app.*`
 scopes. Restart the daemon after changing it.
 
+The releases, the `.deb` and the Docker image don't include `aivyx-apps`. Build it
+from the source of your version:
+
+```sh
+cargo install --locked --path crates/aivyx-apps
+```
+
+PA passes its own display settings (`DISPLAY`, `XAUTHORITY`, `WAYLAND_DISPLAY`,
+`XDG_RUNTIME_DIR`) to this program and to no other. So PA itself has to know your
+desktop session: start it from a terminal on the desktop, or, for a background
+service that starts before you log in, run
+`systemctl --user import-environment DISPLAY XAUTHORITY WAYLAND_DISPLAY` there and
+restart the service.
+
 ### Required host tools (Linux)
 
 v1 shells out to standard Linux utilities (no extra Rust dependencies):
@@ -39,11 +53,11 @@ A missing tool produces a clear install hint at call time, not a crash.
 | Tool | Scope | Notes |
 |---|---|---|
 | `app.list` | `app.read` | `{windows: [{id, title, active}]}` — `id` feeds `app.focus` |
-| `app.screenshot` | `app.read` | full-screen PNG → `{path, tool}`; interpret with a vision model |
+| `app.screenshot` | `app.read` | the whole screen → `{path, tool, width, height, preview_scale}`, and a smaller picture (1280 px) for a model that can see images; the newest 20 are kept, for you alone, in `~/.aivyx-pa/tool-processes/applications/screenshots` |
 | `app.focus` | `app.control` | raise/focus a window (reversible) |
-| `app.type` | `app.input` | type literal text into the focused window — **confirm-first** |
+| `app.type` | `app.input` | type literal text into the focused window; a line break presses Return — **confirm-first** |
 | `app.key` | `app.input` | send a key/chord (`"ctrl+s"`, `"Return"`) — **confirm-first** |
-| `app.click` | `app.input` | click at `(x, y)` — **confirm-first** |
+| `app.click` | `app.input` | click at `(x, y)` in screen pixels (a position in the picture × `preview_scale`) — **confirm-first** |
 
 ## Trust model
 

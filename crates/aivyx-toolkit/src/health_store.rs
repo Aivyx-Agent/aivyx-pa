@@ -65,6 +65,8 @@ use thiserror::Error;
 use tokio::fs;
 use tokio::sync::Mutex;
 
+use crate::secure_io::{create_dir_all_secure, with_tmp_suffix, write_secure};
+
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
 /// Maximum number of state transitions kept in the ring
@@ -167,7 +169,7 @@ struct StoredHealth {
     recent_transitions: Vec<Transition>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct HealthStoreState {
     watchers: Vec<Watcher>,
     states: HashMap<String, WatcherState>,
@@ -238,9 +240,12 @@ impl HealthStore {
             interval_secs,
             expect_status,
         };
-        guard.watchers.push(watcher.clone());
-        guard.states.insert(name, WatcherState::default());
-        save_to_disk(&self.path, &guard).await?;
+        let mut next = guard.clone();
+        next.watchers.push(watcher.clone());
+        next.states.insert(name, WatcherState::default());
+        // Saved first: a change that couldn't be saved didn't happen.
+        save_to_disk(&self.path, &next).await?;
+        *guard = next;
         Ok(watcher)
     }
 
@@ -263,9 +268,11 @@ impl HealthStore {
         let pos = guard.watchers.iter().position(|w| w.name == name);
         match pos {
             Some(idx) => {
-                guard.watchers.remove(idx);
-                guard.states.remove(name);
-                save_to_disk(&self.path, &guard).await?;
+                let mut next = guard.clone();
+                next.watchers.remove(idx);
+                next.states.remove(name);
+                save_to_disk(&self.path, &next).await?;
+                *guard = next;
                 Ok(RemoveOutcome {
                     name: name.to_string(),
                     was_already_removed: false,
@@ -387,6 +394,10 @@ impl HealthStore {
         now: DateTime<Utc>,
     ) -> Result<Option<Transition>, HealthStoreError> {
         let mut guard = self.inner.lock().await;
+        // Removed while it was being checked.
+        if !guard.watchers.iter().any(|w| w.name == watcher_name) {
+            return Ok(None);
+        }
         let prev_state = guard.states.get(watcher_name).cloned();
         let prev_ok = prev_state.as_ref().map(|s| s.last_ok);
         let had_prior_check = prev_state
@@ -421,7 +432,11 @@ impl HealthStore {
             }
         }
 
-        save_to_disk(&self.path, &guard).await?;
+        // Kept in memory also when it can't be saved: else the page would be
+        // due again at once, and asked every second. The alert goes out too.
+        if let Err(e) = save_to_disk(&self.path, &guard).await {
+            eprintln!("aivyx-toolkit: health check not saved: {e}");
+        }
         Ok(fired)
     }
 }
@@ -498,44 +513,6 @@ async fn save_to_disk(
             source,
         })?;
     Ok(())
-}
-
-fn with_tmp_suffix(path: &Path) -> PathBuf {
-    let mut s = path.as_os_str().to_owned();
-    s.push(".tmp");
-    PathBuf::from(s)
-}
-
-async fn create_dir_all_secure(dir: &Path) -> io::Result<()> {
-    fs::create_dir_all(dir).await?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o700);
-        fs::set_permissions(dir, perms).await?;
-    }
-    Ok(())
-}
-
-async fn write_secure(path: &Path, body: &[u8]) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use tokio::io::AsyncWriteExt;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .await?;
-        file.write_all(body).await?;
-        file.sync_all().await?;
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, body).await
-    }
 }
 
 #[cfg(test)]

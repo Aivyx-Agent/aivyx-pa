@@ -46,8 +46,6 @@ use aivyx_instance::InstancePaths;
 pub enum ConfigFileError {
     #[error("config file I/O failed at {path:?}: {source}")]
     Io { path: PathBuf, source: io::Error },
-    #[error("config file at {path:?} not found — create it with operator's tool API keys (see `aivyx-toolkit help`)")]
-    NotFound { path: PathBuf },
     #[error("config file at {path:?} failed to parse as TOML: {reason}")]
     Parse { path: PathBuf, reason: String },
     #[error("$HOME is unset; cannot resolve default config path")]
@@ -117,15 +115,12 @@ pub fn default_state_dir() -> Result<PathBuf, ConfigFileError> {
 }
 
 /// Load the toolkit config from disk. Surfaces a distinct
-/// `NotFound` error so callers can print actionable guidance.
+/// (no file: the defaults.)
 pub fn load_config(path: &Path) -> Result<ToolkitConfig, ConfigFileError> {
     let body = match std::fs::read_to_string(path) {
         Ok(s) => s,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Err(ConfigFileError::NotFound {
-                path: path.to_path_buf(),
-            });
-        }
+        // Only `web.search` needs a setting; the rest works without the file.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ToolkitConfig::default()),
         Err(e) => {
             return Err(ConfigFileError::Io {
                 path: path.to_path_buf(),
@@ -193,17 +188,6 @@ mod tests {
         std::fs::write(&path, "").unwrap();
         let cfg = load_config(&path).expect("load");
         assert!(cfg.brave_search.is_none());
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn load_config_surfaces_not_found_distinctly() {
-        let dir = scratch_dir();
-        let path = dir.join("missing.toml");
-        match load_config(&path) {
-            Err(ConfigFileError::NotFound { .. }) => {}
-            other => panic!("expected NotFound; got {other:?}"),
-        }
         std::fs::remove_dir_all(&dir).ok();
     }
 

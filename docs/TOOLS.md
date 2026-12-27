@@ -63,9 +63,9 @@ reach): they only parse/produce bytes the agent could already `fs.read` /
 
 | Tool | Scope | Min tier | Notes |
 |---|---|---|---|
-| `data.csv` | `fs.read` | Trusted | read a CSV/TSV file into `{headers, rows, …}` (SH.1) |
-| `data.xlsx` | `fs.read` | Trusted | read an .xlsx sheet into `{sheet, sheet_names, headers, rows, …}` (SH.2, `calamine`) |
-| `data.pdf` | `fs.read` | Trusted | extract a PDF's text layer into `{text, pages, …}` (SH.3, `pdf-extract`; no OCR) |
+| `data.csv` | `fs.read` | Trusted | read a CSV/TSV file into `{headers, rows, …}`; separator and encoding are recognised, `skip_rows` pages through long files (SH.1) |
+| `data.xlsx` | `fs.read` | Trusted | read an .xlsx sheet into `{sheet, sheet_names, headers, rows, …}`, dates as ISO text, `skip_rows` for long sheets (SH.2, `calamine`) |
+| `data.pdf` | `fs.read` | Trusted | extract a PDF's text layer into `{text, pages, …}`, or only `first_page`–`last_page` (SH.3, `pdf-extract`; no OCR) |
 | `data.xlsx.write` | `fs.write` | Trusted | write `rows` (+ optional `headers`) into a new .xlsx spreadsheet (SH.6, `rust_xlsxwriter`) |
 | `data.pdf.write` | `fs.write` | Trusted | lay `text` out into a new PDF, single font, auto-wrap + pagination (SH.6, `lopdf`; no rich formatting) |
 
@@ -344,9 +344,10 @@ Through the operator's own signal-cli daemon; set up with `aivyx-pa connect sign
 |---|---|---|---|
 | `web.search` | `web.search` | Trusted | Brave Search |
 | `task.create` / `task.list` / `task.complete` / `task.delete` | `task.write`, `task.read` | Trusted | lightweight task list |
-| `health.check.add` / `health.check.list` / `recent_changes` | `health.write`, `health.read` | Trusted | personal health-check log |
-| `budget.record` / `budget.summary` | `budget.write`, `budget.read` | Trusted | personal budget tracking |
-| `calc.eval` | `calc.eval` | SemiTrusted | exact arithmetic evaluator (Chapter Abacus — pure compute, no I/O, so reachable below Trusted) |
+| `health.check.add` / `list` / `recent_changes` / `remove` | `health.write`, `health.read` | Trusted | watches web pages and services; private addresses follow `[access]`, as for `web.fetch` |
+| `budget.record` / `update` / `delete` | `budget.write` | Trusted | personal budget entries |
+| `budget.list` / `summary` / `trend` / `categories` | `budget.read` | Trusted | entries with their ids, totals, month over month |
+| `calc.eval` | `calc.eval` | SemiTrusted | arithmetic evaluator, to 15 digits (Chapter Abacus — pure compute, no I/O, so reachable below Trusted) |
 | `convert.units` / `convert.time` | `convert.units` | SemiTrusted | unit conversion (length/mass/temp/volume/digital) + IANA-timezone conversion (Chapter Abacus — pure compute; one group base) |
 | `date.diff` / `date.add` | `date.compute` | SemiTrusted | calendar-correct date arithmetic (signed span; add/subtract a duration) — Chapter Abacus; a missing date defaults to now |
 
@@ -362,13 +363,13 @@ Through the operator's own signal-cli daemon; set up with `aivyx-pa connect sign
 
 Opt-in via `[applications]`; default off. Lets the agent use the GUI apps already
 open on the operator's own machine. Linux/X11 (+ Xwayland) first; Wayland-native
-windows are a documented limitation. Both bases are Trusted-only and the
-`app.control` input tools are confirm-first (see `docs/APPLICATIONS.md`).
+windows are a documented limitation. All three bases are Trusted-only and the
+`app.input` tools are confirm-first (see `docs/APPLICATIONS.md`).
 
 | Tool | Scope | Min tier | Notes |
 |---|---|---|---|
 | `app.list` | `app.read` | Trusted | enumerate open windows (id/title/active) |
-| `app.screenshot` | `app.read` | Trusted | capture the screen (a vision model interprets it) |
+| `app.screenshot` | `app.read` | Trusted | capture the screen and show a smaller picture of it to a model that can see images |
 | `app.focus` | `app.control` | Trusted | raise/focus a window (reversible) |
 | `app.type` / `app.key` / `app.click` | `app.input` | Trusted | inject input — **confirm-first** (irreversible) |
 

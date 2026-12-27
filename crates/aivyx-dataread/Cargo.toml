@@ -32,7 +32,23 @@ csv = "1"
 # XLSX spreadsheet parsing (Chapter Sheaf SH.2). MIT — permissive,
 # clears deny.toml. Reads the binary zip+XML format `fs.read` cannot
 # expose; parsed in-memory from the sandbox-read bytes (no temp files).
-calamine = "0.39"
+calamine = { version = "0.39", features = ["chrono"] }
+
+# The zip container under .xlsx: measured before calamine unpacks it, in the
+# version and with the features calamine itself uses.
+zip = { version = "9.1", default-features = false, features = ["deflate"] }
+
+# The same check for the packed parts of a PDF.
+flate2 = "1"
+memchr = "2"
+
+# Dates in spreadsheets, and text files that aren't UTF-8.
+chrono = { workspace = true }
+encoding_rs = "0.8"
+# A letter typed as letter + accent, joined for the PDF font.
+unicode-normalization = "0.1"
+# Parsing runs off the async threads, with a time limit.
+tokio = { workspace = true, features = ["rt", "time"] }
 
 # PDF text extraction (Chapter Sheaf SH.3). MIT; brings `lopdf` (also
 # used directly for the page count, and now for `data.pdf.write`'s
@@ -53,6 +69,7 @@ rust_xlsxwriter = "0.101"
 [dev-dependencies]
 # Drives the in-process readers' async `execute()` in the live-verify.
 tokio = { workspace = true, features = ["rt", "macros"] }
+aivyx-tool = { path = "../aivyx-tool", features = ["test-support"] }
 
 [package.metadata.dist]
 dist = false

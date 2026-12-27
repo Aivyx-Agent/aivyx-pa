@@ -64,7 +64,7 @@ pub enum TaskStoreError {
     },
     #[error("task with id {0:?} not found")]
     NotFound(String),
-    #[error("`due_date` value {0:?} is not RFC 3339 / ISO 8601 — must look like `2026-06-01T12:00:00Z`")]
+    #[error("`due_date` value {0:?} is not a date — must look like `2026-06-01`, `2026-06-01T12:00` or `2026-06-01T12:00:00Z`")]
     BadDueDate(String),
 }
 
@@ -173,8 +173,9 @@ impl TaskStore {
             completion_note: None,
         };
         let mut guard = self.tasks.lock().await;
-        guard.push(task.clone());
-        save_to_disk(&self.path, &guard).await?;
+        let mut tasks = guard.clone();
+        tasks.push(task.clone());
+        self.save(&mut guard, tasks).await?;
         Ok(task)
     }
 
@@ -187,16 +188,22 @@ impl TaskStore {
         limit: usize,
     ) -> (Vec<Task>, usize) {
         let guard = self.tasks.lock().await;
-        let total_count = guard
+        let mut filtered: Vec<Task> = guard
             .iter()
             .filter(|t| filter.map(|f| t.status == f).unwrap_or(true))
-            .count();
-        let filtered: Vec<Task> = guard
-            .iter()
-            .filter(|t| filter.map(|f| t.status == f).unwrap_or(true))
-            .take(limit)
             .cloned()
             .collect();
+        let total_count = filtered.len();
+        // Open before done; the next due first, then those without a date in
+        // the order they were made; of the done, the latest first.
+        filtered.sort_by_key(|t| {
+            (
+                t.completed_at.map(std::cmp::Reverse),
+                t.due_date.is_none(),
+                t.due_date,
+            )
+        });
+        filtered.truncate(limit);
         (filtered, total_count)
     }
 
@@ -215,12 +222,17 @@ impl TaskStore {
             .iter()
             .position(|t| t.id == id)
             .ok_or_else(|| TaskStoreError::NotFound(id.to_string()))?;
-        let task = &mut guard[pos];
+        if guard[pos].status == TaskStatus::Complete {
+            // Done before: when, and the note about it, stand.
+            return Ok(guard[pos].clone());
+        }
+        let mut tasks = guard.clone();
+        let task = &mut tasks[pos];
         task.status = TaskStatus::Complete;
         task.completed_at = Some(now);
         task.completion_note = completion_note;
         let updated = task.clone();
-        save_to_disk(&self.path, &guard).await?;
+        self.save(&mut guard, tasks).await?;
         Ok(updated)
     }
 
@@ -232,9 +244,18 @@ impl TaskStore {
             .iter()
             .position(|t| t.id == id)
             .ok_or_else(|| TaskStoreError::NotFound(id.to_string()))?;
-        guard.remove(pos);
-        save_to_disk(&self.path, &guard).await?;
+        let mut tasks = guard.clone();
+        tasks.remove(pos);
+        self.save(&mut guard, tasks).await?;
         Ok(id.to_string())
+    }
+
+    /// Saves `tasks`, then takes them over: a change that couldn't be saved
+    /// didn't happen, here or on disk.
+    async fn save(&self, current: &mut Vec<Task>, tasks: Vec<Task>) -> Result<(), TaskStoreError> {
+        save_to_disk(&self.path, &tasks).await?;
+        *current = tasks;
+        Ok(())
     }
 }
 
@@ -242,9 +263,7 @@ impl TaskStore {
 /// Public helper so the tool layer can validate inputs at the
 /// parse boundary instead of inside execute().
 pub fn parse_due_date(raw: &str) -> Result<DateTime<Utc>, TaskStoreError> {
-    DateTime::parse_from_rfc3339(raw)
-        .map(|dt| dt.with_timezone(&Utc))
-        .map_err(|_| TaskStoreError::BadDueDate(raw.to_string()))
+    crate::tools::parse_moment(raw).ok_or_else(|| TaskStoreError::BadDueDate(raw.to_string()))
 }
 
 // Phase 144 — the OS-level primitives moved to

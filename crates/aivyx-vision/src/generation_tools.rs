@@ -6,7 +6,7 @@
 //! starts working with zero changes here once a real backend lands. See
 //! `docs/superpowers/specs/2026-09-18-vision-image-3d-adoption-design.md`.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -61,8 +61,8 @@ impl Tool for GenerateImageTool {
          backend. Input: `{prompt: string (required), width?: integer, \
          height?: integer, seed?: integer, style_hint?: string, \
          reference_image?: string, strength?: number, count?: integer}`. `reference_image` \
-         must be a bare filename previously returned by this same tool \
-         (image-to-image) -- arbitrary filesystem paths are rejected; \
+         is an image one of these tools made, by the path it returned \
+         (image-to-image) -- other files are refused; \
          without width/height the result keeps the reference's size. \
          `strength` (0.0-1.0, image-to-image only) is how far the result \
          may move from the reference: low keeps it, high changes more. \
@@ -83,26 +83,23 @@ impl Tool for GenerateImageTool {
             Ok(s) => s,
             Err(e) => return failed(self.id, format!("vision.generate_image: {e}")),
         };
-        let reference_image = match input.get("reference_image").and_then(|v| v.as_str()) {
-            Some(filename) => {
-                match resolve_generated_file(&self.output_dir, "reference_image", filename) {
-                    Ok(path) => Some(path),
-                    Err(e) => return failed(self.id, format!("vision.generate_image: {e}")),
-                }
-            }
-            None => None,
+        let request = || -> Result<(ImageRequest, usize), String> {
+            let req = ImageRequest {
+                prompt,
+                reference_image: optional_image(&self.output_dir, &input, "reference_image")?,
+                width: optional_whole(&input, "width")?,
+                height: optional_whole(&input, "height")?,
+                seed: optional_whole(&input, "seed")?,
+                style_hint: optional_string(&input, "style_hint")?,
+                strength: optional_strength(&input)?,
+                ..Default::default()
+            };
+            Ok((req, optional_whole(&input, "count")?.unwrap_or(1)))
         };
-        let req = ImageRequest {
-            prompt,
-            reference_image,
-            width: optional_u32(&input, "width"),
-            height: optional_u32(&input, "height"),
-            seed: optional_u64(&input, "seed"),
-            style_hint: optional_string(&input, "style_hint"),
-            strength: optional_f32(&input, "strength"),
-            ..Default::default()
+        let (req, count) = match request() {
+            Ok(r) => r,
+            Err(e) => return failed(self.id, format!("vision.generate_image: {e}")),
         };
-        let count = optional_u32(&input, "count").unwrap_or(1) as usize;
         if count != 1 {
             return match generate_variations(self.provider.as_ref(), req, count).await {
                 Err(e) => failed(self.id, format!("vision.generate_image: {e}")),
@@ -188,8 +185,7 @@ impl Tool for UpscaleImageTool {
     fn description(&self) -> &str {
         "Enlarge an image made by vision.generate_image four times with the \
          local backend's upscaler, saving it as a new file. Input: `{image: \
-         string (required)}`, a bare filename previously returned by \
-         vision.generate_image, up to 1 megapixel (for example 1024x1024). \
+         string (required)}`, the path vision.generate_image returned, up to 1 megapixel (for example 1024x1024). \
          Returns `{path: string, backend: string, seed_used: null, warnings: \
          [string]}`. Scope: `vision.generate`."
     }
@@ -260,7 +256,7 @@ impl Tool for GenerateThreeDTool {
          `{prompt: string (required), reference_image?: string, \
          style_hint?: string, seed?: integer}`. Without `reference_image` \
          an image of the object is generated first and kept (its path is \
-         in `warnings`). `reference_image` must be a bare filename \
+         in `warnings`). `reference_image` is a path \
          vision.generate_image returned, showing one whole object on a \
          plain background (a busy background becomes stray fragments). \
          Returns `{path: string, backend: string, seed_used: integer|null, \
@@ -278,20 +274,17 @@ impl Tool for GenerateThreeDTool {
             Ok(s) => s,
             Err(e) => return failed(self.id, format!("vision.generate_3d: {e}")),
         };
-        let reference_image = match input.get("reference_image").and_then(|v| v.as_str()) {
-            Some(filename) => {
-                match resolve_generated_file(&self.output_dir, "reference_image", filename) {
-                    Ok(path) => Some(path),
-                    Err(e) => return failed(self.id, format!("vision.generate_3d: {e}")),
-                }
-            }
-            None => None,
+        let request = || -> Result<ThreeDRequest, String> {
+            Ok(ThreeDRequest {
+                prompt,
+                reference_image: optional_image(&self.output_dir, &input, "reference_image")?,
+                style_hint: optional_string(&input, "style_hint")?,
+                seed: optional_whole(&input, "seed")?,
+            })
         };
-        let req = ThreeDRequest {
-            prompt,
-            reference_image,
-            style_hint: optional_string(&input, "style_hint"),
-            seed: optional_u64(&input, "seed"),
+        let req = match request() {
+            Ok(r) => r,
+            Err(e) => return failed(self.id, format!("vision.generate_3d: {e}")),
         };
         match self.provider.generate_3d(req).await {
             Ok(asset) => ToolOutcome::Completed {
@@ -350,60 +343,79 @@ fn asset_to_json(asset: &GeneratedAsset) -> Value {
     })
 }
 
-fn optional_u32(input: &Value, field: &str) -> Option<u32> {
-    input
-        .get(field)
-        .and_then(|v| v.as_u64())
-        .and_then(|v| u32::try_from(v).ok())
-}
-
-fn optional_u64(input: &Value, field: &str) -> Option<u64> {
-    input.get(field).and_then(|v| v.as_u64())
-}
-
-fn optional_f32(input: &Value, field: &str) -> Option<f32> {
-    input.get(field).and_then(|v| v.as_f64()).map(|v| v as f32)
-}
-
-fn optional_string(input: &Value, field: &str) -> Option<String> {
-    input
-        .get(field)
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-}
-
-/// Resolves a caller-supplied `reference_image` filename against
-/// `output_dir`, rejecting anything that isn't a bare filename that
-/// already exists inside it. This is the load-bearing security check
-/// this tool has -- see the module doc comment and this crate's own
-/// design doc for why: this tool process has no access to the daemon's
-/// fs sandbox, so `reference_image` must never resolve outside
-/// `output_dir`.
-/// A bare filename this tool process generated earlier, resolved inside
-/// `output_dir`; `field` names the input it came from in errors.
-fn resolve_generated_file(
-    output_dir: &Path,
-    field: &str,
-    filename: &str,
-) -> Result<PathBuf, String> {
-    if filename.is_empty() {
-        return Err(format!("{field} must not be empty"));
+/// `field` as a whole number, if it is there. Models write `512.0` too; any
+/// other value is refused, or the picture would quietly not be what was asked.
+fn optional_whole<T: TryFrom<u64>>(input: &Value, field: &str) -> Result<Option<T>, String> {
+    match input.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .or_else(|| v.as_f64().filter(|f| *f >= 0.0 && f.fract() == 0.0).map(|f| f as u64))
+            .and_then(|n| T::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| format!("`{field}` must be a whole number, 0 or more, not {v}")),
     }
-    if filename.contains('/') || filename.contains('\\') || filename == ".." {
-        return Err(format!(
-            "{field} must be a bare filename (no path separators), \
-                 referencing a file this tool itself previously generated"
-        ));
+}
+
+fn optional_strength(input: &Value) -> Result<Option<f32>, String> {
+    match input.get("strength") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .filter(|f| (0.0..=1.0).contains(f))
+            .map(|f| Some(f as f32))
+            .ok_or_else(|| format!("`strength` must be a number from 0 to 1, not {v}")),
     }
-    let canonical_output_dir = std::fs::canonicalize(output_dir)
-        .map_err(|e| format!("cannot canonicalize output_dir {output_dir:?}: {e}"))?;
-    let candidate = output_dir.join(filename);
-    let canonical_candidate = std::fs::canonicalize(&candidate)
-        .map_err(|e| format!("{field} {filename:?} not found in output_dir: {e}"))?;
-    if !canonical_candidate.starts_with(&canonical_output_dir) {
-        return Err(format!("{field} {filename:?} resolved outside output_dir"));
+}
+
+fn optional_string(input: &Value, field: &str) -> Result<Option<String>, String> {
+    match input.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(v) => Err(format!("`{field}` must be a string, not {v}")),
     }
-    Ok(canonical_candidate)
+}
+
+/// The image `field` names, if it is there: see [`resolve_generated_file`].
+fn optional_image(output_dir: &Path, input: &Value, field: &str) -> Result<Option<PathBuf>, String> {
+    optional_string(input, field)?
+        .map(|name| resolve_generated_file(output_dir, field, &name))
+        .transpose()
+}
+
+/// An image these tools made earlier, inside `output_dir`, by its file name or
+/// by the path a tool returned for it. This is the load-bearing security check
+/// of this program: it has no access to the daemon's fs sandbox, so nothing
+/// outside `output_dir` may be read, also not through a link or `..`. `field`
+/// names the input in errors.
+fn resolve_generated_file(output_dir: &Path, field: &str, given: &str) -> Result<PathBuf, String> {
+    let refused = || {
+        format!(
+            "`{field}` must be the path or file name of an image these tools made, \
+             in {}",
+            output_dir.display()
+        )
+    };
+    let given = given.trim();
+    let name = match Path::new(given).parent() {
+        // A bare name.
+        Some(parent) if parent.as_os_str().is_empty() => Path::new(given),
+        Some(parent) if parent == output_dir => {
+            Path::new(Path::new(given).file_name().ok_or_else(refused)?)
+        }
+        _ => return Err(refused()),
+    };
+    if given.contains('\\') || !matches!(name.components().next(), Some(Component::Normal(_))) {
+        return Err(refused());
+    }
+    let folder = std::fs::canonicalize(output_dir)
+        .map_err(|e| format!("cannot open the image folder {}: {e}", output_dir.display()))?;
+    let file = std::fs::canonicalize(folder.join(name))
+        .map_err(|e| format!("`{field}`: no image {name:?} in {}: {e}", output_dir.display()))?;
+    if !file.starts_with(&folder) {
+        return Err(refused());
+    }
+    Ok(file)
 }
 
 fn image_input_schema() -> Value {
@@ -425,9 +437,8 @@ fn image_input_schema() -> Value {
             },
             "reference_image": {
                 "type": "string",
-                "description": "Bare filename (no path separators) of a \
-                                file this tool itself previously \
-                                generated, for image-to-image generation. \
+                "description": "An image these tools made, by the path \
+                                returned, for image-to-image generation. \
                                 Without width/height the result keeps its size."
             },
             "strength": {
@@ -458,7 +469,7 @@ fn upscale_input_schema() -> Value {
             "image": {
                 "type": "string",
                 "minLength": 1,
-                "description": "Bare filename (no path separators) of an \
+                "description": "The path of an \
                                 image vision.generate_image made, up to 1 \
                                 megapixel."
             }
@@ -479,7 +490,7 @@ fn threed_input_schema() -> Value {
             },
             "reference_image": {
                 "type": "string",
-                "description": "Bare filename (no path separators) of an \
+                "description": "The path of an \
                                 image vision.generate_image made, showing one \
                                 whole object on a plain background."
             },
@@ -732,7 +743,7 @@ mod tests {
             .execute(json!({"image": "../secret.png"}), &dummy_context())
             .await;
         match outcome {
-            ToolOutcome::Failed(e) => assert!(e.to_string().contains("bare filename"), "{e}"),
+            ToolOutcome::Failed(e) => assert!(e.to_string().contains("these tools made"), "{e}"),
             other => panic!("expected Failed, got {other:?}"),
         }
     }

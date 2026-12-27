@@ -4514,18 +4514,19 @@ file storage) without architectural additions.
 
 ### Personal Assistant Tool Bundle (Phase 125)
 
-The first Chapter G integration ships **eight tools through
-a single `aivyx-toolkit` binary**:
+The first Chapter G integration ships its tools through
+a single `aivyx-toolkit` binary:
 
 | Category | Tools | Scope |
 |---|---|---|
 | Web search | `web.search` | `web.search` |
 | TODO tracking | `task.create`, `task.list`, `task.complete`, `task.delete` | `task.read` / `task.write` |
 | Health monitoring | `health.check.add`, `health.check.list`, `health.check.recent_changes`, `health.check.remove` (Phase 147) | `health.read` / `health.write` |
-| Budget tracking (Phase 143 + 144 + 149 + 150) | `budget.record`, `budget.summary`, `budget.update`, `budget.delete`, `budget.trend`, `budget.categories` | `budget.read` / `budget.write` |
+| Budget tracking (Phase 143 + 144 + 149 + 150) | `budget.record`, `budget.list`, `budget.summary`, `budget.update`, `budget.delete`, `budget.trend`, `budget.categories` | `budget.read` / `budget.write` |
+| Calculator, units, dates | `calc.eval`, `convert.units`, `convert.time`, `date.diff`, `date.add` | `calc.eval` / `convert.units` / `date.compute` |
 
-All seven scopes ship in `aivyx-capability::CEILING_TRUSTED`
-ONLY by default. SemiTrusted and Untrusted roles get zero
+The scopes of all but the last row ship in
+`aivyx-capability::CEILING_TRUSTED` ONLY by default. SemiTrusted and Untrusted roles get zero
 toolkit scopes by default (same gating as `shell.exec` /
 `notify.send` / `email.*` per Phase 62 Q2(a)). Operators who
 want narrow access from a remote channel grant individual
@@ -4560,8 +4561,7 @@ won't use web search.
 api_key = "BSA-..."
 ```
 
-(The other tools — `task.*` and `health.check.*` — need NO
-external credentials.)
+(The other tools need no credentials and work without this file.)
 
 **3. Register the tool process in `aivyx-pa.toml`:**
 
@@ -4575,7 +4575,7 @@ command = "aivyx-toolkit"
 ```
 
 The daemon spawns `aivyx-toolkit` at startup, performs the
-handshake, and registers all eight tools into the catalog.
+handshake, and registers its tools into the catalog.
 
 **4. Grant the scopes on the role(s) that will use them.**
 
@@ -4622,17 +4622,17 @@ capability_scopes = [
 
 **`web.search`** — `{q, count?}` → `{query, results: [{title, url, description}], result_count}`. Single GET to Brave; results trimmed from Brave's ~40-field-per-result response to the three the LLM needs.
 
-**`task.create`** — `{title, notes?, due_date?}` → `{id, title, status: "open", created_at}`. Due date is RFC 3339 (`2026-06-01T12:00:00Z`).
+**`task.create`** — `{title, notes?, due_date?}` → `{id, title, status: "open", created_at, due_date?}`. The due date is a day (`2026-06-01`), a day and time on this computer's clock (`2026-06-01T12:00`), or RFC 3339 (`2026-06-01T12:00:00Z`).
 
-**`task.list`** — `{status: "open" | "complete" | "all", limit?}` → `{tasks: [...], total_count}`. `total_count` reflects the full filtered set so the LLM can detect truncation.
+**`task.list`** — `{status: "open" | "complete" | "all", limit?}` → `{tasks: [...], total_count}`. Open tasks first, the next due on top. `total_count` reflects the full filtered set so the LLM can detect truncation.
 
 **`task.complete`** — `{id, completion_note?}` → `{id, status: "complete", completed_at}`.
 
 **`task.delete`** — `{id}` → `{id, deleted: true}`.
 
-**`health.check.add`** — `{name, url, interval_secs, expect_status?}` → registered watcher. Interval is 60-86400s; default expect_status is 200.
+**`health.check.add`** — `{name, url, interval_secs, expect_status?}` → registered watcher. Interval is 60-86400s; default expect_status is 200. A server on this machine or your network needs `[access] allow_private_egress = true` in `aivyx-pa.toml`, and an `allow_egress_hosts` list covers watched pages too; redirects are followed under the same rules.
 
-**`health.check.list`** — `{}` → `{watchers: [{name, url, ..., last_check_at?, last_status_code?, last_ok}]}`. Optional fields omitted on just-registered watchers.
+**`health.check.list`** — `{}` → `{watchers: [{name, url, ..., last_check_at?, last_status_code?, last_ok}]}`. `last_ok` is `null` until the first check.
 
 **`health.check.recent_changes`** — `{window_minutes?}` → `{changes: [{watcher_name, transitioned_at, from_ok, to_ok, status_code?}], count}`. Empty `changes` means "all stable in window."
 
@@ -4640,22 +4640,24 @@ capability_scopes = [
 
 #### Budget tracking (Phase 143)
 
-Two tools sharing a JSON-persisted entry store at
+The tools share a JSON-persisted entry store at
 `~/.aivyx-pa/tool-processes/toolkit/budget.json`
 (0600 perms, atomic write-then-rename). Same
 substrate posture as the task store.
 
-**`budget.record`** — `{amount, category, note?}` → `{id, amount, category, note, recorded_at}`. `amount` is unitless f64 (positive = expense, negative = income/refund). `category` is free-text. Scope: `budget.write`.
+**`budget.record`** — `{amount, category, note?, date?}` → `{id, amount, category, note, recorded_at}`. `amount` is unitless f64 (positive = expense, negative = income/refund). `category` is free-text. `date` is for an expense of another day (`2026-06-01`). Scope: `budget.write`.
 
-**`budget.summary`** — `{period?, since?, until?}` → `{period, since, until, total, entry_count, by_category: [{category, total, count}]}`. `period` is one of `today` / `this_week` (default; ISO week Monday-Sunday) / `this_month` (calendar month) / `this_year` (calendar year) / `all_time`. Explicit `since` / `until` (RFC 3339) override the period bounds — use these for rolling windows like "last 7 days". `by_category` sorted descending by total, ties broken alphabetically. Scope: `budget.read`.
+**`budget.list`** — `{period?, since?, until?, category?, limit?}` → `{entries: [{id, amount, category, note, recorded_at}], entry_count}`, newest first (default: this month, 50 entries). This is where the ids for `budget.update` and `budget.delete` come from. Scope: `budget.read`.
+
+**`budget.summary`** — `{period?, since?, until?}` → `{period, since, until, total, entry_count, by_category: [{category, total, count}]}`. `period` is one of `today` / `this_week` (default; ISO week Monday-Sunday) / `this_month` (calendar month) / `this_year` (calendar year) / `all_time`. Days, weeks, months and years begin at midnight on this computer's clock. Explicit `since` / `until` (a date or RFC 3339) override the period bounds — use these for rolling windows like "last 7 days". `by_category` sorted descending by total, ties broken alphabetically. Scope: `budget.read`.
 
 Example operator prompt: "Lunch was twelve dollars, food category." → agent calls `budget.record {amount: 12.00, category: "food", note: "lunch"}`. Then: "How much did I spend this week?" → agent calls `budget.summary {period: "this_week"}` and paraphrases the result.
 
-**`budget.update`** (Phase 144) — `{id, amount?, category?, note?}` → updated entry. Partial update: only the fields you supply change. For `note`, JSON `null` explicitly clears the note; omitting the key leaves it unchanged (standard JSON-PATCH semantics). Errors if the id doesn't match an existing entry. Scope: `budget.write`.
+**`budget.update`** (Phase 144) — `{id, amount?, category?, note?, date?}` → updated entry. Partial update: only the fields you supply change. For `note`, JSON `null` explicitly clears the note; omitting the key leaves it unchanged (standard JSON-PATCH semantics). Errors if the id doesn't match an existing entry. Scope: `budget.write`.
 
 **`budget.delete`** (Phase 144) — `{id}` → `{id, was_already_deleted}`. Idempotent — deleting a missing id succeeds with `was_already_deleted: true` rather than erroring. Same posture as `calendar.delete_event`. Scope: `budget.write`.
 
-Example: "Actually that lunch was fifteen, not twelve." → agent calls `budget.update {id: "<entry-id-from-record-output>", amount: 15.00}`. Or: "Delete that snacks entry from yesterday." → agent calls `budget.summary` to find it, then `budget.delete {id: ...}`.
+Example: "Actually that lunch was fifteen, not twelve." → agent calls `budget.update {id: "<entry-id-from-record-output>", amount: 15.00}`. Or: "Delete that snacks entry from yesterday." → agent calls `budget.list` to find it, then `budget.delete {id: ...}`.
 
 **`budget.trend`** (Phase 149) — `{months_back?, category?}` → `{months: [{month, total, entry_count, delta_vs_prior, pct_change_vs_prior}], category, months_back}`. Returns one bucket per calendar month, oldest-first, ending with the current month-in-progress. `months_back` defaults to 6, capped at 36 (three years). Optional `category` filter scopes all buckets to one category. `delta_vs_prior` and `pct_change_vs_prior` are `null` for the first month (no prior to compare against) AND when the prior month's total was zero (clean `null` rather than infinity). Calendar months — `months_back: 6` from June returns Jan-June, not the last 180 days. Scope: `budget.read`.
 
@@ -4705,6 +4707,7 @@ All toolkit data lives under `~/.aivyx-pa/tool-processes/toolkit/`:
 | `config.toml` | operator (write) | Brave API key — 0600 recommended |
 | `tasks.json` | tool process (read/write) | TODO content — 0600 auto |
 | `health.json` | tool process (read/write) | Watcher URLs + state — 0600 auto |
+| `budget.json` | tool process (read/write) | Budget entries — 0600 auto |
 
 All files use the same atomic write-then-rename pattern as
 Gmail's token file (Phase 123). Operators backing up Aivyx PA
@@ -4718,7 +4721,7 @@ state should include this directory.
   unit, or use an absolute `aivyx-toolkit` invocation in
   the `command` field with an explicit `HOME=` env var.
 
-- **`web.search` returns "401" or "missing API key".** Your
+- **`web.search` says no key is set, or returns "401".** Your
   `[brave_search].api_key` is missing or wrong. Check
   `~/.aivyx-pa/tool-processes/toolkit/config.toml`; regenerate
   the key at the Brave dashboard if needed.
@@ -4730,15 +4733,10 @@ state should include this directory.
   failed to open health store: ...` would be the message.
 
 - **`health.check.add` rejects URL.** Must start with
-  `http://` or `https://`. `localhost` is fine for local-
-  service monitoring; the tool process trusts the operator
-  to validate target reachability.
-
-- **Task `due_date` parse error.** Must be RFC 3339 —
-  `2026-06-01T12:00:00Z` or with offset `2026-06-01T07:00:00-05:00`.
-  Dates without times (`2026-06-01`) are rejected; if the
-  operator just wants a "due that day" semantic, use
-  `2026-06-01T23:59:59Z`.
+  `http://` or `https://`. An address on this machine or your
+  network is refused unless `aivyx-pa.toml` allows it, as for
+  `web.fetch`: `[access] allow_private_egress = true`. Restart
+  the daemon afterwards.
 
 #### What Phase 125 deliberately leaves to follow-on phases
 

@@ -292,7 +292,8 @@ fn duration_from_input(input: &Value) -> Result<Duration, String> {
             "at least one of weeks/days/hours/minutes/seconds is required".to_string(),
         );
     }
-    Ok(Duration::seconds(total_secs.round() as i64))
+    Duration::try_seconds(total_secs.round() as i64)
+        .ok_or_else(|| "the result is out of range".to_string())
 }
 
 fn failed(id: ToolId, detail: String) -> ToolOutcome {

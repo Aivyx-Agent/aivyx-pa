@@ -24,7 +24,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 use serde_json::{json, Value};
 
 use aivyx_capability::Scope;
@@ -32,7 +32,9 @@ use aivyx_core::{
     AivyxError, Tool, ToolContext, ToolId, ToolOutcome, Verification,
 };
 
-use crate::budget_store::{suggest_category, BudgetStore, BudgetStoreError};
+use crate::budget_store::{
+    month_start, suggest_category, BudgetEntry, BudgetStore, BudgetStoreError,
+};
 
 // =====================================================================
 // budget.record
@@ -68,7 +70,9 @@ impl Tool for BudgetRecord {
          expense, negative = income/refund), \
          category: string (required; free-text — \
          \"food\", \"transport\", \"rent\"), \
-         note: string (optional)}`. Returns \
+         note: string (optional), date: string \
+         (optional, default now — \"2026-06-01\" for \
+         an earlier day)}`. Returns \
          `{id, amount, category, note, \
          recorded_at}`. Scope: `budget.write`."
     }
@@ -101,7 +105,12 @@ impl Tool for BudgetRecord {
         let category_suggestion = suggest_category(&parsed.category, &known);
         let entry = match self
             .store
-            .record(parsed.amount, parsed.category, parsed.note)
+            .record_at(
+                parsed.amount,
+                parsed.category,
+                parsed.note,
+                parsed.date.unwrap_or_else(Utc::now),
+            )
             .await
         {
             Ok(e) => e,
@@ -132,7 +141,8 @@ fn record_schema() -> Value {
         "properties": {
             "amount": { "type": "number", "description": "Positive = expense, negative = income/refund" },
             "category": { "type": "string", "description": "Free-text category (food, transport, etc.)" },
-            "note": { "type": "string", "description": "Optional context" }
+            "note": { "type": "string", "description": "Optional context" },
+            "date": { "type": "string", "description": "When it was, if not now: `2026-06-01`, `2026-06-01T12:00` (local time) or RFC 3339" }
         },
         "required": ["amount", "category"],
         "additionalProperties": false
@@ -144,6 +154,18 @@ struct RecordInput {
     amount: f64,
     category: String,
     note: Option<String>,
+    date: Option<DateTime<Utc>>,
+}
+
+/// The entry's day, when one was given.
+fn optional_date(input: &Value) -> Result<Option<DateTime<Utc>>, String> {
+    match input.get("date") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
+        Some(v) => v.as_str().and_then(super::parse_moment).map(Some).ok_or_else(|| {
+            format!("`date` must look like `2026-06-01`, `2026-06-01T12:00` or RFC 3339, not {v}")
+        }),
+    }
 }
 
 fn parse_record_input(input: &Value) -> Result<RecordInput, String> {
@@ -174,6 +196,7 @@ fn parse_record_input(input: &Value) -> Result<RecordInput, String> {
         amount,
         category,
         note,
+        date: optional_date(input)?,
     })
 }
 
@@ -210,9 +233,9 @@ impl Tool for BudgetSummaryTool {
          Input: `{period: \"today\" | \"this_week\" | \
          \"this_month\" | \"this_year\" | \
          \"all_time\" (default \"this_week\"), \
-         since: string (optional, RFC 3339 — \
+         since: string (optional, date or RFC 3339 — \
          overrides period lower bound), until: \
-         string (optional, RFC 3339 — overrides \
+         string (optional, date or RFC 3339 — overrides \
          period upper bound)}`. Period definitions \
          are calendar-based (this_week = current \
          ISO week Mon-Sun; this_month = current \
@@ -232,7 +255,7 @@ impl Tool for BudgetSummaryTool {
     }
 
     async fn execute(&self, input: Value, _ctx: &ToolContext<'_>) -> ToolOutcome {
-        let parsed = match parse_summary_input(&input, Utc::now()) {
+        let parsed = match parse_summary_input(&input, Local::now()) {
             Ok(p) => p,
             Err(reason) => {
                 return ToolOutcome::Failed(AivyxError::Tool {
@@ -256,8 +279,8 @@ impl Tool for BudgetSummaryTool {
         ToolOutcome::Completed {
             output: json!({
                 "period": parsed.period_label,
-                "since": parsed.since.to_rfc3339(),
-                "until": parsed.until.to_rfc3339(),
+                "since": parsed.since.with_timezone(&Local).to_rfc3339(),
+                "until": parsed.until.with_timezone(&Local).to_rfc3339(),
                 "total": summary.total,
                 "entry_count": summary.entry_count,
                 "by_category": by_category,
@@ -276,8 +299,8 @@ fn summary_schema() -> Value {
                 "enum": ["today", "this_week", "this_month", "this_year", "all_time"],
                 "description": "Calendar-based window (default this_week)"
             },
-            "since": { "type": "string", "description": "RFC 3339 lower bound (inclusive) — overrides period" },
-            "until": { "type": "string", "description": "RFC 3339 upper bound (exclusive) — overrides period" }
+            "since": { "type": "string", "description": "Lower bound (inclusive), a date or RFC 3339 — overrides period" },
+            "until": { "type": "string", "description": "Upper bound (exclusive), a date or RFC 3339 — overrides period" }
         },
         "additionalProperties": false
     })
@@ -292,7 +315,10 @@ struct SummaryInput {
 
 /// Parameterized `now` so tests can pin deterministic
 /// windows.
-fn parse_summary_input(input: &Value, now: DateTime<Utc>) -> Result<SummaryInput, String> {
+fn parse_summary_input<Tz: TimeZone>(
+    input: &Value,
+    now: DateTime<Tz>,
+) -> Result<SummaryInput, String> {
     let obj = input
         .as_object()
         .ok_or_else(|| "input must be a JSON object".to_string())?;
@@ -309,17 +335,15 @@ fn parse_summary_input(input: &Value, now: DateTime<Utc>) -> Result<SummaryInput
         let s = v
             .as_str()
             .ok_or_else(|| "`since` must be an RFC 3339 string".to_string())?;
-        since = DateTime::parse_from_rfc3339(s)
-            .map_err(|e| format!("`since` parse: {e}"))?
-            .with_timezone(&Utc);
+        since = super::parse_moment(s)
+            .ok_or_else(|| format!("`since` isn't a date: {s:?}"))?;
     }
     if let Some(v) = obj.get("until") {
         let s = v
             .as_str()
             .ok_or_else(|| "`until` must be an RFC 3339 string".to_string())?;
-        until = DateTime::parse_from_rfc3339(s)
-            .map_err(|e| format!("`until` parse: {e}"))?
-            .with_timezone(&Utc);
+        until = super::parse_moment(s)
+            .ok_or_else(|| format!("`until` isn't a date: {s:?}"))?;
     }
     if since >= until {
         return Err("`since` must be earlier than `until`".to_string());
@@ -333,66 +357,130 @@ fn parse_summary_input(input: &Value, now: DateTime<Utc>) -> Result<SummaryInput
 
 /// Map a period label to a (since, until) window
 /// anchored on `now`. Pure substrate.
-fn period_window(period: &str, now: DateTime<Utc>) -> Result<(DateTime<Utc>, DateTime<Utc>), String> {
+fn period_window<Tz: TimeZone>(
+    period: &str,
+    now: DateTime<Tz>,
+) -> Result<(DateTime<Utc>, DateTime<Utc>), String> {
+    // On the clock `now` is on: the operator's days start at their midnight.
+    let zone = now.timezone();
+    let today = now.date_naive();
+    let start_of = |day: NaiveDate| super::in_zone(&zone, day.and_time(NaiveTime::MIN));
     match period {
-        "today" => {
-            let start = day_start(now);
-            let end = start + chrono::Duration::days(1);
-            Ok((start, end))
-        }
+        "today" => Ok((start_of(today), start_of(today + Duration::days(1)))),
         "this_week" => {
-            // ISO week starts Monday.
-            let today_start = day_start(now);
-            let weekday_from_mon = now.weekday().num_days_from_monday() as i64;
-            let monday = today_start - chrono::Duration::days(weekday_from_mon);
-            let next_monday = monday + chrono::Duration::days(7);
-            Ok((monday, next_monday))
+            let monday = today - Duration::days(today.weekday().num_days_from_monday().into());
+            Ok((start_of(monday), start_of(monday + Duration::days(7))))
         }
         "this_month" => {
-            let first_of_month = Utc
-                .with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
-                .single()
-                .ok_or_else(|| "month boundary failed".to_string())?;
-            let (next_year, next_month) = if now.month() == 12 {
-                (now.year() + 1, 1)
-            } else {
-                (now.year(), now.month() + 1)
-            };
-            let first_of_next = Utc
-                .with_ymd_and_hms(next_year, next_month, 1, 0, 0, 0)
-                .single()
-                .ok_or_else(|| "next month boundary failed".to_string())?;
-            Ok((first_of_month, first_of_next))
+            let (year, month) = (today.year(), today.month());
+            let (next_year, next_month) =
+                if month == 12 { (year + 1, 1) } else { (year, month + 1) };
+            Ok((month_start(&zone, year, month), month_start(&zone, next_year, next_month)))
         }
         "this_year" => {
-            let first_of_year = Utc
-                .with_ymd_and_hms(now.year(), 1, 1, 0, 0, 0)
-                .single()
-                .ok_or_else(|| "year boundary failed".to_string())?;
-            let first_of_next_year = Utc
-                .with_ymd_and_hms(now.year() + 1, 1, 1, 0, 0, 0)
-                .single()
-                .ok_or_else(|| "next year boundary failed".to_string())?;
-            Ok((first_of_year, first_of_next_year))
+            let year = today.year();
+            Ok((month_start(&zone, year, 1), month_start(&zone, year + 1, 1)))
         }
-        "all_time" => {
-            let zero = Utc
-                .with_ymd_and_hms(1970, 1, 1, 0, 0, 0)
-                .single()
-                .ok_or_else(|| "epoch boundary failed".to_string())?;
-            let far = Utc
-                .with_ymd_and_hms(2999, 12, 31, 23, 59, 59)
-                .single()
-                .ok_or_else(|| "far-future boundary failed".to_string())?;
-            Ok((zero, far))
-        }
+        "all_time" => Ok((DateTime::UNIX_EPOCH, month_start(&Utc, 3000, 1))),
         other => Err(format!("unknown period {other:?}")),
     }
 }
 
-fn day_start(t: DateTime<Utc>) -> DateTime<Utc> {
-    let d: NaiveDate = t.date_naive();
-    Utc.from_utc_datetime(&d.and_hms_opt(0, 0, 0).expect("00:00 valid"))
+/// How many entries `budget.list` gives, unless asked for another number, and
+/// at most.
+const DEFAULT_ENTRIES: u64 = 50;
+const MAX_ENTRIES: u64 = 500;
+
+/// `budget.list` — the entries themselves, with the ids that `budget.update`
+/// and `budget.delete` need.
+pub struct BudgetListTool {
+    id: ToolId,
+    schema: Value,
+    store: Arc<BudgetStore>,
+}
+
+impl BudgetListTool {
+    pub fn new(store: Arc<BudgetStore>) -> Self {
+        let mut schema = summary_schema();
+        schema["properties"]["period"]["description"] =
+            "Calendar-based window (default this_month)".into();
+        schema["properties"]["category"] =
+            json!({ "type": "string", "description": "Only entries in this category" });
+        schema["properties"]["limit"] = json!({
+            "type": "integer", "minimum": 1, "maximum": MAX_ENTRIES, "default": DEFAULT_ENTRIES,
+        });
+        Self { id: ToolId::new(), schema, store }
+    }
+
+    async fn list(&self, mut input: Value) -> Result<Value, String> {
+        if let Some(fields) = input.as_object_mut()
+            && fields.get("period").is_none_or(Value::is_null)
+        {
+            fields.insert("period".into(), "this_month".into());
+        }
+        let window = parse_summary_input(&input, Local::now())?;
+        let limit = super::whole_number(&input, "limit")?.unwrap_or(DEFAULT_ENTRIES);
+        let limit = limit.clamp(1, MAX_ENTRIES) as usize;
+        let category = match input.get("category") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().ok_or("`category` must be a string")?.trim()),
+        };
+        let found = self
+            .store
+            .list(window.since, window.until, category.filter(|c| !c.is_empty()))
+            .await;
+        Ok(json!({
+            "entries": found.iter().take(limit).map(shape_entry).collect::<Vec<_>>(),
+            "entry_count": found.len(),
+        }))
+    }
+}
+
+fn shape_entry(entry: &BudgetEntry) -> Value {
+    json!({
+        "id": entry.id,
+        "amount": entry.amount,
+        "category": entry.category,
+        "note": entry.note,
+        "recorded_at": entry.recorded_at.with_timezone(&Local).to_rfc3339(),
+    })
+}
+
+#[async_trait]
+impl Tool for BudgetListTool {
+    fn id(&self) -> ToolId {
+        self.id
+    }
+    fn name(&self) -> &str {
+        "budget.list"
+    }
+    fn description(&self) -> &str {
+        "List budget entries, newest first, with the ids that \
+         budget.update and budget.delete need. Input: `{period, since, \
+         until: as in budget.summary (default \"this_month\"), category: \
+         string (optional), limit: integer (default 50, max 500)}`. \
+         Returns `{entries: [{id, amount, category, note, recorded_at}], \
+         entry_count}`, where `entry_count` counts all that match. \
+         Scope: `budget.read`."
+    }
+    fn input_schema(&self) -> &Value {
+        &self.schema
+    }
+    fn required_scope(&self, _input: &Value) -> Scope {
+        Scope::parse("budget.read")
+            .expect("budget.read must parse — it is in KNOWN_BASES from Phase 143")
+    }
+    async fn execute(&self, input: Value, _ctx: &ToolContext<'_>) -> ToolOutcome {
+        match self.list(input).await {
+            Ok(output) => {
+                ToolOutcome::Completed { output, verified: Verification::NotApplicable }
+            }
+            Err(e) => ToolOutcome::Failed(AivyxError::Tool {
+                tool: self.id,
+                detail: format!("budget.list: {e}"),
+            }),
+        }
+    }
 }
 
 // =====================================================================
@@ -428,7 +516,8 @@ impl Tool for BudgetUpdate {
          Partial update: only the fields you \
          supply change. Input: `{id: string \
          (required), amount?: number, category?: \
-         string, note?: string|null}`. For \
+         string, note?: string|null, date?: \
+         string}`. Find the id with budget.list. For \
          `note`, JSON `null` explicitly clears \
          the note; omitting the key leaves it \
          unchanged (standard JSON-PATCH \
@@ -469,7 +558,7 @@ impl Tool for BudgetUpdate {
         };
         let result = self
             .store
-            .update(&parsed.id, parsed.amount, parsed.category, parsed.note)
+            .update(&parsed.id, parsed.amount, parsed.category, parsed.note, parsed.date)
             .await;
         match result {
             Ok(entry) => ToolOutcome::Completed {
@@ -502,7 +591,8 @@ fn update_schema() -> Value {
             "id": { "type": "string" },
             "amount": { "type": "number" },
             "category": { "type": "string" },
-            "note": { "type": ["string", "null"], "description": "Null explicitly clears; absent key leaves unchanged" }
+            "note": { "type": ["string", "null"], "description": "Null explicitly clears; absent key leaves unchanged" },
+            "date": { "type": "string", "description": "Move it to another day: `2026-06-01`, `2026-06-01T12:00` (local time) or RFC 3339" }
         },
         "required": ["id"],
         "additionalProperties": false
@@ -515,6 +605,7 @@ struct UpdateInput {
     amount: Option<f64>,
     category: Option<String>,
     note: Option<Option<String>>,
+    date: Option<DateTime<Utc>>,
 }
 
 fn parse_update_input(input: &Value) -> Result<UpdateInput, String> {
@@ -571,6 +662,7 @@ fn parse_update_input(input: &Value) -> Result<UpdateInput, String> {
         amount,
         category,
         note,
+        date: optional_date(input)?,
     })
 }
 
@@ -603,7 +695,8 @@ impl Tool for BudgetDelete {
         "budget.delete"
     }
     fn description(&self) -> &str {
-        "Delete a budget entry by id. Idempotent — \
+        "Delete a budget entry by id (find it with \
+         budget.list). Idempotent — \
          deleting a missing id succeeds with \
          `was_already_deleted: true` rather than \
          erroring. Same posture as \
@@ -743,7 +836,7 @@ impl Tool for BudgetTrendTool {
                 });
             }
         };
-        let now = Utc::now();
+        let now = Local::now();
         let trend = self
             .store
             .trend(now, parsed.months_back, parsed.category.as_deref())
@@ -801,17 +894,12 @@ fn parse_trend_input(input: &Value) -> Result<TrendInput, String> {
     let obj = input
         .as_object()
         .ok_or_else(|| "input must be a JSON object".to_string())?;
-    let months_back = match obj.get("months_back") {
-        None => DEFAULT_MONTHS_BACK,
-        Some(v) => v
-            .as_u64()
-            .ok_or_else(|| "`months_back` must be a positive integer".to_string())?
-            as u32,
-    };
+    let months_back =
+        super::whole_number(input, "months_back")?.unwrap_or(DEFAULT_MONTHS_BACK.into());
     if months_back == 0 {
         return Err("`months_back` must be >= 1".to_string());
     }
-    let months_back = months_back.min(MAX_MONTHS_BACK);
+    let months_back = months_back.min(MAX_MONTHS_BACK.into()) as u32;
     let category = match obj.get("category") {
         None | Some(Value::Null) => None,
         Some(v) => {
@@ -958,6 +1046,22 @@ mod tests {
         assert_eq!(parsed.period_label, "this_week");
         assert_eq!(parsed.since, ts("2026-06-01T00:00:00Z"));
         assert_eq!(parsed.until, ts("2026-06-08T00:00:00Z"));
+    }
+
+    #[test]
+    fn periods_start_at_the_operators_midnight() {
+        // 7 in the morning of 1 July in Perth, still 30 June in UTC.
+        let perth = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+        let now = perth.with_ymd_and_hms(2026, 7, 1, 7, 0, 0).unwrap();
+        let at = |text: &str| text.parse::<DateTime<Utc>>().unwrap();
+        for (period, since, until) in [
+            ("today", "2026-06-30T16:00:00Z", "2026-07-01T16:00:00Z"),
+            ("this_week", "2026-06-28T16:00:00Z", "2026-07-05T16:00:00Z"),
+            ("this_month", "2026-06-30T16:00:00Z", "2026-07-31T16:00:00Z"),
+            ("this_year", "2025-12-31T16:00:00Z", "2026-12-31T16:00:00Z"),
+        ] {
+            assert_eq!(period_window(period, now).unwrap(), (at(since), at(until)), "{period}");
+        }
     }
 
     #[test]

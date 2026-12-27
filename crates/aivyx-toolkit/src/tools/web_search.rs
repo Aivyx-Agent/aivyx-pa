@@ -40,6 +40,9 @@ pub const BRAVE_WEB_SEARCH_ENDPOINT: &str =
 /// Hard cap on `count` per call. Brave's API documents 1-20
 /// per page; we pass through.
 const MAX_COUNT: u64 = 20;
+/// How long a search may take, and how much of an error answer is shown.
+const TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_ERROR_CHARS: usize = 500;
 const DEFAULT_COUNT: u64 = 10;
 
 pub struct WebSearch {
@@ -59,7 +62,7 @@ impl WebSearch {
             id: ToolId::new(),
             schema: input_schema(),
             http,
-            api_key,
+            api_key: api_key.trim().to_string(),
             endpoint: BRAVE_WEB_SEARCH_ENDPOINT.to_string(),
         }
     }
@@ -122,6 +125,15 @@ impl Tool for WebSearch {
             }
         };
 
+        if self.api_key.is_empty() {
+            return ToolOutcome::Failed(AivyxError::Tool {
+                tool: self.id,
+                detail: "web.search: no Brave Search key is set. The operator can add one as \
+                         `api_key` under `[brave_search]` in the toolkit's config.toml"
+                    .to_string(),
+            });
+        }
+
         let count_str = parsed.count.to_string();
         let query: Vec<(&str, &str)> = vec![
             ("q", parsed.q.as_str()),
@@ -134,6 +146,7 @@ impl Tool for WebSearch {
             .header("X-Subscription-Token", &self.api_key)
             .header("Accept", "application/json")
             .query(&query)
+            .timeout(TIME_LIMIT)
             .send()
             .await
         {
@@ -157,6 +170,7 @@ impl Tool for WebSearch {
             }
         };
         if !status.is_success() {
+            let body: String = body.chars().take(MAX_ERROR_CHARS).collect();
             return ToolOutcome::Failed(AivyxError::Tool {
                 tool: self.id,
                 detail: format!(
@@ -198,12 +212,7 @@ fn parse_input(input: &Value) -> Result<ParsedInput, String> {
     if q.is_empty() {
         return Err("`q` must not be empty".to_string());
     }
-    let count = match input.get("count") {
-        None => DEFAULT_COUNT,
-        Some(v) => v
-            .as_u64()
-            .ok_or_else(|| "`count` must be a non-negative integer".to_string())?,
-    };
+    let count = super::whole_number(input, "count")?.unwrap_or(DEFAULT_COUNT);
     if count == 0 {
         return Err("`count` must be >= 1".to_string());
     }
@@ -234,12 +243,9 @@ pub fn shape_response(raw: &Value, query_echo: &str) -> Value {
             arr.iter()
                 .map(|r| {
                     json!({
-                        "title": r.get("title").cloned().unwrap_or(Value::Null),
+                        "title": plain(r.get("title")),
                         "url": r.get("url").cloned().unwrap_or(Value::Null),
-                        "description": r
-                            .get("description")
-                            .cloned()
-                            .unwrap_or(Value::Null),
+                        "description": plain(r.get("description")),
                     })
                 })
                 .collect()
@@ -251,6 +257,20 @@ pub fn shape_response(raw: &Value, query_echo: &str) -> Value {
         "results": results,
         "result_count": result_count,
     })
+}
+
+/// Brave marks the matching words with `<strong>` and writes the rest as HTML
+/// does: as plain text.
+fn plain(text: Option<&Value>) -> Value {
+    let Some(text) = text.and_then(Value::as_str) else { return Value::Null };
+    let mut text = text.replace("<strong>", "").replace("</strong>", "");
+    // `&amp;` last, so `&amp;lt;` stays the `&lt;` it stands for.
+    for (code, char) in
+        [("&quot;", "\""), ("&#x27;", "'"), ("&#39;", "'"), ("&lt;", "<"), ("&gt;", ">"), ("&amp;", "&")]
+    {
+        text = text.replace(code, char);
+    }
+    text.into()
 }
 
 fn input_schema() -> Value {
@@ -332,7 +352,7 @@ mod tests {
     fn parse_input_rejects_non_integer_count() {
         let e =
             parse_input(&json!({"q": "x", "count": "many"})).expect_err("must error");
-        assert!(e.contains("non-negative integer"), "{e}");
+        assert!(e.contains("whole number"), "{e}");
     }
 
     // ---- shape_response ----------------------------------

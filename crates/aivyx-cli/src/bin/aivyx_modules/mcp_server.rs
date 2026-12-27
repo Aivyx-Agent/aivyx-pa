@@ -511,20 +511,6 @@ fn handle_echo(args: Value) -> Result<String, String> {
 
 const WEB_READ_MAX_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
 
-/// Set by PA on its own server, from `[access]`.
-pub const ENV_ALLOW_PRIVATE: &str = "AIVYX_PA_WEB_ALLOW_PRIVATE";
-pub const ENV_ALLOW_HOSTS: &str = "AIVYX_PA_WEB_ALLOW_HOSTS";
-
-/// Which addresses `web_read` may reach: the rules PA's own `web.fetch` keeps.
-/// Without PA's word for it, this machine and its network are off limits.
-fn egress_from_env() -> aivyx_core::egress::EgressPolicy {
-    let hosts = std::env::var(ENV_ALLOW_HOSTS).unwrap_or_default();
-    aivyx_core::egress::EgressPolicy::new(
-        std::env::var(ENV_ALLOW_PRIVATE).as_deref() != Ok("1"),
-        hosts.split(',').filter(|h| !h.trim().is_empty()).map(str::to_string).collect(),
-    )
-}
-
 const WEB_READ_MAX_REDIRECTS: usize = 10;
 
 async fn handle_web_read(
@@ -903,7 +889,7 @@ async fn dispatch_tool_call(
 
     let result = match tool_name {
         "web_search" => handle_web_search(arguments, backend).await,
-        "web_read" => handle_web_read(arguments, &egress_from_env()).await,
+        "web_read" => handle_web_read(arguments, &aivyx_core::egress::EgressPolicy::from_env()).await,
         "echo" => handle_echo(arguments),
         _ => return JsonRpcResponse::err(id, -32602, format!("unknown tool: {tool_name}")),
     };

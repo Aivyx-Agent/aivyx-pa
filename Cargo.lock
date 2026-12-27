@@ -117,10 +117,14 @@ version = "2.6.0"
 dependencies = [
  "aivyx-capability",
  "aivyx-core",
+ "aivyx-instance",
  "aivyx-tool",
  "async-trait",
+ "base64 0.22.1",
+ "image",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 
@@ -463,16 +467,23 @@ version = "2.6.0"
 dependencies = [
  "aivyx-capability",
  "aivyx-core",
+ "aivyx-tool",
  "async-trait",
  "calamine",
+ "chrono",
  "csv",
+ "encoding_rs",
+ "flate2",
  "lopdf",
+ "memchr",
  "pdf-extract",
  "rust_xlsxwriter",
  "serde",
  "serde_json",
  "tokio",
+ "unicode-normalization",
  "uuid 1.29.3",
+ "zip 9.1.3",
 ]
 
 [[package]]
@@ -2293,6 +2304,7 @@ dependencies = [
  "atoi_simd",
  "byteorder",
  "cfb",
+ "chrono",
  "codepage",
  "encoding_rs",
  "fast-float2",

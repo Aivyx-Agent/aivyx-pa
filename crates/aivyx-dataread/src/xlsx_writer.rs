@@ -11,22 +11,19 @@
 //! ## Tool surface
 //!
 //! - `data.xlsx.write` — `{path: string (required), sheet_name?:
-//!   string (default "Sheet1"), headers?: string[], rows: string[][]
+//!   string (default "Sheet1"), headers?: string[], rows: (string | number | bool | null)[][]
 //!   (required), overwrite?: bool (default false)}` → `{path,
-//!   sheet_name, row_count, col_count}`. Every cell is written as a
-//!   string (symmetric with the reader, which stringifies every cell
-//!   on the way out) — no attempt to infer numeric/date types on the
-//!   way in; a future revision can add typed cells if operators need
-//!   real spreadsheet formulas/number formatting.
+//!   sheet_name, row_count, col_count}`. A number or true/false in `rows`
+//!   is written as one, so the sheet can add it up; text stays text.
 
 use async_trait::async_trait;
-use rust_xlsxwriter::Workbook;
+use rust_xlsxwriter::{Workbook, Worksheet, XlsxError};
 use serde_json::{json, Value};
 
 use aivyx_capability::Scope;
 use aivyx_core::{AivyxError, Tool, ToolContext, ToolId, ToolOutcome, Verification};
 
-use crate::sandbox::ReaderSandbox;
+use crate::sandbox::{off_thread, ReaderSandbox};
 
 /// Hard cap on rows written per call — mirrors the reader's
 /// `HARD_MAX_ROWS`, bounding a pathological write the same way the
@@ -70,10 +67,11 @@ impl Tool for DataXlsxWriteTool {
         "Write structured rows into a new .xlsx spreadsheet under the \
          agent's sandbox root. Input: `{path: string (required), \
          sheet_name: string (optional, default \"Sheet1\"), headers: \
-         string[] (optional), rows: string[][] (required), overwrite: \
-         bool (optional, default false — required to replace an \
-         existing file)}`. Returns `{path, sheet_name, row_count, \
-         col_count}`. Every cell is written as text. Scope: `fs.write` \
+         string[] (optional), rows: array of rows (required), \
+         overwrite: bool (optional, default false — required to replace \
+         an existing file)}`. Returns `{path, sheet_name, row_count, \
+         col_count}`. Give amounts as numbers, not text, so the sheet can \
+         add them up. Scope: `fs.write` \
          (same sandbox as fs.write)."
     }
     fn input_schema(&self) -> &Value {
@@ -90,9 +88,9 @@ impl Tool for DataXlsxWriteTool {
             .unwrap_or("Sheet1")
             .to_string();
 
-        let headers: Option<Vec<String>> = match input.get("headers") {
+        let headers = match input.get("headers") {
             None | Some(Value::Null) => None,
-            Some(v) => match parse_string_array(v) {
+            Some(v) => match parse_row(v) {
                 Ok(h) => Some(h),
                 Err(e) => return fail(self.id, format!("data.xlsx.write: `headers` {e}")),
             },
@@ -116,63 +114,40 @@ impl Tool for DataXlsxWriteTool {
                 ),
             );
         }
-        let mut parsed_rows: Vec<Vec<String>> = Vec::with_capacity(rows.len());
+        let mut parsed_rows: Vec<Vec<Cell>> = Vec::with_capacity(rows.len());
         for (i, row) in rows.iter().enumerate() {
-            match parse_string_array(row) {
-                Ok(r) => {
-                    if r.len() > HARD_MAX_COLS {
-                        return fail(
-                            self.id,
-                            format!(
-                                "data.xlsx.write: row {i} has {} columns, exceeds the \
-                                 {HARD_MAX_COLS} limit",
-                                r.len()
-                            ),
-                        );
-                    }
-                    parsed_rows.push(r);
-                }
+            match parse_row(row) {
+                Ok(r) => parsed_rows.push(r),
                 Err(e) => return fail(self.id, format!("data.xlsx.write: `rows[{i}]` {e}")),
             }
         }
+        let row_count = parsed_rows.len();
+        let col_count = headers.iter().chain(&parsed_rows).map(Vec::len).max().unwrap_or(0);
+
+        // Built before a folder is made or a file asked about, so a sheet that
+        // can't be written changes nothing.
+        let name = sheet_name.clone();
+        let built = off_thread(move |_| {
+            let mut workbook = Workbook::new();
+            let worksheet = workbook.add_worksheet();
+            worksheet.set_name(&name).map_err(|e| format!("invalid sheet name: {e}"))?;
+            for (row, cells) in headers.iter().chain(&parsed_rows).enumerate() {
+                for (col, cell) in cells.iter().enumerate() {
+                    cell.write(worksheet, row as u32, col as u16).map_err(|e| e.to_string())?;
+                }
+            }
+            workbook.save_to_buffer().map_err(|e| format!("cannot serialize workbook: {e}"))
+        });
+        let bytes = match built.await {
+            Ok(b) => b,
+            Err(e) => return fail(self.id, format!("data.xlsx.write: {e}")),
+        };
 
         let (tmp_path, final_path) = match self.sandbox.resolve_write_target(&input, self.id) {
             Ok(paths) => paths,
             Err(outcome) => return outcome,
         };
-
-        let mut workbook = Workbook::new();
-        let worksheet = workbook.add_worksheet();
-        if let Err(e) = worksheet.set_name(&sheet_name) {
-            return fail(self.id, format!("data.xlsx.write: invalid sheet name: {e}"));
-        }
-
-        let mut row_cursor: u32 = 0;
-        let mut col_count = 0usize;
-        if let Some(h) = &headers {
-            col_count = col_count.max(h.len());
-            for (col, cell) in h.iter().enumerate() {
-                if let Err(e) = worksheet.write_string(row_cursor, col as u16, cell) {
-                    return fail(self.id, format!("data.xlsx.write: {e}"));
-                }
-            }
-            row_cursor += 1;
-        }
-        for row in &parsed_rows {
-            col_count = col_count.max(row.len());
-            for (col, cell) in row.iter().enumerate() {
-                if let Err(e) = worksheet.write_string(row_cursor, col as u16, cell) {
-                    return fail(self.id, format!("data.xlsx.write: {e}"));
-                }
-            }
-            row_cursor += 1;
-        }
-
-        if let Err(e) = workbook.save(&tmp_path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return fail(self.id, format!("data.xlsx.write: cannot serialize workbook: {e}"));
-        }
-        if let Err(outcome) = ReaderSandbox::commit_write(&tmp_path, &final_path, self.id) {
+        if let Err(outcome) = ReaderSandbox::commit_write(&tmp_path, &final_path, &bytes, self.id) {
             return outcome;
         }
 
@@ -180,7 +155,7 @@ impl Tool for DataXlsxWriteTool {
             output: json!({
                 "path": final_path.display().to_string(),
                 "sheet_name": sheet_name,
-                "row_count": parsed_rows.len(),
+                "row_count": row_count,
                 "col_count": col_count,
             }),
             verified: Verification::NotApplicable,
@@ -188,16 +163,50 @@ impl Tool for DataXlsxWriteTool {
     }
 }
 
-fn parse_string_array(v: &Value) -> Result<Vec<String>, String> {
+/// What one cell holds.
+enum Cell {
+    Text(String),
+    Number(f64),
+    Bool(bool),
+    Empty,
+}
+
+impl Cell {
+    fn write(&self, sheet: &mut Worksheet, row: u32, col: u16) -> Result<(), XlsxError> {
+        match self {
+            Cell::Text(s) if s.is_empty() => Ok(()),
+            Cell::Text(s) => sheet.write_string(row, col, s).map(|_| ()),
+            Cell::Number(n) => sheet.write_number(row, col, *n).map(|_| ()),
+            Cell::Bool(b) => sheet.write_boolean(row, col, *b).map(|_| ()),
+            Cell::Empty => Ok(()),
+        }
+    }
+}
+
+/// The largest whole number Excel shows in full (15 digits).
+const LARGEST_WHOLE: u64 = 999_999_999_999_999;
+
+fn parse_row(v: &Value) -> Result<Vec<Cell>, String> {
     let Value::Array(items) = v else {
         return Err("must be an array".to_string());
     };
+    if items.len() > HARD_MAX_COLS {
+        return Err(format!("has {} columns, exceeds the {HARD_MAX_COLS} limit", items.len()));
+    }
     items
         .iter()
         .map(|c| match c {
-            Value::String(s) => Ok(s.clone()),
-            Value::Null => Ok(String::new()),
-            other => Err(format!("cell {other:?} must be a string")),
+            Value::String(s) => Ok(Cell::Text(s.clone())),
+            Value::Null => Ok(Cell::Empty),
+            Value::Bool(b) => Ok(Cell::Bool(*b)),
+            Value::Number(n) => {
+                let whole = n.as_i64().map(i64::unsigned_abs).or_else(|| n.as_u64());
+                Ok(match n.as_f64() {
+                    Some(f) if whole.is_none_or(|w| w <= LARGEST_WHOLE) => Cell::Number(f),
+                    _ => Cell::Text(n.to_string()),
+                })
+            }
+            other => Err(format!("has a cell that isn't text, a number or true/false: {other}")),
         })
         .collect()
 }
@@ -211,8 +220,8 @@ fn schema() -> Value {
             "headers": { "type": "array", "items": { "type": "string" }, "description": "Optional header row." },
             "rows": {
                 "type": "array",
-                "items": { "type": "array", "items": { "type": "string" } },
-                "description": "Data rows, each an array of cell strings."
+                "items": { "type": "array", "items": { "type": ["string", "number", "boolean", "null"] } },
+                "description": "Data rows, each an array of cells. Numbers as numbers."
             },
             "overwrite": { "type": "boolean", "description": "Must be true to replace an existing file (default false)." },
             "confirmed": { "type": "boolean", "description": "Set only by Aivyx PA after the operator approves replacing an existing file." }
@@ -323,7 +332,7 @@ mod tests {
 
         // Round-trip through the reader to prove it's a real workbook.
         let file = std::fs::read(root.join("report.xlsx")).unwrap();
-        let parsed = crate::xlsx_reader::parse_xlsx(&file, None, true, 100).unwrap();
+        let parsed = crate::xlsx_reader::parse_xlsx(&file, None, true, 0, 100, &Default::default()).unwrap();
         assert_eq!(parsed.headers.unwrap(), vec!["name", "age"]);
         assert_eq!(parsed.rows[0], vec!["Ada", "36"]);
     }

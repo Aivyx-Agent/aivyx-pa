@@ -152,12 +152,13 @@ Everyday utilities — tasks, budget, dates, units, health checks. A tool proces
 | Tool | What it does |
 |---|---|
 | `budget.categories` | List every unique category present in the budget store, sorted ascending. Takes no arguments. |
-| `budget.delete` | Delete a budget entry by id. Idempotent — deleting a missing id succeeds with `was_already_deleted: true` rather than erroring. |
+| `budget.delete` | Delete a budget entry by id (find it with budget.list). Idempotent — deleting a missing id succeeds with `was_already_deleted: true` rather than erroring. |
+| `budget.list` | List budget entries, newest first, with the ids that budget.update and budget.delete need. |
 | `budget.record` | Record a budget entry. |
 | `budget.summary` | Aggregate budget entries over a period. |
 | `budget.trend` | Month-over-month trend of budget entries. |
 | `budget.update` | Update an existing budget entry by id. Partial update: only the fields you supply change. |
-| `calc.eval` | Evaluate an arithmetic expression exactly. |
+| `calc.eval` | Evaluate an arithmetic expression, to 15 digits. |
 | `convert.time` | Convert a local datetime between IANA timezones. |
 | `convert.units` | Convert a value between units of the same family. |
 | `date.add` | Add a (possibly negative) duration to a date. |
@@ -169,7 +170,7 @@ Everyday utilities — tasks, budget, dates, units, health checks. A tool proces
 | `task.complete` | Mark a TODO task complete. |
 | `task.create` | Create a new TODO task. |
 | `task.delete` | Permanently remove a TODO task. |
-| `task.list` | List TODO tasks. |
+| `task.list` | List TODO tasks, the next due first. |
 | `web.search` | Search the web using Brave Search. |
 
 ## Gmail
@@ -297,12 +298,12 @@ Linux/X11 only; off unless `[applications] enabled = true`.
 
 | Tool | What it does |
 |---|---|
-| `app.click` | Move the mouse to (x, y) and click. |
+| `app.click` | Move the mouse to (x, y), in screen pixels, and click. |
 | `app.focus` | Raise and focus a window. |
 | `app.key` | Send a key or chord to the focused window, e.g. "ctrl+s", "Return", "alt+Tab". |
 | `app.list` | List the open windows on the operator's desktop. No input. |
-| `app.screenshot` | Capture a full-screen screenshot to a PNG file and return its path. No input. |
-| `app.type` | Type literal text into the currently-focused window. |
+| `app.screenshot` | Look at the operator's screen: captures all of it and shows you a smaller picture of it, if your model can see images. No input. |
+| `app.type` | Type literal text into the currently-focused window; a line break presses Return. |
 
 ## Images
 

@@ -27,7 +27,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use reqwest::Client;
+use reqwest::{Client, StatusCode, Url};
+
+use aivyx_core::egress::EgressPolicy;
 
 use crate::health_store::{HealthStore, ProbeOutcome, Watcher};
 
@@ -51,12 +53,12 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// the tokio runtime aborts the task on shutdown.
 pub async fn run_polling_loop(
     store: Arc<HealthStore>,
-    http: Client,
+    prober: Prober,
     notify_tx: tokio::sync::mpsc::UnboundedSender<aivyx_tool::wire::ToolToDaemon>,
     default_notify_target: Option<String>,
 ) -> ! {
     loop {
-        run_polling_tick(&store, &http, Utc::now(), &notify_tx, &default_notify_target).await;
+        run_polling_tick(&store, &prober, Utc::now(), &notify_tx, &default_notify_target).await;
         let wait = match store.next_check_in(Utc::now()).await {
             Some(d) => d.clamp(MIN_SLEEP, MAX_SLEEP),
             None => MAX_SLEEP,
@@ -69,20 +71,20 @@ pub async fn run_polling_loop(
 /// the tick without spinning the infinite loop.
 pub async fn run_polling_tick(
     store: &HealthStore,
-    http: &Client,
+    prober: &Prober,
     now: chrono::DateTime<Utc>,
     notify_tx: &tokio::sync::mpsc::UnboundedSender<aivyx_tool::wire::ToolToDaemon>,
     default_notify_target: &Option<String>,
 ) {
-    let due = store.due_watchers(now).await;
-    for watcher in due {
-        let outcome = probe(http, &watcher).await;
-        // Record-check failures are silently dropped — the
-        // store's `Io` error means the file system is in a
-        // bad state and the operator will see it surface at
-        // the next tool invocation anyway. Logging here would
-        // need a structured surface we don't have inside the
-        // tool process.
+    // Side by side: one page that doesn't answer takes the whole time limit,
+    // and the others are due as well.
+    let mut checks = tokio::task::JoinSet::new();
+    for watcher in store.due_watchers(now).await {
+        let prober = prober.clone();
+        checks.spawn(async move { (prober.probe(&watcher).await, watcher) });
+    }
+    while let Some(done) = checks.join_next().await {
+        let Ok((outcome, watcher)) = done else { continue };
         if let Ok(Some(transition)) = store.record_check(&watcher.name, outcome, Utc::now()).await {
             if let Some(target) = default_notify_target {
                 let direction = if transition.to_ok { "RECOVERED" } else { "DOWN" };
@@ -106,33 +108,56 @@ pub async fn run_polling_tick(
     }
 }
 
-/// Issue one HTTP GET against a watcher's URL and translate
-/// the response into a [`ProbeOutcome`]. `ok` is true iff
-/// the response status equals the watcher's
-/// `expect_status`.
-///
-/// Network errors (DNS failure, connect timeout, TLS error,
-/// etc) surface as `ProbeOutcome { status_code: None, ok:
-/// false }`. The probe never panics.
-pub async fn probe(http: &Client, watcher: &Watcher) -> ProbeOutcome {
-    let response = match http
-        .get(&watcher.url)
-        .timeout(PROBE_TIMEOUT)
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(_) => {
-            return ProbeOutcome {
-                status_code: None,
-                ok: false,
+/// How many redirects a check follows.
+const MAX_REDIRECTS: usize = 10;
+
+/// Asks watched pages for their status, within the addresses the operator
+/// allows (`[access]`): the page itself, what its name resolves to, and every
+/// address it redirects to.
+#[derive(Clone)]
+pub struct Prober {
+    http: Client,
+    policy: EgressPolicy,
+}
+
+impl Prober {
+    pub fn new(policy: EgressPolicy) -> Result<Self, aivyx_core::AivyxError> {
+        let http = aivyx_core::tools::web_fetch::build_redirect_free_client(
+            "health.check",
+            policy.blocks_private(),
+        )?;
+        Ok(Self { http, policy })
+    }
+
+    /// GET the watcher's page and compare the status with the expected one.
+    /// Anything that stops an answer is a check that failed.
+    pub async fn probe(&self, watcher: &Watcher) -> ProbeOutcome {
+        let status = tokio::time::timeout(PROBE_TIMEOUT, self.status(watcher))
+            .await
+            .ok()
+            .flatten()
+            .map(|s| s.as_u16());
+        ProbeOutcome { status_code: status, ok: status == Some(watcher.expect_status) }
+    }
+
+    async fn status(&self, watcher: &Watcher) -> Option<StatusCode> {
+        let mut at = Url::parse(&watcher.url).ok()?;
+        for _ in 0..=MAX_REDIRECTS {
+            if self.policy.classify(at.as_str()).is_some() {
+                return None;
+            }
+            let answer = self.http.get(at.clone()).send().await.ok()?;
+            let status = answer.status();
+            // The redirect may be the expected answer itself.
+            if !status.is_redirection() || status.as_u16() == watcher.expect_status {
+                return Some(status);
+            }
+            let Some(to) = answer.headers().get(reqwest::header::LOCATION) else {
+                return Some(status);
             };
+            at = at.join(to.to_str().ok()?).ok()?;
         }
-    };
-    let status_u16 = response.status().as_u16();
-    ProbeOutcome {
-        status_code: Some(status_u16),
-        ok: status_u16 == watcher.expect_status,
+        None
     }
 }
 
@@ -144,6 +169,11 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
+
+    /// Local servers stand in for the pages.
+    fn open() -> Prober {
+        Prober::new(EgressPolicy::permissive()).unwrap()
+    }
 
     fn scratch_dir() -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -221,7 +251,7 @@ mod tests {
             interval_secs: 60,
             expect_status: 200,
         };
-        let outcome = probe(&Client::new(), &watcher).await;
+        let outcome = open().probe(&watcher).await;
         assert_eq!(outcome.status_code, Some(200));
         assert!(outcome.ok);
     }
@@ -235,7 +265,7 @@ mod tests {
             interval_secs: 60,
             expect_status: 200,
         };
-        let outcome = probe(&Client::new(), &watcher).await;
+        let outcome = open().probe(&watcher).await;
         assert_eq!(outcome.status_code, Some(503));
         assert!(!outcome.ok);
     }
@@ -249,7 +279,7 @@ mod tests {
             interval_secs: 60,
             expect_status: 200,
         };
-        let outcome = probe(&Client::new(), &watcher).await;
+        let outcome = open().probe(&watcher).await;
         assert_eq!(outcome.status_code, None);
         assert!(!outcome.ok);
     }
@@ -264,7 +294,7 @@ mod tests {
             .add_watcher("x".to_string(), url, 60, 200)
             .await
             .unwrap();
-        let http = Client::new();
+        let http = open();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         run_polling_tick(&store, &http, Utc::now(), &tx, &None).await;
         let watchers = store.list_watchers().await;
@@ -286,7 +316,7 @@ mod tests {
             .add_watcher("x".to_string(), ok_url, 60, 200)
             .await
             .unwrap();
-        let http = Client::new();
+        let http = open();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let t1 = Utc::now();
         run_polling_tick(&store, &http, t1, &tx, &None).await;
@@ -330,7 +360,7 @@ mod tests {
         let store = Arc::new(HealthStore::open(path).await.unwrap());
         let ok_url = spawn_mock_server(200).await;
         store.add_watcher("x".to_string(), ok_url, 60, 200).await.unwrap();
-        let http = Client::new();
+        let http = open();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
         // First tick: establishes the "up" baseline, no transition yet.
@@ -377,7 +407,7 @@ mod tests {
         let store = Arc::new(HealthStore::open(path).await.unwrap());
         let ok_url = spawn_mock_server(200).await;
         store.add_watcher("x".to_string(), ok_url, 60, 200).await.unwrap();
-        let http = Client::new();
+        let http = open();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
         // First tick: establishes the "up" baseline, no transition yet.
@@ -438,7 +468,7 @@ mod tests {
         let store = Arc::new(HealthStore::open(path).await.unwrap());
         let ok_url = spawn_mock_server(200).await;
         store.add_watcher("x".to_string(), ok_url, 60, 200).await.unwrap();
-        let http = Client::new();
+        let http = open();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
         // First tick: establishes the "up" baseline, no transition yet.

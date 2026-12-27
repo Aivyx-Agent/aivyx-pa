@@ -99,7 +99,15 @@ impl MockApi {
 
 /// Call a tool once, as the harness does.
 pub async fn call(tool: &dyn Tool, input: Value) -> ToolOutcome {
-    let cancellation = CancellationToken::new();
+    call_with(tool, input, CancellationToken::new()).await
+}
+
+/// [`call`] in a turn that `cancellation` stops.
+pub async fn call_with(
+    tool: &dyn Tool,
+    input: Value,
+    cancellation: CancellationToken,
+) -> ToolOutcome {
     let channel = crate::harness::test_channel(cancellation.clone());
     let context = ToolContext {
         agent_id: AgentId::new(),

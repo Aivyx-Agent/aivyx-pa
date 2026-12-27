@@ -43,7 +43,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Datelike, TimeZone, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::fs;
@@ -254,6 +254,17 @@ impl BudgetStore {
         category: String,
         note: Option<String>,
     ) -> Result<BudgetEntry, BudgetStoreError> {
+        self.record_at(amount, category, note, Utc::now()).await
+    }
+
+    /// [`Self::record`] for a moment other than now.
+    pub async fn record_at(
+        &self,
+        amount: f64,
+        category: String,
+        note: Option<String>,
+        recorded_at: DateTime<Utc>,
+    ) -> Result<BudgetEntry, BudgetStoreError> {
         if !amount.is_finite() {
             return Err(BudgetStoreError::BadAmount(amount));
         }
@@ -271,11 +282,12 @@ impl BudgetStore {
             amount,
             category,
             note: note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()),
-            recorded_at: Utc::now(),
+            recorded_at,
         };
         let mut guard = self.entries.lock().await;
-        guard.push(entry.clone());
-        save_to_disk(&self.path, &guard).await?;
+        let mut entries = guard.clone();
+        entries.push(entry.clone());
+        self.save(&mut guard, entries).await?;
         Ok(entry)
     }
 
@@ -293,6 +305,7 @@ impl BudgetStore {
         amount: Option<f64>,
         category: Option<String>,
         note: Option<Option<String>>,
+        recorded_at: Option<DateTime<Utc>>,
     ) -> Result<BudgetEntry, BudgetStoreError> {
         if let Some(a) = amount {
             if !a.is_finite() {
@@ -319,18 +332,22 @@ impl BudgetStore {
             .iter()
             .position(|e| e.id == id)
             .ok_or_else(|| BudgetStoreError::NotFound(id.to_string()))?;
+        let mut entries = guard.clone();
         if let Some(a) = amount {
-            guard[pos].amount = a;
+            entries[pos].amount = a;
         }
         if let Some(c) = normalized_category {
-            guard[pos].category = c;
+            entries[pos].category = c;
         }
         if let Some(new_note) = note {
-            guard[pos].note =
+            entries[pos].note =
                 new_note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
         }
-        let updated = guard[pos].clone();
-        save_to_disk(&self.path, &guard).await?;
+        if let Some(at) = recorded_at {
+            entries[pos].recorded_at = at;
+        }
+        let updated = entries[pos].clone();
+        self.save(&mut guard, entries).await?;
         Ok(updated)
     }
 
@@ -345,8 +362,9 @@ impl BudgetStore {
         let pos = guard.iter().position(|e| e.id == id);
         match pos {
             Some(idx) => {
-                guard.remove(idx);
-                save_to_disk(&self.path, &guard).await?;
+                let mut entries = guard.clone();
+                entries.remove(idx);
+                self.save(&mut guard, entries).await?;
                 Ok(DeleteOutcome {
                     id: id.to_string(),
                     was_already_deleted: false,
@@ -392,9 +410,9 @@ impl BudgetStore {
     ///
     /// `now` parameterized so tests can pin a
     /// deterministic month boundary.
-    pub async fn trend(
+    pub async fn trend<Tz: TimeZone>(
         &self,
-        now: DateTime<Utc>,
+        now: DateTime<Tz>,
         months_back: u32,
         category: Option<&str>,
     ) -> BudgetTrend {
@@ -404,6 +422,39 @@ impl BudgetStore {
             guard.clone()
         };
         aggregate_trend(&snapshot, now, months_back, category)
+    }
+
+    /// Entries from `since` up to `until`, newest first, of one category or all.
+    pub async fn list(
+        &self,
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
+        category: Option<&str>,
+    ) -> Vec<BudgetEntry> {
+        let category = category.map(normalize_category);
+        let mut found: Vec<BudgetEntry> = self
+            .entries
+            .lock()
+            .await
+            .iter()
+            .filter(|e| e.recorded_at >= since && e.recorded_at < until)
+            .filter(|e| category.as_ref().is_none_or(|c| *c == normalize_category(&e.category)))
+            .cloned()
+            .collect();
+        found.sort_by_key(|e| std::cmp::Reverse(e.recorded_at));
+        found
+    }
+
+    /// Saves `entries`, then takes them over: a change that couldn't be saved
+    /// didn't happen, here or on disk.
+    async fn save(
+        &self,
+        current: &mut Vec<BudgetEntry>,
+        entries: Vec<BudgetEntry>,
+    ) -> Result<(), BudgetStoreError> {
+        save_to_disk(&self.path, &entries).await?;
+        *current = entries;
+        Ok(())
     }
 
     /// Phase 150 — unique sorted list of every
@@ -497,7 +548,7 @@ fn aggregate(
         .into_iter()
         .map(|(category, (total, count))| CategoryTotal {
             category,
-            total,
+            total: crate::tools::tidy(total),
             count,
         })
         .collect();
@@ -510,7 +561,7 @@ fn aggregate(
     BudgetSummary {
         since,
         until,
-        total,
+        total: crate::tools::tidy(total),
         entry_count: entries.len(),
         by_category,
     }
@@ -524,9 +575,9 @@ fn aggregate(
 /// bucket is `months_back - 1` months before
 /// the month of `now`, the last bucket is the
 /// month of `now`.
-fn aggregate_trend(
+fn aggregate_trend<Tz: TimeZone>(
     entries: &[BudgetEntry],
-    now: DateTime<Utc>,
+    now: DateTime<Tz>,
     months_back: u32,
     category: Option<&str>,
 ) -> BudgetTrend {
@@ -542,8 +593,10 @@ fn aggregate_trend(
     // is the oldest month start; index N-1 is the
     // current month start. We need a final "next
     // month start" to upper-bound the last bucket.
+    let zone = now.timezone();
     let mut boundaries: Vec<DateTime<Utc>> =
         Vec::with_capacity(months_back as usize + 1);
+    let mut labels = Vec::with_capacity(months_back as usize + 1);
     // Walk back months_back-1 months from now to
     // find the oldest bucket's first day.
     let (mut year, mut month) = (now.year(), now.month());
@@ -556,7 +609,8 @@ fn aggregate_trend(
     // month's start (upper bound for the current
     // month bucket).
     for _ in 0..=months_back {
-        boundaries.push(month_start_utc(year, month));
+        boundaries.push(month_start(&zone, year, month));
+        labels.push(format!("{year:04}-{month:02}"));
         let (ny, nm) = next_month(year, month);
         year = ny;
         month = nm;
@@ -566,7 +620,7 @@ fn aggregate_trend(
     let mut buckets: Vec<(f64, usize)> = vec![(0.0, 0); months_back as usize];
     for e in entries {
         if let Some(cat) = category {
-            if e.category != cat {
+            if normalize_category(&e.category) != normalize_category(cat) {
                 continue;
             }
         }
@@ -588,18 +642,20 @@ fn aggregate_trend(
     // Assemble MonthBuckets with delta + pct
     // computed against the prior bucket.
     let mut months: Vec<MonthBucket> = Vec::with_capacity(months_back as usize);
+    for bucket in &mut buckets {
+        bucket.0 = crate::tools::tidy(bucket.0);
+    }
     for (idx, (total, count)) in buckets.iter().enumerate() {
-        let start = boundaries[idx];
-        let month_label = format!("{:04}-{:02}", start.year(), start.month());
+        let month_label = labels[idx].clone();
         let (delta, pct) = if idx == 0 {
             (None, None)
         } else {
             let prior_total = buckets[idx - 1].0;
-            let d = *total - prior_total;
+            let d = crate::tools::tidy(*total - prior_total);
             let p = if prior_total == 0.0 {
                 None
             } else {
-                Some((d / prior_total) * 100.0)
+                Some(crate::tools::tidy((d / prior_total) * 100.0))
             };
             (Some(d), p)
         };
@@ -618,10 +674,9 @@ fn aggregate_trend(
     }
 }
 
-fn month_start_utc(year: i32, month: u32) -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(year, month, 1, 0, 0, 0)
-        .single()
-        .expect("month start always exists for a valid year+month")
+pub(crate) fn month_start<Tz: TimeZone>(zone: &Tz, year: i32, month: u32) -> DateTime<Utc> {
+    let day = NaiveDate::from_ymd_opt(year, month, 1).expect("every month has a first day");
+    crate::tools::in_zone(zone, day.and_time(NaiveTime::MIN))
 }
 
 fn next_month(year: i32, month: u32) -> (i32, u32) {
@@ -1037,7 +1092,7 @@ mod tests {
             .await
             .unwrap();
         let updated = store
-            .update(&entry.id, None, Some("Transport".to_string()), None)
+            .update(&entry.id, None, Some("Transport".to_string()), None, None)
             .await
             .unwrap();
         assert_eq!(updated.category, "transport");
@@ -1172,7 +1227,7 @@ mod tests {
             .await
             .unwrap();
         let updated = store
-            .update(&e.id, Some(12.50), None, None)
+            .update(&e.id, Some(12.50), None, None, None)
             .await
             .unwrap();
         assert!((updated.amount - 12.50).abs() < 1e-9);
@@ -1193,7 +1248,7 @@ mod tests {
         // "explicitly clear" signal at the
         // substrate layer.
         let updated = store
-            .update(&e.id, None, None, Some(None))
+            .update(&e.id, None, None, Some(None), None)
             .await
             .unwrap();
         assert_eq!(updated.note, None);
@@ -1209,7 +1264,7 @@ mod tests {
             .await
             .unwrap();
         let updated = store
-            .update(&e.id, None, None, Some(Some("new".to_string())))
+            .update(&e.id, None, None, Some(Some("new".to_string())), None)
             .await
             .unwrap();
         assert_eq!(updated.note, Some("new".to_string()));
@@ -1221,7 +1276,7 @@ mod tests {
         let path = dir.join("budget.json");
         let store = BudgetStore::open(path.clone()).await.unwrap();
         let err = store
-            .update("does-not-exist", Some(1.0), None, None)
+            .update("does-not-exist", Some(1.0), None, None, None)
             .await
             .unwrap_err();
         match err {
@@ -1240,7 +1295,7 @@ mod tests {
             .await
             .unwrap();
         let err = store
-            .update(&e.id, Some(f64::INFINITY), None, None)
+            .update(&e.id, Some(f64::INFINITY), None, None, None)
             .await
             .unwrap_err();
         assert!(matches!(err, BudgetStoreError::BadAmount(_)));
@@ -1256,7 +1311,7 @@ mod tests {
             .await
             .unwrap();
         let err = store
-            .update(&e.id, None, Some("   ".to_string()), None)
+            .update(&e.id, None, Some("   ".to_string()), None, None)
             .await
             .unwrap_err();
         assert!(matches!(err, BudgetStoreError::EmptyCategory));
@@ -1314,7 +1369,7 @@ mod tests {
             id_beta = beta.id;
             // Update alpha; delete beta.
             store
-                .update(&id_alpha, Some(15.00), None, None)
+                .update(&id_alpha, Some(15.00), None, None, None)
                 .await
                 .unwrap();
             store.delete(&id_beta).await.unwrap();

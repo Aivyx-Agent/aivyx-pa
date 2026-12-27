@@ -69,3 +69,15 @@ tools were withheld (D5).
   starting used to clear the counts of the others.
 - If an approved call's output trips Picket, a playbook approved after it in
   the same batch starts tainted (A28).
+
+## What a tool program is told
+
+A tool process starts with an empty environment plus `PATH`, `HOME`, the
+instance, the proxy settings and now `TZ`. Two of PA's own programs get more,
+and no other program does:
+
+- `aivyx-toolkit` gets the `[access]` egress rules (`EgressPolicy::to_env`), as
+  the bundled MCP server does. Its health checks follow them for the page, for
+  what its name resolves to and for each redirect.
+- The `[applications]` program gets the address of the display. It runs without
+  a sandbox and acts only through `app.*` calls, as before.

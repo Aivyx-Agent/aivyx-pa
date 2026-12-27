@@ -32,14 +32,15 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use aivyx_core::egress::EgressPolicy;
 use aivyx_core::Tool;
 use aivyx_toolkit::budget_store::BudgetStore;
 use aivyx_toolkit::config::{default_config_path, default_state_dir, load_config};
-use aivyx_toolkit::health_polling::run_polling_loop;
+use aivyx_toolkit::health_polling::{run_polling_loop, Prober};
 use aivyx_toolkit::health_store::HealthStore;
 use aivyx_toolkit::task_store::TaskStore;
 use aivyx_toolkit::tools::{
-    BudgetCategoriesTool, BudgetDelete, BudgetRecord, BudgetSummaryTool,
+    BudgetCategoriesTool, BudgetDelete, BudgetListTool, BudgetRecord, BudgetSummaryTool,
     BudgetTrendTool, BudgetUpdate, CalcEval, ConvertTime, ConvertUnits, DateAdd,
     DateDiff, HealthCheckAdd, HealthCheckList, HealthCheckRecentChanges,
     HealthCheckRemove, TaskComplete, TaskCreate, TaskDelete, TaskList, WebSearch,
@@ -96,7 +97,14 @@ async fn main() -> ExitCode {
     // Shared HTTP client for web.search and the health
     // polling loop. Brave's API + arbitrary watcher URLs are
     // routed through the same reqwest connection pool.
-    let http = reqwest::Client::new();
+    let access = EgressPolicy::from_env();
+    let prober = match Prober::new(access.clone()) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("aivyx-toolkit: {e}");
+            return ExitCode::from(2);
+        }
+    };
 
     // Phase 191 — side channel for unsolicited outbound frames
     // (today: DispatchNotification) emitted independently of the
@@ -110,10 +118,9 @@ async fn main() -> ExitCode {
     // aborts the task when main() returns on ToolShutdown
     // (the harness loop terminates which returns from main).
     let polling_store = Arc::clone(&health_store);
-    let polling_http = http.clone();
     let default_notify_target = config.default_notify_target.clone();
     tokio::spawn(async move {
-        run_polling_loop(polling_store, polling_http, notify_tx, default_notify_target).await
+        run_polling_loop(polling_store, prober, notify_tx, default_notify_target).await
     });
 
     // Build the eight registered tools. `web.search` reports
@@ -128,12 +135,12 @@ async fn main() -> ExitCode {
         .unwrap_or_default();
 
     let tools: Vec<Arc<dyn Tool>> = vec![
-        Arc::new(WebSearch::new(http.clone(), brave_api_key)),
+        Arc::new(WebSearch::new(reqwest::Client::new(), brave_api_key)),
         Arc::new(TaskCreate::new(Arc::clone(&task_store))),
         Arc::new(TaskList::new(Arc::clone(&task_store))),
         Arc::new(TaskComplete::new(Arc::clone(&task_store))),
         Arc::new(TaskDelete::new(Arc::clone(&task_store))),
-        Arc::new(HealthCheckAdd::new(Arc::clone(&health_store))),
+        Arc::new(HealthCheckAdd::new(Arc::clone(&health_store), access)),
         Arc::new(HealthCheckList::new(Arc::clone(&health_store))),
         Arc::new(HealthCheckRecentChanges::new(Arc::clone(&health_store))),
         // Phase 147 — Chapter G #2 final candidate.
@@ -148,6 +155,7 @@ async fn main() -> ExitCode {
         // update outputs.
         Arc::new(BudgetRecord::new(Arc::clone(&budget_store))),
         Arc::new(BudgetSummaryTool::new(Arc::clone(&budget_store))),
+        Arc::new(BudgetListTool::new(Arc::clone(&budget_store))),
         Arc::new(BudgetUpdate::new(Arc::clone(&budget_store))),
         Arc::new(BudgetDelete::new(Arc::clone(&budget_store))),
         Arc::new(BudgetTrendTool::new(Arc::clone(&budget_store))),

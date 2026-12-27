@@ -21,17 +21,23 @@ path = "src/main.rs"
 # Tool-process SDK — same multi-tool harness shape as aivyx-toolkit.
 aivyx-tool = { path = "../aivyx-tool" }
 aivyx-core = { path = "../aivyx-core" }
+aivyx-instance = { path = "../aivyx-instance" }
 aivyx-capability = { path = "../aivyx-capability" }
 
 # Async runtime. `process` for shelling to xdotool / screenshot tools;
 # io-util/io-std for the harness frames; macros for #[tokio::main].
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "io-std", "process", "fs"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "io-std", "process", "fs", "time"] }
 async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
-# Chapter Deckhand deliberately adds NO new external Rust crates: the v1
-# Linux backend shells out to the standard `xdotool` (windows + input) and a
-# screenshot CLI. This keeps the dependency + license surface unchanged
-# (the charter's GPL-free / minimal-deps posture) and matches the
-# tool-process precedent of wrapping host commands.
+# The small picture of a screenshot the model looks at.
+base64 = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+# The rest is the host's own `xdotool` (windows and input) and a screenshot
+# program, run as commands: no GPL code and no display libraries linked in.
+
+[dev-dependencies]
+aivyx-tool = { path = "../aivyx-tool", features = ["test-support"] }
+tempfile = "3.27.0"

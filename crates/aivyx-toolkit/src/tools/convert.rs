@@ -303,7 +303,7 @@ pub fn convert_units(value: f64, from: &str, to: &str) -> Result<f64, String> {
     }
     // Temperature is affine, so it gets its own path.
     if let (Some(f), Some(t)) = (temperature_unit(from), temperature_unit(to)) {
-        return Ok(convert_temperature(value, f, t));
+        return Ok(super::tidy(convert_temperature(value, f, t)));
     }
     if temperature_unit(from).is_some() || temperature_unit(to).is_some() {
         return Err(format!("cannot convert between `{from}` and `{to}`"));
@@ -316,7 +316,7 @@ pub fn convert_units(value: f64, from: &str, to: &str) -> Result<f64, String> {
             f.family, t.family
         ));
     }
-    Ok(value * f.to_base / t.to_base)
+    Ok(super::tidy(value * f.to_base / t.to_base))
 }
 
 /// Affine temperature conversion via Celsius as the pivot.

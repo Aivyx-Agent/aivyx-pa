@@ -67,9 +67,9 @@ impl Tool for TaskCreate {
     fn description(&self) -> &str {
         "Create a new TODO task. Input: `{title: string \
          (required), notes: string (optional), due_date: \
-         string (optional, RFC 3339 / ISO 8601 — e.g. \
-         `2026-06-01T12:00:00Z`)}`. Returns `{id, title, \
-         status: \"open\", created_at}`. Scope: `task.write`."
+         string (optional: `2026-06-01`, `2026-06-01T12:00` \
+         (local time), or RFC 3339)}`. Returns `{id, title, \
+         status: \"open\", created_at, due_date?}`. Scope: `task.write`."
     }
     fn input_schema(&self) -> &Value {
         &self.schema
@@ -120,7 +120,7 @@ fn create_schema() -> Value {
             },
             "due_date": {
                 "type": "string",
-                "description": "Optional RFC 3339 timestamp (e.g. `2026-06-01T12:00:00Z`)."
+                "description": "Optional date or moment: `2026-06-01`, `2026-06-01T12:00` (local time) or RFC 3339."
             }
         },
         "required": ["title"],
@@ -157,7 +157,7 @@ impl Tool for TaskList {
         "task.list"
     }
     fn description(&self) -> &str {
-        "List TODO tasks. Input: `{status: \"open\" | \
+        "List TODO tasks, the next due first. Input: `{status: \"open\" | \
          \"complete\" | \"all\" (default \"open\"), limit: \
          u32 (default 25, max 500)}`. Returns `{tasks: \
          [{id, title, notes?, due_date?, status, created_at, \
@@ -210,12 +210,7 @@ fn parse_status_filter(input: &Value) -> Result<Option<TaskStatus>, String> {
 }
 
 fn parse_limit(input: &Value) -> Result<u64, String> {
-    let raw = match input.get("limit") {
-        None | Some(Value::Null) => DEFAULT_LIST_LIMIT,
-        Some(v) => v
-            .as_u64()
-            .ok_or_else(|| "`limit` must be a non-negative integer".to_string())?,
-    };
+    let raw = super::whole_number(input, "limit")?.unwrap_or(DEFAULT_LIST_LIMIT);
     if raw == 0 {
         return Err("`limit` must be >= 1".to_string());
     }
@@ -422,12 +417,16 @@ fn shape_task_full(task: &Task) -> Value {
 }
 
 fn shape_task_brief(task: &Task) -> Value {
-    json!({
+    let mut out = json!({
         "id": task.id,
         "title": task.title,
         "status": task.status.as_str(),
         "created_at": task.created_at,
-    })
+    });
+    if let Some(due) = task.due_date {
+        out["due_date"] = json!(due);
+    }
+    out
 }
 
 fn required_string(input: &Value, field: &str) -> Result<String, String> {

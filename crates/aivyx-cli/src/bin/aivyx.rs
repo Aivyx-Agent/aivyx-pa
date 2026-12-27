@@ -8923,6 +8923,8 @@ async fn run_async(
         !allow_private_egress.value,
         allow_egress_hosts.clone(),
     ));
+    // The same rules for PA's own programs that reach the web themselves.
+    let access_env = egress_policy.to_env();
     // Chapter N — confirm-first posture; see `confirm_destructive_for`.
     // Integration writes (email, Drive, Calendar…) ask unless explicitly
     // switched off — the autonomy level doesn't decide those.
@@ -10242,9 +10244,7 @@ async fn run_async(
                         }
                     }
                     // Its `web_read` keeps to the same addresses as `web.fetch`.
-                    let private = if allow_private_egress.value { "1" } else { "0" };
-                    mcp_env.push((mcp_server::ENV_ALLOW_PRIVATE.into(), private.into()));
-                    mcp_env.push((mcp_server::ENV_ALLOW_HOSTS.into(), allow_egress_hosts.join(",")));
+                    mcp_env.extend(access_env.clone());
                 }
                 let args_ref: Vec<&str> = mcp_cfg.args.iter().map(|s| s.as_str()).collect();
                 // Phase 55 — translate the operator's
@@ -10501,11 +10501,16 @@ async fn run_async(
                 tp_cfg.name
             ),
         }
+        // The operator's own `env` last, so it counts.
+        let mut env = connect::tool_program_env(&tp_cfg.name, &tp_cfg.command, &access_env, |name| {
+            std::env::var(name).ok()
+        });
+        env.extend(tp_cfg.env.clone());
         let spawn_cfg = aivyx_tool::ToolProcessConfig {
             name: tp_cfg.name.clone(),
             command,
             args: tp_cfg.args.clone(),
-            env: tp_cfg.env.clone(),
+            env,
             sandbox: spawn_sandbox,
             // Phase 191 — general-purpose by construction: every spawned
             // tool process gets a sink, and the capability check inside

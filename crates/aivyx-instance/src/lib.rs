@@ -387,6 +387,11 @@ impl InstancePaths {
             .map(|h| h.join("tool-processes").join(tool))
     }
 
+    /// The user's own home folder, which `~/` stands for.
+    pub fn user_home(&self) -> Option<&std::path::Path> {
+        self.dirs.home.as_deref()
+    }
+
     /// Installed packs: `home_dir/packs` (`<name>/<version>/` inside).
     pub fn packs_dir(&self) -> Option<PathBuf> {
         self.home_dir().map(|h| h.join("packs"))

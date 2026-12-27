@@ -13,17 +13,33 @@
 //! [`FsReadTool`]: aivyx_core::tools::FsReadTool
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use aivyx_capability::Scope;
-use aivyx_core::tools::fs::{GIT_METADATA_WRITE_BLOCKED, lexical_resolve, touches_git_metadata};
+use aivyx_core::tools::fs::{
+    GIT_METADATA_WRITE_BLOCKED, lexical_resolve, resolve_through_existing_ancestor,
+    touches_git_metadata,
+};
 use aivyx_core::{AivyxError, ToolId, ToolOutcome};
 use serde_json::Value;
 
 /// Hard cap on the raw bytes a reader will pull off disk before
 /// parsing, to bound memory on a hostile/huge file. Row/cell/text
 /// caps apply *on top* of this per format.
-pub const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
+
+/// How much a packed file (a spreadsheet, one part of a PDF) may unpack to: a
+/// few megabytes of zeros can hold gigabytes, and this is the daemon's memory.
+pub const MAX_UNPACKED_BYTES: u64 = 256 * 1024 * 1024;
+
+/// How long one document may take.
+pub const TIME_LIMIT: Duration = Duration::from_secs(60);
+
+/// The most characters, and cells, one table answer holds.
+pub const MAX_TABLE_CHARS: usize = 8 * 1024 * 1024;
+pub const MAX_TABLE_CELLS: usize = 200_000;
 
 /// Per-cell character cap shared by the tabular readers — a single
 /// pathological cell can't blow the context. Mirrors `fs.read`'s
@@ -39,6 +55,39 @@ pub fn cap_cell(s: &str) -> String {
     let mut out: String = s.chars().take(MAX_CELL_CHARS).collect();
     out.push('…');
     out
+}
+
+/// `field` as a whole number, `default` when absent. Models write `10.0` too.
+pub fn whole_number(input: &Value, field: &str, default: usize) -> Result<usize, String> {
+    match input.get(field) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .or_else(|| v.as_f64().filter(|f| *f >= 0.0 && f.fract() == 0.0).map(|f| f as u64))
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+            .ok_or_else(|| format!("`{field}` must be a whole number, 0 or more")),
+    }
+}
+
+/// Runs `work` off the async threads, so a big document doesn't hold up the
+/// daemon. `work` is told to stop (its flag turns true) when the time is up or
+/// the turn is cancelled; one that crashes is an error like any other.
+pub async fn off_thread<T: Send + 'static>(
+    work: impl FnOnce(&AtomicBool) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    struct StopOnDrop(Arc<AtomicBool>);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let stop = StopOnDrop(Arc::default());
+    let flag = Arc::clone(&stop.0);
+    match tokio::time::timeout(TIME_LIMIT, tokio::task::spawn_blocking(move || work(&flag))).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err("the file is damaged in a way that can't be read".to_string()),
+        Err(_) => Err(format!("gave up after {} seconds", TIME_LIMIT.as_secs())),
+    }
 }
 
 /// A canonicalized read sandbox shared by all readers. Construct once
@@ -155,10 +204,9 @@ impl ReaderSandbox {
     /// (this crate has no operator-facing confirm-first toggle), but the
     /// same no-silent-overwrite property.
     ///
-    /// Returns `(tmp_path, final_path)`: the caller writes its content to
-    /// `tmp_path` (guaranteed to sit in the same directory as
-    /// `final_path`, so [`Self::commit_write`]'s rename is atomic), then
-    /// calls `commit_write` to install it.
+    /// Returns `(tmp_path, final_path)` for [`Self::commit_write`]:
+    /// `tmp_path` sits in the same directory as `final_path`, so its rename
+    /// is atomic. Call this last: it makes the missing folders.
     pub fn resolve_write_target(
         &self,
         input: &Value,
@@ -223,6 +271,23 @@ impl ReaderSandbox {
             }
         };
 
+        // Links are followed before anything is made: a refused write must
+        // not leave folders behind, least of all outside the root.
+        let real_parent = resolve_through_existing_ancestor(&parent);
+        if !real_parent.starts_with(&*self.root) {
+            return Err(fail(
+                tool,
+                format!("parent {real_parent:?} escapes sandbox root {:?}", self.root),
+            ));
+        }
+        let real_target = real_parent.join(&file_name);
+        if touches_git_metadata(&real_target) {
+            return Err(fail(tool, GIT_METADATA_WRITE_BLOCKED.to_string()));
+        }
+        if let Some(reason) = self.sensitive.classify_file_write(&real_target) {
+            return Err(fail(tool, self.sensitive_write_refusal(&real_target, &reason)));
+        }
+
         if let Err(e) = std::fs::create_dir_all(&parent) {
             return Err(fail(tool, format!("cannot create parent {parent:?}: {e}")));
         }
@@ -255,14 +320,7 @@ impl ReaderSandbox {
         // Chapter Portcullis — refuse a sensitive write location even
         // inside the sandbox, matching fs.write's guard.
         if let Some(reason) = self.sensitive.classify_file_write(&canonical_target) {
-            return Err(fail(
-                tool,
-                format!(
-                    "refusing to write {} — {reason}. Add it to `[access] \
-                     allow_sensitive_paths` if you intend the agent to write it.",
-                    canonical_target.display()
-                ),
-            ));
+            return Err(fail(tool, self.sensitive_write_refusal(&canonical_target, &reason)));
         }
 
         let tmp_name = format!(".aivyx-dataread-write-{}.tmp", uuid::Uuid::new_v4().simple());
@@ -270,28 +328,37 @@ impl ReaderSandbox {
         Ok((tmp_path, canonical_target))
     }
 
-    /// Atomically install `tmp_path` at `final_path` (same-directory
-    /// rename — atomic on a single filesystem, matching `FsWriteTool`).
-    /// Best-effort cleanup of the temp file on failure.
+    fn sensitive_write_refusal(&self, target: &Path, reason: &impl std::fmt::Display) -> String {
+        format!(
+            "refusing to write {} — {reason}. Add it to `[access] \
+             allow_sensitive_paths` if you intend the agent to write it.",
+            target.display()
+        )
+    }
+
+    /// Writes `bytes` to `tmp_path` and moves it to `final_path`, so the file
+    /// there is the old one or the whole new one, also after a power cut.
     pub fn commit_write(
         tmp_path: &Path,
         final_path: &Path,
+        bytes: &[u8],
         tool: ToolId,
     ) -> Result<(), ToolOutcome> {
-        // A replaced file keeps its permissions.
-        let installed = std::fs::symlink_metadata(final_path)
-            .ok()
-            .filter(|m| m.is_file())
-            .map_or(Ok(()), |m| std::fs::set_permissions(tmp_path, m.permissions()))
-            .and_then(|()| std::fs::rename(tmp_path, final_path));
-        if let Err(e) = installed {
+        let write = || {
+            use std::io::Write;
+            let mut file = std::fs::File::create_new(tmp_path)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            // A replaced file keeps its permissions.
+            if let Some(old) = std::fs::symlink_metadata(final_path).ok().filter(|m| m.is_file()) {
+                std::fs::set_permissions(tmp_path, old.permissions())?;
+            }
+            std::fs::rename(tmp_path, final_path)
+        };
+        write().map_err(|e: std::io::Error| {
             let _ = std::fs::remove_file(tmp_path);
-            return Err(fail(
-                tool,
-                format!("cannot install {final_path:?}: {e}"),
-            ));
-        }
-        Ok(())
+            fail(tool, format!("cannot write {final_path:?}: {e}"))
+        })
     }
 
     /// Run both fences and read the file (capped). On any failure

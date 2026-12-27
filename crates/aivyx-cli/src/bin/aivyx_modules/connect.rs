@@ -378,7 +378,7 @@ pub(crate) const FIRST_PARTY_TOOLS: &[&str] = &[
 /// The first-party tool a `[[tool_process]] command` names, by its file
 /// name (so `/usr/local/bin/aivyx-gmail` counts too).
 pub fn first_party_tool(command: &str) -> Option<&'static str> {
-    let name = Path::new(command).file_name()?.to_str()?;
+    let name = program_name(command)?;
     FIRST_PARTY_TOOLS.iter().copied().find(|t| *t == name)
 }
 
@@ -390,7 +390,8 @@ pub fn tool_data_dirs(entry: &str, command: &str) -> Vec<PathBuf> {
     let Ok(paths) = InstancePaths::current() else {
         return Vec::new();
     };
-    let own = first_party_tool(command).and_then(|t| t.strip_prefix("aivyx-"));
+    let own = program_name(command).and_then(|t| t.strip_prefix("aivyx-"));
+    let own = own.filter(|t| first_party_tool(command).is_some() || *t == "vision");
     let mut dirs: Vec<PathBuf> =
         std::iter::once(entry).chain(own).filter_map(|n| paths.tool_process_dir(n)).collect();
     dirs.dedup();
@@ -398,7 +399,52 @@ pub fn tool_data_dirs(entry: &str, command: &str) -> Vec<PathBuf> {
     if own == Some("obsidian") {
         dirs.extend(paths.tool_process_dir("obsidian").and_then(|dir| obsidian_vault(&dir)));
     }
+    if own == Some("vision") {
+        let settings = paths.tool_process_dir("vision");
+        dirs.extend(settings.and_then(|dir| vision_output(&paths, &dir)));
+    }
     dirs
+}
+
+/// The folder `aivyx-vision` puts its images in, by its settings in `dir`, made
+/// here for the same reason; none without an image backend. The same rule as
+/// that program's own `config.rs`.
+fn vision_output(paths: &InstancePaths, dir: &Path) -> Option<PathBuf> {
+    let settings = std::fs::read_to_string(dir.join("config.toml")).ok()?;
+    let settings: toml_edit::DocumentMut = settings.parse().ok()?;
+    let output = match settings.get("mold")?.get("output_dir").and_then(|d| d.as_str()) {
+        None => paths.home_data_dir()?.join("vision"),
+        Some(dir) => match dir.strip_prefix("~/") {
+            Some(rest) => paths.user_home()?.join(rest),
+            None => PathBuf::from(dir),
+        },
+    };
+    (output.is_absolute() && private_dir(&output).is_ok()).then_some(output)
+}
+
+/// What a tool program needs from PA's own environment beyond what every one
+/// gets: the desktop's display for the one that works its windows, and
+/// `access` (the `[access]` rules) for the one whose health checks reach the web.
+pub fn tool_program_env(
+    entry: &str,
+    command: &str,
+    access: &[(String, String)],
+    var: impl Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
+    match program_name(command) {
+        Some("aivyx-toolkit") => access.to_vec(),
+        name if name == Some("aivyx-apps") || entry == aivyx_config::APPLICATIONS_PROCESS => {
+            ["DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"]
+                .into_iter()
+                .filter_map(|name| Some((name.to_string(), var(name)?)))
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn program_name(command: &str) -> Option<&str> {
+    Path::new(command).file_name()?.to_str()
 }
 
 /// The vault that `aivyx-obsidian`'s settings in `dir` name: its tools work
@@ -862,6 +908,43 @@ mod tests {
         for svc in SERVICES {
             assert_eq!(first_party_tool(svc.binary), Some(svc.binary), "{}", svc.binary);
         }
+    }
+
+    #[test]
+    fn an_image_program_may_write_where_its_settings_say() {
+        let home = tempfile::tempdir().unwrap();
+        let settings = home.path().join("settings");
+        std::fs::create_dir_all(&settings).unwrap();
+        let paths = InstancePaths::with_home(home.path()).unwrap();
+        // No image backend, so no folder of images.
+        std::fs::write(settings.join("config.toml"), "model = \"m\"").unwrap();
+        assert_eq!(vision_output(&paths, &settings), None);
+        std::fs::write(settings.join("config.toml"), "[mold]\nbroker_url = \"x\"").unwrap();
+        let usual = home.path().join(".local/share/aivyx-pa/vision");
+        assert_eq!(vision_output(&paths, &settings), Some(usual.clone()));
+        assert!(usual.is_dir(), "the sandbox can't show a folder that isn't there");
+        std::fs::write(settings.join("config.toml"), "[mold]\noutput_dir = \"~/pictures\"").unwrap();
+        assert_eq!(vision_output(&paths, &settings), Some(home.path().join("pictures")));
+        std::fs::write(settings.join("config.toml"), "[mold]\noutput_dir = \"pictures\"").unwrap();
+        assert_eq!(vision_output(&paths, &settings), None);
+    }
+
+    #[test]
+    fn only_the_programs_that_need_it_get_the_display_and_the_access_rules() {
+        let access = [("AIVYX_PA_WEB_ALLOW_PRIVATE".to_string(), "1".to_string())];
+        let var = |name: &str| (name != "XAUTHORITY").then(|| format!("<{name}>"));
+        let names = |name: &str, command: &str| -> Vec<String> {
+            let env = tool_program_env(name, command, &access, var);
+            env.into_iter().map(|(k, _)| k).collect()
+        };
+        // `[applications] binary_path` may be called anything.
+        assert_eq!(
+            names("applications", "/opt/desktop-hands"),
+            ["DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"]
+        );
+        assert_eq!(names("mine", "/usr/bin/aivyx-apps").len(), 3);
+        assert_eq!(names("toolkit", "aivyx-toolkit"), ["AIVYX_PA_WEB_ALLOW_PRIVATE"]);
+        assert!(names("gmail", "aivyx-gmail").is_empty());
     }
 
     #[test]

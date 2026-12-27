@@ -72,7 +72,7 @@ impl Tool for CalcEval {
         "calc.eval"
     }
     fn description(&self) -> &str {
-        "Evaluate an arithmetic expression exactly. Input: \
+        "Evaluate an arithmetic expression, to 15 digits. Input: \
          `{expr: string (required)}`. Supports `+ - * / % ^`, \
          parentheses, unary `+`/`-`, and the functions `sqrt`, \
          `abs`, `round`, `floor`, `ceil`, `min`, `max` (the last \
@@ -157,7 +157,7 @@ fn failed(id: ToolId, detail: String) -> ToolOutcome {
 /// result (`NaN`/`±inf`).
 pub fn evaluate(expr: &str) -> Result<f64, String> {
     let tokens = tokenize(expr)?;
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser { tokens, pos: 0, depth: 0 };
     let value = parser.parse_expr()?;
     if parser.pos != parser.tokens.len() {
         return Err(format!(
@@ -171,7 +171,7 @@ pub fn evaluate(expr: &str) -> Result<f64, String> {
                 .to_string(),
         );
     }
-    Ok(value)
+    Ok(super::tidy(value))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -276,9 +276,14 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
     Ok(tokens)
 }
 
+/// How deep parentheses, signs and powers may nest: each level is a few calls
+/// deeper, and a stack that runs out ends the whole program.
+const MAX_DEPTH: usize = 100;
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
@@ -327,6 +332,17 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> Result<f64, String> {
+        // Everything that nests comes through here.
+        if self.depth == MAX_DEPTH {
+            return Err(format!("the expression is nested more than {MAX_DEPTH} deep"));
+        }
+        self.depth += 1;
+        let value = self.parse_signed();
+        self.depth -= 1;
+        value
+    }
+
+    fn parse_signed(&mut self) -> Result<f64, String> {
         match self.peek() {
             Some(Token::Minus) => {
                 self.pos += 1;

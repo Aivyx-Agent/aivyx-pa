@@ -60,6 +60,7 @@ secrecy = { workspace = true }
 toml = "0.8"
 
 [dev-dependencies]
+aivyx-tool = { path = "../aivyx-tool", features = ["test-support"] }
 # Not a workspace dependency — pinned directly per-crate, matching
 # aivyx-core/aivyx-team's own dev-dependency version.
 tempfile = "3.27.0"

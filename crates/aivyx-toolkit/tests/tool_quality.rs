@@ -18,7 +18,7 @@ use aivyx_toolkit::budget_store::BudgetStore;
 use aivyx_toolkit::health_store::HealthStore;
 use aivyx_toolkit::task_store::TaskStore;
 use aivyx_toolkit::tools::{
-    BudgetCategoriesTool, BudgetDelete, BudgetRecord, BudgetSummaryTool,
+    BudgetCategoriesTool, BudgetDelete, BudgetListTool, BudgetRecord, BudgetSummaryTool,
     BudgetTrendTool, BudgetUpdate, CalcEval, ConvertTime, ConvertUnits, DateAdd,
     DateDiff, HealthCheckAdd, HealthCheckList, HealthCheckRecentChanges,
     HealthCheckRemove, TaskComplete, TaskCreate, TaskDelete, TaskList, WebSearch,
@@ -41,12 +41,13 @@ async fn toolkit_tools_meet_quality_floor() {
         Arc::new(TaskList::new(Arc::clone(&task_store))),
         Arc::new(TaskComplete::new(Arc::clone(&task_store))),
         Arc::new(TaskDelete::new(Arc::clone(&task_store))),
-        Arc::new(HealthCheckAdd::new(Arc::clone(&health_store))),
+        Arc::new(HealthCheckAdd::new(Arc::clone(&health_store), Default::default())),
         Arc::new(HealthCheckList::new(Arc::clone(&health_store))),
         Arc::new(HealthCheckRecentChanges::new(Arc::clone(&health_store))),
         Arc::new(HealthCheckRemove::new(Arc::clone(&health_store))),
         Arc::new(BudgetRecord::new(Arc::clone(&budget_store))),
         Arc::new(BudgetSummaryTool::new(Arc::clone(&budget_store))),
+        Arc::new(BudgetListTool::new(Arc::clone(&budget_store))),
         Arc::new(BudgetUpdate::new(Arc::clone(&budget_store))),
         Arc::new(BudgetDelete::new(Arc::clone(&budget_store))),
         Arc::new(BudgetTrendTool::new(Arc::clone(&budget_store))),

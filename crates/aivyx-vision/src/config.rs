@@ -186,6 +186,10 @@ pub fn default_output_dir() -> Result<PathBuf, ConfigFileError> {
         .ok_or(ConfigFileError::NoHome)
 }
 
+fn home() -> Result<PathBuf, ConfigFileError> {
+    std::env::var_os("HOME").map(PathBuf::from).ok_or(ConfigFileError::NoHome)
+}
+
 /// Loads and checks the config: every model URL must be local (system
 /// resolver; blocking DNS for names that aren't local by spelling).
 pub fn load_config(path: &Path) -> Result<VisionConfig, ConfigFileError> {
@@ -259,7 +263,18 @@ pub fn load_config_with(
         .mold
         .map(|m| -> Result<MoldSettings, ConfigFileError> {
             let output_dir = match m.output_dir {
-                Some(d) => PathBuf::from(d),
+                Some(d) => {
+                    let dir = match d.strip_prefix("~/") {
+                        Some(rest) => home()?.join(rest),
+                        None => PathBuf::from(&d),
+                    };
+                    if !dir.is_absolute() {
+                        return Err(provider_error(format!(
+                            "[mold] output_dir must be a full path or start with ~/, not {d:?}"
+                        )));
+                    }
+                    dir
+                }
                 None => default_output_dir()?,
             };
             Ok(MoldSettings {
@@ -298,6 +313,25 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_output_folder_may_start_at_home_but_not_just_anywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let load = |output: &str| {
+            let text = format!(
+                "provider = \"ollama\"\nmodel = \"m\"\n[mold]\nbroker_url = \"http://127.0.0.1:1\"\n\
+                 mold_url = \"http://127.0.0.1:2\"\noutput_dir = \"{output}\"\n"
+            );
+            std::fs::write(&path, text).unwrap();
+            load_config(&path).map(|c| c.mold.unwrap().output_dir)
+        };
+        let home = PathBuf::from(std::env::var("HOME").unwrap());
+        assert_eq!(load("~/pictures").unwrap(), home.join("pictures"));
+        assert_eq!(load("/srv/pictures").unwrap(), PathBuf::from("/srv/pictures"));
+        let err = load("pictures").unwrap_err().to_string();
+        assert!(err.contains("output_dir"), "{err}");
+    }
 
     #[test]
     fn loads_a_valid_ollama_config() {

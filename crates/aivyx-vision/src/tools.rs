@@ -46,12 +46,18 @@ impl Tool for GenerateSvgTool {
         Scope::parse("vision.generate")
             .expect("vision.generate must parse -- it is in aivyx-capability's KNOWN_BASES")
     }
-    async fn execute(&self, input: Value, _ctx: &ToolContext<'_>) -> ToolOutcome {
+    async fn execute(&self, input: Value, ctx: &ToolContext<'_>) -> ToolOutcome {
         let prompt = match required_string(&input, "prompt") {
             Ok(s) => s,
             Err(e) => return failed(self.id, format!("vision.generate_svg: {e}")),
         };
-        match aivyx_vision_svg::generate_svg(self.completer.as_ref(), &prompt).await {
+        let drawing = tokio::select! {
+            drawing = aivyx_vision_svg::generate_svg(self.completer.as_ref(), &prompt) => drawing,
+            () = ctx.cancellation.cancelled() => {
+                return failed(self.id, "vision.generate_svg: stopped".to_string());
+            }
+        };
+        match drawing {
             Ok(svg) => ToolOutcome::Completed {
                 output: json!({ "svg": svg }),
                 // Generation + sanitization already happened; there is

@@ -546,7 +546,7 @@ fn write_deny_scope() -> Scope {
 /// so a hallucinated path can't silently destroy data.
 /// `path` with its nearest existing ancestor canonicalised (symlinks
 /// resolved) and the not-yet-existing remainder re-appended.
-fn resolve_through_existing_ancestor(path: &Path) -> PathBuf {
+pub fn resolve_through_existing_ancestor(path: &Path) -> PathBuf {
     let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
     let mut cur = path;
     loop {
@@ -931,7 +931,18 @@ impl Tool for FsWriteTool {
         // still covers symlinked parents.
         // The nearest existing ancestor is resolved through symlinks first, so a
         // link into a denied folder cannot be used to create directories there.
-        let early_target = resolve_through_existing_ancestor(&lexical_parent).join(&file_name);
+        let early_parent = resolve_through_existing_ancestor(&lexical_parent);
+        if !early_parent.starts_with(&*self.sandbox_root) {
+            return ToolOutcome::Failed(AivyxError::Tool {
+                tool: self.id,
+                detail: format!(
+                    "parent {early_parent:?} escapes sandbox root {:?} \
+                     after symlink resolution",
+                    self.sandbox_root
+                ),
+            });
+        }
+        let early_target = early_parent.join(&file_name);
         if let Some(reason) = self.sensitive.classify_file_write(&early_target) {
             return ToolOutcome::Failed(AivyxError::Tool {
                 tool: self.id,
@@ -2546,6 +2557,19 @@ mod tests {
             run_execute(&tool, json!({"path": ".gitignore", "content": "/target\n"})),
             ToolOutcome::Completed { .. }
         ));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_refused_write_makes_no_folders_outside_the_root() {
+        let sb = SandboxDir::new();
+        let outside = sb._parent.join("outside");
+        fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, sb.root.join("link")).unwrap();
+        let tool = build_write_tool(&sb);
+        let outcome = run_execute(&tool, json!({"path": "link/new/a.txt", "content": "x"}));
+        assert!(matches!(outcome, ToolOutcome::Failed(_)), "{outcome:?}");
+        assert!(!outside.join("new").exists());
     }
 
     #[test]

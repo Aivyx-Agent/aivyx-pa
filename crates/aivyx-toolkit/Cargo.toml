@@ -69,6 +69,7 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "time", "fs"] }
+aivyx-tool = { path = "../aivyx-tool", features = ["test-support"] }
 
 # Excluded from `dist` releases — only the top-level `aivyx` binary is
 # published as a release artifact. This tool-process binary ships with

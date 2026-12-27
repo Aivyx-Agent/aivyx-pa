@@ -321,6 +321,10 @@ impl ToolProcessBridge {
         if let Ok(instance) = std::env::var(aivyx_instance::ENV_INSTANCE) {
             cmd.env(aivyx_instance::ENV_INSTANCE, instance);
         }
+        // "Today" is the operator's, also where only `TZ` says so (a container).
+        if let Ok(zone) = std::env::var("TZ") {
+            cmd.env("TZ", zone);
+        }
         for var in PROXY_ENV_VARS {
             if let Ok(value) = std::env::var(var) {
                 cmd.env(var, value);

@@ -51,14 +51,14 @@ pub use budget_store::{
 };
 pub use config::{ConfigFileError, ToolkitConfig};
 pub use harness::{run_multi_tool_subprocess, HarnessError};
-pub use health_polling::{probe, run_polling_loop, run_polling_tick};
+pub use health_polling::{run_polling_loop, run_polling_tick, Prober};
 pub use health_store::{
     HealthStore, HealthStoreError, ProbeOutcome, RemoveOutcome, Transition, Watcher,
     WatcherState,
 };
 pub use task_store::{Task, TaskStatus, TaskStore, TaskStoreError};
 pub use tools::{
-    BudgetCategoriesTool, BudgetDelete, BudgetRecord, BudgetSummaryTool,
+    BudgetCategoriesTool, BudgetDelete, BudgetListTool, BudgetRecord, BudgetSummaryTool,
     BudgetTrendTool, BudgetUpdate, HealthCheckAdd, HealthCheckList,
     HealthCheckRecentChanges, HealthCheckRemove, TaskComplete, TaskCreate, TaskDelete,
     TaskList, WebSearch,

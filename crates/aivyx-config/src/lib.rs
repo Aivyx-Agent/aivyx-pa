@@ -2297,6 +2297,9 @@ pub struct McpServerConfig {
     pub sandbox: Option<SandboxConfig>,
 }
 
+/// The name of the tool process `[applications]` adds.
+pub const APPLICATIONS_PROCESS: &str = "applications";
+
 /// One tool process to spawn at daemon startup. Phase 49 — delivers
 /// PRODUCT.md P12 (Tools as Separate Processes Over Daemon IPC).
 /// Loaded from `[[tool_process]]` entries in `aivyx-pa.toml`.
@@ -8763,7 +8766,7 @@ impl AivyxConfig {
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "aivyx-apps".to_string());
                 tool_processes.push(ToolProcessConfig {
-                    name: "applications".to_string(),
+                    name: APPLICATIONS_PROCESS.to_string(),
                     command,
                     args: Vec::new(),
                     env: Vec::new(),

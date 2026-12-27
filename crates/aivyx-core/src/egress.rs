@@ -30,6 +30,11 @@
 
 use std::net::IpAddr;
 
+/// How PA tells its own programs (the bundled MCP server, the toolkit) which
+/// addresses they may reach, from `[access]`.
+pub const ENV_ALLOW_PRIVATE: &str = "AIVYX_PA_WEB_ALLOW_PRIVATE";
+pub const ENV_ALLOW_HOSTS: &str = "AIVYX_PA_WEB_ALLOW_HOSTS";
+
 /// The egress policy: the default-on SSRF guard plus an optional operator
 /// host allow-list. Cheap to clone; the network tools hold it behind `Arc`.
 #[derive(Debug, Clone)]
@@ -64,6 +69,25 @@ impl EgressPolicy {
             block_private,
             allow_hosts,
         }
+    }
+
+    /// The policy PA handed a program of its own through its environment.
+    /// Without PA's word for it, this machine and its network are off limits.
+    pub fn from_env() -> Self {
+        let hosts = std::env::var(ENV_ALLOW_HOSTS).unwrap_or_default();
+        Self::new(
+            std::env::var(ENV_ALLOW_PRIVATE).as_deref() != Ok("1"),
+            hosts.split(',').filter(|h| !h.trim().is_empty()).map(str::to_string).collect(),
+        )
+    }
+
+    /// The environment that tells a program of PA's own this policy.
+    pub fn to_env(&self) -> [(String, String); 2] {
+        let private = if self.block_private { "0" } else { "1" };
+        [
+            (ENV_ALLOW_PRIVATE.to_string(), private.to_string()),
+            (ENV_ALLOW_HOSTS.to_string(), self.allow_hosts.join(",")),
+        ]
     }
 
     /// Whether addresses on this machine and its network are refused.

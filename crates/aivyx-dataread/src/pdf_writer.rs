@@ -7,16 +7,20 @@
 //! capability base, no new I/O reach.
 //!
 //! Deliberately modest, matching the reader's own "text layer only, no
-//! OCR" honesty: single Helvetica font, approximate (not glyph-exact)
-//! word-wrap, automatic pagination onto US-Letter pages. No images,
-//! tables, or rich formatting — for anything beyond plain text, write
-//! Markdown via `fs.write` instead.
+//! OCR" honesty: one Helvetica font, word-wrap and automatic pagination onto
+//! US-Letter pages. No images, tables, or rich formatting — for anything
+//! beyond plain text, write Markdown via `fs.write` instead.
+//!
+//! Helvetica is one of the fonts every PDF reader brings, and in a PDF it has
+//! the 220 or so characters of Windows-1252: Western European letters and the
+//! usual punctuation. Text in another script is refused rather than garbled;
+//! emoji and the like are left out, and the answer says which.
 //!
 //! ## Tool surface
 //!
 //! - `data.pdf.write` — `{path: string (required), title?: string,
 //!   text: string (required), overwrite?: bool (default false)}` →
-//!   `{path, page_count}`.
+//!   `{path, page_count, left_out?}`.
 
 use async_trait::async_trait;
 use lopdf::content::{Content, Operation};
@@ -26,7 +30,9 @@ use serde_json::{json, Value};
 use aivyx_capability::Scope;
 use aivyx_core::{AivyxError, Tool, ToolContext, ToolId, ToolOutcome, Verification};
 
-use crate::sandbox::ReaderSandbox;
+use unicode_normalization::UnicodeNormalization;
+
+use crate::sandbox::{off_thread, ReaderSandbox};
 
 /// US Letter in points (matches the existing lopdf test fixture).
 const PAGE_WIDTH: f32 = 612.0;
@@ -35,11 +41,7 @@ const MARGIN: f32 = 72.0; // 1 inch
 const BODY_FONT_SIZE: f32 = 11.0;
 const TITLE_FONT_SIZE: f32 = 16.0;
 const LINE_HEIGHT: f32 = 14.0;
-/// Rough average glyph width for Helvetica at 11pt — not glyph-exact
-/// (Helvetica isn't monospace), a conservative estimate so lines stay
-/// inside the margins rather than an exact fit. Documented limitation,
-/// same spirit as the reader's "no OCR."
-const APPROX_CHARS_PER_LINE: usize = 80;
+const TITLE_LINE_HEIGHT: f32 = 20.0;
 /// Hard cap on generated pages — bounds a pathological huge `text` input.
 const MAX_PAGES: usize = 200;
 
@@ -77,10 +79,12 @@ impl Tool for DataPdfWriteTool {
          root. Input: `{path: string (required), title: string \
          (optional), text: string (required), overwrite: bool \
          (optional, default false — required to replace an existing \
-         file)}`. Returns `{path, page_count}`. Single Helvetica font, \
-         approximate word-wrap, automatic pagination — no images, \
-         tables, or rich formatting; for anything beyond plain text \
-         write Markdown via fs.write instead. Scope: `fs.write` (same \
+         file)}`. Returns `{path, page_count}`, and `left_out` with the \
+         characters the font doesn't have (emoji). Single Helvetica \
+         font with Western European letters, word-wrap, automatic \
+         pagination — no images, tables, rich formatting or other \
+         scripts; for anything beyond that write Markdown via fs.write \
+         instead. Scope: `fs.write` (same \
          sandbox as fs.write)."
     }
     fn input_schema(&self) -> &Value {
@@ -90,9 +94,9 @@ impl Tool for DataPdfWriteTool {
         self.sandbox.scope_for_write(input)
     }
     async fn execute(&self, input: Value, _ctx: &ToolContext<'_>) -> ToolOutcome {
-        let title = input.get("title").and_then(Value::as_str).map(str::to_string);
+        let title = input.get("title").and_then(Value::as_str).unwrap_or("").trim().to_string();
         let text = match input.get("text").and_then(Value::as_str) {
-            Some(s) if !s.trim().is_empty() => s,
+            Some(s) if !s.trim().is_empty() => s.to_string(),
             _ => {
                 return fail(
                     self.id,
@@ -102,78 +106,174 @@ impl Tool for DataPdfWriteTool {
             }
         };
 
+        let built = off_thread(move |_| {
+            let mut left_out = Vec::new();
+            let title = encode(&title, &mut left_out)?;
+            let text = encode(&text, &mut left_out)?;
+            let pages = paginate(&title, &text);
+            if pages.len() > MAX_PAGES {
+                return Err(format!(
+                    "text needs {} pages, exceeds the {MAX_PAGES} limit",
+                    pages.len()
+                ));
+            }
+            Ok((build_pdf(&pages)?, pages.len(), left_out))
+        });
+        let (bytes, page_count, left_out) = match built.await {
+            Ok(b) => b,
+            Err(e) => return fail(self.id, format!("data.pdf.write: {e}")),
+        };
+
         let (tmp_path, final_path) = match self.sandbox.resolve_write_target(&input, self.id) {
             Ok(paths) => paths,
             Err(outcome) => return outcome,
         };
-
-        let lines = wrap_text(text, APPROX_CHARS_PER_LINE);
-        let pages = paginate(title.as_deref(), &lines);
-        if pages.len() > MAX_PAGES {
-            return fail(
-                self.id,
-                format!("data.pdf.write: text needs {} pages, exceeds the {MAX_PAGES} limit", pages.len()),
-            );
-        }
-
-        let bytes = match build_pdf(&pages) {
-            Ok(b) => b,
-            Err(e) => return fail(self.id, format!("data.pdf.write: {e}")),
-        };
-        if let Err(e) = std::fs::write(&tmp_path, &bytes) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return fail(self.id, format!("data.pdf.write: cannot write temp file: {e}"));
-        }
-        if let Err(outcome) = ReaderSandbox::commit_write(&tmp_path, &final_path, self.id) {
+        if let Err(outcome) = ReaderSandbox::commit_write(&tmp_path, &final_path, &bytes, self.id) {
             return outcome;
         }
 
-        ToolOutcome::Completed {
-            output: json!({
-                "path": final_path.display().to_string(),
-                "page_count": pages.len(),
-            }),
-            verified: Verification::NotApplicable,
+        let mut output = json!({
+            "path": final_path.display().to_string(),
+            "page_count": page_count,
+        });
+        if !left_out.is_empty() {
+            output["left_out"] = left_out.iter().map(char::to_string).collect();
         }
+        ToolOutcome::Completed { output, verified: Verification::NotApplicable }
     }
 }
 
-/// One line on one page, at a given font size (the title line renders
-/// larger than body lines).
-struct PageLine {
-    text: String,
-    font_size: f32,
+/// Windows-1252 (a PDF's `WinAnsiEncoding`) from 0x80 to 0x9f; from 0xa0 on it
+/// is Unicode's own order. `\0` where it has nothing.
+const HIGH: [char; 32] = [
+    '€', '\0', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\0', 'Ž', '\0', '\0', '‘',
+    '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\0', 'ž', 'Ÿ',
+];
+
+/// How wide each character is, in thousandths of the font size, from 0x20 on:
+/// Adobe's published measurements for Helvetica.
+#[rustfmt::skip]
+const WIDTHS: [u16; 224] = [
+    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278,
+    556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556,
+    1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778,
+    667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556,
+    333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556,
+    556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584, 0,
+    556, 0, 222, 556, 333, 1000, 556, 556, 333, 1000, 667, 333, 1000, 0, 611, 0,
+    0, 222, 222, 333, 333, 350, 556, 1000, 333, 1000, 500, 333, 944, 0, 500, 667,
+    278, 333, 556, 556, 556, 556, 260, 556, 333, 737, 370, 556, 584, 333, 737, 333,
+    400, 584, 333, 333, 333, 556, 537, 278, 333, 333, 365, 556, 834, 834, 834, 611,
+    667, 667, 667, 667, 667, 667, 1000, 722, 667, 667, 667, 667, 278, 278, 278, 278,
+    722, 722, 778, 778, 778, 778, 778, 584, 778, 722, 722, 722, 722, 667, 667, 611,
+    556, 556, 556, 556, 556, 556, 889, 500, 556, 556, 556, 556, 278, 278, 278, 278,
+    556, 556, 556, 556, 556, 556, 556, 584, 611, 556, 556, 556, 556, 500, 556, 500,
+];
+
+fn width(byte: u8) -> u32 {
+    byte.checked_sub(0x20).map_or(0, |i| u32::from(WIDTHS[usize::from(i)]))
 }
 
-/// Greedy word-wrap at `width` characters — mirrors the same shape used
-/// for the TUI chat pane (Chapter Vitrine), breaking at the last space
-/// when one exists; an overlong single word hard-breaks.
-fn wrap_text(text: &str, width: usize) -> Vec<String> {
+/// `text` in the font's encoding, line breaks kept. What it lacks is written
+/// another way where there is one, or added to `left_out`; letters it lacks
+/// are an error, since the text would lose its words.
+fn encode(text: &str, left_out: &mut Vec<char>) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut missing: Vec<char> = Vec::new();
+    // A letter and its accent as one character.
+    for c in text.nfc() {
+        let other: &[u8] = match c {
+            // Only says where a word may be broken.
+            '\u{ad}' => b"",
+            '\n' | ' '..='~' | '\u{a0}'..='ÿ' => {
+                out.push(c as u8);
+                continue;
+            }
+            '\t' => b"    ",
+            // Spaces and dashes of other widths.
+            '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' => b" ",
+            '\u{2010}' | '\u{2011}' | '\u{2212}' => b"-",
+            '\u{2028}' | '\u{2029}' => b"\n",
+            '→' | '⇒' => b"->",
+            '←' | '⇐' => b"<-",
+            '≤' => b"<=",
+            '≥' => b">=",
+            '≠' => b"!=",
+            '′' => b"'",
+            '″' => b"\"",
+            '☐' => b"[ ]",
+            '☑' | '☒' => b"[x]",
+            '◦' | '‣' | '▪' | '●' | '■' => &[0x95],
+            // Marks that show nothing themselves.
+            c if c.is_control() => b"",
+            '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}' | '\u{fe00}'..='\u{fe0f}' => b"",
+            c => match HIGH.iter().position(|h| *h == c) {
+                Some(i) => {
+                    out.push(0x80 + i as u8);
+                    continue;
+                }
+                None => {
+                    let list = if c.is_alphanumeric() { &mut missing } else { &mut *left_out };
+                    if !list.contains(&c) && list.len() < 20 {
+                        list.push(c);
+                    }
+                    b""
+                }
+            },
+        };
+        out.extend_from_slice(other);
+    }
+    if missing.is_empty() {
+        return Ok(out);
+    }
+    Err(format!(
+        "the PDF font has only Western European letters, not {}. Write the text as Markdown or \
+         HTML with fs.write instead, or rewrite it without them",
+        missing.iter().map(char::to_string).collect::<Vec<_>>().join(" ")
+    ))
+}
+
+/// One line on one page, in the font's encoding (the title renders larger
+/// than body lines).
+struct PageLine {
+    text: Vec<u8>,
+    font_size: f32,
+    height: f32,
+}
+
+/// Word-wrap at the page's width for `font_size`. A line keeps its indent, and
+/// so do the lines it wraps onto; a word wider than the page is cut.
+fn wrap_text(text: &[u8], font_size: f32) -> Vec<Vec<u8>> {
+    let room = ((PAGE_WIDTH - 2.0 * MARGIN) * 1000.0 / font_size) as u32;
     let mut out = Vec::new();
-    for paragraph in text.split('\n') {
-        if paragraph.trim().is_empty() {
-            out.push(String::new());
+    for paragraph in text.split(|b| *b == b'\n') {
+        let spaces = paragraph.iter().take_while(|b| **b == b' ').count();
+        if spaces == paragraph.len() {
+            out.push(Vec::new());
             continue;
         }
-        let mut line = String::new();
-        for word in paragraph.split_whitespace() {
-            let candidate_len = if line.is_empty() {
-                word.chars().count()
-            } else {
-                line.chars().count() + 1 + word.chars().count()
-            };
-            if candidate_len > width && !line.is_empty() {
+        // An indent past half the page would leave no room for words.
+        let indent = spaces.min((room / 2 / width(b' ')) as usize);
+        let indent_width = indent as u32 * width(b' ');
+        let fresh = || (vec![b' '; indent], indent_width);
+        let (mut line, mut used) = fresh();
+        for word in paragraph[spaces..].split(|b| *b == b' ').filter(|w| !w.is_empty()) {
+            let word_width: u32 = word.iter().map(|b| width(*b)).sum();
+            let has_words = line.len() > indent;
+            if has_words && used + width(b' ') + word_width > room {
                 out.push(std::mem::take(&mut line));
+                (line, used) = fresh();
+            } else if has_words {
+                line.push(b' ');
+                used += width(b' ');
             }
-            if !line.is_empty() {
-                line.push(' ');
-            }
-            line.push_str(word);
-            // A single word longer than the width hard-breaks.
-            while line.chars().count() > width {
-                let cut: String = line.chars().take(width).collect();
-                out.push(cut.clone());
-                line = line.chars().skip(width).collect();
+            for b in word {
+                if used + width(*b) > room {
+                    out.push(std::mem::take(&mut line));
+                    (line, used) = fresh();
+                }
+                line.push(*b);
+                used += width(*b);
             }
         }
         out.push(line);
@@ -181,49 +281,29 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
     out
 }
 
-/// Lines-per-page available for body text (a title, when present, uses
-/// two body-line-heights' worth of vertical space on page one only).
-fn body_lines_per_page(has_title_on_this_page: bool) -> usize {
-    let usable_height = PAGE_HEIGHT - 2.0 * MARGIN;
-    let title_rows = if has_title_on_this_page { 2 } else { 0 };
-    ((usable_height / LINE_HEIGHT) as usize).saturating_sub(title_rows)
-}
-
-/// Chunk wrapped lines into pages, each a `Vec<PageLine>` ready to
-/// render. The title (if any) only appears on page one.
-fn paginate(title: Option<&str>, lines: &[String]) -> Vec<Vec<PageLine>> {
-    let mut pages = Vec::new();
-    let mut idx = 0;
-    let mut first_page = true;
-    if lines.is_empty() {
-        // A title with no body still produces one page.
-        first_page = false;
-        pages.push(build_page(title, &[]));
+/// Lay the title (if any) and the text out over as many pages as they need.
+fn paginate(title: &[u8], text: &[u8]) -> Vec<Vec<PageLine>> {
+    let mut lines = Vec::new();
+    if !title.is_empty() {
+        for text in wrap_text(title, TITLE_FONT_SIZE) {
+            lines.push(PageLine { text, font_size: TITLE_FONT_SIZE, height: TITLE_LINE_HEIGHT });
+        }
+        lines.push(PageLine { text: Vec::new(), font_size: BODY_FONT_SIZE, height: LINE_HEIGHT });
     }
-    while idx < lines.len() {
-        let per_page = body_lines_per_page(first_page);
-        let end = (idx + per_page).min(lines.len());
-        let chunk = &lines[idx..end];
-        pages.push(build_page(if first_page { title } else { None }, chunk));
-        idx = end;
-        first_page = false;
+    for text in wrap_text(text, BODY_FONT_SIZE) {
+        lines.push(PageLine { text, font_size: BODY_FONT_SIZE, height: LINE_HEIGHT });
     }
-    if pages.is_empty() {
-        pages.push(build_page(title, &[]));
+    let mut pages = vec![Vec::new()];
+    let mut left = PAGE_HEIGHT - 2.0 * MARGIN;
+    for line in lines {
+        if line.height > left {
+            pages.push(Vec::new());
+            left = PAGE_HEIGHT - 2.0 * MARGIN;
+        }
+        left -= line.height;
+        pages.last_mut().expect("there is always a page").push(line);
     }
     pages
-}
-
-fn build_page(title: Option<&str>, body: &[String]) -> Vec<PageLine> {
-    let mut page = Vec::with_capacity(body.len() + 2);
-    if let Some(t) = title {
-        page.push(PageLine { text: t.to_string(), font_size: TITLE_FONT_SIZE });
-        page.push(PageLine { text: String::new(), font_size: BODY_FONT_SIZE });
-    }
-    for line in body {
-        page.push(PageLine { text: line.clone(), font_size: BODY_FONT_SIZE });
-    }
-    page
 }
 
 /// Build the actual PDF bytes: one Type1 Helvetica font resource
@@ -234,29 +314,29 @@ fn build_pdf(pages: &[Vec<PageLine>]) -> Result<Vec<u8>, String> {
     let pages_id = doc.new_object_id();
     let font_id = doc.add_object(dictionary! {
         "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        // Without it, anything but plain ASCII shows as something else.
+        "Encoding" => "WinAnsiEncoding",
     });
     let resources_id = doc.add_object(dictionary! { "Font" => dictionary! { "F1" => font_id } });
 
     let mut page_ids = Vec::with_capacity(pages.len());
     for page_lines in pages {
         let mut operations = vec![Operation::new("BT", vec![])];
-        let mut y = PAGE_HEIGHT - MARGIN;
         let mut first_line = true;
         for line in page_lines {
             operations.push(Operation::new("Tf", vec!["F1".into(), line.font_size.into()]));
             if first_line {
-                operations.push(Operation::new("Td", vec![MARGIN.into(), y.into()]));
+                operations.push(Operation::new("Td", vec![MARGIN.into(), (PAGE_HEIGHT - MARGIN).into()]));
                 first_line = false;
             } else {
-                operations.push(Operation::new("Td", vec![0.into(), (-LINE_HEIGHT).into()]));
+                operations.push(Operation::new("Td", vec![0.into(), (-line.height).into()]));
             }
             if !line.text.is_empty() {
                 operations.push(Operation::new(
                     "Tj",
-                    vec![Object::string_literal(line.text.as_str())],
+                    vec![Object::string_literal(line.text.clone())],
                 ));
             }
-            y -= LINE_HEIGHT;
         }
         operations.push(Operation::new("ET", vec![]));
         let content = Content { operations };
@@ -311,44 +391,51 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
-    fn wrap_text_breaks_at_spaces_and_preserves_content() {
-        let lines = wrap_text("the quick brown fox jumps over the lazy dog", 12);
+    fn a_wrapped_paragraph_keeps_its_words_and_its_indent() {
+        let words = "the quick brown fox jumps over the lazy dog ".repeat(10);
+        let lines = wrap_text(format!("  {words}").as_bytes(), BODY_FONT_SIZE);
         assert!(lines.len() > 1);
-        assert!(lines.iter().all(|l| l.chars().count() <= 12));
-        assert_eq!(lines.join(" "), "the quick brown fox jumps over the lazy dog");
+        assert!(lines.iter().all(|l| l.starts_with(b"  t") || l.starts_with(b"  ")));
+        let back: Vec<_> = lines.iter().map(|l| String::from_utf8_lossy(&l[2..])).collect();
+        assert_eq!(back.join(" "), words.trim_end());
     }
 
     #[test]
-    fn wrap_text_hard_breaks_an_overlong_word() {
-        let lines = wrap_text("abcdefghijklmnop", 5);
-        assert!(lines.iter().all(|l| l.chars().count() <= 5));
-        assert_eq!(lines.concat(), "abcdefghijklmnop");
-    }
-
-    #[test]
-    fn wrap_text_preserves_blank_paragraph_lines() {
-        let lines = wrap_text("first\n\nsecond", 80);
-        assert_eq!(lines, vec!["first", "", "second"]);
+    fn wrap_text_cuts_a_word_wider_than_the_page_and_keeps_empty_lines() {
+        let lines = wrap_text("x".repeat(500).as_bytes(), BODY_FONT_SIZE);
+        assert!(lines.len() > 1);
+        assert_eq!(lines.concat().len(), 500);
+        assert_eq!(wrap_text(b"first\n\nsecond", 11.0), [&b"first"[..], b"", b"second"]);
+        // An indent wider than the page still leaves room for the word.
+        let lines = wrap_text(format!("{}word", " ".repeat(9000)).as_bytes(), BODY_FONT_SIZE);
+        assert_eq!(lines.len(), 1);
     }
 
     #[test]
     fn paginate_splits_long_content_across_multiple_pages() {
-        let lines: Vec<String> = (0..200).map(|i| format!("line {i}")).collect();
-        let pages = paginate(Some("Report"), &lines);
+        let text: Vec<String> = (0..200).map(|i| format!("line {i}")).collect();
+        let pages = paginate(b"Report", text.join("\n").as_bytes());
         assert!(pages.len() > 1, "200 lines must not fit on one page");
-        // Every body line appears exactly once across all pages.
-        let total_body_lines: usize = pages
-            .iter()
-            .map(|p| p.iter().filter(|l| l.font_size == BODY_FONT_SIZE).count())
-            .sum();
-        // Page one has a title + blank spacer line at BODY_FONT_SIZE too.
-        assert_eq!(total_body_lines, 200 + 1);
+        // Every line once, the title and the empty line under it.
+        assert_eq!(pages.iter().map(Vec::len).sum::<usize>(), 200 + 2);
+        for page in &pages {
+            assert!(page.iter().map(|l| l.height).sum::<f32>() <= PAGE_HEIGHT - 2.0 * MARGIN);
+        }
+    }
+
+    #[test]
+    fn every_character_the_font_has_is_measured() {
+        for b in (0x20..0x7f).chain(0xa0..=0xff) {
+            assert!(width(b) > 0, "{b:#x}");
+        }
+        for (i, c) in HIGH.iter().enumerate() {
+            assert_eq!(width(0x80 + i as u8) > 0, *c != '\0', "{c}");
+        }
     }
 
     #[test]
     fn build_pdf_produces_bytes_lopdf_can_reopen() {
-        let pages = paginate(Some("Title"), &["hello".to_string()]);
-        let bytes = build_pdf(&pages).expect("build");
+        let bytes = build_pdf(&paginate(b"Title", b"hello")).expect("build");
         assert!(lopdf::Document::load_mem(&bytes).is_ok());
     }
 

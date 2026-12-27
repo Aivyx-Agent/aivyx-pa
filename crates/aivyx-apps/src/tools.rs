@@ -9,13 +9,16 @@
 //! Each tool is a thin wrapper over [`crate::backend`]: validate input, build
 //! the xdotool argv (pure, tested in `backend`), run it, shape the result.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
+use base64::Engine;
 use serde_json::{json, Value};
 
 use aivyx_capability::Scope;
-use aivyx_core::{AivyxError, Tool, ToolContext, ToolId, ToolOutcome, Verification};
+use aivyx_core::{AivyxError, TOOL_IMAGES_KEY, Tool, ToolContext, ToolId, ToolOutcome, Verification};
 
-use crate::backend;
+use crate::backend::{self, Desktop};
 
 fn failed(id: ToolId, detail: String) -> ToolOutcome {
     ToolOutcome::Failed(AivyxError::Tool { tool: id, detail })
@@ -30,6 +33,19 @@ fn required_string(input: &Value, field: &str) -> Result<String, String> {
         .ok_or_else(|| format!("missing required string field `{field}`"))
 }
 
+/// `field` as a whole number, if it is there: `10`, `10.0` or `"10"`.
+fn whole_number(input: &Value, field: &str) -> Result<Option<i64>, String> {
+    let given = match input.get(field) {
+        None | Some(Value::Null) => return Ok(None),
+        Some(v) => v,
+    };
+    let number = match given {
+        Value::String(s) => s.trim().parse().ok(),
+        v => v.as_i64().or_else(|| v.as_f64().filter(|f| f.fract() == 0.0).map(|f| f as i64)),
+    };
+    number.map(Some).ok_or_else(|| format!("`{field}` must be a whole number, not {given}"))
+}
+
 fn scope(base: &str) -> Scope {
     Scope::parse(base)
         .unwrap_or_else(|| panic!("{base} must parse — in KNOWN_BASES (Chapter Deckhand)"))
@@ -41,15 +57,11 @@ fn scope(base: &str) -> Scope {
 pub struct AppList {
     id: ToolId,
     schema: Value,
-}
-impl Default for AppList {
-    fn default() -> Self {
-        Self::new()
-    }
+    desktop: Arc<Desktop>,
 }
 impl AppList {
-    pub fn new() -> Self {
-        Self { id: ToolId::new(), schema: json!({"type": "object", "properties": {}}) }
+    pub fn new(desktop: Arc<Desktop>) -> Self {
+        Self { id: ToolId::new(), schema: json!({"type": "object", "properties": {}}), desktop }
     }
 }
 #[async_trait]
@@ -73,7 +85,7 @@ impl Tool for AppList {
         scope("app.read")
     }
     async fn execute(&self, _input: Value, _ctx: &ToolContext<'_>) -> ToolOutcome {
-        match backend::list_windows().await {
+        match self.desktop.windows().await {
             Ok(windows) => ToolOutcome::Completed {
                 output: json!({ "windows": windows }),
                 verified: Verification::Unverified,
@@ -83,19 +95,15 @@ impl Tool for AppList {
     }
 }
 
-/// `app.screenshot` — capture the screen to a PNG file.
+/// `app.screenshot` — capture the screen and show it to the model.
 pub struct AppScreenshot {
     id: ToolId,
     schema: Value,
-}
-impl Default for AppScreenshot {
-    fn default() -> Self {
-        Self::new()
-    }
+    desktop: Arc<Desktop>,
 }
 impl AppScreenshot {
-    pub fn new() -> Self {
-        Self { id: ToolId::new(), schema: json!({"type": "object", "properties": {}}) }
+    pub fn new(desktop: Arc<Desktop>) -> Self {
+        Self { id: ToolId::new(), schema: json!({"type": "object", "properties": {}}), desktop }
     }
 }
 #[async_trait]
@@ -107,10 +115,13 @@ impl Tool for AppScreenshot {
         "app.screenshot"
     }
     fn description(&self) -> &str {
-        "Capture a full-screen screenshot to a PNG file and return its path. \
-         No input. Returns `{path, tool}`. Use a vision-capable model (or \
-         `data`/`fs.read`) to interpret the image. Requires a screenshot tool \
-         (grim / maim / scrot / import). Scope: `app.read`."
+        "Look at the operator's screen: captures all of it and shows you a \
+         smaller picture of it, if your model can see images. No input. Returns \
+         `{path, tool, width, height, preview_scale}`: the PNG in full size, the \
+         screen's size in pixels, and how many times smaller the picture is — \
+         multiply a position in it by `preview_scale` for app.click. The newest \
+         20 screenshots are kept. Requires a screenshot program (grim / maim / \
+         scrot / import). Scope: `app.read`."
     }
     fn input_schema(&self) -> &Value {
         &self.schema
@@ -119,16 +130,21 @@ impl Tool for AppScreenshot {
         scope("app.read")
     }
     async fn execute(&self, _input: Value, _ctx: &ToolContext<'_>) -> ToolOutcome {
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let path = std::env::temp_dir().join(format!("aivyx-apps-shot-{ts}.png"));
-        match backend::capture_screenshot(&path).await {
-            Ok(tool) => ToolOutcome::Completed {
-                output: json!({ "path": path.to_string_lossy(), "tool": tool }),
-                verified: Verification::Unverified,
-            },
+        match self.desktop.screenshot().await {
+            Ok(shot) => {
+                let mut output = json!({
+                    "path": shot.path.display().to_string(),
+                    "tool": shot.tool,
+                    "width": shot.width,
+                    "height": shot.height,
+                    "preview_scale": shot.scale,
+                });
+                output[TOOL_IMAGES_KEY] = json!([{
+                    "media_type": "image/jpeg",
+                    "data": base64::engine::general_purpose::STANDARD.encode(shot.preview),
+                }]);
+                ToolOutcome::Completed { output, verified: Verification::Unverified }
+            }
             Err(e) => failed(self.id, format!("app.screenshot: {e}")),
         }
     }
@@ -140,14 +156,10 @@ impl Tool for AppScreenshot {
 pub struct AppFocus {
     id: ToolId,
     schema: Value,
-}
-impl Default for AppFocus {
-    fn default() -> Self {
-        Self::new()
-    }
+    desktop: Arc<Desktop>,
 }
 impl AppFocus {
-    pub fn new() -> Self {
+    pub fn new(desktop: Arc<Desktop>) -> Self {
         Self {
             id: ToolId::new(),
             schema: json!({
@@ -155,6 +167,7 @@ impl AppFocus {
                 "properties": { "window_id": {"type": "string"} },
                 "required": ["window_id"]
             }),
+            desktop,
         }
     }
 }
@@ -177,7 +190,12 @@ impl Tool for AppFocus {
         scope("app.control")
     }
     async fn execute(&self, input: Value, _ctx: &ToolContext<'_>) -> ToolOutcome {
-        let window_id = match required_string(&input, "window_id") {
+        // Models write the id as a number too.
+        let window_id = match input.get("window_id").and_then(Value::as_u64) {
+            Some(id) => Ok(id.to_string()),
+            None => required_string(&input, "window_id"),
+        };
+        let window_id = match window_id {
             Ok(s) => s,
             Err(e) => return failed(self.id, format!("app.focus: {e}")),
         };
@@ -185,7 +203,7 @@ impl Tool for AppFocus {
             Ok(a) => a,
             Err(e) => return failed(self.id, format!("app.focus: {e}")),
         };
-        match backend::run_xdotool(&argv).await {
+        match self.desktop.act(&argv).await {
             Ok(_) => ToolOutcome::Completed {
                 output: json!({ "ok": true, "window_id": window_id }),
                 verified: Verification::Unverified,
@@ -201,14 +219,10 @@ impl Tool for AppFocus {
 pub struct AppType {
     id: ToolId,
     schema: Value,
-}
-impl Default for AppType {
-    fn default() -> Self {
-        Self::new()
-    }
+    desktop: Arc<Desktop>,
 }
 impl AppType {
-    pub fn new() -> Self {
+    pub fn new(desktop: Arc<Desktop>) -> Self {
         Self {
             id: ToolId::new(),
             schema: json!({
@@ -216,6 +230,7 @@ impl AppType {
                 "properties": { "text": {"type": "string"} },
                 "required": ["text"]
             }),
+            desktop,
         }
     }
 }
@@ -228,8 +243,8 @@ impl Tool for AppType {
         "app.type"
     }
     fn description(&self) -> &str {
-        "Type literal text into the currently-focused window. Input: \
-         `{text: string}`. Returns `{ok, chars}`. Focus the target first with \
+        "Type literal text into the currently-focused window; a line break \
+         presses Return. Input: `{text: string}`. Returns `{ok, chars}`. Focus the target first with \
          app.focus. Confirm-first. Scope: `app.input`."
     }
     fn input_schema(&self) -> &Value {
@@ -243,7 +258,7 @@ impl Tool for AppType {
             Ok(s) => s,
             Err(e) => return failed(self.id, format!("app.type: {e}")),
         };
-        match backend::run_xdotool(&backend::type_argv(&text)).await {
+        match self.desktop.act(&backend::type_argv(&text)).await {
             Ok(_) => ToolOutcome::Completed {
                 output: json!({ "ok": true, "chars": text.chars().count() }),
                 verified: Verification::Unverified,
@@ -257,14 +272,10 @@ impl Tool for AppType {
 pub struct AppKey {
     id: ToolId,
     schema: Value,
-}
-impl Default for AppKey {
-    fn default() -> Self {
-        Self::new()
-    }
+    desktop: Arc<Desktop>,
 }
 impl AppKey {
-    pub fn new() -> Self {
+    pub fn new(desktop: Arc<Desktop>) -> Self {
         Self {
             id: ToolId::new(),
             schema: json!({
@@ -272,6 +283,7 @@ impl AppKey {
                 "properties": { "keys": {"type": "string"} },
                 "required": ["keys"]
             }),
+            desktop,
         }
     }
 }
@@ -303,7 +315,7 @@ impl Tool for AppKey {
             Ok(a) => a,
             Err(e) => return failed(self.id, format!("app.key: {e}")),
         };
-        match backend::run_xdotool(&argv).await {
+        match self.desktop.act(&argv).await {
             Ok(_) => ToolOutcome::Completed {
                 output: json!({ "ok": true, "keys": keys }),
                 verified: Verification::Unverified,
@@ -317,14 +329,10 @@ impl Tool for AppKey {
 pub struct AppClick {
     id: ToolId,
     schema: Value,
-}
-impl Default for AppClick {
-    fn default() -> Self {
-        Self::new()
-    }
+    desktop: Arc<Desktop>,
 }
 impl AppClick {
-    pub fn new() -> Self {
+    pub fn new(desktop: Arc<Desktop>) -> Self {
         Self {
             id: ToolId::new(),
             schema: json!({
@@ -336,6 +344,7 @@ impl AppClick {
                 },
                 "required": ["x", "y"]
             }),
+            desktop,
         }
     }
 }
@@ -348,7 +357,7 @@ impl Tool for AppClick {
         "app.click"
     }
     fn description(&self) -> &str {
-        "Move the mouse to (x, y) and click. Input: `{x: int, y: int, \
+        "Move the mouse to (x, y), in screen pixels, and click. Input: `{x: int, y: int, \
          button?: 1|2|3}` (default left). Returns `{ok, x, y, button}`. \
          Confirm-first. Scope: `app.input`."
     }
@@ -359,19 +368,17 @@ impl Tool for AppClick {
         scope("app.input")
     }
     async fn execute(&self, input: Value, _ctx: &ToolContext<'_>) -> ToolOutcome {
-        let (Some(x), Some(y)) = (
-            input.get("x").and_then(Value::as_i64),
-            input.get("y").and_then(Value::as_i64),
-        ) else {
-            return failed(self.id, "app.click: `x` and `y` are required integers".into());
+        let click = || -> Result<(i64, i64, i64, Vec<String>), String> {
+            let x = whole_number(&input, "x")?.ok_or("`x` is required")?;
+            let y = whole_number(&input, "y")?.ok_or("`y` is required")?;
+            let button = whole_number(&input, "button")?.unwrap_or(1);
+            Ok((x, y, button, backend::click_argv(x, y, button)?))
         };
-        let button = input.get("button").and_then(Value::as_i64).unwrap_or(1);
-        let button = if (1..=3).contains(&button) { button as u8 } else { 0 };
-        let argv = match backend::click_argv(x, y, button) {
-            Ok(a) => a,
+        let (x, y, button, argv) = match click() {
+            Ok(c) => c,
             Err(e) => return failed(self.id, format!("app.click: {e}")),
         };
-        match backend::run_xdotool(&argv).await {
+        match self.desktop.act(&argv).await {
             Ok(_) => ToolOutcome::Completed {
                 output: json!({ "ok": true, "x": x, "y": y, "button": button }),
                 verified: Verification::Unverified,
@@ -388,12 +395,13 @@ mod tests {
     #[test]
     fn every_tool_requires_its_declared_scope() {
         let empty = json!({});
-        assert_eq!(AppList::new().required_scope(&empty).base(), "app.read");
-        assert_eq!(AppScreenshot::new().required_scope(&empty).base(), "app.read");
-        assert_eq!(AppFocus::new().required_scope(&empty).base(), "app.control");
-        assert_eq!(AppType::new().required_scope(&empty).base(), "app.input");
-        assert_eq!(AppKey::new().required_scope(&empty).base(), "app.input");
-        assert_eq!(AppClick::new().required_scope(&empty).base(), "app.input");
+        let desktop = Arc::new(Desktop::new("shots".into()));
+        assert_eq!(AppList::new(desktop.clone()).required_scope(&empty).base(), "app.read");
+        assert_eq!(AppScreenshot::new(desktop.clone()).required_scope(&empty).base(), "app.read");
+        assert_eq!(AppFocus::new(desktop.clone()).required_scope(&empty).base(), "app.control");
+        assert_eq!(AppType::new(desktop.clone()).required_scope(&empty).base(), "app.input");
+        assert_eq!(AppKey::new(desktop.clone()).required_scope(&empty).base(), "app.input");
+        assert_eq!(AppClick::new(desktop.clone()).required_scope(&empty).base(), "app.input");
     }
 
     #[test]

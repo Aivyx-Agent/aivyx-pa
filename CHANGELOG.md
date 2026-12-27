@@ -9,6 +9,11 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 - `[agent] context_window`: the size of the model's context, for a server that
   doesn't report it or to use less of it.
+- `budget.list` shows budget entries with the ids that changing and deleting
+  need. `budget.record` and `budget.update` take a `date`, for an expense of
+  another day.
+- `data.csv` and `data.xlsx` read long files in parts (`skip_rows`), `data.pdf`
+  a range of pages (`first_page`, `last_page`).
 
 ### Changed
 
@@ -306,6 +311,37 @@ All notable changes to Aivyx are recorded here. This project adheres to
   - A reply to a message that asks for answers elsewhere needs the address, and
     one to your own mail goes to whoever got it, not to you.
   - A search says when there are more results.
+- `data.csv` reads files saved by Excel and others: UTF-16, Windows-1252, and
+  semicolons or tabs between the columns.
+- `data.xlsx` gives dates as dates, not as numbers like 46082. An old `.xls` or a
+  file with a password gets a clear answer.
+- `data.xlsx.write` keeps numbers as numbers, so they can be added up. Long ones,
+  such as card numbers, stay whole.
+- `data.pdf.write` writes accented letters, wraps a long title and says which
+  characters it left out. Text in a script the font can't show is refused; it
+  came out garbled, as accents did.
+- `data.pdf` says when a PDF holds only pictures of text, and which pages it
+  couldn't read. One bad page no longer loses the rest.
+- The toolkit program starts without its `config.toml`, which only web search
+  needs. It used to stop, and took tasks, budget and health checks with it.
+- The budget's days, weeks and months begin at your midnight, not at midnight UTC.
+- Tasks take a plain due date (`2026-06-01`), and the next due is listed first.
+- `calc.eval`, `convert.units` and budget totals give 0.3 for 0.1 + 0.2.
+- A task, budget entry or health check that couldn't be saved is no longer shown
+  as if it had been.
+- A server on your own network can be watched with `[access]
+  allow_private_egress` on. Health checks run side by side, so one page that
+  doesn't answer no longer delays the others.
+- Web search without a key says where to put one; results come as plain text.
+- The desktop tools (`[applications]`) work: PA didn't tell them where the
+  display is, so every call failed. A screenshot is now shown to a model that can
+  see images, a window that doesn't come up no longer blocks the tool for ever,
+  and an empty desktop is an empty list.
+- Image tools take back the path they returned, and refuse a wrong size, seed or
+  strength; they used to ignore it. With bubblewrap installed they can write
+  their images.
+- `vision.generate_svg` no longer spends its answer on thinking, says when a
+  drawing was cut off, and stops with the turn.
 
 ### Security
 
@@ -347,6 +383,16 @@ All notable changes to Aivyx are recorded here. This project adheres to
 - In the default sandbox a tool program can't change its own `config.toml`.
 - Ids given to the Notion and n8n tools can't change the address of a request, and
   the n8n key isn't sent on when a server redirects.
+- A crafted PDF or a very long calculation could crash Aivyx PA or its toolkit,
+  and a small spreadsheet could unpack to fill the memory. The readers now have
+  limits for size, unpacked size and time.
+- Writing a document or file to a place outside the allowed folder was refused,
+  but only after making the folders on the way there.
+- A page watched by a health check could redirect to an address on your network.
+  Redirects and what a name resolves to are now checked like in `web.fetch`, and
+  an `[access] allow_egress_hosts` list covers health checks too.
+- Screenshots were readable by other users of the computer and stayed in `/tmp`.
+  They are in a private folder now, and the newest 20 are kept.
 
 ## [2.6.0] - 2026-12-26
 

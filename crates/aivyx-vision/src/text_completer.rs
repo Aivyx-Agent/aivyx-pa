@@ -73,7 +73,7 @@ pub fn build_provider(config: &VisionConfig) -> Result<Arc<dyn LlmProvider>, Bui
 }
 
 /// Adapts a real `Arc<dyn LlmProvider>` to `TextCompleter` by issuing a
-/// single-turn, tool-free, non-cancellable completion and buffering the
+/// single-turn, tool-free completion and buffering the
 /// full text response.
 pub struct LlmTextCompleter {
     provider: Arc<dyn LlmProvider>,
@@ -105,11 +105,12 @@ impl TextCompleter for LlmTextCompleter {
             id_slot: None,
             slot_hint: None,
             route: None,
-            no_thinking: false,
+            // The whole answer is the drawing: thinking first would use up
+            // `max_tokens` before it starts.
+            no_thinking: true,
         };
-        // One-shot, non-interactive call -- nothing to cancel from a
-        // human-facing loop, so a token that's never triggered is
-        // correct here, not a placeholder.
+        // Stopping the turn drops this call (`GenerateSvgTool`), which closes
+        // the connection; `TextCompleter` has no token to pass on.
         let cancellation = CancellationToken::new();
         let mut stream = self
             .provider
@@ -123,8 +124,15 @@ impl TextCompleter for LlmTextCompleter {
             .await
             .map_err(|e| TextCompleterError(e.to_string()))?
         {
-            if let LlmStreamEvent::TextChunk(chunk) = event {
-                text.push_str(&chunk);
+            match event {
+                LlmStreamEvent::TextChunk(chunk) => text.push_str(&chunk),
+                LlmStreamEvent::Truncated => {
+                    return Err(TextCompleterError(format!(
+                        "the drawing was cut off at {} tokens; ask for a simpler one",
+                        self.max_tokens
+                    )));
+                }
+                _ => {}
             }
         }
         stream

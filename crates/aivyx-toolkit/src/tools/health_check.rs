@@ -38,6 +38,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use aivyx_capability::Scope;
+use aivyx_core::egress::EgressPolicy;
 use aivyx_core::{
     AivyxError, Tool, ToolContext, ToolId, ToolOutcome, Verification,
 };
@@ -63,14 +64,17 @@ pub struct HealthCheckAdd {
     id: ToolId,
     schema: Value,
     store: Arc<HealthStore>,
+    access: EgressPolicy,
 }
 
 impl HealthCheckAdd {
-    pub fn new(store: Arc<HealthStore>) -> Self {
+    /// `access`: which addresses may be watched.
+    pub fn new(store: Arc<HealthStore>, access: EgressPolicy) -> Self {
         Self {
             id: ToolId::new(),
             schema: add_schema(),
             store,
+            access,
         }
     }
 }
@@ -108,7 +112,7 @@ impl Tool for HealthCheckAdd {
             .expect("health.write must parse — it is in KNOWN_BASES from Phase 125")
     }
     async fn execute(&self, input: Value, _ctx: &ToolContext<'_>) -> ToolOutcome {
-        let parsed = match parse_add_input(&input) {
+        let parsed = match parse_add_input(&input, &self.access) {
             Ok(p) => p,
             Err(reason) => return failed(self.id, format!("health.check.add: {reason}")),
         };
@@ -134,7 +138,7 @@ struct ParsedAddInput {
     expect_status: u16,
 }
 
-fn parse_add_input(input: &Value) -> Result<ParsedAddInput, String> {
+fn parse_add_input(input: &Value, access: &EgressPolicy) -> Result<ParsedAddInput, String> {
     let name = required_string(input, "name")?;
     let url = required_string(input, "url")?;
     // Chapter Rampart, applied here rather than daemon-side: this
@@ -153,19 +157,16 @@ fn parse_add_input(input: &Value) -> Result<ParsedAddInput, String> {
     // cases, which is the exploit this fix targets; an operator-
     // configured host allow-list for this specific tool is a smaller
     // follow-on, not required to close the reported vulnerability.
-    if let Some(reason) = aivyx_core::egress::EgressPolicy::default().classify(&url) {
-        return Err(format!("refusing to reach {url} — {reason}."));
+    if let Some(reason) = access.classify(&url) {
+        return Err(format!(
+            "refusing to watch {url} — {reason}. A server on this machine or network can be \
+             watched with `[access] allow_private_egress = true`"
+        ));
     }
-    let interval_secs = input
-        .get("interval_secs")
-        .and_then(|v| v.as_u64())
+    let interval_secs = super::whole_number(input, "interval_secs")?
         .ok_or_else(|| "input must include an `interval_secs` integer field".to_string())?;
-    let expect_status = match input.get("expect_status") {
-        None | Some(Value::Null) => DEFAULT_EXPECT_STATUS,
-        Some(v) => v
-            .as_u64()
-            .ok_or_else(|| "`expect_status` must be a non-negative integer".to_string())?,
-    };
+    let expect_status =
+        super::whole_number(input, "expect_status")?.unwrap_or(DEFAULT_EXPECT_STATUS);
     if !(100..=599).contains(&expect_status) {
         return Err("`expect_status` must be a valid HTTP status code (100-599)".to_string());
     }
@@ -244,8 +245,8 @@ impl Tool for HealthCheckList {
          state. Input: `{}` (no parameters). Returns \
          `{watchers: [{name, url, interval_secs, \
          expect_status, last_check_at?, last_status_code?, \
-         last_ok}]}`. `last_check_at` is `null` for watchers \
-         that haven't been polled yet (just-registered). \
+         last_ok}]}`. `last_ok` is `null` for watchers that \
+         haven't been checked yet (just registered). \
          Scope: `health.read`."
     }
     fn input_schema(&self) -> &Value {
@@ -347,12 +348,7 @@ impl Tool for HealthCheckRecentChanges {
 }
 
 fn parse_window_minutes(input: &Value) -> Result<u64, String> {
-    let raw = match input.get("window_minutes") {
-        None | Some(Value::Null) => DEFAULT_WINDOW_MINUTES,
-        Some(v) => v
-            .as_u64()
-            .ok_or_else(|| "`window_minutes` must be a non-negative integer".to_string())?,
-    };
+    let raw = super::whole_number(input, "window_minutes")?.unwrap_or(DEFAULT_WINDOW_MINUTES);
     if raw == 0 {
         return Err("`window_minutes` must be >= 1".to_string());
     }
@@ -477,7 +473,8 @@ fn shape_watcher_with_state(w: &Watcher, s: &WatcherState) -> Value {
         "url": w.url,
         "interval_secs": w.interval_secs,
         "expect_status": w.expect_status,
-        "last_ok": s.last_ok,
+        // Not checked yet isn't down.
+        "last_ok": s.last_check_at.map(|_| s.last_ok),
     });
     if let Some(ts) = s.last_check_at {
         out["last_check_at"] = json!(ts);
@@ -546,7 +543,7 @@ mod tests {
             "name": "site-a",
             "url": "https://a.example.com/",
             "interval_secs": 300
-        }))
+        }), &EgressPolicy::default())
         .expect("parse");
         assert_eq!(p.name, "site-a");
         assert_eq!(p.url, "https://a.example.com/");
@@ -561,21 +558,21 @@ mod tests {
             "url": "https://x/",
             "interval_secs": 60,
             "expect_status": 301
-        }))
+        }), &EgressPolicy::default())
         .expect("parse");
         assert_eq!(p.expect_status, 301);
     }
 
     #[test]
     fn parse_add_rejects_missing_name() {
-        let e = parse_add_input(&json!({"url": "https://x/", "interval_secs": 60}))
+        let e = parse_add_input(&json!({"url": "https://x/", "interval_secs": 60}), &EgressPolicy::default())
             .expect_err("must error");
         assert!(e.contains("`name`"), "{e}");
     }
 
     #[test]
     fn parse_add_rejects_missing_interval_secs() {
-        let e = parse_add_input(&json!({"name": "n", "url": "https://x/"}))
+        let e = parse_add_input(&json!({"name": "n", "url": "https://x/"}), &EgressPolicy::default())
             .expect_err("must error");
         assert!(e.contains("`interval_secs`"), "{e}");
     }
@@ -586,7 +583,7 @@ mod tests {
             let e = parse_add_input(&json!({
                 "name": "n", "url": "https://x/", "interval_secs": 60,
                 "expect_status": bad,
-            }))
+            }), &EgressPolicy::default())
             .expect_err("must error");
             assert!(e.contains("100-599"), "for {bad}: {e}");
         }
@@ -600,7 +597,7 @@ mod tests {
             "name": "metadata-probe",
             "url": "http://169.254.169.254/latest/meta-data/iam/security-credentials/",
             "interval_secs": 60
-        }))
+        }), &EgressPolicy::default())
         .expect_err("cloud-metadata URL must be refused");
         assert!(err.contains("169.254.169.254"), "{err}");
     }
@@ -611,7 +608,7 @@ mod tests {
             "name": "loopback-probe",
             "url": "http://127.0.0.1:9999/",
             "interval_secs": 60
-        }))
+        }), &EgressPolicy::default())
         .expect_err("loopback URL must be refused");
         assert!(err.contains("127.0.0.1"), "{err}");
     }
@@ -622,7 +619,7 @@ mod tests {
             "name": "public-probe",
             "url": "https://example.com/status",
             "interval_secs": 60
-        }));
+        }), &EgressPolicy::default());
         assert!(ok.is_ok(), "{ok:?}");
     }
 
@@ -647,7 +644,7 @@ mod tests {
     #[test]
     fn parse_window_rejects_non_integer() {
         let e = parse_window_minutes(&json!({"window_minutes": "many"})).unwrap_err();
-        assert!(e.contains("non-negative integer"), "{e}");
+        assert!(e.contains("whole number"), "{e}");
     }
 
     // ---- shape_watcher_with_state ------------------------
@@ -689,7 +686,7 @@ mod tests {
         assert!(v.get("last_check_at").is_none());
         assert!(v.get("last_status_code").is_none());
         // last_ok is always present (defaults to false).
-        assert_eq!(v["last_ok"], false);
+        assert!(v["last_ok"].is_null(), "not checked yet is not down");
     }
 
     // ---- shape_transition --------------------------------
@@ -729,7 +726,7 @@ mod tests {
     #[tokio::test]
     async fn add_then_list_through_store_path() {
         let (store, dir) = scratch_store().await;
-        let _add = HealthCheckAdd::new(store.clone());
+        let _add = HealthCheckAdd::new(store.clone(), EgressPolicy::default());
         let _list = HealthCheckList::new(store.clone());
         store
             .add_watcher("a".to_string(), "https://a/".to_string(), 60, 200)
@@ -781,7 +778,7 @@ mod tests {
     #[tokio::test]
     async fn read_and_write_scopes_pinned_per_tool() {
         let (store, dir) = scratch_store().await;
-        let add = HealthCheckAdd::new(store.clone());
+        let add = HealthCheckAdd::new(store.clone(), EgressPolicy::default());
         let list = HealthCheckList::new(store.clone());
         let recent = HealthCheckRecentChanges::new(store.clone());
         assert_eq!(add.required_scope(&json!({})).to_string(), "health.write");

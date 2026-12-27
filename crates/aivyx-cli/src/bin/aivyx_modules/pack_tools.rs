@@ -6,6 +6,7 @@
 /// `(tool, scope base it needs)`.
 pub const PACK_TOOLS: &[(&str, &str)] = &[
     ("budget.categories", "budget.read"),
+    ("budget.list", "budget.read"),
     ("budget.summary", "budget.read"),
     ("budget.trend", "budget.read"),
     ("budget.record", "budget.write"),
