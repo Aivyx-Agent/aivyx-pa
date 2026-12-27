@@ -55,7 +55,8 @@ When nobody is there to answer — a routine, a webhook, a file watch, the
 autonomous loop, a team mission — an irreversible step is never taken on
 its own. Usually it is **refused**: the run says what it would have needed,
 and you can do it yourself or ask for it in a conversation. In an area at
-*supervised*, it is **parked** for your review instead.
+*supervised*, it is **parked** for your review instead. In a *manual* area
+that goes for every change, so a mission there can only look things up.
 
 ### Reviewing parked steps
 

@@ -80,7 +80,7 @@ mod session;
 
 pub use session::{
     run_telegram_multi_session, run_telegram_session, TelegramMultiSessionReport,
-    TelegramSessionConfig, TelegramSessionReport,
+    TelegramSessionReport,
 };
 
 #[cfg(test)]

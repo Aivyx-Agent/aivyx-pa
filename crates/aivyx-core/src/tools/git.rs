@@ -49,12 +49,15 @@
 //! changing the `Tool` impl.
 
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
+use crate::sensitive_paths::SensitivePolicy;
 use crate::tools::process_group::confined_output;
 use crate::{
     AivyxError, CapabilitySet, ConfineOptions, ExecutionConfiner, GitCheckpointer, Tool,
@@ -72,6 +75,7 @@ use aivyx_capability::Scope;
 /// both.
 pub struct GitReadToolConfig {
     repos: Vec<PathBuf>,
+    sensitive: Arc<SensitivePolicy>,
     confine_options: ConfineOptions,
 }
 
@@ -80,9 +84,13 @@ impl GitReadToolConfig {
     /// Each path will be canonicalized at `build` time and
     /// any path that does not resolve to a directory containing
     /// a `.git` entry will fail startup with `AivyxError::Config`.
-    pub fn new(repos: impl IntoIterator<Item = PathBuf>) -> Self {
+    pub fn new(
+        repos: impl IntoIterator<Item = PathBuf>,
+        sensitive: Arc<SensitivePolicy>,
+    ) -> Self {
         GitReadToolConfig {
             repos: repos.into_iter().collect(),
+            sensitive,
             confine_options: ConfineOptions::new(),
         }
     }
@@ -122,6 +130,7 @@ impl GitReadToolConfig {
             GitDiffTool {
                 id: ToolId::new(),
                 repos: allow_set,
+                sensitive: self.sensitive,
                 schema: diff_input_schema(),
                 confine_options: self.confine_options.clone(),
             },
@@ -135,6 +144,7 @@ impl GitReadToolConfig {
 /// irreversible write of repo history.
 pub struct GitWriteToolConfig {
     repos: Vec<PathBuf>,
+    sensitive: Arc<SensitivePolicy>,
     confirm_destructive: bool,
     confine_options: ConfineOptions,
     checkpointers: HashMap<PathBuf, Arc<GitCheckpointer>>,
@@ -143,9 +153,13 @@ pub struct GitWriteToolConfig {
 impl GitWriteToolConfig {
     /// Construct from an operator-supplied list of repo paths — the
     /// **same** `[git] repos` allow-set the read tools gate against.
-    pub fn new(repos: impl IntoIterator<Item = PathBuf>) -> Self {
+    pub fn new(
+        repos: impl IntoIterator<Item = PathBuf>,
+        sensitive: Arc<SensitivePolicy>,
+    ) -> Self {
         GitWriteToolConfig {
             repos: repos.into_iter().collect(),
+            sensitive,
             confirm_destructive: false,
             confine_options: ConfineOptions::new(),
             checkpointers: HashMap::new(),
@@ -209,6 +223,7 @@ impl GitWriteToolConfig {
             id: ToolId::new(),
             repos: allow_set,
             confirm_destructive: self.confirm_destructive,
+            sensitive: self.sensitive,
             schema: commit_input_schema(),
             confine_options: self.confine_options,
             checkpointers: self.checkpointers,
@@ -353,6 +368,7 @@ impl Tool for GitStatusTool {
 pub struct GitDiffTool {
     id: ToolId,
     repos: Arc<[PathBuf]>,
+    sensitive: Arc<SensitivePolicy>,
     schema: Value,
     confine_options: ConfineOptions,
 }
@@ -391,7 +407,8 @@ impl Tool for GitDiffTool {
          optional `path` string scoping the diff to a single \
          file or directory within the repo. Returns a JSON \
          object with a `diff` field carrying the unified-diff \
-         output as a string."
+         output as a string. A changed file that can hold secrets \
+         (`.env`, keys) is only named, under `withheld`."
     }
 
     fn input_schema(&self) -> &Value {
@@ -424,20 +441,6 @@ impl Tool for GitDiffTool {
             .unwrap_or(false);
         let path = input.get("path").and_then(|v| v.as_str());
 
-        let mut cmd = tokio::process::Command::new("git");
-        cmd.arg("-c")
-            .arg("core.fsmonitor=false")
-            .arg("-C")
-            .arg(&repo)
-            .arg("diff")
-            // Never shell out to a configured external diff/textconv driver —
-            // same "don't let a config value run a program" reasoning as
-            // `core.fsmonitor=false` above.
-            .arg("--no-ext-diff")
-            .arg("--no-textconv");
-        if cached {
-            cmd.arg("--cached");
-        }
         if let Some(p) = path {
             // Refuse path traversal — `git diff` would happily
             // accept `../sibling/file.txt` and walk outside
@@ -452,7 +455,6 @@ impl Tool for GitDiffTool {
                     ),
                 });
             }
-            cmd.arg("--").arg(p);
         }
 
         let confiner = match confiner_for(&repo, &self.confine_options) {
@@ -464,39 +466,65 @@ impl Tool for GitDiffTool {
                 });
             }
         };
-        let output = match run_confined(confiner.as_ref(), cmd, ctx.cancellation).await {
-            Ok(o) => o,
-            Err(e) => {
-                return ToolOutcome::Failed(AivyxError::Tool {
-                    tool: self.id,
-                    detail: format!("git.diff: spawn failed: {e}"),
-                });
+        let failed = |detail: String| {
+            ToolOutcome::Failed(AivyxError::Tool {
+                tool: self.id,
+                detail: format!("git.diff: {detail}"),
+            })
+        };
+        let diff = |names_only: bool, withheld: &[OsString]| {
+            let mut cmd = git_command(&repo);
+            // Never shell out to a configured external diff/textconv driver —
+            // same "don't let a config value run a program" reasoning as
+            // `core.fsmonitor=false`. Nor show a submodule's own files: they
+            // are not among the names below.
+            cmd.args(["diff", "--no-ext-diff", "--no-textconv", "--submodule=short"]);
+            if names_only {
+                cmd.args(["--name-only", "-z", "--no-renames", "--no-relative"]);
             }
+            if cached {
+                cmd.arg("--cached");
+            }
+            cmd.arg("--");
+            cmd.args(path);
+            cmd.args(withheld.iter().map(|name| {
+                let mut spec = OsString::from(":(exclude,top,literal)");
+                spec.push(name);
+                spec
+            }));
+            cmd
         };
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-            return ToolOutcome::Failed(AivyxError::Tool {
-                tool: self.id,
-                detail: format!(
-                    "git.diff: exit code {:?}: {}",
-                    output.status.code(),
-                    stderr.trim()
-                ),
-            });
-        }
+        // The files with secrets are named, not shown: `fs.read` refuses
+        // them too.
+        let names = match git_stdout(confiner.as_ref(), diff(true, &[]), ctx).await {
+            Ok(out) => out,
+            Err(e) => return failed(e),
+        };
+        let withheld: Vec<OsString> = nul_separated(&names)
+            .filter(|name| self.sensitive.classify(&repo.join(name)).is_some())
+            .map(OsString::from)
+            .collect();
+        let stdout = match git_stdout(confiner.as_ref(), diff(false, &withheld), ctx).await {
+            Ok(out) => String::from_utf8_lossy(&out).into_owned(),
+            Err(e) => return failed(e),
+        };
 
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-
-        ToolOutcome::Completed {
-            output: json!({
-                "repo": repo.display().to_string(),
-                "cached": cached,
-                "path": path,
-                "diff": stdout,
-            }),
-            verified: Verification::Verified,
+        let mut output = json!({
+            "repo": repo.display().to_string(),
+            "cached": cached,
+            "path": path,
+            "diff": stdout,
+        });
+        if !withheld.is_empty() {
+            output["withheld"] =
+                withheld.iter().map(|name| name.to_string_lossy()).collect::<Vec<_>>().into();
+            output["note"] = "`withheld` files changed too. They can hold secrets, so their \
+                              contents are left out; `[access] allow_sensitive_paths` lets the \
+                              agent see one."
+                .into();
         }
+        ToolOutcome::Completed { output, verified: Verification::Verified }
     }
 }
 
@@ -513,6 +541,7 @@ impl Tool for GitDiffTool {
 pub struct GitCommitTool {
     id: ToolId,
     repos: Arc<[PathBuf]>,
+    sensitive: Arc<SensitivePolicy>,
     confirm_destructive: bool,
     schema: Value,
     confine_options: ConfineOptions,
@@ -564,7 +593,8 @@ impl Tool for GitCommitTool {
          of the operator's allowed git repos (canonical path match), \
          a `message` string (the commit message), and a `paths` array \
          of repo-relative file paths to stage (each must not start \
-         with `/` or contain `..`). When the operator has enabled \
+         with `/` or contain `..`). A file that can hold secrets \
+         (`.env`, keys) is refused. When the operator has enabled \
          confirm-first for destructive ops, also pass `confirmed: \
          true` after showing them what will be committed. Returns the \
          new commit hash. Writing history is irreversible — Trusted \
@@ -659,6 +689,43 @@ impl Tool for GitCommitTool {
             }
         };
 
+        // What would go in, a folder's files included. A secret in the
+        // history stays there, so it is refused before anything is staged.
+        let mut status = git_command(&repo);
+        status
+            .args(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"])
+            .arg("--")
+            .args(&paths);
+        let changes = match git_stdout(confiner.as_ref(), status, ctx).await {
+            Ok(out) => out,
+            Err(e) => {
+                return ToolOutcome::Failed(AivyxError::Tool {
+                    tool: self.id,
+                    detail: format!("git.commit: `git status`: {e}"),
+                });
+            }
+        };
+        let secret = nul_separated(&changes).find_map(|entry| {
+            let (code, name) = entry.as_bytes().split_at_checked(3)?;
+            // Taking a file out of the repo adds no secret to it.
+            if matches!(&code[..2], b" D" | b"D ") {
+                return None;
+            }
+            let name = OsStr::from_bytes(name);
+            Some((name, self.sensitive.classify(&repo.join(name))?))
+        });
+        if let Some((name, reason)) = secret {
+            return ToolOutcome::Failed(AivyxError::Tool {
+                tool: self.id,
+                detail: format!(
+                    "git.commit: {} can hold secrets ({reason}), so it is not committed, and \
+                     nothing was staged. Name the other files in `paths`, or add it to \
+                     `[access] allow_sensitive_paths` if you intend the agent to commit it.",
+                    name.to_string_lossy()
+                ),
+            });
+        }
+
         // ---- Chapter N confirm-first: refuse an unconfirmed commit
         // when the operator enabled `[access] confirm_destructive`. ----
         if self.confirm_destructive && !git_is_confirmed(&input) {
@@ -680,12 +747,8 @@ impl Tool for GitCommitTool {
         }
 
         // Stage: `git -C <repo> add -- <paths...>`.
-        let mut add_cmd = tokio::process::Command::new("git");
+        let mut add_cmd = git_command(&repo);
         add_cmd
-            .arg("-c")
-            .arg("core.fsmonitor=false")
-            .arg("-C")
-            .arg(&repo)
             .arg("add")
             .arg("--");
         for p in &paths {
@@ -715,12 +778,8 @@ impl Tool for GitCommitTool {
         // Commit: `git -C <repo> commit -m <message>`. Author identity
         // comes from the repo's own git config (operator-owned), same
         // as a manual commit.
-        let mut commit_cmd = tokio::process::Command::new("git");
+        let mut commit_cmd = git_command(&repo);
         commit_cmd
-            .arg("-c")
-            .arg("core.fsmonitor=false")
-            .arg("-C")
-            .arg(&repo)
             .arg("commit")
             .arg("-m")
             .arg(message)
@@ -761,12 +820,8 @@ impl Tool for GitCommitTool {
         }
 
         // Resolve the new HEAD so the caller gets the commit hash.
-        let mut rev_parse_cmd = tokio::process::Command::new("git");
+        let mut rev_parse_cmd = git_command(&repo);
         rev_parse_cmd
-            .arg("-c")
-            .arg("core.fsmonitor=false")
-            .arg("-C")
-            .arg(&repo)
             .arg("rev-parse")
             .arg("HEAD");
         let commit_hash = match run_confined(confiner.as_ref(), rev_parse_cmd, ctx.cancellation).await {
@@ -824,6 +879,36 @@ async fn run_confined(
     // Field notes (A27): hooks run here too.
     command.env(crate::NO_FIELD_NOTES_ENV, "1");
     confined_output(confiner.confine(command), GIT_TIMEOUT, cancellation).await
+}
+
+/// `git -C <repo>`, with nothing in the repo's config able to start a
+/// program for a plain read.
+fn git_command(repo: &Path) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("git");
+    command.args(["-c", "core.fsmonitor=false", "-C"]).arg(repo);
+    command
+}
+
+/// What `command` printed, or why it failed.
+async fn git_stdout(
+    confiner: &dyn ExecutionConfiner,
+    command: tokio::process::Command,
+    ctx: &ToolContext<'_>,
+) -> Result<Vec<u8>, String> {
+    let out = run_confined(confiner, command, ctx.cancellation)
+        .await
+        .map_err(|e| format!("spawn failed: {e}"))?;
+    if out.status.success() {
+        Ok(out.stdout)
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        Err(format!("exit code {:?}: {}", out.status.code(), stderr.trim()))
+    }
+}
+
+/// The entries of a `git … -z` listing.
+fn nul_separated(out: &[u8]) -> impl Iterator<Item = &OsStr> {
+    out.split(|b| *b == 0).filter(|entry| !entry.is_empty()).map(OsStr::from_bytes)
 }
 
 /// Build the confiner for a git command about to run against `repo`,
@@ -1191,7 +1276,7 @@ mod git_tests {
     #[test]
     fn config_build_rejects_nonexistent_path() {
         let cfg =
-            GitReadToolConfig::new(vec![PathBuf::from("/definitely-not-a-real-path-aivyx-git")]);
+            GitReadToolConfig::new(vec![PathBuf::from("/definitely-not-a-real-path-aivyx-git")], SensitivePolicy::disabled().into());
         let err = cfg.build().expect_err("nonexistent path must error");
         assert!(matches!(err, AivyxError::Config(_)));
     }
@@ -1200,7 +1285,7 @@ mod git_tests {
     fn config_build_rejects_path_that_is_not_a_git_repo() {
         // tmpdir is a directory but isn't a git repo.
         let tmp = std::env::temp_dir();
-        let cfg = GitReadToolConfig::new(vec![tmp]);
+        let cfg = GitReadToolConfig::new(vec![tmp], SensitivePolicy::disabled().into());
         let err = cfg.build().expect_err("non-repo dir must error");
         match err {
             AivyxError::Config(msg) => {
@@ -1219,7 +1304,7 @@ mod git_tests {
 
     #[test]
     fn git_status_output_is_untrusted_for_bulwark() {
-        let (status_tool, _diff_tool) = GitReadToolConfig::new(Vec::<PathBuf>::new())
+        let (status_tool, _diff_tool) = GitReadToolConfig::new(Vec::<PathBuf>::new(), SensitivePolicy::disabled().into())
             .build()
             .expect("build with empty allow-set");
         assert!(status_tool.output_is_untrusted());
@@ -1227,7 +1312,7 @@ mod git_tests {
 
     #[test]
     fn git_diff_output_is_untrusted_for_bulwark() {
-        let (_status_tool, diff_tool) = GitReadToolConfig::new(Vec::<PathBuf>::new())
+        let (_status_tool, diff_tool) = GitReadToolConfig::new(Vec::<PathBuf>::new(), SensitivePolicy::disabled().into())
             .build()
             .expect("build with empty allow-set");
         assert!(diff_tool.output_is_untrusted());
@@ -1271,7 +1356,7 @@ mod git_tests {
     #[test]
     fn write_config_rejects_non_repo_dir() {
         let tmp = std::env::temp_dir();
-        let err = GitWriteToolConfig::new(vec![tmp])
+        let err = GitWriteToolConfig::new(vec![tmp], SensitivePolicy::disabled().into())
             .build()
             .expect_err("non-repo must error");
         match err {
@@ -1286,7 +1371,7 @@ mod git_tests {
         // never be wired into ConcreteAgent's fs_root-scoped checkpointer hook
         // (agent.rs's dispatch loop fires that hook for any tool where this
         // returns true), since git.commit's target repo is not fs_root.
-        let tool = GitWriteToolConfig::new(Vec::<PathBuf>::new())
+        let tool = GitWriteToolConfig::new(Vec::<PathBuf>::new(), SensitivePolicy::disabled().into())
             .build()
             .expect("build");
         assert!(!tool.mutates_fs_root());
@@ -1294,7 +1379,7 @@ mod git_tests {
 
     #[test]
     fn git_commit_output_is_untrusted_for_bulwark() {
-        let tool = GitWriteToolConfig::new(Vec::<PathBuf>::new())
+        let tool = GitWriteToolConfig::new(Vec::<PathBuf>::new(), SensitivePolicy::disabled().into())
             .build()
             .expect("build");
         assert!(tool.output_is_untrusted());
@@ -1355,7 +1440,7 @@ mod git_tests {
     async fn commit_happy_path_stages_and_commits() {
         let Some(repo) = init_temp_repo() else { return };
         std::fs::write(repo.join("hello.txt"), b"hi\n").unwrap();
-        let tool = GitWriteToolConfig::new(vec![repo.clone()])
+        let tool = GitWriteToolConfig::new(vec![repo.clone()], SensitivePolicy::disabled().into())
             .build()
             .expect("build");
         let channel = fresh_channel();
@@ -1401,7 +1486,7 @@ mod git_tests {
         let Some(repo) = init_temp_repo() else { return };
         // Build with an EMPTY allow-set (well: a different, unrelated
         // repo would also work; empty is simplest and still valid).
-        let tool = GitWriteToolConfig::new(Vec::<PathBuf>::new())
+        let tool = GitWriteToolConfig::new(Vec::<PathBuf>::new(), SensitivePolicy::disabled().into())
             .build()
             .expect("build");
         // required_scope must deny (sentinel) for a repo not on the list.
@@ -1425,7 +1510,7 @@ mod git_tests {
     async fn commit_confirm_first_refuses_without_confirmation() {
         let Some(repo) = init_temp_repo() else { return };
         std::fs::write(repo.join("f.txt"), b"x\n").unwrap();
-        let tool = GitWriteToolConfig::new(vec![repo.clone()])
+        let tool = GitWriteToolConfig::new(vec![repo.clone()], SensitivePolicy::disabled().into())
             .with_confirm_destructive(true)
             .build()
             .expect("build");
@@ -1502,7 +1587,7 @@ mod git_tests {
 
         std::fs::write(repo.join("a.txt"), "hello").unwrap();
 
-        let tool = GitWriteToolConfig::new(vec![repo.clone()])
+        let tool = GitWriteToolConfig::new(vec![repo.clone()], SensitivePolicy::disabled().into())
             .build()
             .expect("git.commit should build");
 
@@ -1554,7 +1639,7 @@ mod git_tests {
             "sleep 300 >/dev/null 2>&1 </dev/null & echo $! > .git/bg.pid",
         );
         std::fs::write(repo.join("a.txt"), "hello").unwrap();
-        let tool = GitWriteToolConfig::new(vec![repo.clone()])
+        let tool = GitWriteToolConfig::new(vec![repo.clone()], SensitivePolicy::disabled().into())
             .build()
             .expect("git.commit should build");
         let channel = fresh_channel();
@@ -1593,7 +1678,7 @@ mod git_tests {
         let Some(repo) = init_temp_repo() else { return };
         write_hook(&repo, "post-commit", "sleep 300 & echo $! > .git/bg.pid");
         std::fs::write(repo.join("a.txt"), "hello").unwrap();
-        let tool = GitWriteToolConfig::new(vec![repo.clone()])
+        let tool = GitWriteToolConfig::new(vec![repo.clone()], SensitivePolicy::disabled().into())
             .build()
             .expect("git.commit should build");
         let channel = fresh_channel();
@@ -1648,7 +1733,7 @@ mod git_tests {
         let Some(repo) = init_temp_repo() else { return };
         write_hook(&repo, "post-commit", "env > .git/hook-env.txt");
         std::fs::write(repo.join("a.txt"), "hello").unwrap();
-        let tool = GitWriteToolConfig::new(vec![repo.clone()])
+        let tool = GitWriteToolConfig::new(vec![repo.clone()], SensitivePolicy::disabled().into())
             .build()
             .expect("git.commit should build");
         let channel = fresh_channel();
@@ -1715,7 +1800,7 @@ mod git_tests {
             "sleep 300 >/dev/null 2>&1 </dev/null & echo $! > .git/bg.pid\nsleep 300",
         );
         std::fs::write(repo.join("a.txt"), "hello").unwrap();
-        let tool = GitWriteToolConfig::new(vec![repo.clone()])
+        let tool = GitWriteToolConfig::new(vec![repo.clone()], SensitivePolicy::disabled().into())
             .build()
             .expect("git.commit should build");
         let channel = fresh_channel();
@@ -1749,7 +1834,7 @@ mod git_tests {
         let Some(repo) = init_temp_repo() else { return };
         write_hook(&repo, "pre-commit", "sleep 20");
         std::fs::write(repo.join("a.txt"), "hello").unwrap();
-        let tool = GitWriteToolConfig::new(vec![repo.clone()]).build().unwrap();
+        let tool = GitWriteToolConfig::new(vec![repo.clone()], SensitivePolicy::disabled().into()).build().unwrap();
         let channel = fresh_channel();
         let audit = NullAuditHook;
         let token = crate::CancellationToken::new();
@@ -1766,7 +1851,7 @@ mod git_tests {
         std::fs::write(repo.join("a.txt"), "a").unwrap();
         std::fs::write(repo.join("mine.txt"), "the operator's own staged work").unwrap();
         assert!(std::process::Command::new("git").arg("-C").arg(&repo).args(["add", "mine.txt"]).status().unwrap().success());
-        let tool = GitWriteToolConfig::new(vec![repo.clone()]).build().unwrap();
+        let tool = GitWriteToolConfig::new(vec![repo.clone()], SensitivePolicy::disabled().into()).build().unwrap();
         let channel = fresh_channel();
         let audit = NullAuditHook;
         let ctx = make_ctx(&channel, &audit);
@@ -1776,10 +1861,120 @@ mod git_tests {
         assert_eq!(String::from_utf8_lossy(&files.stdout).trim(), "a.txt", "{out:?}");
     }
 
+    // ---- Files with secrets ----
+
+    fn guard() -> Arc<SensitivePolicy> {
+        SensitivePolicy::new(vec![], vec![]).into()
+    }
+
+    /// A repo with a tracked `.env` and `app/notes.txt`, both changed since.
+    fn repo_with_a_secret() -> Option<PathBuf> {
+        let repo = init_temp_repo()?;
+        std::fs::create_dir(repo.join("app")).ok()?;
+        for text in ["old", "new"] {
+            std::fs::write(repo.join("app/.env"), format!("TOKEN={text}-secret\n")).ok()?;
+            std::fs::write(repo.join("app/notes.txt"), format!("{text} note\n")).ok()?;
+            if text == "old" {
+                run_git(&repo, &["add", "."]);
+                run_git(&repo, &["commit", "-qm", "first"]);
+            }
+        }
+        Some(repo)
+    }
+
+    fn run_git(repo: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git").arg("-C").arg(repo).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    async fn diff(repo: &Path, sensitive: Arc<SensitivePolicy>, extra: Value) -> Value {
+        let (_, tool) =
+            GitReadToolConfig::new(vec![repo.to_path_buf()], sensitive).build().unwrap();
+        let (channel, audit) = (fresh_channel(), NullAuditHook);
+        let mut input = json!({ "repo": repo.display().to_string() });
+        input.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        match tool.execute(input, &make_ctx(&channel, &audit)).await {
+            ToolOutcome::Completed { output, .. } => output,
+            other => panic!("expected a diff, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_diff_names_a_secret_file_but_does_not_show_it() {
+        let Some(repo) = repo_with_a_secret() else { return };
+        for extra in [json!({}), json!({ "path": "app" })] {
+            let out = diff(&repo, guard(), extra).await;
+            let text = out["diff"].as_str().unwrap();
+            assert!(!text.contains("secret"), "{text}");
+            assert!(text.contains("+new note"), "{text}");
+            assert_eq!(out["withheld"], json!(["app/.env"]));
+        }
+        // Asked for by name, deleted, staged, or renamed: all the same.
+        let out = diff(&repo, guard(), json!({ "path": "app/.env" })).await;
+        assert_eq!((&out["diff"], &out["withheld"]), (&json!(""), &json!(["app/.env"])));
+        run_git(&repo, &["mv", "app/.env", "app/plain.txt"]);
+        let out = diff(&repo, guard(), json!({ "cached": true })).await;
+        assert!(!out["diff"].as_str().unwrap().contains("-TOKEN"), "{out}");
+        assert_eq!(out["withheld"], json!(["app/.env"]));
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[tokio::test]
+    async fn a_diff_shows_everything_where_the_operator_allows_it() {
+        let Some(repo) = repo_with_a_secret() else { return };
+        let allow = SensitivePolicy::new(vec![repo.canonicalize().unwrap()], vec![]);
+        for policy in [allow, SensitivePolicy::disabled()] {
+            let out = diff(&repo, policy.into(), json!({})).await;
+            assert!(out["diff"].as_str().unwrap().contains("+TOKEN=new-secret"), "{out}");
+            assert!(out.get("withheld").is_none(), "{out}");
+        }
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    async fn commit(repo: &Path, sensitive: Arc<SensitivePolicy>, paths: Value) -> ToolOutcome {
+        let tool = GitWriteToolConfig::new(vec![repo.to_path_buf()], sensitive).build().unwrap();
+        let (channel, audit) = (fresh_channel(), NullAuditHook);
+        tool.execute(
+            json!({ "repo": repo.display().to_string(), "message": "change", "paths": paths }),
+            &make_ctx(&channel, &audit),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_commit_refuses_a_secret_file() {
+        let Some(repo) = repo_with_a_secret() else { return };
+        std::fs::write(repo.join("app/server.pem"), "key").unwrap();
+        for paths in [json!(["app/.env"]), json!(["app"]), json!(["."]), json!(["app/*.pem"])] {
+            let out = commit(&repo, guard(), paths.clone()).await;
+            let ToolOutcome::Failed(AivyxError::Tool { detail, .. }) = &out else {
+                panic!("{paths}: {out:?}")
+            };
+            assert!(detail.contains("allow_sensitive_paths"), "{paths}: {detail}");
+        }
+        assert_eq!(run_git(&repo, &["rev-list", "--count", "HEAD"]).trim(), "1");
+        assert_eq!(run_git(&repo, &["diff", "--cached", "--name-only"]), "", "nothing was staged");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// Another file commits, and so does taking a secret out of the repo.
+    #[tokio::test]
+    async fn a_commit_beside_or_without_the_secret_goes_through() {
+        let Some(repo) = repo_with_a_secret() else { return };
+        for paths in [json!(["app/notes.txt"]), json!(["app"])] {
+            let out = commit(&repo, guard(), paths).await;
+            assert!(matches!(out, ToolOutcome::Completed { .. }), "{out:?}");
+            let _ = std::fs::remove_file(repo.join("app/.env"));
+        }
+        assert_eq!(run_git(&repo, &["ls-files"]).trim(), "app/notes.txt");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
     #[tokio::test]
     async fn commit_rejects_path_traversal_and_empty_inputs() {
         let Some(repo) = init_temp_repo() else { return };
-        let tool = GitWriteToolConfig::new(vec![repo.clone()])
+        let tool = GitWriteToolConfig::new(vec![repo.clone()], SensitivePolicy::disabled().into())
             .build()
             .expect("build");
         let channel = fresh_channel();
@@ -1850,7 +2045,7 @@ mod git_tests {
         let audit = NullAuditHook;
         let ctx = make_ctx(&channel, &audit);
 
-        let commit = GitWriteToolConfig::new(vec![repo.clone()])
+        let commit = GitWriteToolConfig::new(vec![repo.clone()], SensitivePolicy::disabled().into())
             .build()
             .expect("git.commit should build");
         let outcome = commit
@@ -1866,7 +2061,7 @@ mod git_tests {
         let detail = ctx_less_outcome_detail(&outcome);
         assert!(detail.contains(".git is a file"), "{detail}");
 
-        let (status, diff) = GitReadToolConfig::new(vec![repo.clone()])
+        let (status, diff) = GitReadToolConfig::new(vec![repo.clone()], SensitivePolicy::disabled().into())
             .build()
             .expect("git.read should build");
         for outcome in [
@@ -1932,7 +2127,7 @@ mod git_tests {
         checkpointers.insert(repo_a.clone(), Arc::new(checkpointer_a));
         checkpointers.insert(repo_b.clone(), Arc::new(checkpointer_b));
 
-        let tool = GitWriteToolConfig::new(vec![repo_a.clone(), repo_b.clone()])
+        let tool = GitWriteToolConfig::new(vec![repo_a.clone(), repo_b.clone()], SensitivePolicy::disabled().into())
             .with_checkpointers(checkpointers)
             .build()
             .expect("build");
@@ -1998,7 +2193,7 @@ mod git_tests {
         let mut checkpointers = HashMap::new();
         checkpointers.insert(repo.clone(), Arc::new(checkpointer));
 
-        let tool = GitWriteToolConfig::new(vec![repo.clone()])
+        let tool = GitWriteToolConfig::new(vec![repo.clone()], SensitivePolicy::disabled().into())
             .with_confirm_destructive(true)
             .with_checkpointers(checkpointers)
             .build()
@@ -2044,7 +2239,7 @@ mod git_tests {
         // Default GitWriteToolConfig (no `.with_checkpointers` call) --
         // the map defaults empty, so this repo has no checkpointer even
         // though it's a real git repo.
-        let tool = GitWriteToolConfig::new(vec![repo.clone()])
+        let tool = GitWriteToolConfig::new(vec![repo.clone()], SensitivePolicy::disabled().into())
             .build()
             .expect("build");
 
@@ -2121,7 +2316,7 @@ mod git_tests {
         let Some(repo) = init_temp_repo() else { return };
         let marker = install_marker_fsmonitor_hook(&repo);
 
-        let (status_tool, _diff_tool) = GitReadToolConfig::new(vec![repo.clone()])
+        let (status_tool, _diff_tool) = GitReadToolConfig::new(vec![repo.clone()], SensitivePolicy::disabled().into())
             .build()
             .expect("build");
         let channel = fresh_channel();
@@ -2173,7 +2368,7 @@ mod git_tests {
         std::fs::write(repo.join("tracked.txt"), b"b\n").unwrap();
         let marker = install_marker_fsmonitor_hook(&repo);
 
-        let (_status_tool, diff_tool) = GitReadToolConfig::new(vec![repo.clone()])
+        let (_status_tool, diff_tool) = GitReadToolConfig::new(vec![repo.clone()], SensitivePolicy::disabled().into())
             .build()
             .expect("build");
         let channel = fresh_channel();
@@ -2203,7 +2398,7 @@ mod git_tests {
         std::fs::write(repo.join("c.txt"), b"c\n").unwrap();
         let marker = install_marker_fsmonitor_hook(&repo);
 
-        let tool = GitWriteToolConfig::new(vec![repo.clone()])
+        let tool = GitWriteToolConfig::new(vec![repo.clone()], SensitivePolicy::disabled().into())
             .build()
             .expect("build");
         let channel = fresh_channel();

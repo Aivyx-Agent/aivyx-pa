@@ -21,7 +21,7 @@
 //!
 //! ## What this module owns
 //!
-//! - Builds `ConcreteAgent` from [`SlackSessionConfig`] in each
+//! - Builds `ConcreteAgent` from [`ChatConfig`] in each
 //!   inner task. Why a separate config type: `aivyx-slack`
 //!   cannot depend on `aivyx-channel` without creating a
 //!   package cycle (the `aivyx-pa` binary lives in `aivyx-channel`
@@ -48,13 +48,10 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use aivyx_capability::CapabilitySet;
 use aivyx_core::{
-    planner::ToolRegistry, Agent,
-    AuditHook, CancellationToken, ChannelContext, LlmPlannerConfig, Message,
+    Agent, AuditHook, CancellationToken, ChannelContext, ChatConfig, Message,
 };
 use aivyx_llm::LlmProvider;
-use aivyx_storage::Storage;
 
 use crate::slack_channel::SlackChannel;
 use crate::transport::{IncomingMessage, SlackMorphismTransport, SlackTransport};
@@ -70,51 +67,6 @@ const CHANNEL_MAILBOX_CAPACITY: usize = 32;
 // ---------------------------------------------------------------------------
 // Per-session config + reports
 // ---------------------------------------------------------------------------
-
-/// Per-session knobs for the Slack loop. Analogue of
-/// `aivyx_discord::DiscordSessionConfig` and
-/// `aivyx_telegram::TelegramSessionConfig` minus their
-/// platform-specific fields.
-#[derive(Clone)]
-pub struct SlackSessionConfig {
-    pub model: String,
-    pub system_prompt: String,
-    pub max_tokens: u32,
-    pub capabilities: CapabilitySet,
-    pub tools: Arc<ToolRegistry>,
-    pub storage: Arc<dyn Storage>,
-    pub tool_allowlist: Option<std::collections::BTreeSet<String>>,
-    pub memory_topic_prefix: Option<String>,
-    /// Chapter Bridle (BR.4) — `[agent] turn_timeout_secs` override.
-    /// Threaded into `TurnSafety::interactive(...)` at each construction
-    /// site below, matching `daemon_agent`/`child_agent`. `None` preserves
-    /// the turn loop's built-in default deadline.
-    pub turn_timeout_secs: Option<u64>,
-    /// `[agent] cycle_detection` — arm the small-cycle breaker. Threaded
-    /// into `TurnSafety::interactive(...)` alongside `turn_timeout_secs`.
-    pub cycle_detection: Option<bool>,
-    /// `[agent] injection_scan_enabled` — Chapter Picket's active-scan
-    /// on/off. See `aivyx_core::TurnSafety` for the full contract.
-    pub injection_scan_enabled: bool,
-    /// `[agent] injection_scan_exempt` — per-tool-name exemption list for
-    /// the active scan. See `aivyx_core::TurnSafety` for the full contract.
-    pub injection_scan_exempt: std::collections::BTreeSet<String>,
-    /// Areas at `manual` autonomy: every change in them asks the operator
-    /// first (audit P7).
-    pub confirm_all_areas: aivyx_core::ConfirmAllAreas,
-    /// Task 4 security-audit fix round 3 — `[access] confirm_destructive`.
-    /// Threaded into `ConcreteAgent::with_confirm_integration_writes(...)` at the
-    /// construction site below, same pattern as `injection_scan_enabled`.
-    /// `false` preserves pre-fix behavior byte-for-byte.
-    pub confirm_integration_writes: bool,
-    /// Chapter K / Throttle — the operator's `[budget]` day cap and
-    /// `[rate_limit]` caps, as every other channel applies them. `None` =
-    /// ungated.
-    pub budget_gate: Option<std::sync::Arc<dyn aivyx_core::BudgetGate>>,
-    pub rate_gate: Option<std::sync::Arc<dyn aivyx_core::RateGate>>,
-    /// The operator's secrets, field notes and playbooks, as in the daemon.
-    pub operator: aivyx_core::OperatorStores,
-}
 
 /// Per-channel session report. Returned by an inner mailbox
 /// task when it exits.
@@ -150,42 +102,16 @@ impl SlackMultiSessionReport {
 /// outer multiplexer.
 pub(crate) async fn run_slack_session_with_mailbox<T>(
     channel: Arc<SlackChannel<T>>,
-    config: SlackSessionConfig,
+    config: ChatConfig,
     provider: Arc<dyn LlmProvider>,
     audit: Arc<dyn AuditHook>,
-    checkpointer: Option<Arc<aivyx_core::GitCheckpointer>>,
     mut mailbox: mpsc::Receiver<IncomingMessage>,
     shutdown: CancellationToken,
 ) -> Result<SlackSessionReport, String>
 where
     T: SlackTransport + 'static,
 {
-    let registry = config.tools;
-    let _storage = config.storage;
-
-    let planner_config = LlmPlannerConfig::new(config.model)
-        .with_system_prompt(config.system_prompt)
-        .with_max_tokens(config.max_tokens)
-        .with_tool_allowlist(config.tool_allowlist.clone());
-    let agent = config.operator.agent(config.capabilities, registry, audit, provider, planner_config)
-    .with_tool_allowlist(config.tool_allowlist)
-    .with_memory_topic_prefix(config.memory_topic_prefix)
-    .with_checkpointer(checkpointer)
-    // Task 4 security-audit fix round 3 — same [access] confirm_destructive
-    // posture as every other agent construction path.
-    .with_confirm_integration_writes(config.confirm_integration_writes)
-    .with_budget_gate(config.budget_gate)
-    .with_rate_gate(config.rate_gate);
-    // Route through the shared per-turn-safety choke point with the
-    // operator's configured values.
-    let agent = aivyx_core::TurnSafety::interactive(
-        config.turn_timeout_secs,
-        config.cycle_detection,
-        config.injection_scan_enabled,
-        config.injection_scan_exempt,
-    )
-    .with_confirm_all_areas(config.confirm_all_areas.clone())
-    .apply(agent);
+    let agent = config.agent(audit, provider);
 
     let mut turns_run: usize = 0;
     let mut pending: VecDeque<IncomingMessage> = VecDeque::new();
@@ -293,7 +219,7 @@ struct PartitionRoute {
 ///   `SlackMorphismTransport::connect`.
 /// - `app_token` — `xapp-...` Slack app-level Socket Mode
 ///   token. Same destination.
-/// - `config` — template [`SlackSessionConfig`] cloned per
+/// - `config` — template [`ChatConfig`] cloned per
 ///   inner task.
 /// - `team_filter` — security-audit fix (Task 10, 2026-09-16). The
 ///   operator's configured `SlackConfig::team_id` workspace
@@ -315,10 +241,9 @@ pub async fn run_slack_session(
     app_token: &str,
     team_filter: Option<String>,
     channel_filter: Option<String>,
-    config: SlackSessionConfig,
+    config: ChatConfig,
     provider: Arc<dyn LlmProvider>,
     audit: Arc<dyn AuditHook>,
-    checkpointer: Option<Arc<aivyx_core::GitCheckpointer>>,
     shutdown: CancellationToken,
 ) -> Result<SlackMultiSessionReport, String> {
     let transport = Arc::new(
@@ -334,7 +259,6 @@ pub async fn run_slack_session(
         config,
         provider,
         audit,
-        checkpointer,
         shutdown,
     )
     .await
@@ -349,10 +273,9 @@ pub(crate) async fn run_slack_session_with_transport<T>(
     transport: Arc<T>,
     team_filter: Option<String>,
     channel_filter: Option<String>,
-    config: SlackSessionConfig,
+    config: ChatConfig,
     provider: Arc<dyn LlmProvider>,
     audit: Arc<dyn AuditHook>,
-    checkpointer: Option<Arc<aivyx_core::GitCheckpointer>>,
     shutdown: CancellationToken,
 ) -> Result<SlackMultiSessionReport, String>
 where
@@ -400,7 +323,6 @@ where
             let config_clone = config.clone();
             let provider_clone = Arc::clone(&provider);
             let audit_clone = Arc::clone(&audit);
-            let checkpointer_clone = checkpointer.clone();
             let shutdown_clone = shutdown.clone();
             let handle = tokio::spawn(async move {
                 run_slack_session_with_mailbox(
@@ -408,7 +330,6 @@ where
                     config_clone,
                     provider_clone,
                     audit_clone,
-                    checkpointer_clone,
                     rx,
                     shutdown_clone,
                 )

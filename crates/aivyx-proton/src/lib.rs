@@ -24,8 +24,7 @@ pub mod tools;
 pub mod transport;
 
 pub use session::{
-    run_mail_loop, run_proton_session_with_transport, LoopError, ProtonSessionConfig,
-    ProtonSessionReport, TurnRunner,
+    run_mail_loop, run_proton_session_with_transport, LoopError,     ProtonSessionReport, TurnRunner,
 };
 
 #[cfg(test)]

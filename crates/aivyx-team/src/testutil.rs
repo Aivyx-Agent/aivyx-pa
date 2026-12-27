@@ -256,7 +256,7 @@ pub fn team_pool(
         dialogue: DialogueConfig::default(),
     };
     let factory =
-        SpecialistFactory::new(provider, "test-model", 4096, Arc::new(NullAuditHook), vec![]);
+        SpecialistFactory::new(provider, "test-model", 4096, Arc::new(NullAuditHook), vec![], aivyx_core::AgentRules::none());
     let lead_caps =
         CapabilitySet::from_scopes(lead_scopes.iter().map(|s| Scope::parse(s).unwrap()));
     // None of this fixture's callers test trigger-origin propagation (that's

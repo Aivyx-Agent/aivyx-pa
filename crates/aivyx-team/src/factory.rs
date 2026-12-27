@@ -19,9 +19,10 @@
 use std::sync::Arc;
 
 use aivyx_capability::CapabilitySet;
+use aivyx_core::llm_planner::ContextWindow;
 use aivyx_core::{
-    AgentId, AuditHook, ConcreteAgent, LlmPlanner, LlmPlannerConfig, Tool, ToolRegistry,
-    TurnSafety,
+    AgentRules, AuditHook, ConcreteAgent, LlmPlanner, LlmPlannerConfig, RoleScope, Tool,
+    ToolRegistry,
 };
 use aivyx_llm::LlmProvider;
 
@@ -56,20 +57,6 @@ pub struct SpecialistFactory {
     /// Empty ⇒ every specialist uses the shared `provider`/`model` (byte-
     /// identical to pre-Ensemble).
     member_backends: std::collections::HashMap<String, SpecialistBackend>,
-    /// `aivyx-checkpoint` — attached to every built specialist so an
-    /// fs_root-mutating tool call it makes gets checkpointed, same as the
-    /// lead agent. `None` (the default) preserves pre-checkpoint behavior.
-    checkpointer: Option<Arc<aivyx_core::GitCheckpointer>>,
-    /// Chapter Picket team-mission follow-up — threaded into
-    /// `TurnSafety::autonomous(...)` for every specialist this factory
-    /// builds, so team missions honor the same operator `[agent]`
-    /// injection-scan posture as every other agent. `true` (the default)
-    /// preserves Chapter Picket's original always-on behavior.
-    injection_scan_enabled: bool,
-    /// Chapter Picket team-mission follow-up — same as
-    /// `injection_scan_enabled`. Empty (the default) preserves Chapter
-    /// Picket's original behavior byte-for-byte.
-    injection_scan_exempt: std::collections::BTreeSet<String>,
     /// The shared kvcache pool/store + served build hash, when `[agent]
     /// provider = "llama_cpp"` -- attached to every built specialist so
     /// its own per-turn `LlmPlanner` shares the exact same `KvSlotPool`
@@ -93,24 +80,11 @@ pub struct SpecialistFactory {
     /// `LlmPlanner::with_broker_slot_hint`'s own doc comment). `false`
     /// (the default) preserves pre-broker behavior.
     broker_slot_hint_mode: bool,
-    /// Task 4 fix round 1 — the operator's `[access] confirm_destructive`
-    /// posture, applied to every specialist (and the lead, when built
-    /// through this same factory — see `TeamAssembly::lead_tools`) via
-    /// `ConcreteAgent::with_confirm_destructive`, so an unattended team
-    /// mission's agent-level confirm-destructive gate in `run_tool_call`
-    /// (D1) fires exactly like every other agent construction path. `false`
-    /// (the default) preserves pre-Task-4 behavior.
-    confirm_integration_writes: bool,
-    limits: AgentLimits,
-}
-
-/// What bounds a team's agents beside their capabilities: the hosting
-/// process's own, so a mission shares its rate window and knows how much the
-/// model holds. The default sets none.
-#[derive(Clone, Default)]
-pub struct AgentLimits {
-    pub context_window: Option<aivyx_core::llm_planner::ContextWindow>,
-    pub rate_gate: Option<Arc<dyn aivyx_core::RateGate>>,
+    /// The hosting process's rules, as they apply to a team
+    /// ([`AgentRules::for_team`]).
+    rules: AgentRules,
+    /// How much the model holds.
+    context_window: Option<ContextWindow>,
 }
 
 impl SpecialistFactory {
@@ -120,6 +94,7 @@ impl SpecialistFactory {
         max_tokens: u32,
         audit: Arc<dyn AuditHook>,
         base_tools: Vec<Arc<dyn Tool>>,
+        rules: AgentRules,
     ) -> Self {
         SpecialistFactory {
             provider,
@@ -129,18 +104,15 @@ impl SpecialistFactory {
             base_tools,
             dialogue: None,
             member_backends: std::collections::HashMap::new(),
-            checkpointer: None,
             kv_cache_handles: None,
             broker_slot_hint_mode: false,
-            injection_scan_enabled: true,
-            injection_scan_exempt: std::collections::BTreeSet::new(),
-            confirm_integration_writes: false,
-            limits: AgentLimits::default(),
+            rules: rules.for_team(),
+            context_window: None,
         }
     }
 
-    pub fn with_limits(mut self, limits: AgentLimits) -> Self {
-        self.limits = limits;
+    pub fn with_context_window(mut self, context_window: Option<ContextWindow>) -> Self {
+        self.context_window = context_window;
         self
     }
 
@@ -161,43 +133,10 @@ impl SpecialistFactory {
         self
     }
 
-    /// Attach an `aivyx-checkpoint` `GitCheckpointer` to every specialist
-    /// this factory builds. `None` means "no checkpointer" (checkpointing
-    /// disabled, or `fs_root` isn't a git repository), preserving
-    /// pre-checkpoint behavior — same shape as `ConcreteAgent::with_checkpointer`.
-    pub fn with_checkpointer(
-        mut self,
-        checkpointer: Option<Arc<aivyx_core::GitCheckpointer>>,
-    ) -> Self {
-        self.checkpointer = checkpointer;
-        self
-    }
-
-    /// Chapter Picket team-mission follow-up — global on/off for the
-    /// active injection scan, applied to every specialist this factory
-    /// builds. `true` (the default) preserves Chapter Picket's original
-    /// behavior byte-for-byte.
-    pub fn with_injection_scan_enabled(mut self, enabled: bool) -> Self {
-        self.injection_scan_enabled = enabled;
-        self
-    }
-
-    /// Chapter Picket team-mission follow-up — tool names exempted from
-    /// the active scan for every specialist this factory builds. Empty
-    /// (the default) preserves Chapter Picket's original behavior
-    /// byte-for-byte.
-    pub fn with_injection_scan_exempt(
-        mut self,
-        exempt: std::collections::BTreeSet<String>,
-    ) -> Self {
-        self.injection_scan_exempt = exempt;
-        self
-    }
-
     /// Attach the shared kvcache pool/store to every specialist this
     /// factory builds. `None` means "no kvcache" (provider isn't
     /// llama-server, or the `/props` probe failed), preserving
-    /// pre-kvcache behavior -- same shape as `with_checkpointer`.
+    /// pre-kvcache behavior -- the specialists then plan without it.
     pub fn with_kv_cache(
         mut self,
         kv_cache_handles: Option<(
@@ -216,14 +155,6 @@ impl SpecialistFactory {
     /// behavior — same shape as `with_kv_cache`.
     pub fn with_broker_slot_hint_mode(mut self, broker_slot_hint_mode: bool) -> Self {
         self.broker_slot_hint_mode = broker_slot_hint_mode;
-        self
-    }
-
-    /// Task 4 fix round 1 — the operator's `[access] confirm_destructive`
-    /// posture, applied to every specialist this factory builds. `false`
-    /// (the default) preserves pre-Task-4 behavior byte-for-byte.
-    pub fn with_confirm_integration_writes(mut self, confirm_integration_writes: bool) -> Self {
-        self.confirm_integration_writes = confirm_integration_writes;
         self
     }
 
@@ -263,10 +194,12 @@ impl SpecialistFactory {
         // added.
         let kv_cache_handles = self.kv_cache_handles.clone();
         let broker_slot_hint_mode = self.broker_slot_hint_mode;
-        let context_window = self.limits.context_window.clone();
+        let context_window = self.context_window.clone();
 
-        let agent = ConcreteAgent::new(
-            AgentId::new(),
+        Ok(ConcreteAgent::governed(
+            self.rules.clone(),
+            // The registry holds only what the member lists.
+            RoleScope::open(),
             caps,
             registry,
             Arc::clone(&self.audit),
@@ -303,25 +236,7 @@ impl SpecialistFactory {
                 Box::new(planner)
             },
         )
-        .with_checkpointer(self.checkpointer.clone())
-        .with_memory_topic_override(memory_topic.map(String::from))
-        .with_rate_gate(self.limits.rate_gate.clone())
-        // Task 4 fix round 1 — same `[access] confirm_destructive` posture
-        // every other agent construction path threads through.
-        .with_confirm_integration_writes(self.confirm_integration_writes);
-        // Team specialists run autonomously inside a mission — no human watches
-        // each turn to `/cancel` a runaway — so they take the autonomous safety
-        // posture: the small-cycle breaker as a built-in floor (always on, like
-        // `MAX_STEPS_PER_TURN`), independent of the interactive `[agent]
-        // cycle_detection` knob. The injection-scan posture, unlike the cycle
-        // breaker, is NOT forced -- it carries the operator's own `[agent]`
-        // config through, same as every other agent (Chapter Picket's
-        // tripwire exists specifically for this unattended case).
-        Ok(TurnSafety::autonomous(
-            self.injection_scan_enabled,
-            self.injection_scan_exempt.clone(),
-        )
-        .apply(agent))
+        .with_memory_topic_override(memory_topic.map(String::from)))
     }
 
     /// The tool set a specialist receives: its allowlisted base tools, plus —
@@ -434,6 +349,7 @@ mod tests {
             4096,
             Arc::new(NullAuditHook),
             base,
+            AgentRules::none(),
         )
     }
 
@@ -553,6 +469,7 @@ mod tests {
             4096,
             Arc::new(NullAuditHook),
             vec![],
+            AgentRules::none(),
         );
         let m = member("writer", &["fs.write:/root/**"], &["a"]);
 
@@ -593,6 +510,7 @@ mod tests {
             4096,
             Arc::new(NullAuditHook),
             vec![],
+            AgentRules::none(),
         );
         let writer = member("writer", &["fs.write:/root/**"], &["a"]);
 
@@ -658,10 +576,7 @@ mod tests {
     }
 
     /// End-to-end proof that `SpecialistFactory::build` actually wires the
-    /// checkpointer into `ConcreteAgent::new(...).with_checkpointer(...)` —
-    /// not just that `build()` still returns `Ok` with `None` (that would
-    /// pass identically whether the wiring exists or not, since `new`
-    /// already defaults `checkpointer` to `None`).
+    /// checkpointer into the specialist.
     ///
     /// Unlike the three channel crates (Discord/Slack/Telegram), whose
     /// channels are hardcoded `TrustTier::SemiTrusted` and so can never
@@ -685,7 +600,7 @@ mod tests {
         let fs_root = dir.path().to_path_buf();
 
         let write_tool: Arc<dyn Tool> = Arc::new(
-            aivyx_core::tools::fs::FsWriteToolConfig::new(fs_root.clone())
+            aivyx_core::tools::fs::FsWriteToolConfig::new(fs_root.clone(), aivyx_core::sensitive_paths::SensitivePolicy::disabled().into())
                 .build()
                 .expect("fs_root must be canonicalizable"),
         );
@@ -707,8 +622,8 @@ mod tests {
             "fs.write",
             serde_json::json!({ "path": "new.txt", "content": "hello" }),
         );
-        let f = SpecialistFactory::new(provider, "test-model", 4096, Arc::new(NullAuditHook), vec![write_tool])
-            .with_checkpointer(Some(checkpointer));
+        let f = SpecialistFactory::new(provider, "test-model", 4096, Arc::new(NullAuditHook), vec![write_tool],
+            AgentRules { checkpointer: Some(checkpointer), ..AgentRules::none() });
 
         let specialist = f.build(&m, &lead, None).expect("build");
 
@@ -770,10 +685,8 @@ mod tests {
     }
 
     /// A freshly-constructed `SpecialistFactory` — with NO
-    /// `with_injection_scan_enabled`/`with_injection_scan_exempt` call at
-    /// all — must still build a specialist whose active injection scan is
-    /// ON with an empty exempt set, i.e. `TurnSafety::autonomous`'s own
-    /// pre-this-task hardcoded behavior, byte-for-byte. Same
+    /// scan setting at all — must still build a specialist whose active injection scan is
+    /// ON with an empty exempt set, as for every other agent. Same
     /// construction/`.build(...)` pattern as
     /// `build_attaches_the_checkpointer_when_configured` above; verified
     /// the same way Task 1 verified the choke point itself
@@ -795,14 +708,14 @@ mod tests {
         let m = member("spec", &["net.fetch"], &["test.fetch"]);
 
         let provider = FakeProvider::tool_call_then_done("test.fetch", serde_json::json!({}));
-        // Deliberately no with_injection_scan_enabled/with_injection_scan_exempt
-        // call -- this is the fresh, default posture under test.
+        // No scan setting: the default is under test.
         let f = SpecialistFactory::new(
             provider,
             "test-model",
             4096,
             Arc::new(NullAuditHook),
             vec![tool],
+            AgentRules::none(),
         );
 
         let specialist = f.build(&m, &lead, None).expect("build");
@@ -845,8 +758,8 @@ mod tests {
         let lead = CapabilitySet::from_scopes([Scope::parse("net.fetch").unwrap()]);
         let m = member("spec", &["net.fetch"], &["test.fetch"]);
         let provider = FakeProvider::tool_call_then_done("test.fetch", serde_json::json!({}));
-        let f = SpecialistFactory::new(provider, "m", 4096, Arc::new(NullAuditHook), vec![tool])
-            .with_limits(AgentLimits { rate_gate: Some(Arc::new(Closed)), context_window: None });
+        let f = SpecialistFactory::new(provider, "m", 4096, Arc::new(NullAuditHook), vec![tool],
+            AgentRules { rate_gate: Some(Arc::new(Closed)), ..AgentRules::none() });
         let specialist = f.build(&m, &lead, None).expect("build");
         let channel = FakeLeadChannel::at(TrustTier::Trusted);
         let out = specialist.turn(Message::text(channel.session_id(), "go"), &channel).await;
@@ -935,6 +848,7 @@ mod tests {
             4096,
             Arc::new(NullAuditHook),
             vec![],
+            AgentRules::none(),
         )
         .with_kv_cache(Some((pool, store, "build-hash".to_string())));
 
@@ -984,6 +898,7 @@ mod tests {
             4096,
             Arc::new(NullAuditHook),
             vec![],
+            AgentRules::none(),
         )
         .with_kv_cache(Some((Arc::clone(&pool), store, "build-hash".to_string())));
 
@@ -1088,6 +1003,7 @@ mod tests {
             4096,
             Arc::new(NullAuditHook),
             vec![],
+            AgentRules::none(),
         )
         .with_broker_slot_hint_mode(true);
 
@@ -1125,6 +1041,7 @@ mod tests {
             4096,
             Arc::new(NullAuditHook),
             vec![],
+            AgentRules::none(),
         );
 
         let specialist = f.build(&member("spec", &["fs.read"], &[]), &lead, None).expect("build");
@@ -1205,7 +1122,7 @@ mod tests {
         // a couple of extra scripted steps are harmless (never reached).
         let provider = FakeProvider::tool_loop(&["a", "b", "a", "b", "a", "b", "a", "b"]);
         let factory =
-            SpecialistFactory::new(provider, "test-model", 4096, Arc::new(NullAuditHook), base);
+            SpecialistFactory::new(provider, "test-model", 4096, Arc::new(NullAuditHook), base, AgentRules::none());
         let lead_caps = CapabilitySet::from_scopes([Scope::parse("fs.read").unwrap()]);
         let specialist = factory
             .build(&member("spec", &["fs.read"], &["a", "b"]), &lead_caps, None)

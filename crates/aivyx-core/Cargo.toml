@@ -10,6 +10,10 @@ authors.workspace = true
 repository.workspace = true
 readme.workspace = true
 
+[features]
+# Agents and rules with everything off, for the tests of other crates.
+test-support = []
+
 [dependencies]
 aivyx-capability = { path = "../aivyx-capability" }
 aivyx-llm = { path = "../aivyx-llm" }

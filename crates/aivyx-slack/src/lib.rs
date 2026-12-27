@@ -26,5 +26,5 @@ mod tests;
 // consumes from the `--channel slack` dispatch arm. Mirrors
 // `aivyx-discord` / `aivyx-telegram` re-export shape.
 pub use session::{
-    run_slack_session, SlackMultiSessionReport, SlackSessionConfig, SlackSessionReport,
+    run_slack_session, SlackMultiSessionReport, SlackSessionReport,
 };

@@ -46,7 +46,7 @@ impl ChannelContext for NoopChannel {
 
 /// Run `cmd` through `shell.exec` rooted at `dir`, as a tool call would.
 async fn shell_exec(dir: PathBuf, cmd: &str) -> ToolOutcome {
-    let tool = ShellExecToolConfig::new(&dir).build().unwrap();
+    let tool = ShellExecToolConfig::new(&dir, aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).build().unwrap();
     let channel = NoopChannel {
         session: SessionId::new(),
         token: CancellationToken::new(),

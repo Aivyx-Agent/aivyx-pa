@@ -256,24 +256,19 @@ async fn scripted_session_drives_two_turns_end_to_end() {
         storage,
         prompt: String::new(),
         banner: None,
-        tool_allowlist: None,
-        memory_topic_prefix: None,
+        role: aivyx_core::RoleScope::open(),
+        rules: aivyx_core::AgentRules::none(),
         role_overrides: None,
         context_window_tokens: None,
         prune_sink: None,
         context_provider: None,
         system_prompt_refiner: None,
         prompt_refresher: None,
-        turn_safety: Default::default(),
-        confirm_integration_writes: false,
         conversation_history_turns: 0,
-        budget_gate: None,
-        rate_gate: None,
-        operator: Default::default(),
     };
 
     // -- Drive the session.
-    let report = run_session(provider, audit_hook, None, None, config, channel, reader)
+    let report = run_session(provider, audit_hook, None, config, channel, reader)
         .await
         .expect("run_session must complete cleanly on scripted EOF");
 
@@ -425,23 +420,18 @@ async fn in_process_allow_shared_gets_a_local_reply_and_never_calls_the_model() 
             storage,
             prompt: String::new(),
             banner: None,
-            tool_allowlist: None,
-            memory_topic_prefix: None,
+            role: aivyx_core::RoleScope::open(),
+            rules: aivyx_core::AgentRules::none(),
             role_overrides: None,
             context_window_tokens: None,
             prune_sink: None,
             context_provider: None,
             system_prompt_refiner: None,
             prompt_refresher: None,
-            turn_safety: Default::default(),
-            confirm_integration_writes: false,
             conversation_history_turns: 0,
-            budget_gate: None,
-            rate_gate: None,
-            operator: Default::default(),
         };
 
-        let report = run_session(provider, audit_hook, None, None, config, channel, reader)
+        let report = run_session(provider, audit_hook, None, config, channel, reader)
             .await
             .expect("run_session completes on EOF");
 
@@ -517,20 +507,15 @@ fn empty_session_config(storage: Arc<dyn Storage>) -> SessionConfig {
         storage,
         prompt: String::new(),
         banner: None,
-        tool_allowlist: None,
-        memory_topic_prefix: None,
+        role: aivyx_core::RoleScope::open(),
+        rules: aivyx_core::AgentRules::none(),
         role_overrides: None,
         context_window_tokens: None,
         prune_sink: None,
         context_provider: None,
         system_prompt_refiner: None,
         prompt_refresher: None,
-        turn_safety: Default::default(),
-        confirm_integration_writes: false,
         conversation_history_turns: 0,
-        budget_gate: None,
-        rate_gate: None,
-        operator: Default::default(),
     }
 }
 
@@ -596,7 +581,6 @@ async fn in_process_chat_remembers_the_conversation_so_far() {
         provider.clone(),
         audit_hook,
         None,
-        None,
         config,
         channel,
         reader,
@@ -633,13 +617,15 @@ async fn in_process_chat_respects_the_budget_gate() {
     let scratch_store = ScratchStoreDir::new();
     let storage = open_scratch_storage(&scratch_store).await;
     let config = SessionConfig {
-        budget_gate: Some(Arc::new(DenyAllBudget)),
+        rules: aivyx_core::AgentRules {
+            budget_gate: Some(Arc::new(DenyAllBudget)),
+            ..aivyx_core::AgentRules::none()
+        },
         ..empty_session_config(storage)
     };
     let report = run_session(
         provider.clone(),
         audit_hook,
-        None,
         None,
         config,
         channel,
@@ -670,7 +656,6 @@ async fn in_process_models_explains_that_routing_needs_the_daemon() {
     let report = run_session(
         provider,
         audit_hook,
-        None,
         Some(routed_provider()),
         config,
         channel,
@@ -707,7 +692,6 @@ async fn in_process_model_never_claims_a_pin_that_would_do_nothing() {
     let report = run_session(
         provider,
         audit_hook,
-        None,
         Some(Arc::clone(&routed)),
         config,
         channel,
@@ -742,7 +726,7 @@ async fn in_process_models_with_routing_off_says_how_to_turn_it_on() {
     let storage = open_scratch_storage(&scratch_store).await;
     let config = empty_session_config(storage);
 
-    let report = run_session(provider, audit_hook, None, None, config, channel, reader)
+    let report = run_session(provider, audit_hook, None, config, channel, reader)
         .await
         .expect("run_session completes on EOF");
 
@@ -774,7 +758,6 @@ async fn in_process_models_please_is_a_normal_turn() {
     let report = run_session(
         provider,
         audit_hook,
-        None,
         Some(routed_provider()),
         config,
         channel,
@@ -898,7 +881,6 @@ async fn in_process_repl_prints_routing_line_once_while_unchanged() {
     let report = run_session(
         provider,
         audit_hook,
-        None,
         Some(Arc::clone(&routed)),
         config,
         channel,
@@ -933,7 +915,7 @@ async fn repl_commands_answer_locally_and_quit_ends_the_session() {
     let storage = open_scratch_storage(&scratch_store).await;
     let config = empty_session_config(storage);
 
-    let report = run_session(provider, audit_hook, None, None, config, channel, reader)
+    let report = run_session(provider, audit_hook, None, config, channel, reader)
         .await
         .expect("run_session completes on /quit");
 

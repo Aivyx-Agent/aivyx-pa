@@ -11,13 +11,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use aivyx_capability::CapabilitySet;
 use aivyx_core::{
-    planner::ToolRegistry, Agent,
-    AuditHook, CancellationToken, ChannelContext, LlmPlannerConfig, Message, SessionId,
+    Agent, AuditHook, CancellationToken, ChannelContext, ChatConfig, Message, SessionId,
 };
 use aivyx_llm::LlmProvider;
-use aivyx_storage::Storage;
 
 use crate::envelope::{Inbound, TextMessage};
 use crate::lock;
@@ -125,63 +122,9 @@ pub fn partition(sender: &str) -> String {
     format!("signal-{id}")
 }
 
-/// Same fields and meaning as `aivyx_matrix::MatrixSessionConfig`.
-#[derive(Clone)]
-pub struct SignalSessionConfig {
-    pub model: String,
-    pub system_prompt: String,
-    pub max_tokens: u32,
-    pub capabilities: CapabilitySet,
-    pub tools: Arc<ToolRegistry>,
-    pub storage: Arc<dyn Storage>,
-    pub tool_allowlist: Option<std::collections::BTreeSet<String>>,
-    pub memory_topic_prefix: Option<String>,
-    pub turn_timeout_secs: Option<u64>,
-    pub cycle_detection: Option<bool>,
-    pub injection_scan_enabled: bool,
-    pub confirm_integration_writes: bool,
-    pub budget_gate: Option<Arc<dyn aivyx_core::BudgetGate>>,
-    pub rate_gate: Option<Arc<dyn aivyx_core::RateGate>>,
-    /// The operator's secrets, field notes and playbooks, as in the daemon.
-    pub operator: aivyx_core::OperatorStores,
-    pub injection_scan_exempt: std::collections::BTreeSet<String>,
-    /// Areas at `manual` autonomy (global or `[[autonomy.override]]`): every change in
-    /// them asks the operator first. Without this the in-process fallback ran
-    /// `manual` as `assisted` (audit P7).
-    pub confirm_all_areas: aivyx_core::ConfirmAllAreas,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SignalSessionReport {
     pub turns_run: usize,
-}
-
-fn build_agent(
-    config: SignalSessionConfig,
-    provider: Arc<dyn LlmProvider>,
-    audit: Arc<dyn AuditHook>,
-    checkpointer: Option<Arc<aivyx_core::GitCheckpointer>>,
-) -> impl Agent {
-    let registry = config.tools;
-    let planner_config = LlmPlannerConfig::new(config.model)
-        .with_system_prompt(config.system_prompt)
-        .with_max_tokens(config.max_tokens)
-        .with_tool_allowlist(config.tool_allowlist.clone());
-    let agent = config.operator.agent(config.capabilities, registry, audit, provider, planner_config)
-    .with_tool_allowlist(config.tool_allowlist)
-    .with_memory_topic_prefix(config.memory_topic_prefix)
-    .with_checkpointer(checkpointer)
-    .with_confirm_integration_writes(config.confirm_integration_writes)
-    .with_budget_gate(config.budget_gate)
-    .with_rate_gate(config.rate_gate);
-    aivyx_core::TurnSafety::interactive(
-        config.turn_timeout_secs,
-        config.cycle_detection,
-        config.injection_scan_enabled,
-        config.injection_scan_exempt,
-    )
-    .with_confirm_all_areas(config.confirm_all_areas.clone())
-    .apply(agent)
 }
 
 /// Runs the in-process session. `state_dir` is the instance's
@@ -191,14 +134,13 @@ pub async fn run_signal_session_with_transport<T: SignalTransport + ?Sized>(
     transport: &T,
     policy: &SignalPolicy,
     state_dir: &Path,
-    config: SignalSessionConfig,
+    config: ChatConfig,
     provider: Arc<dyn LlmProvider>,
     audit: Arc<dyn AuditHook>,
-    checkpointer: Option<Arc<aivyx_core::GitCheckpointer>>,
     shutdown: CancellationToken,
 ) -> Result<SignalSessionReport, String> {
     let _lock = lock::acquire(state_dir)?;
-    let agent = build_agent(config, provider, audit, checkpointer);
+    let agent = config.agent(audit, provider);
     let mut sessions: HashMap<String, SessionId> = HashMap::new();
     let mut asked = OncePerSender::default();
     let mut pending: VecDeque<TextMessage> = VecDeque::new();

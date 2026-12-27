@@ -100,8 +100,8 @@ bound with a host, URL prefix or path is refused on them.
 | Tool | Scope | Min tier | Notes |
 |---|---|---|---|
 | `git.status` | `git.read` | Trusted | working-tree status of a configured repo |
-| `git.diff` | `git.read` | Trusted | diff of a configured repo |
-| `git.commit` | `git.write` | Trusted | stage given repo-relative paths + commit with a message in a configured repo; confirm-first when `confirm_destructive` |
+| `git.diff` | `git.read` | Trusted | diff of a configured repo; a changed file that can hold secrets is only named |
+| `git.commit` | `git.write` | Trusted | stage given repo-relative paths + commit with a message in a configured repo; refuses files that can hold secrets; confirm-first when `confirm_destructive` |
 
 *The `git.write` base was added at Chapter Forge FG.2 — the destructive
 sibling A12 anticipated — gating `git.commit`. Trusted-tier only (writing

@@ -118,7 +118,7 @@ async fn fs_read_in_process_and_subprocess_produce_equivalent_outcomes() {
     let fixture_path = env!("CARGO_BIN_EXE_fs_read_subprocess_fixture");
 
     // Build the in-process tool.
-    let in_process_tool = FsReadToolConfig::new(&scratch.path)
+    let in_process_tool = FsReadToolConfig::new(&scratch.path, aivyx_core::sensitive_paths::SensitivePolicy::disabled().into())
         .build()
         .expect("FsReadTool builds against the scratch dir");
 

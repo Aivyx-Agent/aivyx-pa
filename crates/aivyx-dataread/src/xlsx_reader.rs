@@ -426,7 +426,7 @@ mod tests {
     #[test]
     fn tool_metadata_is_sound() {
         let dir = std::env::temp_dir();
-        let sb = ReaderSandbox::new(&dir).unwrap();
+        let sb = ReaderSandbox::new(&dir, aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).unwrap();
         let tool = DataXlsxTool::new(sb);
         assert_eq!(tool.name(), "data.xlsx");
         assert!(!tool.description().is_empty());

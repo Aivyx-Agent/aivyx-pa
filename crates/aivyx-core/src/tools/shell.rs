@@ -125,6 +125,7 @@ pub const MAX_TIMEOUT_MS: u64 = 600_000;
 /// infallible to construct — same split `fs.read` uses.
 pub struct ShellExecToolConfig {
     cwd_root: PathBuf,
+    sensitive: Arc<crate::sensitive_paths::SensitivePolicy>,
     confine_options: ConfineOptions,
     deny_paths: Vec<PathBuf>,
     confirm_destructive: bool,
@@ -132,9 +133,14 @@ pub struct ShellExecToolConfig {
 }
 
 impl ShellExecToolConfig {
-    pub fn new(cwd_root: impl Into<PathBuf>) -> Self {
+    /// A command whose text names a location `sensitive` protects
+    /// (`~/.ssh`, `.env`, cloud credentials, or a persistence target like
+    /// `.bashrc` or `crontab`) is refused before `sh -c` runs. Best effort:
+    /// a shell can hide a path; the confiner is the hard limit.
+    pub fn new(cwd_root: impl Into<PathBuf>, sensitive: Arc<crate::sensitive_paths::SensitivePolicy>) -> Self {
         ShellExecToolConfig {
             cwd_root: cwd_root.into(),
+            sensitive,
             confine_options: ConfineOptions::new(),
             deny_paths: Vec::new(),
             confirm_destructive: false,
@@ -204,9 +210,7 @@ impl ShellExecToolConfig {
             id: ToolId::new(),
             cwd_root: Arc::from(canonical),
             schema: shell_exec_input_schema_value(),
-            // Default disabled ⇒ byte-identical to pre-guard behavior until the
-            // binary installs a real policy (mirrors `fs.read`/`fs.write`).
-            sensitive: Arc::new(crate::sensitive_paths::SensitivePolicy::disabled()),
+            sensitive: self.sensitive,
             confiner,
             confirm_destructive: self.confirm_destructive,
             confirm_destructive_git: self.confirm_destructive_git,
@@ -229,7 +233,7 @@ pub struct ShellExecTool {
     cwd_root: Arc<Path>,
     schema: Value,
     /// Chapters Ward/Portcullis, extended to `shell.exec` — the
-    /// sensitive-path guard (disabled by default). The fs tools guard
+    /// sensitive-path guard. The fs tools guard
     /// their own path; a shell command bypasses them entirely, so this
     /// scans the command string for references to protected locations.
     sensitive: Arc<crate::sensitive_paths::SensitivePolicy>,
@@ -267,22 +271,6 @@ impl ShellExecTool {
     /// binary's startup banner and by tests.
     pub fn cwd_root(&self) -> &Path {
         &self.cwd_root
-    }
-
-    /// Install the sensitive-path guard. When enabled, a command whose
-    /// text references a protected location (`~/.ssh`, `.env`, cloud
-    /// creds, or a persistence target like `.bashrc` / `authorized_keys`
-    /// / `crontab`) is refused before `sh -c` ever runs — closing the
-    /// documented residual that `cat ~/.ssh/id_rsa` and `echo >> ~/.bashrc`
-    /// route around Ward/Portcullis. Best-effort by nature (a shell can
-    /// obfuscate paths); it raises the bar on the obvious cases and the
-    /// docs still point to OS-level isolation for hard guarantees.
-    pub fn with_sensitive_policy(
-        mut self,
-        policy: Arc<crate::sensitive_paths::SensitivePolicy>,
-    ) -> Self {
-        self.sensitive = policy;
-        self
     }
 
     /// Replace the confiner `build()` created. The binary sets its
@@ -851,13 +839,13 @@ mod tests {
     }
 
     fn build_tool(root: &Path) -> ShellExecTool {
-        ShellExecToolConfig::new(root)
+        ShellExecToolConfig::new(root, crate::sensitive_paths::SensitivePolicy::disabled().into())
             .build()
             .expect("shell tool builds against a real directory")
     }
 
     fn build_confirming_tool(root: &Path) -> ShellExecTool {
-        ShellExecToolConfig::new(root)
+        ShellExecToolConfig::new(root, crate::sensitive_paths::SensitivePolicy::disabled().into())
             .with_confirm_destructive(true)
             .build()
             .expect("shell tool builds against a real directory")
@@ -1143,7 +1131,7 @@ mod tests {
         let channel = fresh_channel();
         let audit = NullAuditHook;
         let ctx = make_ctx(&channel, &audit);
-        let git_only = ShellExecToolConfig::new(&scratch.dir)
+        let git_only = ShellExecToolConfig::new(&scratch.dir, crate::sensitive_paths::SensitivePolicy::disabled().into())
             .with_confirm_destructive_git(true)
             .build()
             .unwrap();
@@ -1153,7 +1141,7 @@ mod tests {
         let out = git_only.execute(json!({"cmd": "rm f"}), &ctx).await;
         assert!(matches!(out, ToolOutcome::Completed { .. }), "git-only posture ignores rm: {out:?}");
 
-        let files_only = ShellExecToolConfig::new(&scratch.dir)
+        let files_only = ShellExecToolConfig::new(&scratch.dir, crate::sensitive_paths::SensitivePolicy::disabled().into())
             .with_confirm_destructive(true)
             .build()
             .unwrap();
@@ -1495,9 +1483,9 @@ mod tests {
     // ---- Sensitive-path guard (Ward/Portcullis on shell.exec) ------
 
     fn guarded_tool(root: &Path) -> ShellExecTool {
-        build_tool(root).with_sensitive_policy(Arc::new(
-            crate::sensitive_paths::SensitivePolicy::new(vec![], vec![]),
-        ))
+        ShellExecToolConfig::new(root, Arc::new(crate::sensitive_paths::SensitivePolicy::new(vec![], vec![])))
+            .build()
+            .expect("shell tool builds against a real directory")
     }
 
     #[tokio::test]
@@ -1570,10 +1558,10 @@ mod tests {
 
     #[tokio::test]
     async fn disabled_policy_is_byte_identical_no_op() {
-        // The default (no policy installed) must NOT block a command that
-        // merely mentions a secret-shaped token — pre-guard behavior.
+        // With the guard off, a command that mentions a secret-shaped
+        // token runs.
         let scratch = Scratch::new();
-        let tool = build_tool(&scratch.dir); // no with_sensitive_policy
+        let tool = build_tool(&scratch.dir);
         let channel = fresh_channel();
         let audit = NullAuditHook;
         let ctx = make_ctx(&channel, &audit);
@@ -1608,7 +1596,7 @@ mod tests {
         std::fs::create_dir(&state).unwrap();
         std::fs::write(state.join("daemon.env"), "AIVYX_PASSPHRASE=fake").unwrap();
         std::fs::write(dir.path().join("notes.txt"), "fine").unwrap();
-        let tool = ShellExecToolConfig::new(dir.path().to_path_buf())
+        let tool = ShellExecToolConfig::new(dir.path().to_path_buf(), crate::sensitive_paths::SensitivePolicy::disabled().into())
             .with_deny_paths(vec![state.clone()])
             .build()
             .expect("shell tool should build");
@@ -1625,14 +1613,10 @@ mod tests {
     async fn shell_cannot_write_a_config_named_file() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let tool = ShellExecToolConfig::new(root.clone())
+        let tool = ShellExecToolConfig::new(root.clone(), Arc::new(crate::sensitive_paths::SensitivePolicy::new(vec![], vec![])))
             .with_deny_paths(vec![PathBuf::from("aivyx-pa.toml"), PathBuf::from("team.toml")])
             .build()
-            .unwrap()
-            .with_sensitive_policy(Arc::new(crate::sensitive_paths::SensitivePolicy::new(
-                vec![],
-                vec![],
-            )));
+            .unwrap();
         let channel = fresh_channel();
         let audit = NullAuditHook;
         let ctx = make_ctx(&channel, &audit);
@@ -1648,7 +1632,7 @@ mod tests {
 
         // An existing one is also out of the confiner's reach.
         std::fs::write(root.join("aivyx-pa.toml"), "original").unwrap();
-        let confiner_only = ShellExecToolConfig::new(root.clone())
+        let confiner_only = ShellExecToolConfig::new(root.clone(), crate::sensitive_paths::SensitivePolicy::disabled().into())
             .with_deny_paths(vec![PathBuf::from("aivyx-pa.toml")])
             .build()
             .unwrap();
@@ -1665,7 +1649,7 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("notes.txt"), "fine").unwrap();
         // Denying an ancestor of cwd would leave the shell no access at all.
-        let tool = ShellExecToolConfig::new(root)
+        let tool = ShellExecToolConfig::new(root, crate::sensitive_paths::SensitivePolicy::disabled().into())
             .with_deny_paths(vec![dir.path().to_path_buf()])
             .build()
             .expect("shell tool should build");
@@ -1676,7 +1660,7 @@ mod tests {
     #[tokio::test]
     async fn execute_denies_a_write_outside_cwd_root_under_the_default_confiner() {
         let dir = tempfile::tempdir().unwrap();
-        let tool = ShellExecToolConfig::new(dir.path().to_path_buf())
+        let tool = ShellExecToolConfig::new(dir.path().to_path_buf(), crate::sensitive_paths::SensitivePolicy::disabled().into())
             .build()
             .expect("shell tool should build");
         let channel = fresh_channel();

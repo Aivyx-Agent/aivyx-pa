@@ -44,6 +44,7 @@ tokio = { workspace = true, features = ["sync"] }
 futures-util = { workspace = true }
 
 [dev-dependencies]
+aivyx-core = { path = "../aivyx-core", features = ["test-support"] }
 # Turn-running tests need a Tokio runtime for the sub-turn; J.4.2's
 # concurrency proof needs a Barrier + a timeout guard (sync + time).
 tokio = { workspace = true, features = ["macros", "rt", "time", "sync"] }

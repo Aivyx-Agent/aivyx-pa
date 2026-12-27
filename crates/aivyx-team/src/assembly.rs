@@ -69,7 +69,6 @@ impl TeamAssembly {
             String,
             crate::factory::SpecialistBackend,
         >,
-        checkpointer: Option<Arc<aivyx_core::GitCheckpointer>>,
         kv_cache_handles: Option<(
             Arc<aivyx_llm::KvSlotPool>,
             Arc<aivyx_kvcache::LlamaServerSlotStore>,
@@ -77,31 +76,19 @@ impl TeamAssembly {
         )>,
         broker_slot_hint_mode: bool,
         message_origin: aivyx_core::MessageOrigin,
-        injection_scan_enabled: bool,
-        injection_scan_exempt: std::collections::BTreeSet<String>,
-        // Task 4 fix round 1 — the operator's `[access] confirm_destructive`
-        // posture, threaded into `SpecialistFactory::with_confirm_destructive`
-        // so every specialist (and the lead, when built through this same
-        // factory) honors it, same as every other agent construction path.
-        confirm_integration_writes: bool,
-        limits: crate::factory::AgentLimits,
+        rules: aivyx_core::AgentRules,
+        context_window: Option<aivyx_core::llm_planner::ContextWindow>,
     ) -> Result<Self, TeamError> {
         config.validate()?;
         let dialogue = config.dialogue.clone();
         let bus = MessageBus::new(dialogue.message_bus_capacity);
 
-        let factory = SpecialistFactory::new(provider, model, max_tokens, audit, base_tools)
-            .with_limits(limits)
+        let factory = SpecialistFactory::new(provider, model, max_tokens, audit, base_tools, rules)
+            .with_context_window(context_window)
             .with_dialogue(Arc::clone(&bus), dialogue.clone())
             .with_member_backends(member_backends)
-            .with_checkpointer(checkpointer)
             .with_kv_cache(kv_cache_handles)
-            .with_broker_slot_hint_mode(broker_slot_hint_mode)
-            .with_injection_scan_enabled(injection_scan_enabled)
-            .with_injection_scan_exempt(injection_scan_exempt)
-            // Task 4 fix round 1 — same `[access] confirm_destructive`
-            // posture as every other agent construction path.
-            .with_confirm_integration_writes(confirm_integration_writes);
+            .with_broker_slot_hint_mode(broker_slot_hint_mode);
         let pool = Arc::new(SpecialistPool::new(
             factory,
             config.clone(),
@@ -223,13 +210,10 @@ mod tests {
             lead_caps(),
             std::collections::HashMap::new(),
             None,
-            None,
             false,
             aivyx_core::MessageOrigin::Operator,
-            true,
-            std::collections::BTreeSet::new(),
-            false,
-            Default::default(),
+            aivyx_core::AgentRules::none(),
+            None,
         )
         .expect("valid team")
     }
@@ -248,13 +232,10 @@ mod tests {
             lead_caps(),
             std::collections::HashMap::new(),
             None,
-            None,
             false,
             aivyx_core::MessageOrigin::Operator,
-            true,
-            std::collections::BTreeSet::new(),
-            false,
-            Default::default(),
+            aivyx_core::AgentRules::none(),
+            None,
         );
         assert!(matches!(result, Err(TeamError::Config(m)) if m.contains("lead")));
     }
@@ -319,13 +300,10 @@ mod tests {
             lead_caps(),
             std::collections::HashMap::new(),
             None,
-            None,
             false,
             aivyx_core::MessageOrigin::Operator,
-            true,
-            std::collections::BTreeSet::new(),
-            false,
-            Default::default(),
+            aivyx_core::AgentRules::none(),
+            None,
         )
         .unwrap();
 
@@ -400,25 +378,42 @@ mod tests {
         }
     }
 
-    /// Task 4 fix round 3, I2 — `TeamAssembly::build` takes 15 positional
-    /// parameters, three of them bare `bool`s (`broker_slot_hint_mode`,
-    /// `injection_scan_enabled`, `confirm_integration_writes`); a reviewer flagged
-    /// that shape as a real argument-swap risk. This proves
-    /// `confirm_integration_writes: true` reaches a real specialist's gate through
-    /// the whole production path — `TeamAssembly::build` ->
-    /// `SpecialistPool::run` -> `SpecialistFactory::with_confirm_destructive`
-    /// -> `ConcreteAgent::with_confirm_destructive` — not just that the
-    /// field is stored somewhere. Corrected (Task 4 final review, Minor):
-    /// a swap with `broker_slot_hint_mode` (`false` in this call) would
-    /// make this test fail, since `confirm_integration_writes` would then receive
-    /// `false` and the call would complete instead of escalating. A swap
-    /// with `injection_scan_enabled` specifically would NOT be caught by
-    /// this test — both are `true` in this call, so either ordering passes
-    /// the same value to `with_confirm_destructive`; only a value-level
-    /// assertion on which knob fired (not attempted here) would catch that
-    /// particular pair.
+    /// A specialist's change at the `manual` level is refused, inside the
+    /// budget and the rate limits.
     #[tokio::test]
-    async fn confirm_destructive_threads_from_team_assembly_build_to_a_specialist_gate() {
+    async fn a_specialist_runs_under_the_operators_rules() {
+        use aivyx_core::rules_probe::{PROBE_TOOL, RulesProbe};
+        let probe = RulesProbe::default();
+        let mut cfg = config();
+        let mut worker = member("changer", &[PROBE_TOOL]);
+        worker.tool_allowlist = vec![PROBE_TOOL.into()];
+        cfg.members.push(worker);
+        let a = TeamAssembly::build(
+            cfg,
+            probe.provider(),
+            "test-model",
+            4096,
+            Arc::new(NullAuditHook),
+            vec![probe.tool()],
+            CapabilitySet::from_scopes([Scope::parse(PROBE_TOOL).unwrap()]),
+            std::collections::HashMap::new(),
+            None,
+            false,
+            aivyx_core::MessageOrigin::Operator,
+            probe.rules(),
+            None,
+        )
+        .expect("valid team");
+        let lead = FakeLeadChannel::at(TrustTier::Trusted);
+        let refused = a.pool().run("changer", "change it", None, &lead).await;
+        assert!(refused.is_err(), "{refused:?}");
+        probe.assert_ruled();
+    }
+
+    /// The operator's rules reach a specialist's gate through the whole
+    /// production path: `TeamAssembly::build`, the pool, the factory.
+    #[tokio::test]
+    async fn an_outbound_write_by_a_specialist_asks_when_the_operator_wants_that() {
         let tool: Arc<dyn Tool> = Arc::new(EmailSendTool(aivyx_core::ToolId::new()));
 
         let mailer = TeamMember {
@@ -450,13 +445,13 @@ mod tests {
             caps,
             std::collections::HashMap::new(),
             None,
-            None,
             false,
             aivyx_core::MessageOrigin::Operator,
-            true,
-            std::collections::BTreeSet::new(),
-            true, // confirm_integration_writes
-            Default::default(),
+            aivyx_core::AgentRules {
+                confirm_integration_writes: true,
+                ..aivyx_core::AgentRules::none()
+            },
+            None,
         )
         .expect("valid team");
 

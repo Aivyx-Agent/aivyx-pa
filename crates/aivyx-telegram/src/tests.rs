@@ -902,13 +902,11 @@ async fn run_telegram_session_drives_two_scripted_turns() {
     use aivyx_audit::{AuditBridge, HmacChainLog};
     use aivyx_capability::{CapabilitySet, Scope};
     use aivyx_core::{AuditHook, CancellationToken, ToolRegistry};
-    use crate::TelegramSessionConfig;
-    use aivyx_crypto::MasterKey;
+    use aivyx_core::{AgentRules, ChatConfig, RoleScope};
     use aivyx_llm::{
         LlmError, LlmMessage, LlmProvider, LlmRequest, LlmStepEnd, LlmStream, LlmStreamEvent,
         LlmUsage,
     };
-    use aivyx_storage::{RedbStorage, Storage, StorageConfig};
 
     use crate::session::run_telegram_session_with_transport;
 
@@ -1000,13 +998,6 @@ async fn run_telegram_session_drives_two_scripted_turns() {
     let pid = std::process::id();
     let parent = PathBuf::from(tmp).join(format!("aivyx-tg-task4-{pid}-{nanos}"));
     std::fs::create_dir_all(&parent).expect("scratch store parent must be creatable");
-    let store_path = parent.join("store.redb");
-    let storage: Arc<dyn Storage> = RedbStorage::open(
-        StorageConfig::new(store_path.clone()),
-        MasterKey::from_raw([7u8; 32]),
-    )
-    .await
-    .expect("scratch storage must open");
 
     // ---- Wire the scripted provider + audit -----------------------
     let provider: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider {
@@ -1056,32 +1047,18 @@ async fn run_telegram_session_drives_two_scripted_turns() {
         Arc::clone(&transport),
     ));
 
-    // ---- TelegramSessionConfig (empty tool registry, broad caps) -
-    let config = TelegramSessionConfig {
+    // ---- ChatConfig (empty tool registry, broad caps) -
+    let config = ChatConfig {
         model: "claude-haiku-4-5-20251001".to_string(),
         system_prompt: "telegram test".to_string(),
         max_tokens: 128,
-        // One memory scope so the Phase 4 attenuation has something
-        // to intersect against without stripping to empty. The turn
-        // isn't actually calling memory tools — the SemiTrusted
-        // ceiling would pass through `memory.read` / `memory.write`
-        // regardless — but giving the agent a held scope the
-        // ceiling admits keeps this test from shadowing a potential
-        // "empty caps is degenerate" bug.
         capabilities: CapabilitySet::from_scopes([Scope::parse("memory.read").unwrap()]),
         tools: Arc::new(ToolRegistry::new(Vec::new())),
-        storage: Arc::clone(&storage),
-        tool_allowlist: None,
-        memory_topic_prefix: None,
-        turn_timeout_secs: None,
-        cycle_detection: None,
-        injection_scan_enabled: true,
-        injection_scan_exempt: std::collections::BTreeSet::new(),
-        confirm_all_areas: Default::default(),
-        confirm_integration_writes: false,
-        budget_gate: None,
-        rate_gate: None,
-        operator: counting_stores(),
+        role: RoleScope::open(),
+        rules: AgentRules {
+            stores: counting_stores(),
+            ..AgentRules::none()
+        },
     };
 
     // ---- Drive the session loop under a bounded timeout ----------
@@ -1189,7 +1166,7 @@ async fn run_telegram_session_drives_two_scripted_turns() {
 // above).
 //
 // So the Option-B design sketched at phase entry — "add
-// `turn_deadline: Option<Duration>` to TelegramSessionConfig and wrap
+// `turn_deadline: Option<Duration>` to ChatConfig and wrap
 // `agent.turn` in `tokio::time::timeout`" — would have duplicated
 // machinery that already exists and contradicted core's explicit
 // "const, not config knob" philosophy. The streak-preserving,
@@ -1245,12 +1222,10 @@ async fn run_telegram_session_cancelled_turn_renders_and_continues() {
     use aivyx_audit::{AuditBridge, HmacChainLog};
     use aivyx_capability::{CapabilitySet, Scope};
     use aivyx_core::{AuditHook, CancellationToken, ToolRegistry};
-    use crate::TelegramSessionConfig;
-    use aivyx_crypto::MasterKey;
+    use aivyx_core::{AgentRules, ChatConfig, RoleScope};
     use aivyx_llm::{
         LlmError, LlmProvider, LlmRequest, LlmStepEnd, LlmStream, LlmStreamEvent, LlmUsage,
     };
-    use aivyx_storage::{RedbStorage, Storage, StorageConfig};
 
     use crate::session::run_telegram_session_with_transport;
 
@@ -1369,13 +1344,6 @@ async fn run_telegram_session_cancelled_turn_renders_and_continues() {
     let pid = std::process::id();
     let parent = PathBuf::from(tmp).join(format!("aivyx-tg-task5-{pid}-{nanos}"));
     std::fs::create_dir_all(&parent).expect("scratch store parent must be creatable");
-    let store_path = parent.join("store.redb");
-    let storage: Arc<dyn Storage> = RedbStorage::open(
-        StorageConfig::new(store_path.clone()),
-        MasterKey::from_raw([9u8; 32]),
-    )
-    .await
-    .expect("scratch storage must open");
 
     // ---- Wire provider + audit ------------------------------------
     let stall_entered = Arc::new(AtomicUsize::new(0));
@@ -1419,24 +1387,14 @@ async fn run_telegram_session_cancelled_turn_renders_and_continues() {
         Arc::clone(&transport),
     ));
 
-    let config = TelegramSessionConfig {
+    let config = ChatConfig {
         model: "claude-haiku-4-5-20251001".to_string(),
         system_prompt: "telegram cancel test".to_string(),
         max_tokens: 128,
         capabilities: CapabilitySet::from_scopes([Scope::parse("memory.read").unwrap()]),
         tools: Arc::new(ToolRegistry::new(Vec::new())),
-        storage: Arc::clone(&storage),
-        tool_allowlist: None,
-        memory_topic_prefix: None,
-        turn_timeout_secs: None,
-        cycle_detection: None,
-        injection_scan_enabled: true,
-        injection_scan_exempt: std::collections::BTreeSet::new(),
-        confirm_all_areas: Default::default(),
-        confirm_integration_writes: false,
-        budget_gate: None,
-        rate_gate: None,
-        operator: Default::default(),
+        role: RoleScope::open(),
+        rules: AgentRules::none(),
     };
 
     // ---- Watcher: cancel the per-turn token once the stall begins -
@@ -1642,7 +1600,7 @@ async fn run_telegram_session_two_chats_persistent_e2e() {
     use aivyx_audit::{AuditEvent, MemoryOperation, PersistentAuditLog, TrustTierSummary};
     use aivyx_capability::{CapabilitySet, Scope};
     use aivyx_core::{AuditHook, CancellationToken, Tool, ToolRegistry};
-    use crate::TelegramSessionConfig;
+    use aivyx_core::{AgentRules, ChatConfig, RoleScope};
     use aivyx_crypto::MasterKey;
     use aivyx_llm::{
         LlmError, LlmProvider, LlmRequest, LlmStepEnd, LlmStream, LlmStreamEvent, LlmUsage,
@@ -1893,43 +1851,23 @@ async fn run_telegram_session_two_chats_persistent_e2e() {
         ));
 
         // ---- Session configs ---------------------------------------
-        let config_a = TelegramSessionConfig {
+        let config_a = ChatConfig {
             model: "claude-haiku-4-5-20251001".to_string(),
             system_prompt: "telegram chat a".to_string(),
             max_tokens: 256,
             capabilities: capabilities.clone(),
             tools: Arc::clone(&tools),
-            storage: Arc::clone(&storage),
-            tool_allowlist: None,
-            memory_topic_prefix: None,
-            turn_timeout_secs: None,
-            cycle_detection: None,
-            injection_scan_enabled: true,
-            injection_scan_exempt: std::collections::BTreeSet::new(),
-            confirm_all_areas: Default::default(),
-            confirm_integration_writes: false,
-            budget_gate: None,
-            rate_gate: None,
-            operator: Default::default(),
+            role: RoleScope::open(),
+            rules: AgentRules::none(),
         };
-        let config_b = TelegramSessionConfig {
+        let config_b = ChatConfig {
             model: "claude-haiku-4-5-20251001".to_string(),
             system_prompt: "telegram chat b".to_string(),
             max_tokens: 256,
             capabilities: capabilities.clone(),
             tools: Arc::clone(&tools),
-            storage: Arc::clone(&storage),
-            tool_allowlist: None,
-            memory_topic_prefix: None,
-            turn_timeout_secs: None,
-            cycle_detection: None,
-            injection_scan_enabled: true,
-            injection_scan_exempt: std::collections::BTreeSet::new(),
-            confirm_all_areas: Default::default(),
-            confirm_integration_writes: false,
-            budget_gate: None,
-            rate_gate: None,
-            operator: Default::default(),
+            role: RoleScope::open(),
+            rules: AgentRules::none(),
         };
 
         // ---- Per-chat watcher tasks --------------------------------
@@ -2276,14 +2214,12 @@ async fn run_telegram_session_in_band_cancel_cancels_current_turn() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use crate::TelegramSessionConfig;
+    use aivyx_core::{AgentRules, ChatConfig, RoleScope};
     use crate::session::run_telegram_session_with_transport;
     use aivyx_audit::{AuditBridge, HmacChainLog};
     use aivyx_capability::{CapabilitySet, Scope};
     use aivyx_core::{AuditHook, CancellationToken, ToolRegistry};
-    use aivyx_crypto::MasterKey;
     use aivyx_llm::{LlmError, LlmProvider, LlmRequest, LlmStepEnd, LlmStream, LlmStreamEvent};
-    use aivyx_storage::{RedbStorage, Storage, StorageConfig};
 
     // ---- Scripted provider: one stall, then nothing (turn 2 never
     // runs in this test because the cancel stops at turn 1 and there's
@@ -2349,13 +2285,6 @@ async fn run_telegram_session_in_band_cancel_cancels_current_turn() {
     let pid = std::process::id();
     let parent = PathBuf::from(tmp).join(format!("aivyx-tg-p9t1a-{pid}-{nanos}"));
     std::fs::create_dir_all(&parent).expect("scratch store parent must be creatable");
-    let store_path = parent.join("store.redb");
-    let storage: Arc<dyn Storage> = RedbStorage::open(
-        StorageConfig::new(store_path.clone()),
-        MasterKey::from_raw([11u8; 32]),
-    )
-    .await
-    .expect("scratch storage must open");
 
     // ---- Wire provider + audit ------------------------------------
     let stall_entered = Arc::new(AtomicUsize::new(0));
@@ -2384,24 +2313,14 @@ async fn run_telegram_session_in_band_cancel_cancels_current_turn() {
         Arc::clone(&transport),
     ));
 
-    let config = TelegramSessionConfig {
+    let config = ChatConfig {
         model: "claude-haiku-4-5-20251001".to_string(),
         system_prompt: "phase 9 task 1 test — /cancel in-band".to_string(),
         max_tokens: 128,
         capabilities: CapabilitySet::from_scopes([Scope::parse("memory.read").unwrap()]),
         tools: Arc::new(ToolRegistry::new(Vec::new())),
-        storage: Arc::clone(&storage),
-        tool_allowlist: None,
-        memory_topic_prefix: None,
-        turn_timeout_secs: None,
-        cycle_detection: None,
-        injection_scan_enabled: true,
-        injection_scan_exempt: std::collections::BTreeSet::new(),
-        confirm_all_areas: Default::default(),
-        confirm_integration_writes: false,
-        budget_gate: None,
-        rate_gate: None,
-        operator: Default::default(),
+        role: RoleScope::open(),
+        rules: AgentRules::none(),
     };
 
     // ---- Watcher: push `/cancel` once the first turn has started
@@ -2499,16 +2418,14 @@ async fn run_telegram_session_scan_preserves_queued_normal_messages() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use crate::TelegramSessionConfig;
+    use aivyx_core::{AgentRules, ChatConfig, RoleScope};
     use crate::session::run_telegram_session_with_transport;
     use aivyx_audit::{AuditBridge, HmacChainLog};
     use aivyx_capability::{CapabilitySet, Scope};
     use aivyx_core::{AuditHook, CancellationToken, ToolRegistry};
-    use aivyx_crypto::MasterKey;
     use aivyx_llm::{
         LlmError, LlmProvider, LlmRequest, LlmStepEnd, LlmStream, LlmStreamEvent, LlmUsage,
     };
-    use aivyx_storage::{RedbStorage, Storage, StorageConfig};
 
     // ---- Scripted provider: stall-then-final. Turn 1 stalls until a
     // watcher cancels the channel token (simulating any non-/cancel
@@ -2603,13 +2520,6 @@ async fn run_telegram_session_scan_preserves_queued_normal_messages() {
     let pid = std::process::id();
     let parent = PathBuf::from(tmp).join(format!("aivyx-tg-p9t1b-{pid}-{nanos}"));
     std::fs::create_dir_all(&parent).expect("scratch store parent must be creatable");
-    let store_path = parent.join("store.redb");
-    let storage: Arc<dyn Storage> = RedbStorage::open(
-        StorageConfig::new(store_path.clone()),
-        MasterKey::from_raw([13u8; 32]),
-    )
-    .await
-    .expect("scratch storage must open");
 
     // ---- Wire provider + audit ------------------------------------
     let stall_entered = Arc::new(AtomicUsize::new(0));
@@ -2649,24 +2559,14 @@ async fn run_telegram_session_scan_preserves_queued_normal_messages() {
         Arc::clone(&transport),
     ));
 
-    let config = TelegramSessionConfig {
+    let config = ChatConfig {
         model: "claude-haiku-4-5-20251001".to_string(),
         system_prompt: "phase 9 task 1 test — scan-queue preservation".to_string(),
         max_tokens: 128,
         capabilities: CapabilitySet::from_scopes([Scope::parse("memory.read").unwrap()]),
         tools: Arc::new(ToolRegistry::new(Vec::new())),
-        storage: Arc::clone(&storage),
-        tool_allowlist: None,
-        memory_topic_prefix: None,
-        turn_timeout_secs: None,
-        cycle_detection: None,
-        injection_scan_enabled: true,
-        injection_scan_exempt: std::collections::BTreeSet::new(),
-        confirm_all_areas: Default::default(),
-        confirm_integration_writes: false,
-        budget_gate: None,
-        rate_gate: None,
-        operator: Default::default(),
+        role: RoleScope::open(),
+        rules: AgentRules::none(),
     };
 
     // ---- Watcher A: push a *normal* (non-/cancel) follow-up message
@@ -2852,7 +2752,7 @@ async fn run_telegram_multi_session_three_chats_interleaved() {
     use aivyx_audit::{AuditEvent, PersistentAuditLog, TrustTierSummary};
     use aivyx_capability::{CapabilitySet, Scope};
     use aivyx_core::{AuditHook, CancellationToken, Tool, ToolRegistry};
-    use crate::TelegramSessionConfig;
+    use aivyx_core::{AgentRules, ChatConfig, RoleScope};
     use aivyx_crypto::MasterKey;
     use aivyx_llm::LlmProvider;
     use aivyx_memory::{Memory, MemoryReadTool, MemoryWriteTool, RedbMemory};
@@ -2960,24 +2860,14 @@ async fn run_telegram_multi_session_three_chats_interleaved() {
             image: None,
         });
 
-        let config = TelegramSessionConfig {
+        let config = ChatConfig {
             model: "claude-haiku-4-5-20251001".to_string(),
             system_prompt: "telegram multi".to_string(),
             max_tokens: 256,
             capabilities: capabilities.clone(),
             tools: Arc::clone(&tools),
-            storage: Arc::clone(&storage),
-            tool_allowlist: None,
-            memory_topic_prefix: None,
-            turn_timeout_secs: None,
-            cycle_detection: None,
-            injection_scan_enabled: true,
-            injection_scan_exempt: std::collections::BTreeSet::new(),
-            confirm_all_areas: Default::default(),
-            confirm_integration_writes: false,
-            budget_gate: None,
-            rate_gate: None,
-            operator: Default::default(),
+            role: RoleScope::open(),
+            rules: AgentRules::none(),
         };
 
         // ---- Shutdown watcher --------------------------------------
@@ -3023,8 +2913,7 @@ async fn run_telegram_multi_session_three_chats_interleaved() {
                 None,
                 config,
                 Arc::clone(&provider),
-                Arc::clone(&audit_hook),
-                None, // checkpointer — not exercised by this test
+                Arc::clone(&audit_hook), // checkpointer — not exercised by this test
                 1, // long_poll_timeout_secs
                 shutdown.clone(),
             ),
@@ -3219,12 +3108,10 @@ async fn telegram_dispatched_mutating_tool_produces_a_checkpoint() {
     use aivyx_audit::{AuditBridge, HmacChainLog};
     use aivyx_capability::{CapabilitySet, Scope};
     use aivyx_core::{AuditHook, CancellationToken, Tool, ToolRegistry};
-    use crate::TelegramSessionConfig;
-    use aivyx_crypto::MasterKey;
+    use aivyx_core::{AgentRules, ChatConfig, RoleScope};
     use aivyx_llm::{
         LlmError, LlmProvider, LlmRequest, LlmStepEnd, LlmStream, LlmStreamEvent, LlmUsage,
     };
-    use aivyx_storage::{RedbStorage, Storage, StorageConfig};
 
     use crate::session::run_telegram_multi_session_with_transport;
 
@@ -3350,13 +3237,6 @@ async fn telegram_dispatched_mutating_tool_produces_a_checkpoint() {
     let pid = std::process::id();
     let parent = PathBuf::from(tmp).join(format!("aivyx-tg-checkpoint-{pid}-{nanos}"));
     std::fs::create_dir_all(&parent).expect("scratch store parent must be creatable");
-    let store_path = parent.join("store.redb");
-    let storage: Arc<dyn Storage> = RedbStorage::open(
-        StorageConfig::new(store_path),
-        MasterKey::from_raw([13u8; 32]),
-    )
-    .await
-    .expect("scratch storage must open");
 
     // A real git-backed fs_root, separate from the audit/memory scratch dir.
     let fs_root = std::env::temp_dir().join(format!(
@@ -3403,24 +3283,14 @@ async fn telegram_dispatched_mutating_tool_produces_a_checkpoint() {
         image: None,
     });
 
-    let config = TelegramSessionConfig {
+    let mut config = ChatConfig {
         model: "claude-haiku-4-5-20251001".to_string(),
         system_prompt: "telegram checkpoint test".to_string(),
         max_tokens: 128,
         capabilities: CapabilitySet::from_scopes([Scope::parse("memory.write").unwrap()]),
         tools: Arc::new(ToolRegistry::new(vec![probe_tool])),
-        storage: Arc::clone(&storage),
-        tool_allowlist: None,
-        memory_topic_prefix: None,
-        turn_timeout_secs: None,
-        cycle_detection: None,
-        injection_scan_enabled: true,
-        injection_scan_exempt: std::collections::BTreeSet::new(),
-        confirm_all_areas: Default::default(),
-        confirm_integration_writes: false,
-        budget_gate: None,
-        rate_gate: None,
-        operator: Default::default(),
+        role: RoleScope::open(),
+        rules: AgentRules::none(),
     };
 
     let shutdown = CancellationToken::new();
@@ -3436,11 +3306,12 @@ async fn telegram_dispatched_mutating_tool_produces_a_checkpoint() {
         }
     });
 
-    let checkpointer = Arc::new(
+    config.rules.checkpointer = Some(Arc::new(
         aivyx_checkpoint::GitCheckpointer::detect(&fs_root, vec![])
             .await
             .expect("fs_root is a real git repo"),
-    );
+    ));
+
 
     tokio::time::timeout(
         Duration::from_secs(5),
@@ -3457,7 +3328,6 @@ async fn telegram_dispatched_mutating_tool_produces_a_checkpoint() {
             config,
             provider,
             audit,
-            Some(checkpointer),
             1, // long_poll_timeout_secs
             shutdown,
         ),
@@ -3491,12 +3361,10 @@ async fn telegram_injection_scan_disabled_skips_escalation() {
     use aivyx_audit::{AuditBridge, HmacChainLog};
     use aivyx_capability::{CapabilitySet, Scope};
     use aivyx_core::{AuditHook, CancellationToken, Tool, ToolRegistry};
-    use crate::TelegramSessionConfig;
-    use aivyx_crypto::MasterKey;
+    use aivyx_core::{AgentRules, ChatConfig, RoleScope};
     use aivyx_llm::{
         LlmError, LlmProvider, LlmRequest, LlmStepEnd, LlmStream, LlmStreamEvent, LlmUsage,
     };
-    use aivyx_storage::{RedbStorage, Storage, StorageConfig};
 
     use crate::session::run_telegram_multi_session_with_transport;
 
@@ -3623,13 +3491,6 @@ async fn telegram_injection_scan_disabled_skips_escalation() {
     let pid = std::process::id();
     let parent = PathBuf::from(tmp).join(format!("aivyx-tg-injection-{pid}-{nanos}"));
     std::fs::create_dir_all(&parent).expect("scratch store parent must be creatable");
-    let store_path = parent.join("store.redb");
-    let storage: Arc<dyn Storage> = RedbStorage::open(
-        StorageConfig::new(store_path),
-        MasterKey::from_raw([21u8; 32]),
-    )
-    .await
-    .expect("scratch storage must open");
 
     let probe_tool: Arc<dyn Tool> = Arc::new(InjectionMarkerTool::new());
 
@@ -3674,24 +3535,23 @@ async fn telegram_injection_scan_disabled_skips_escalation() {
     // field entirely (`TurnSafety::default()`, which is scan-*on* since
     // Phase 200) — so this test fails pre-fix (the marker escalates
     // regardless of the flag) and passes post-fix.
-    let config = TelegramSessionConfig {
+    let config = ChatConfig {
         model: "claude-haiku-4-5-20251001".to_string(),
         system_prompt: "telegram injection-disabled test".to_string(),
         max_tokens: 128,
         capabilities: CapabilitySet::from_scopes([Scope::parse("memory.write").unwrap()]),
         tools: Arc::new(ToolRegistry::new(vec![probe_tool])),
-        storage: Arc::clone(&storage),
-        tool_allowlist: None,
-        memory_topic_prefix: None,
-        turn_timeout_secs: None,
-        cycle_detection: None,
-        injection_scan_enabled: false,
-        injection_scan_exempt: std::collections::BTreeSet::new(),
-        confirm_all_areas: Default::default(),
-        confirm_integration_writes: false,
-        budget_gate: None,
-        rate_gate: None,
-        operator: Default::default(),
+        role: RoleScope::open(),
+        rules: AgentRules {
+            safety: aivyx_core::TurnSafety::interactive(
+                None,
+                None,
+                false,
+                Default::default(),
+                Default::default(),
+            ),
+            ..AgentRules::none()
+        },
     };
 
     let shutdown = CancellationToken::new();
@@ -3715,8 +3575,7 @@ async fn telegram_injection_scan_disabled_skips_escalation() {
             None, // chat_filter: accept every chat
             config,
             provider,
-            audit,
-            None, // checkpointer: not exercised by this test
+            audit, // checkpointer: not exercised by this test
             1,    // long_poll_timeout_secs
             shutdown,
         ),
@@ -3924,12 +3783,10 @@ mod manual_areas {
         AuditHook, CancellationToken, ConfirmAllAreas, Tool, ToolContext, ToolId, ToolOutcome,
         ToolRegistry, Verification,
     };
-    use aivyx_crypto::MasterKey;
     use aivyx_llm::{
         LlmError, LlmProvider, LlmRequest, LlmStepEnd, LlmStream, LlmStreamEvent, LlmUsage,
         NameResolution, ToolCallEnd,
     };
-    use aivyx_storage::{RedbStorage, Storage, StorageConfig};
 
     use crate::session::{
         run_telegram_multi_session_with_transport, run_telegram_session_with_transport,
@@ -3937,7 +3794,7 @@ mod manual_areas {
     use crate::telegram_channel::TelegramChannel;
     use super::ScriptedTransport;
     use crate::transport::IncomingMessage;
-    use crate::TelegramSessionConfig;
+    use aivyx_core::{AgentRules, ChatConfig, RoleScope};
     use aivyx_core::ChannelContext;
 
     struct WriteProbe {
@@ -4042,7 +3899,7 @@ mod manual_areas {
 
     async fn setup(
         areas: ConfirmAllAreas,
-    ) -> (TelegramSessionConfig, Arc<AtomicUsize>, Arc<dyn LlmProvider>, Arc<dyn AuditHook>) {
+    ) -> (ChatConfig, Arc<AtomicUsize>, Arc<dyn LlmProvider>, Arc<dyn AuditHook>) {
         // Two tests can start in the same nanosecond; the count tells them apart.
         static COUNT: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -4055,32 +3912,25 @@ mod manual_areas {
             COUNT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let storage: Arc<dyn Storage> = RedbStorage::open(
-            StorageConfig::new(dir.join("store.redb")),
-            MasterKey::from_raw([7u8; 32]),
-        )
-        .await
-        .unwrap();
         let ran = Arc::new(AtomicUsize::new(0));
         let tool = WriteProbe { id: ToolId::new(), schema: serde_json::json!({}), ran: Arc::clone(&ran) };
-        let cfg = TelegramSessionConfig {
+        let cfg = ChatConfig {
             model: "m".into(),
             system_prompt: "telegram test".into(),
             max_tokens: 128,
             capabilities: CapabilitySet::from_scopes([Scope::parse("memory.write").unwrap()]),
             tools: Arc::new(ToolRegistry::new(vec![Arc::new(tool)])),
-            storage,
-            tool_allowlist: None,
-            memory_topic_prefix: None,
-            turn_timeout_secs: None,
-            cycle_detection: None,
-            injection_scan_enabled: true,
-            injection_scan_exempt: Default::default(),
-            confirm_all_areas: areas,
-            confirm_integration_writes: false,
-            budget_gate: None,
-            rate_gate: None,
-            operator: Default::default(),
+            role: RoleScope::open(),
+            rules: AgentRules {
+                safety: aivyx_core::TurnSafety::interactive(
+                    None,
+                    None,
+                    true,
+                    Default::default(),
+                    areas,
+                ),
+                ..AgentRules::none()
+            },
         };
         let provider: Arc<dyn LlmProvider> = Arc::new(Scripted { queue: StdMutex::new(steps()) });
         let audit: Arc<dyn AuditHook> = Arc::new(AuditBridge::new(HmacChainLog::new([42u8; 32].to_vec())));
@@ -4136,7 +3986,7 @@ mod manual_areas {
         tokio::time::timeout(
             Duration::from_secs(8),
             run_telegram_multi_session_with_transport(
-                "tg-manual", t, Some(777), cfg, provider, audit, None, 1, shutdown,
+                "tg-manual", t, Some(777), cfg, provider, audit, 1, shutdown,
             ),
         )
         .await

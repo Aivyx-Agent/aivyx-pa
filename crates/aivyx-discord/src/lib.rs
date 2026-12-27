@@ -28,6 +28,5 @@ mod tests;
 // Mirrors `aivyx-telegram`'s flat re-export list at the
 // crate root.
 pub use session::{
-    run_discord_session, DiscordMultiSessionReport, DiscordSessionConfig,
-    DiscordSessionReport,
+    run_discord_session, DiscordMultiSessionReport,     DiscordSessionReport,
 };

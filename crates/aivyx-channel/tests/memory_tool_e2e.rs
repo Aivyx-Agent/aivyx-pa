@@ -281,20 +281,15 @@ fn base_session_config(harness: &MemoryHarness, storage: Arc<dyn Storage>) -> Se
         storage,
         prompt: String::new(),
         banner: None,
-        tool_allowlist: None,
-        memory_topic_prefix: None,
+        role: aivyx_core::RoleScope::open(),
+        rules: aivyx_core::AgentRules::none(),
         role_overrides: None,
         context_window_tokens: None,
         prune_sink: None,
         context_provider: None,
         system_prompt_refiner: None,
         prompt_refresher: None,
-        turn_safety: Default::default(),
-        confirm_integration_writes: false,
         conversation_history_turns: 0,
-        budget_gate: None,
-        rate_gate: None,
-        operator: Default::default(),
     }
 }
 
@@ -364,7 +359,6 @@ async fn memory_survives_a_clean_close_and_second_session_recalls_it() {
         session_a_report = run_session(
             Arc::clone(&provider) as Arc<dyn LlmProvider>,
             audit_hook,
-            None,
             None,
             config,
             channel,
@@ -602,7 +596,6 @@ async fn memory_survives_a_clean_close_and_second_session_recalls_it() {
             Arc::clone(&provider) as Arc<dyn LlmProvider>,
             audit_hook,
             None,
-            None,
             config,
             channel,
             reader,
@@ -793,7 +786,6 @@ async fn memory_forget_persists_across_reopen() {
         let report = run_session(
             Arc::clone(&provider) as Arc<dyn LlmProvider>,
             audit_hook,
-            None,
             None,
             config,
             channel,

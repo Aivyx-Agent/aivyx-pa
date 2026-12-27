@@ -28,7 +28,7 @@ impl Folder {
         Self { outer, root }
     }
     fn sandbox(&self) -> ReaderSandbox {
-        ReaderSandbox::new(&self.root).unwrap()
+        ReaderSandbox::new(&self.root, aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).unwrap()
     }
     fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
         let path = self.root.join(name);

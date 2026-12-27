@@ -21,11 +21,9 @@ thiserror = { workspace = true }
 # depend on aivyx-channel for the same reason the Telegram crate
 # doesn't: the binary in that crate calls into
 # `aivyx_discord::run_discord_session`, which would create a cycle
-# `aivyx-discord → aivyx-channel → aivyx-discord`. The session
-# driver defines its own `DiscordSessionConfig` mirroring
-# `aivyx_channel::SessionConfig` minus the local-only fields.
+# `aivyx-discord → aivyx-channel → aivyx-discord`. What a
+# chat session needs is `aivyx_core::ChatConfig`.
 aivyx-llm = { path = "../aivyx-llm" }
-aivyx-storage = { path = "../aivyx-storage" }
 serde_json = { workspace = true }
 
 # Phase 107 task 2 — twilight-rs is the thin protocol wrapper for
@@ -48,15 +46,15 @@ twilight-http = { version = "0.16", default-features = false, features = ["rustl
 twilight-model = "0.16"
 
 [dev-dependencies]
+aivyx-core = { path = "../aivyx-core", features = ["test-support"] }
 # Mirrors aivyx-telegram dev-deps: scripted tests need a tokio
-# runtime, in-memory storage primitives, a real persistent audit
+# runtime, a real persistent audit
 # chain (mock audits don't catch the bugs persistent audits do —
 # noted in docs/ADAPTER_PATTERN.md), and the memory crate so the
 # two-partition test exercises the same multi-tenant story the
 # Telegram precedent pins.
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time", "sync"] }
 aivyx-audit = { path = "../aivyx-audit" }
-aivyx-crypto = { path = "../aivyx-crypto" }
 # Task 1 (aivyx-checkpoint remaining-sites plan) — the checkpoint e2e test
 # drives a real GitCheckpointer::detect + test_support git helpers against a
 # real fs_root repo, mirroring aivyx-core's own agent.rs checkpoint tests.

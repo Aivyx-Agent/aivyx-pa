@@ -61,7 +61,7 @@ use aivyx_capability::CapabilitySet;
 // in `run_session`'s scope. `ConcreteAgent` + `AgentId` remain
 // imported because `build_agent_stack` is in the same module.
 use aivyx_core::{
-    agent::ConcreteAgent, planner::ToolRegistry, AgentId, AuditHook, ChannelContext,
+    agent::ConcreteAgent, planner::ToolRegistry, AuditHook, ChannelContext,
     Message, TurnOutcome,
 };
 use aivyx_llm::LlmProvider;
@@ -122,20 +122,10 @@ pub struct SessionConfig {
     /// prompt. `None` means "no banner" — the test path uses this to
     /// keep stdout output deterministic.
     pub banner: Option<String>,
-    /// Phase 11 Task 4 — role-derived tool allowlist. `None` means
-    /// "allow every registered tool" (legacy Phase 6–10 behavior).
-    /// `Some(set)` filters the advertised catalog at the planner
-    /// layer and the dispatch gate at the agent layer — see
-    /// `LlmPlannerConfig::tool_allowlist` and
-    /// `ConcreteAgent::with_tool_allowlist` for the two enforcement
-    /// points.
-    pub tool_allowlist: Option<std::collections::BTreeSet<String>>,
-    /// Phase 11 Task 4 — role-derived memory-topic prefix. `None`
-    /// means "no prefix" (legacy behavior). A `Some` value is
-    /// prepended by the dispatch layer to every `memory.*` tool
-    /// call's `topic` input before the tool sees it. Invisible to
-    /// the model by design.
-    pub memory_topic_prefix: Option<String>,
+    /// What the active role narrows.
+    pub role: aivyx_core::RoleScope,
+    /// The rules the agent runs under.
+    pub rules: aivyx_core::AgentRules,
     /// Phase 30 — runtime role overrides. When `Some`, the planner
     /// factory reads this on each turn construction to pick up
     /// prompt appendix and allowlist mutations set by `role.update`.
@@ -174,31 +164,10 @@ pub struct SessionConfig {
     /// session-build time" — backwards-compatible with pre-Phase-60
     /// callers.
     pub prompt_refresher: Option<Arc<dyn Fn() -> String + Send + Sync>>,
-    /// Per-turn safety knobs (deadline + small-cycle breaker), built once from
-    /// the operator's `[agent]` config. `TurnSafety::default()` keeps the loop
-    /// byte-identical. Lifted into the `AgentStackSpec` and applied in
-    /// `build_agent_stack`.
-    pub turn_safety: aivyx_core::TurnSafety,
-    /// Task 4 fix round 1 — the operator's `[access] confirm_destructive`
-    /// posture, threaded into `ConcreteAgent::with_confirm_destructive` by
-    /// `build_agent_stack` (via `AgentStackSpec`) so the agent-level
-    /// confirm-destructive gate in `run_tool_call` (D1) actually fires for
-    /// REPL/Local sessions built through `run_session`. Mirrors the same
-    /// flag already wired into the tool-level `fs.write`/`fs.delete`/
-    /// `git.commit` configs at the binary's construction sites. `false`
-    /// keeps the loop byte-identical to pre-Task-4 behavior.
-    pub confirm_integration_writes: bool,
     /// `[agent] conversation_history_messages` — how many of this session's
     /// most recent messages are replayed into each turn, as the daemon
     /// does. `0` keeps turns fresh-context (no replay).
     pub conversation_history_turns: usize,
-    /// Chapter K / Throttle — the operator's `[budget]` day cap and
-    /// `[rate_limit]` caps, as the daemon and voice apply them. `None` =
-    /// ungated (no cap configured).
-    pub budget_gate: Option<Arc<dyn aivyx_core::BudgetGate>>,
-    pub rate_gate: Option<Arc<dyn aivyx_core::RateGate>>,
-    /// The operator's secrets, field notes and playbooks, as in the daemon.
-    pub operator: aivyx_core::OperatorStores,
 }
 
 /// Phase 137 — agent-stack construction inputs.
@@ -221,8 +190,8 @@ pub struct AgentStackSpec {
     pub max_tokens: u32,
     pub capabilities: CapabilitySet,
     pub tools: Arc<ToolRegistry>,
-    pub tool_allowlist: Option<std::collections::BTreeSet<String>>,
-    pub memory_topic_prefix: Option<String>,
+    pub role: aivyx_core::RoleScope,
+    pub rules: aivyx_core::AgentRules,
     pub role_overrides: Option<crate::role_overrides::SharedRoleOverrides>,
     pub context_window_tokens: Option<aivyx_core::llm_planner::ContextWindow>,
     pub prune_sink: Option<Arc<dyn aivyx_core::llm_planner::PruneSink>>,
@@ -231,40 +200,10 @@ pub struct AgentStackSpec {
     pub system_prompt_refiner:
         Option<Arc<dyn aivyx_core::llm_planner::SystemPromptRefiner>>,
     pub prompt_refresher: Option<Arc<dyn Fn() -> String + Send + Sync>>,
-    /// Chapter K (K.4.2) — optional pre-call dollar gate, attached to the
-    /// built agent. `None` (the default) leaves turns ungated. Non-daemon
-    /// LLM-backed channels (voice) set this from the shared
-    /// `ChannelBudgetGate` built at startup.
-    pub budget_gate: Option<Arc<dyn aivyx_core::BudgetGate>>,
-    /// Chapter Throttle (TH.3) — optional per-tool-call rate-limit gate,
-    /// attached to the built agent. `None` (the default) leaves tool calls
-    /// unthrottled. The daemon builds this from `[rate_limit]` at startup.
-    pub rate_gate: Option<Arc<dyn aivyx_core::RateGate>>,
-    /// Per-turn safety knobs (deadline + small-cycle breaker), applied to the
-    /// built agent via `TurnSafety::apply`. `TurnSafety::default()` leaves the
-    /// loop byte-identical.
-    pub turn_safety: aivyx_core::TurnSafety,
-    /// `aivyx-checkpoint` — attached to the built agent so fs_root-mutating
-    /// tool calls get a git-ref snapshot before they run. `None` (the
-    /// default from `from_session_config`) leaves the loop byte-identical;
-    /// non-REPL channels (voice) that want checkpointing set this directly
-    /// on the spec, same pattern as `budget_gate`/`rate_gate`.
-    pub checkpointer: Option<std::sync::Arc<aivyx_core::GitCheckpointer>>,
-    /// Task 4 fix round 1 — the operator's `[access] confirm_destructive`
-    /// posture, applied to the built agent via
-    /// `ConcreteAgent::with_confirm_destructive` in `build_agent_stack`.
-    /// `from_session_config` copies this from `SessionConfig`; the voice
-    /// arm (the other `AgentStackSpec` construction site) sets it directly,
-    /// same pattern as `turn_safety`. `false` leaves the loop
-    /// byte-identical to pre-Task-4 behavior.
-    pub confirm_integration_writes: bool,
     /// Replays the session's earlier messages into each turn. `None`
     /// keeps turns fresh-context; `run_session` sets it from
     /// `SessionConfig::conversation_history_turns`.
     pub conversation_seeder: Option<Arc<dyn aivyx_core::llm_planner::ConversationSeeder>>,
-    /// The operator's secrets, field notes and playbooks. The default leaves
-    /// handles unresolved, proposals uncited and `playbook.run` refused.
-    pub operator: aivyx_core::OperatorStores,
 }
 
 impl AgentStackSpec {
@@ -279,21 +218,15 @@ impl AgentStackSpec {
             max_tokens: c.max_tokens,
             capabilities: c.capabilities.clone(),
             tools: Arc::clone(&c.tools),
-            tool_allowlist: c.tool_allowlist.clone(),
-            memory_topic_prefix: c.memory_topic_prefix.clone(),
+            role: c.role.clone(),
+            rules: c.rules.clone(),
             role_overrides: c.role_overrides.clone(),
             context_window_tokens: c.context_window_tokens.clone(),
             prune_sink: c.prune_sink.clone(),
             context_provider: c.context_provider.clone(),
             system_prompt_refiner: c.system_prompt_refiner.clone(),
             prompt_refresher: c.prompt_refresher.clone(),
-            budget_gate: c.budget_gate.clone(),
-            rate_gate: c.rate_gate.clone(),
-            turn_safety: c.turn_safety.clone(),
-            checkpointer: None,
-            confirm_integration_writes: c.confirm_integration_writes,
             conversation_seeder: None,
-            operator: c.operator.clone(),
         }
     }
 }
@@ -327,30 +260,25 @@ pub fn build_agent_stack(
         max_tokens,
         capabilities,
         tools,
-        tool_allowlist,
-        memory_topic_prefix,
+        role,
+        rules,
         role_overrides,
         context_window_tokens,
         prune_sink,
         context_provider,
         system_prompt_refiner,
         prompt_refresher,
-        budget_gate,
-        rate_gate,
-        turn_safety,
-        checkpointer,
-        confirm_integration_writes,
         conversation_seeder,
-        operator,
     } = spec;
-    let stores = operator.clone();
+    let stores = rules.stores.clone();
+    let taint = rules.taint.as_ref().map(|t| Arc::clone(&t.sink));
 
     let provider_for_factory = Arc::clone(&provider);
     let registry_for_factory = Arc::clone(&tools);
     let mut planner_config = LlmPlannerConfig::new(model)
         .with_system_prompt(system_prompt)
         .with_max_tokens(max_tokens)
-        .with_tool_allowlist(tool_allowlist.clone());
+        .with_tool_allowlist(role.tool_allowlist.clone());
     if let Some(cw) = context_window_tokens {
         planner_config = planner_config.with_context_window(cw);
     }
@@ -369,8 +297,9 @@ pub fn build_agent_stack(
     let role_overrides_for_factory = role_overrides;
     let prompt_refresher_for_factory = prompt_refresher;
 
-    let agent = ConcreteAgent::new(
-        AgentId::new(),
+    Arc::new(ConcreteAgent::governed(
+        rules,
+        role,
         capabilities,
         tools,
         audit,
@@ -385,29 +314,17 @@ pub fn build_agent_stack(
             {
                 crate::role_overrides::apply_to_planner_config(&overrides, &mut cfg);
             }
-            Box::new(LlmPlanner::new(
+            let planner = LlmPlanner::new(
                 Arc::clone(&provider_for_factory),
                 Arc::clone(&registry_for_factory),
                 cfg,
-            ))
+            );
+            Box::new(match &taint {
+                Some(sink) => planner.with_taint(Arc::clone(sink)),
+                None => planner,
+            })
         },
-    )
-    .with_tool_allowlist(tool_allowlist)
-    .with_memory_topic_prefix(memory_topic_prefix)
-    .with_budget_gate(budget_gate)
-    .with_rate_gate(rate_gate)
-    .with_checkpointer(checkpointer)
-    // Task 4 fix round 1 — same `[access] confirm_destructive` posture as
-    // the tool-level fs.write/fs.delete/git.commit gate; without this the
-    // agent-level confirm-destructive gate in `run_tool_call` (D1) never
-    // fires for the REPL/Local and voice agent stacks built here.
-    .with_confirm_integration_writes(confirm_integration_writes);
-
-    // Apply the per-turn safety knobs (deadline + small-cycle breaker) through
-    // the one shared choke point, so this path can't drift from the others.
-    let agent = turn_safety.apply(operator.attach(agent));
-
-    Arc::new(agent)
+    ))
 }
 
 /// Summary of what the session did, returned after EOF.
@@ -451,7 +368,6 @@ pub struct SessionReport {
 pub async fn run_session<R, W>(
     provider: Arc<dyn LlmProvider>,
     audit: Arc<dyn AuditHook>,
-    checkpointer: Option<std::sync::Arc<aivyx_core::GitCheckpointer>>,
     routed: Option<Arc<aivyx_llm::RoutedProvider>>,
     config: SessionConfig,
     channel: LocalChannel<W>,
@@ -487,7 +403,6 @@ where
         )) as Arc<dyn aivyx_core::llm_planner::ConversationSeeder>
     });
     let agent_spec = AgentStackSpec {
-        checkpointer,
         conversation_seeder,
         ..agent_spec
     };
@@ -978,21 +893,15 @@ mod tests {
                 aivyx_capability::Scope::parse("memory.read").unwrap(),
             ]),
             tools: Arc::new(ToolRegistry::new(vec![Arc::new(ProbeTool(ToolId::new()))])),
-            tool_allowlist: None,
-            memory_topic_prefix: None,
+            role: aivyx_core::RoleScope::open(),
+            rules: aivyx_core::AgentRules { stores: operator, ..aivyx_core::AgentRules::none() },
             role_overrides: None,
             context_window_tokens: None,
             prune_sink: None,
             context_provider: None,
             system_prompt_refiner: None,
             prompt_refresher: None,
-            budget_gate: None,
-            rate_gate: None,
-            turn_safety: aivyx_core::TurnSafety::default(),
-            checkpointer: None,
-            confirm_integration_writes: false,
             conversation_seeder: None,
-            operator,
         }
     }
 
@@ -1053,6 +962,23 @@ mod tests {
         // The probe's output was recorded for this session, so a proposal
         // quoting it is cited.
         assert!(log.cite(&session, "10.9.8.7").is_some());
+    }
+
+    #[tokio::test]
+    async fn a_chat_in_the_terminal_or_by_voice_runs_under_the_rules() {
+        let probe = aivyx_core::rules_probe::RulesProbe::default();
+        let chat = probe.chat(aivyx_core::RoleScope::open(), probe.rules());
+        let spec = AgentStackSpec {
+            capabilities: chat.capabilities,
+            tools: chat.tools,
+            rules: chat.rules,
+            ..probe_spec(Default::default())
+        };
+        let agent =
+            build_agent_stack(probe.provider(), Arc::new(aivyx_core::NullAuditHook), spec);
+        let channel = LocalChannel::new("t", Vec::<u8>::new());
+        agent.turn(aivyx_core::Message::text(channel.session_id(), "go"), &channel).await;
+        probe.assert_ruled();
     }
 
     #[tokio::test]

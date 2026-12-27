@@ -19,7 +19,7 @@ pub mod toolconf;
 pub mod tools;
 pub mod transport;
 
-pub use session::{run_signal_session_with_transport, SignalSessionConfig, SignalSessionReport};
+pub use session::{run_signal_session_with_transport, SignalSessionReport};
 
 #[cfg(test)]
 mod tests;

@@ -150,7 +150,7 @@ fn write_pdf(path: &std::path::Path) {
 fn data_csv_reads_a_real_file() {
     let dir = scratch_dir();
     std::fs::write(dir.join("people.csv"), b"name,age\nAda,36\nGrace,45\n").unwrap();
-    let tool = DataCsvTool::new(ReaderSandbox::new(&dir).unwrap());
+    let tool = DataCsvTool::new(ReaderSandbox::new(&dir, aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).unwrap());
 
     let out = output(run_execute(&tool, json!({ "path": "people.csv" })));
     assert_eq!(out["headers"], json!(["name", "age"]));
@@ -163,7 +163,7 @@ fn data_csv_reads_a_real_file() {
 fn data_xlsx_reads_a_real_file() {
     let dir = scratch_dir();
     write_xlsx(&dir.join("people.xlsx"));
-    let tool = DataXlsxTool::new(ReaderSandbox::new(&dir).unwrap());
+    let tool = DataXlsxTool::new(ReaderSandbox::new(&dir, aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).unwrap());
 
     let out = output(run_execute(&tool, json!({ "path": "people.xlsx" })));
     assert_eq!(out["headers"], json!(["name", "age"]));
@@ -176,7 +176,7 @@ fn data_xlsx_reads_a_real_file() {
 fn data_pdf_extracts_real_text() {
     let dir = scratch_dir();
     write_pdf(&dir.join("doc.pdf"));
-    let tool = DataPdfTool::new(ReaderSandbox::new(&dir).unwrap());
+    let tool = DataPdfTool::new(ReaderSandbox::new(&dir, aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).unwrap());
 
     let out = output(run_execute(&tool, json!({ "path": "doc.pdf" })));
     assert!(
@@ -191,7 +191,7 @@ fn data_pdf_extracts_real_text() {
 fn sandbox_escape_is_refused_through_execute() {
     let dir = scratch_dir();
     std::fs::write(dir.join("ok.csv"), b"a\n1\n").unwrap();
-    let tool = DataCsvTool::new(ReaderSandbox::new(&dir).unwrap());
+    let tool = DataCsvTool::new(ReaderSandbox::new(&dir, aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).unwrap());
 
     // A path climbing out of the sandbox must not read /etc/passwd.
     let outcome = run_execute(&tool, json!({ "path": "../../../../etc/passwd" }));

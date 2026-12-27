@@ -23,7 +23,6 @@ aivyx-core = { path = "../aivyx-core" }
 aivyx-capability = { path = "../aivyx-capability" }
 aivyx-instance = { path = "../aivyx-instance" }
 aivyx-llm = { path = "../aivyx-llm" }
-aivyx-storage = { path = "../aivyx-storage" }
 aivyx-tool = { path = "../aivyx-tool" }
 async-trait = { workspace = true }
 serde = { workspace = true }
@@ -37,7 +36,7 @@ toml = "0.8"
 libc = { workspace = true }
 
 [dev-dependencies]
+aivyx-core = { path = "../aivyx-core", features = ["test-support"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time", "sync"] }
 aivyx-audit = { path = "../aivyx-audit" }
-aivyx-crypto = { path = "../aivyx-crypto" }
 tempfile = "3"

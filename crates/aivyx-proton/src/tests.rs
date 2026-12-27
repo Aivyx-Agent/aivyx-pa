@@ -2,21 +2,17 @@
 //! loop through a `ConcreteAgent` wired to a scripted `LlmProvider`.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use async_trait::async_trait;
 
 use aivyx_audit::{AuditBridge, HmacChainLog};
 use aivyx_capability::{CapabilitySet, Scope};
-use aivyx_core::{AuditHook, CancellationToken, ToolRegistry};
-use aivyx_crypto::MasterKey;
+use aivyx_core::{AgentRules, ChatConfig, RoleScope, AuditHook, CancellationToken, ToolRegistry};
 use aivyx_llm::{
     LlmError, LlmMessage, LlmProvider, LlmRequest, LlmStepEnd, LlmStream, LlmStreamEvent, LlmUsage,
 };
-use aivyx_storage::{RedbStorage, Storage, StorageConfig};
 
 // ---------------------------------------------------------------------------
 // Scripted LLM provider — identical shape to the Telegram precedent.
@@ -108,42 +104,13 @@ fn final_step(chunks: &[&str], text: &str) -> ScriptedStep {
         },
     }
 }
-// ---------------------------------------------------------------------------
-// Scratch storage helper — a fresh tmp dir per test so tests run in
-// parallel without stepping on each other's redb files.
-// ---------------------------------------------------------------------------
-
-async fn scratch_storage(suffix: &str) -> (Arc<dyn Storage>, PathBuf) {
-    let tmp = std::env::var("TMPDIR")
-        .or_else(|_| std::env::var("TEMP"))
-        .unwrap_or_else(|_| "/tmp".to_string());
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id();
-    // Two tests can start in the same nanosecond; the count tells them apart.
-    static COUNT: AtomicUsize = AtomicUsize::new(0);
-    let count = COUNT.fetch_add(1, Ordering::Relaxed);
-    let parent = PathBuf::from(tmp).join(format!("aivyx-proton-{suffix}-{pid}-{nanos}-{count}"));
-    std::fs::create_dir_all(&parent).expect("scratch store parent must be creatable");
-    let store_path = parent.join("store.redb");
-    let storage: Arc<dyn Storage> = RedbStorage::open(
-        StorageConfig::new(store_path),
-        MasterKey::from_raw([7u8; 32]),
-    )
-    .await
-    .expect("scratch storage must open");
-    (storage, parent)
-}
-
 
 
 use crate::{lock, state};
 use crate::message::MailMessage;
 use crate::policy::ProtonPolicy;
 use crate::session::{
-    run_proton_session_with_transport, LoopError, ProtonSessionConfig, ProtonSessionReport,
+    run_proton_session_with_transport, LoopError, ProtonSessionReport,
     CUT_NOTE,
 };
 use crate::transport::{InboxStatus, ScriptedTransport, TransportError};
@@ -166,25 +133,18 @@ fn counting_stores() -> aivyx_core::OperatorStores {
     }
 }
 
-fn config(storage: Arc<dyn Storage>) -> ProtonSessionConfig {
-    ProtonSessionConfig {
+fn config() -> ChatConfig {
+    ChatConfig {
         model: "test-model".into(),
         system_prompt: "proton test".into(),
         max_tokens: 128,
         capabilities: CapabilitySet::from_scopes([Scope::parse("memory.read").unwrap()]),
         tools: Arc::new(ToolRegistry::new(Vec::new())),
-        storage,
-        tool_allowlist: None,
-        memory_topic_prefix: None,
-        turn_timeout_secs: None,
-        cycle_detection: None,
-        injection_scan_enabled: true,
-        injection_scan_exempt: std::collections::BTreeSet::new(),
-        confirm_all_areas: Default::default(),
-        confirm_integration_writes: false,
-        budget_gate: None,
-        rate_gate: None,
-        operator: counting_stores(),
+        role: RoleScope::open(),
+        rules: AgentRules {
+            stores: counting_stores(),
+            ..AgentRules::none()
+        },
     }
 }
 
@@ -237,7 +197,6 @@ struct Run {
 /// Runs the in-process session in `dir` until `transport` has sent `n`
 /// replies (then 100 ms more), or for 400 ms when `n == 0`.
 async fn run_in(dir: &std::path::Path, transport: Arc<ScriptedTransport>, steps: Vec<ScriptedStep>, n: usize) -> Run {
-    let (storage, _scratch) = scratch_storage("session").await;
     let seen = Arc::new(StdMutex::new(Vec::new()));
     let provider: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider {
         queue: StdMutex::new(steps.into()),
@@ -264,10 +223,9 @@ async fn run_in(dir: &std::path::Path, transport: Arc<ScriptedTransport>, steps:
             transport.as_ref(),
             &policy(),
             dir,
-            config(storage),
+            config(),
             provider,
             audit,
-            None,
             shutdown,
         ),
     )
@@ -443,7 +401,6 @@ async fn a_second_channel_on_the_same_instance_is_refused() {
 #[tokio::test]
 async fn stopping_mid_turn_sends_nothing_and_keeps_the_email() {
     let dir = tempfile::tempdir().unwrap();
-    let (storage, _scratch) = scratch_storage("midturn").await;
     let gate = Arc::new(Gate::default());
     let provider: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider {
         queue: StdMutex::new(vec![final_step(&["late"], "late")].into()),
@@ -469,10 +426,9 @@ async fn stopping_mid_turn_sends_nothing_and_keeps_the_email() {
             t.as_ref(),
             &policy(),
             dir.path(),
-            config(storage),
+            config(),
             provider,
             audit,
-            None,
             shutdown,
         ),
     )
@@ -690,9 +646,9 @@ fn probe_steps() -> Vec<ScriptedStep> {
 
 /// `cfg` with the probe tool registered and `areas` as its `manual` areas.
 fn with_probe(
-    mut cfg: ProtonSessionConfig,
+    mut cfg: ChatConfig,
     areas: aivyx_core::ConfirmAllAreas,
-) -> (ProtonSessionConfig, Arc<std::sync::atomic::AtomicUsize>) {
+) -> (ChatConfig, Arc<std::sync::atomic::AtomicUsize>) {
     let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let tool = WriteProbe {
         id: aivyx_core::ToolId::new(),
@@ -701,7 +657,8 @@ fn with_probe(
     };
     cfg.capabilities = CapabilitySet::from_scopes([Scope::parse("memory.write").unwrap()]);
     cfg.tools = Arc::new(ToolRegistry::new(vec![Arc::new(tool)]));
-    cfg.confirm_all_areas = areas;
+    cfg.rules.safety =
+        aivyx_core::TurnSafety::interactive(None, None, true, Default::default(), areas);
     (cfg, ran)
 }
 
@@ -719,8 +676,7 @@ async fn a_tool_in_a_manual_area_asks_instead_of_running() {
 
 
 async fn probe_runs(areas: aivyx_core::ConfirmAllAreas) -> usize {
-    let (storage, _scratch) = scratch_storage("manual").await;
-    let (cfg, ran) = with_probe(config(storage), areas);
+    let (cfg, ran) = with_probe(config(), areas);
     let provider: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider {
         queue: StdMutex::new(probe_steps().into()),
         gate: None,
@@ -743,7 +699,7 @@ async fn probe_runs(areas: aivyx_core::ConfirmAllAreas) -> usize {
     tokio::time::timeout(
         Duration::from_secs(5),
         run_proton_session_with_transport(
-            transport.as_ref(), &policy(), dir.path(), cfg, provider, audit, None, shutdown,
+            transport.as_ref(), &policy(), dir.path(), cfg, provider, audit, shutdown,
         ),
     )
     .await

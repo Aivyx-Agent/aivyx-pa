@@ -39,17 +39,14 @@ use async_trait::async_trait;
 
 use aivyx_audit::{AuditBridge, HmacChainLog};
 use aivyx_capability::{CapabilitySet, Scope};
-use aivyx_core::{AuditHook, CancellationToken, Tool, ToolRegistry};
-use aivyx_crypto::MasterKey;
+use aivyx_core::{AgentRules, ChatConfig, RoleScope, AuditHook, CancellationToken, Tool, ToolRegistry};
 use aivyx_llm::{
     LlmError, LlmMessage, LlmProvider, LlmRequest, LlmStepEnd, LlmStream, LlmStreamEvent,
     LlmUsage,
 };
-use aivyx_storage::{RedbStorage, Storage, StorageConfig};
 
 use crate::session::{
-    run_slack_session_with_transport, SlackMultiSessionReport, SlackSessionConfig,
-};
+    run_slack_session_with_transport, SlackMultiSessionReport, };
 use crate::transport::{IncomingMessage, ScriptedTransport};
 
 // ---------------------------------------------------------------------------
@@ -117,10 +114,10 @@ fn final_step(chunks: &[&str], text: &str) -> ScriptedStep {
 }
 
 // ---------------------------------------------------------------------------
-// Scratch storage helper — fresh tmp dir per test for parallel safety.
+// A fresh folder per test, so tests run in parallel.
 // ---------------------------------------------------------------------------
 
-async fn scratch_storage(suffix: &str) -> (Arc<dyn Storage>, PathBuf) {
+fn scratch_dir(suffix: &str) -> PathBuf {
     let tmp = std::env::var("TMPDIR")
         .or_else(|_| std::env::var("TEMP"))
         .unwrap_or_else(|_| "/tmp".to_string());
@@ -133,15 +130,8 @@ async fn scratch_storage(suffix: &str) -> (Arc<dyn Storage>, PathBuf) {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     let count = COUNT.fetch_add(1, Ordering::Relaxed);
     let parent = PathBuf::from(tmp).join(format!("aivyx-slack-{suffix}-{pid}-{nanos}-{count}"));
-    std::fs::create_dir_all(&parent).expect("scratch store parent must be creatable");
-    let store_path = parent.join("store.redb");
-    let storage: Arc<dyn Storage> = RedbStorage::open(
-        StorageConfig::new(store_path),
-        MasterKey::from_raw([7u8; 32]),
-    )
-    .await
-    .expect("scratch storage must open");
-    (storage, parent)
+    std::fs::create_dir_all(&parent).expect("the scratch folder must be creatable");
+    parent
 }
 
 thread_local! {
@@ -160,8 +150,8 @@ fn counting_stores() -> aivyx_core::OperatorStores {
     }
 }
 
-fn slack_session_config(storage: Arc<dyn Storage>) -> SlackSessionConfig {
-    SlackSessionConfig {
+fn slack_session_config() -> ChatConfig {
+    ChatConfig {
         model: "claude-haiku-4-5-20251001".to_string(),
         system_prompt: "slack test".to_string(),
         max_tokens: 128,
@@ -169,18 +159,11 @@ fn slack_session_config(storage: Arc<dyn Storage>) -> SlackSessionConfig {
             Scope::parse("memory.read").expect("memory.read parses"),
         ]),
         tools: Arc::new(ToolRegistry::new(Vec::new())),
-        storage,
-        tool_allowlist: None,
-        memory_topic_prefix: None,
-        turn_timeout_secs: None,
-        cycle_detection: None,
-        injection_scan_enabled: true,
-        injection_scan_exempt: std::collections::BTreeSet::new(),
-        confirm_all_areas: Default::default(),
-        confirm_integration_writes: false,
-        budget_gate: None,
-        rate_gate: None,
-        operator: counting_stores(),
+        role: RoleScope::open(),
+        rules: AgentRules {
+            stores: counting_stores(),
+            ..AgentRules::none()
+        },
     }
 }
 
@@ -200,7 +183,7 @@ fn sample_inbound(team_id: &str, channel_id: &str, text: &str) -> IncomingMessag
 
 #[tokio::test]
 async fn slack_session_smoke_e2e() {
-    let (storage, parent) = scratch_storage("smoke").await;
+    let parent = scratch_dir("smoke");
 
     let provider: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider {
         queue: StdMutex::new(
@@ -219,7 +202,7 @@ async fn slack_session_smoke_e2e() {
         sample_inbound("T01", "C42", "second"),
     ]));
 
-    let config = slack_session_config(Arc::clone(&storage));
+    let config = slack_session_config();
 
     let shutdown = CancellationToken::new();
     let watcher_shutdown = shutdown.clone();
@@ -246,7 +229,6 @@ async fn slack_session_smoke_e2e() {
             config,
             provider,
             audit,
-            None,
             shutdown,
         ),
     )
@@ -350,7 +332,7 @@ impl Tool for CheckpointProbeTool {
 
 #[tokio::test]
 async fn slack_dispatched_mutating_tool_produces_a_checkpoint() {
-    let (storage, parent) = scratch_storage("checkpoint").await;
+    let parent = scratch_dir("checkpoint");
 
     // A real git-backed fs_root, separate from the audit/memory scratch dir.
     let fs_root = std::env::temp_dir().join(format!(
@@ -395,7 +377,7 @@ async fn slack_dispatched_mutating_tool_produces_a_checkpoint() {
         "write a file",
     )]));
 
-    let mut config = slack_session_config(Arc::clone(&storage));
+    let mut config = slack_session_config();
     config.tools = Arc::new(ToolRegistry::new(vec![probe_tool]));
     config.capabilities = CapabilitySet::from_scopes([Scope::parse("memory.write").unwrap()]);
 
@@ -412,11 +394,11 @@ async fn slack_dispatched_mutating_tool_produces_a_checkpoint() {
         }
     });
 
-    let checkpointer = Arc::new(
+    config.rules.checkpointer = Some(Arc::new(
         aivyx_checkpoint::GitCheckpointer::detect(&fs_root, vec![])
             .await
             .expect("fs_root is a real git repo"),
-    );
+    ));
 
     tokio::time::timeout(
         Duration::from_secs(5),
@@ -432,7 +414,6 @@ async fn slack_dispatched_mutating_tool_produces_a_checkpoint() {
             config,
             provider,
             audit,
-            Some(checkpointer),
             shutdown,
         ),
     )
@@ -506,7 +487,7 @@ impl Tool for InjectionMarkerTool {
 
 #[tokio::test]
 async fn slack_injection_scan_disabled_skips_escalation() {
-    let (storage, parent) = scratch_storage("injection").await;
+    let parent = scratch_dir("injection");
 
     let probe_tool: Arc<dyn Tool> = Arc::new(InjectionMarkerTool::new());
 
@@ -544,10 +525,11 @@ async fn slack_injection_scan_disabled_skips_escalation() {
     )]));
 
     // The field under test: `injection_scan_enabled: false`.
-    let mut config = slack_session_config(Arc::clone(&storage));
+    let mut config = slack_session_config();
     config.tools = Arc::new(ToolRegistry::new(vec![probe_tool]));
     config.capabilities = CapabilitySet::from_scopes([Scope::parse("memory.write").unwrap()]);
-    config.injection_scan_enabled = false;
+    config.rules.safety =
+        aivyx_core::TurnSafety::interactive(None, None, false, Default::default(), Default::default());
 
     let shutdown = CancellationToken::new();
     let watcher_shutdown = shutdown.clone();
@@ -575,7 +557,6 @@ async fn slack_injection_scan_disabled_skips_escalation() {
             config,
             provider,
             audit,
-            None, // checkpointer: not exercised by this test
             shutdown,
         ),
     )
@@ -625,7 +606,7 @@ async fn slack_injection_scan_disabled_skips_escalation() {
 
 #[tokio::test]
 async fn slack_session_two_partitions_persistent_e2e() {
-    let (storage, parent) = scratch_storage("two-partitions").await;
+    let parent = scratch_dir("two-partitions");
 
     let provider: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider {
         queue: StdMutex::new(
@@ -646,7 +627,7 @@ async fn slack_session_two_partitions_persistent_e2e() {
         sample_inbound("TEAM_B", "CSHARED", "ping-beta"),
     ]));
 
-    let config = slack_session_config(Arc::clone(&storage));
+    let config = slack_session_config();
 
     let shutdown = CancellationToken::new();
     let watcher_shutdown = shutdown.clone();
@@ -676,7 +657,6 @@ async fn slack_session_two_partitions_persistent_e2e() {
             config,
             provider,
             audit,
-            None,
             shutdown,
         ),
     )
@@ -731,7 +711,7 @@ async fn slack_session_two_partitions_persistent_e2e() {
 
 #[tokio::test]
 async fn slack_session_shutdown_drains_inflight_turns() {
-    let (storage, parent) = scratch_storage("shutdown").await;
+    let parent = scratch_dir("shutdown");
 
     let provider: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider {
         queue: StdMutex::new(vec![final_step(&["only ", "reply"], "only reply")].into()),
@@ -743,7 +723,7 @@ async fn slack_session_shutdown_drains_inflight_turns() {
         "T01", "C55", "hello",
     )]));
 
-    let config = slack_session_config(Arc::clone(&storage));
+    let config = slack_session_config();
 
     let shutdown = CancellationToken::new();
     let watcher_shutdown = shutdown.clone();
@@ -770,7 +750,6 @@ async fn slack_session_shutdown_drains_inflight_turns() {
             config,
             provider,
             audit,
-            None,
             shutdown,
         ),
     )
@@ -855,9 +834,9 @@ fn probe_steps() -> Vec<ScriptedStep> {
 
 /// `cfg` with the probe tool registered and `areas` as its `manual` areas.
 fn with_probe(
-    mut cfg: SlackSessionConfig,
+    mut cfg: ChatConfig,
     areas: aivyx_core::ConfirmAllAreas,
-) -> (SlackSessionConfig, Arc<std::sync::atomic::AtomicUsize>) {
+) -> (ChatConfig, Arc<std::sync::atomic::AtomicUsize>) {
     let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let tool = WriteProbe {
         id: aivyx_core::ToolId::new(),
@@ -866,7 +845,8 @@ fn with_probe(
     };
     cfg.capabilities = CapabilitySet::from_scopes([Scope::parse("memory.write").unwrap()]);
     cfg.tools = Arc::new(ToolRegistry::new(vec![Arc::new(tool)]));
-    cfg.confirm_all_areas = areas;
+    cfg.rules.safety =
+        aivyx_core::TurnSafety::interactive(None, None, true, Default::default(), areas);
     (cfg, ran)
 }
 
@@ -884,8 +864,7 @@ async fn a_tool_in_a_manual_area_asks_instead_of_running() {
 
 
 async fn probe_runs(areas: aivyx_core::ConfirmAllAreas) -> usize {
-    let (storage, _dir) = scratch_storage("manual").await;
-    let (cfg, ran) = with_probe(slack_session_config(storage), areas);
+    let (cfg, ran) = with_probe(slack_session_config(), areas);
     let provider: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider {
         queue: StdMutex::new(probe_steps().into()),
     });
@@ -913,7 +892,6 @@ async fn probe_runs(areas: aivyx_core::ConfirmAllAreas) -> usize {
             cfg,
             provider,
             audit,
-            None,
             shutdown,
         ),
     )

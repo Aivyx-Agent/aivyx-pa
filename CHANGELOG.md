@@ -5,8 +5,26 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ## [Unreleased]
 
+### Security
+
+- `git.diff` showed the contents of a tracked file that can hold secrets
+  (`.env`, keys), and `git.commit` committed one, though the file tools refuse
+  them. A diff now only names such a file, and a commit with one in it is
+  refused. `[access] allow_sensitive_paths` allows a file for these too.
+- A team mission kept no `manual` level: its agents made changes without
+  asking. Nobody is there to ask during a mission, so in a `manual` area a
+  change is now refused and the step says why. A team that worked at `manual`
+  before needs that area at `assisted` or higher.
+- The daily budget now also applies to the turns of a team's agents.
+- A conversation that touched something sensitive (`[routing.sensitive]`) stays
+  off shared models in the terminal, voice and chats without the daemon too, as
+  it did with the daemon.
+
 ### Changed
 
+- Every agent, wherever it is started, takes its rules (levels, limits,
+  checkpoints, scans, secrets) from one place, and every tool that opens files
+  gets the secret-file guard when it is built. Neither can be left out.
 - Replies from model servers are read by `aivyx-modelserver`, the crate
   aivyx-coder uses too, so what is learned about a server helps both.
 - The context size is also found on Lemonade Server, and on a llama-server

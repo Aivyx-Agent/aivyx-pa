@@ -224,7 +224,8 @@ security failure:
   `.env`, private keys, **and Aivyx PA's own encrypted store + `daemon.env`
   passphrase**) by default at every reach level, independent of `fs_root` — the
   read tools (`fs.read`, the data readers) refuse on the *canonical* path, so a
-  symlink to a secret is caught too. The operator opts specific paths back in
+  symlink to a secret is caught too. `git.diff` names a changed secret file but
+  leaves its contents out, and `git.commit` refuses one. The operator opts specific paths back in
   with `[access] allow_sensitive_paths` (or disables the guard with
   `guard_sensitive_paths = false`). **`shell.exec` is now covered too:** the
   same policy scans the command text and refuses a command that references a

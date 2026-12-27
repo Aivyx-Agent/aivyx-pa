@@ -14,13 +14,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 
-use aivyx_capability::CapabilitySet;
 use aivyx_core::{
-    planner::ToolRegistry, Agent,
-    AuditHook, CancellationToken, ChannelContext, LlmPlannerConfig, Message, SessionId,
+    Agent, AuditHook, CancellationToken, ChannelContext, ChatConfig, Message, SessionId,
 };
 use aivyx_llm::LlmProvider;
-use aivyx_storage::Storage;
 
 use crate::message::{cap, without_quoted_history, MailMessage, TURN_TEXT_CAP};
 use crate::outgoing::OutgoingMail;
@@ -309,60 +306,6 @@ pub(crate) async fn run_mail_loop_with<T: MailTransport + ?Sized, R: TurnRunner>
     }
 }
 
-/// Same fields and meaning as `aivyx_matrix::MatrixSessionConfig`.
-#[derive(Clone)]
-pub struct ProtonSessionConfig {
-    pub model: String,
-    pub system_prompt: String,
-    pub max_tokens: u32,
-    pub capabilities: CapabilitySet,
-    pub tools: Arc<ToolRegistry>,
-    pub storage: Arc<dyn Storage>,
-    pub tool_allowlist: Option<std::collections::BTreeSet<String>>,
-    pub memory_topic_prefix: Option<String>,
-    pub turn_timeout_secs: Option<u64>,
-    pub cycle_detection: Option<bool>,
-    pub injection_scan_enabled: bool,
-    pub confirm_integration_writes: bool,
-    pub budget_gate: Option<Arc<dyn aivyx_core::BudgetGate>>,
-    pub rate_gate: Option<Arc<dyn aivyx_core::RateGate>>,
-    /// The operator's secrets, field notes and playbooks, as in the daemon.
-    pub operator: aivyx_core::OperatorStores,
-    pub injection_scan_exempt: std::collections::BTreeSet<String>,
-    /// Areas at `manual` autonomy (global or `[[autonomy.override]]`): every change in
-    /// them asks the operator first. Without this the in-process fallback ran
-    /// `manual` as `assisted` (audit P7).
-    pub confirm_all_areas: aivyx_core::ConfirmAllAreas,
-}
-
-fn build_agent(
-    config: ProtonSessionConfig,
-    provider: Arc<dyn LlmProvider>,
-    audit: Arc<dyn AuditHook>,
-    checkpointer: Option<Arc<aivyx_core::GitCheckpointer>>,
-) -> impl Agent {
-    let registry = config.tools;
-    let planner_config = LlmPlannerConfig::new(config.model)
-        .with_system_prompt(config.system_prompt)
-        .with_max_tokens(config.max_tokens)
-        .with_tool_allowlist(config.tool_allowlist.clone());
-    let agent = config.operator.agent(config.capabilities, registry, audit, provider, planner_config)
-    .with_tool_allowlist(config.tool_allowlist)
-    .with_memory_topic_prefix(config.memory_topic_prefix)
-    .with_checkpointer(checkpointer)
-    .with_confirm_integration_writes(config.confirm_integration_writes)
-    .with_budget_gate(config.budget_gate)
-    .with_rate_gate(config.rate_gate);
-    aivyx_core::TurnSafety::interactive(
-        config.turn_timeout_secs,
-        config.cycle_detection,
-        config.injection_scan_enabled,
-        config.injection_scan_exempt,
-    )
-    .with_confirm_all_areas(config.confirm_all_areas.clone())
-    .apply(agent)
-}
-
 /// A thread's memory namespace: a short hash of its [`Turn::thread`] key
 /// (sender and root `Message-ID`, which carry `@`, `<`, `>` and other
 /// characters scope strings shouldn't).
@@ -424,14 +367,13 @@ pub async fn run_proton_session_with_transport<T: MailTransport + ?Sized>(
     transport: &T,
     policy: &ProtonPolicy,
     state_dir: &Path,
-    config: ProtonSessionConfig,
+    config: ChatConfig,
     provider: Arc<dyn LlmProvider>,
     audit: Arc<dyn AuditHook>,
-    checkpointer: Option<Arc<aivyx_core::GitCheckpointer>>,
     shutdown: CancellationToken,
 ) -> Result<ProtonSessionReport, LoopError> {
     let mut runner = AgentRunner {
-        agent: build_agent(config, provider, audit, checkpointer),
+        agent: config.agent(audit, provider),
         threads: Threads::default(),
         shutdown: shutdown.clone(),
     };

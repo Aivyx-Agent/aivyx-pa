@@ -219,10 +219,10 @@ fn build_harness(sandbox: &TestSandbox) -> Harness {
     // canonicalize internally. We then pull the canonical root back
     // out of the read tool and anchor the capability scopes on it so
     // a symlinked `$TMPDIR` can't silently widen or shift the grant.
-    let fs_read = FsReadToolConfig::new(sandbox.root().to_path_buf())
+    let fs_read = FsReadToolConfig::new(sandbox.root().to_path_buf(), aivyx_core::sensitive_paths::SensitivePolicy::disabled().into())
         .build()
         .expect("fs.read tool must build against a live sandbox");
-    let fs_write = FsWriteToolConfig::new(sandbox.root().to_path_buf())
+    let fs_write = FsWriteToolConfig::new(sandbox.root().to_path_buf(), aivyx_core::sensitive_paths::SensitivePolicy::disabled().into())
         .build()
         .expect("fs.write tool must build against a live sandbox");
 
@@ -271,20 +271,15 @@ fn base_session_config(harness: &Harness, storage: Arc<dyn Storage>) -> SessionC
         storage,
         prompt: String::new(),
         banner: None,
-        tool_allowlist: None,
-        memory_topic_prefix: None,
+        role: aivyx_core::RoleScope::open(),
+        rules: aivyx_core::AgentRules::none(),
         role_overrides: None,
         context_window_tokens: None,
         prune_sink: None,
         context_provider: None,
         system_prompt_refiner: None,
         prompt_refresher: None,
-        turn_safety: Default::default(),
-        confirm_integration_writes: false,
         conversation_history_turns: 0,
-        budget_gate: None,
-        rate_gate: None,
-        operator: Default::default(),
     }
 }
 
@@ -351,7 +346,6 @@ async fn scripted_fs_read_tool_call_round_trips_through_full_stack() {
     let report = run_session(
         Arc::clone(&provider) as Arc<dyn LlmProvider>,
         audit_hook,
-        None,
         None,
         config,
         channel,
@@ -565,7 +559,6 @@ async fn scripted_fs_read_out_of_sandbox_path_routes_through_denial_recovery() {
         Arc::clone(&provider) as Arc<dyn LlmProvider>,
         audit_hook,
         None,
-        None,
         config,
         channel,
         reader,
@@ -699,7 +692,7 @@ async fn scripted_fs_read_out_of_sandbox_path_routes_through_denial_recovery() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 3 — Task 4 fix round 1. Proves `SessionConfig.confirm_integration_writes`
+// Test 3 — Task 4 fix round 1. Proves `the confirm_integration_writes rule`
 // actually threads all the way through `run_session` →
 // `AgentStackSpec::from_session_config` → `build_agent_stack` →
 // `ConcreteAgent::with_confirm_integration_writes` into the D1 dispatch gate in
@@ -815,27 +808,24 @@ async fn scripted_withheld_scope_escalates_when_confirm_destructive_threads_from
         storage,
         prompt: String::new(),
         banner: None,
-        tool_allowlist: None,
-        memory_topic_prefix: None,
+        role: aivyx_core::RoleScope::open(),
+        rules: aivyx_core::AgentRules {
+            confirm_integration_writes: true,
+            ..aivyx_core::AgentRules::none()
+        },
         role_overrides: None,
         context_window_tokens: None,
         prune_sink: None,
         context_provider: None,
         system_prompt_refiner: None,
         prompt_refresher: None,
-        turn_safety: Default::default(),
         // The field under test.
-        confirm_integration_writes: true,
         conversation_history_turns: 0,
-        budget_gate: None,
-        rate_gate: None,
-        operator: Default::default(),
     };
 
     let report = run_session(
         Arc::clone(&provider) as Arc<dyn LlmProvider>,
         audit_hook,
-        None,
         None,
         config,
         channel,
@@ -861,7 +851,7 @@ async fn scripted_withheld_scope_escalates_when_confirm_destructive_threads_from
             );
         }
         other => panic!(
-            "expected TurnOutcome::Escalated — proves SessionConfig.confirm_integration_writes \
+            "expected TurnOutcome::Escalated — proves the confirm_integration_writes rule \
              actually reached the built ConcreteAgent's D1 gate through \
              build_agent_stack, not just that the field compiles; got {other:?}"
         ),
@@ -941,26 +931,23 @@ async fn in_process_chat_asks_and_runs_the_approved_call() {
         storage,
         prompt: String::new(),
         banner: None,
-        tool_allowlist: None,
-        memory_topic_prefix: None,
+        role: aivyx_core::RoleScope::open(),
+        rules: aivyx_core::AgentRules {
+            confirm_integration_writes: true,
+            ..aivyx_core::AgentRules::none()
+        },
         role_overrides: None,
         context_window_tokens: None,
         prune_sink: None,
         context_provider: None,
         system_prompt_refiner: None,
         prompt_refresher: None,
-        turn_safety: Default::default(),
-        confirm_integration_writes: true,
         conversation_history_turns: 0,
-        budget_gate: None,
-        rate_gate: None,
-        operator: Default::default(),
     };
 
     let report = run_session(
         Arc::clone(&provider) as Arc<dyn LlmProvider>,
         audit_hook,
-        None,
         None,
         config,
         channel,

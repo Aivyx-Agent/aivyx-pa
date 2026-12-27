@@ -542,6 +542,7 @@ mod tests {
             4096,
             Arc::new(NullAuditHook),
             vec![write_tool],
+            aivyx_core::AgentRules::none(),
         )
         .with_member_backends(backends);
         // NT-02: attenuate_for_member only keeps scopes the LEAD ceiling

@@ -57,7 +57,7 @@ async fn setup(scratch: &Scratch) -> Setup {
     std::fs::write(&file, "stale notes").unwrap();
 
     let tool: Arc<dyn Tool> = Arc::new(
-        FsDeleteToolConfig::new(sandbox.clone())
+        FsDeleteToolConfig::new(sandbox.clone(), aivyx_core::sensitive_paths::SensitivePolicy::disabled().into())
             .with_confirm_destructive(true)
             .build()
             .unwrap(),

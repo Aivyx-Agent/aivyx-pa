@@ -121,12 +121,12 @@ mod quality_tests {
     #[test]
     fn substrate_tools_meet_quality_floor() {
         let dir = std::env::temp_dir();
-        let (git_status, git_diff) = GitReadToolConfig::new(Vec::<PathBuf>::new())
+        let (git_status, git_diff) = GitReadToolConfig::new(Vec::<PathBuf>::new(), crate::sensitive_paths::SensitivePolicy::disabled().into())
             .build()
             .expect("git tools build");
         // git.commit with an empty allow-set builds without a real repo
         // on disk (no entries to canonicalize) — enough to sweep metadata.
-        let git_commit = GitWriteToolConfig::new(Vec::<PathBuf>::new())
+        let git_commit = GitWriteToolConfig::new(Vec::<PathBuf>::new(), crate::sensitive_paths::SensitivePolicy::disabled().into())
             .build()
             .expect("git.commit builds");
         let mut tools: Vec<Arc<dyn Tool>> = vec![
@@ -138,23 +138,23 @@ mod quality_tests {
             Arc::new(git_diff),
             Arc::new(git_commit),
             Arc::new(
-                ShellExecToolConfig::new(dir.clone())
+                ShellExecToolConfig::new(dir.clone(), crate::sensitive_paths::SensitivePolicy::disabled().into())
                     .build()
                     .expect("shell"),
             ),
-            Arc::new(FsReadToolConfig::new(dir.clone()).build().expect("fs.read")),
+            Arc::new(FsReadToolConfig::new(dir.clone(), crate::sensitive_paths::SensitivePolicy::disabled().into()).build().expect("fs.read")),
             Arc::new(
-                FsWriteToolConfig::new(dir.clone())
+                FsWriteToolConfig::new(dir.clone(), crate::sensitive_paths::SensitivePolicy::disabled().into())
                     .build()
                     .expect("fs.write"),
             ),
             Arc::new(
-                FsMetadataToolConfig::new(dir.clone())
+                FsMetadataToolConfig::new(dir.clone(), crate::sensitive_paths::SensitivePolicy::disabled().into())
                     .build()
                     .expect("fs.metadata"),
             ),
             Arc::new(
-                FsDeleteToolConfig::new(dir.clone())
+                FsDeleteToolConfig::new(dir.clone(), crate::sensitive_paths::SensitivePolicy::disabled().into())
                     .build()
                     .expect("fs.delete"),
             ),

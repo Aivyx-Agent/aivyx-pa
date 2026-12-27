@@ -252,7 +252,7 @@ use aivyx_config::ProviderKind;
 use aivyx_config::{AivyxConfig, FieldSource, LoadOptions, ToolAllowlist};
 use aivyx_core::tools::role_switch::{ChildAgentFactory, RoleSwitchTool};
 use aivyx_core::{
-    Agent, AgentId, AuditHook, CancellationToken, ConcreteAgent, FsDeleteToolConfig,
+    Agent, AuditHook, CancellationToken, ConcreteAgent, FsDeleteToolConfig,
     FsMetadataToolConfig, FsReadToolConfig, FsWriteToolConfig, LlmPlanner, LlmPlannerConfig,
     ShellExecToolConfig, Tool, ToolRegistry, WebExtractTool, WebExtractToolConfig, WebFetchTool,
     WebFetchToolConfig, WebPostTool, WebPostToolConfig,
@@ -267,7 +267,7 @@ use aivyx_memory::{
     Memory, MemoryForgetTool, MemoryReadTool, MemorySearchTool, MemoryWriteTool, RedbMemory,
 };
 use aivyx_storage::{KeyDomain, RedbStorage, Storage, StorageConfig};
-use aivyx_telegram::{TelegramSessionConfig, run_telegram_multi_session};
+use aivyx_telegram::run_telegram_multi_session;
 
 const PROMPT: &str = "> ";
 
@@ -373,7 +373,7 @@ fn build_shell_exec_for_channel(
         // (Trusted) tier posture. shell.exec is
         // registered identically.
         ChannelKind::Local | ChannelKind::Voice => {
-            let shell = ShellExecToolConfig::new(fs_root.to_path_buf())
+            let shell = ShellExecToolConfig::new(fs_root.to_path_buf(), sensitive)
                 // aivyx-confine — Landlock + seccomp-bpf process
                 // confinement for every spawned command, on by default.
                 // `confine_options` is the operator's `[sandbox]` posture
@@ -388,11 +388,7 @@ fn build_shell_exec_for_channel(
                 .with_confirm_destructive(confirm_destructive)
                 .with_confirm_destructive_git(confirm_destructive_git)
                 .build()
-                .map_err(|e| format!("failed to build shell.exec tool: {e}"))?
-                // Chapters Ward/Portcullis on shell.exec — refuse commands
-                // that reference protected locations, closing the residual
-                // where a shell routes around the fs-tool guards.
-                .with_sensitive_policy(sensitive);
+                .map_err(|e| format!("failed to build shell.exec tool: {e}"))?;
             let canonical_cwd_root = shell.cwd_root().to_path_buf();
             let scope = Scope::parse(&format!(
                 "shell.exec:cwd:{}",
@@ -442,12 +438,8 @@ fn build_fs_delete_for_channel(
         // Phase 135 — Voice shares the Local Trusted
         // tier; fs.delete is registered identically.
         ChannelKind::Local | ChannelKind::Voice => {
-            let tool = FsDeleteToolConfig::new(fs_root.to_path_buf())
+            let tool = FsDeleteToolConfig::new(fs_root.to_path_buf(), Arc::clone(sensitive_policy))
                 .with_confirm_destructive(confirm_destructive)
-                // Chapter Portcullis — same guard as fs.write: refuse to
-                // delete secret + persistence locations even inside the
-                // sandbox. Found missing 2026-07-07 (guard-coverage audit).
-                .with_sensitive_policy(Arc::clone(sensitive_policy))
                 .build()
                 .map_err(|e| format!("failed to build fs.delete tool: {e}"))?;
             let canonical_root = tool.sandbox_root().to_path_buf();
@@ -8235,7 +8227,7 @@ async fn run_async(
     let autonomy_posture =
         aivyx_config::resolve_posture(autonomy_level.value, &autonomy_overrides, None);
     // The `manual` level, per area: every change in a manual area asks first
-    // (TurnSafety::with_confirm_all_areas).
+    // (`AgentRules`).
     let confirm_all_areas = confirm_all_areas(autonomy_level.value, &autonomy_overrides);
     for o in aivyx_config::looser_overrides(autonomy_level.value, &autonomy_overrides) {
         eprintln!(
@@ -8623,11 +8615,6 @@ async fn run_async(
     // One gate for every agent of this process: its sliding window is per tool,
     // whoever calls it (the main agent, a `role.switch` child, a team).
     let rate_gate = aivyx_channel::rate_gate::ChannelRateGate::new_gate(config_rate_limit);
-    let agent_limits = aivyx_team::AgentLimits {
-        context_window: Some(planner_context_window.clone()),
-        rate_gate: rate_gate.clone(),
-    };
-
     // ---- kvcache (Task 5) — build the shared slot pool + slot store, ----
     // only when this run actually selected the LlamaCpp provider. The
     // /props probe is best-effort: any failure (unreachable server,
@@ -8926,8 +8913,9 @@ async fn run_async(
     // form is what flows into the scope check later — that's the
     // anchor for the `fs.read:<canonical>/**` capability below.
     // Chapter Ward — the sensitive-path read guard (privacy-by-default). Built
-    // once and shared by every read surface (fs.read, the data readers, the
-    // Documents browser) so a credential store is off-limits everywhere.
+    // once and shared by every tool that reads or writes files for the agent
+    // (the file, data, shell and git tools). The Studio's Documents page is the
+    // operator's own view and is not under it.
     let studio_token_path = effective_studio_token_path(&storage_path.value);
     let sensitive_policy = std::sync::Arc::new(if guard_sensitive_paths.value {
         aivyx_core::sensitive_paths::SensitivePolicy::new(
@@ -8956,8 +8944,7 @@ async fn run_async(
     } else {
         aivyx_core::sensitive_paths::SensitivePolicy::disabled()
     });
-    let fs_read = FsReadToolConfig::new(fs_root.clone())
-        .with_sensitive_policy(std::sync::Arc::clone(&sensitive_policy))
+    let fs_read = FsReadToolConfig::new(fs_root.clone(), std::sync::Arc::clone(&sensitive_policy))
         .build()
         .map_err(|e| format!("failed to build fs.read tool: {e}"))?;
     // Chapter Rampart — the network egress guard (SSRF / private-network block
@@ -9003,21 +8990,15 @@ async fn run_async(
     let injection_scan_enabled = injection_scan_enabled.value;
     let injection_scan_exempt: std::collections::BTreeSet<String> =
         injection_scan_exempt.into_iter().collect();
-    let fs_write = FsWriteToolConfig::new(fs_root.clone())
+    let fs_write = FsWriteToolConfig::new(fs_root.clone(), std::sync::Arc::clone(&sensitive_policy))
         .with_confirm_destructive(confirm_destructive)
-        // Chapter Portcullis — same guard as fs.read, on the write path:
-        // refuse writes to secret + persistence locations.
-        .with_sensitive_policy(std::sync::Arc::clone(&sensitive_policy))
         .build()
         .map_err(|e| format!("failed to build fs.write tool: {e}"))?;
     // Phase 100 — fs.metadata is read-only; like fs.read / fs.write
     // it is registered for every channel. Destructive fs.delete is
     // built behind a Local-only trust gate further down
     // (`build_fs_delete_for_channel`).
-    let fs_metadata = FsMetadataToolConfig::new(fs_root.clone())
-        // Chapter Ward — same guard as fs.read: stat-ing or listing a
-        // protected path is refused even inside the sandbox root.
-        .with_sensitive_policy(std::sync::Arc::clone(&sensitive_policy))
+    let fs_metadata = FsMetadataToolConfig::new(fs_root.clone(), std::sync::Arc::clone(&sensitive_policy))
         .build()
         .map_err(|e| format!("failed to build fs.metadata tool: {e}"))?;
 
@@ -9682,11 +9663,8 @@ async fn run_async(
     // they need no new scope and are registered for every channel just
     // like `fs.read`/`fs.metadata`; the ceiling strips `fs.read` for
     // SemiTrusted channels at dispatch, gating these identically.
-    let reader_sandbox = ReaderSandbox::new(canonical_root.clone())
+    let reader_sandbox = ReaderSandbox::new(canonical_root.clone(), std::sync::Arc::clone(&sensitive_policy))
         .map_err(|e| format!("failed to build structured-data reader sandbox: {e}"))?
-        // Chapter Ward — same secret-guard as fs.read, so the data readers
-        // aren't an exfiltration bypass.
-        .with_sensitive_policy(std::sync::Arc::clone(&sensitive_policy))
         .with_confirm_destructive(confirm_destructive);
     let data_csv = DataCsvTool::new(reader_sandbox.clone());
     let data_xlsx = DataXlsxTool::new(reader_sandbox.clone());
@@ -9971,7 +9949,7 @@ async fn run_async(
     // role-config-driven.
     let _git_read_scope: Option<Scope> = if let Some(gc) = config_git {
         let repos: Vec<std::path::PathBuf> = gc.repos.into_iter().map(|s| s.value).collect();
-        let (git_status, git_diff) = aivyx_core::GitReadToolConfig::new(repos.clone())
+        let (git_status, git_diff) = aivyx_core::GitReadToolConfig::new(repos.clone(), Arc::clone(&sensitive_policy))
             .with_confine_options(confine_options.clone())
             .build()
             .map_err(|e| format!("failed to build git.read tool pair: {e}"))?;
@@ -10028,7 +10006,7 @@ async fn run_async(
         // driven (not auto-granted in the backcompat floor): an
         // operator who wants the agent to commit declares
         // `git.write:<repo>` in the role's `capability_scopes`.
-        let git_commit = aivyx_core::GitWriteToolConfig::new(repos)
+        let git_commit = aivyx_core::GitWriteToolConfig::new(repos, Arc::clone(&sensitive_policy))
             .with_confirm_destructive(confirm_destructive_git)
             .with_confine_options(confine_options.clone())
             .with_checkpointers(git_checkpointers)
@@ -10905,6 +10883,33 @@ async fn run_async(
         backcompat_floor.push(Scope::parse("board.write").expect("A20 base"));
     }
 
+    // The rules for every agent of this process; each place that builds one
+    // takes them from here. A team gets no stores, so they join below.
+    let team_rules = aivyx_core::AgentRules {
+        safety: aivyx_core::TurnSafety::interactive(
+            turn_timeout_secs,
+            cycle_detection,
+            injection_scan_enabled,
+            injection_scan_exempt,
+            confirm_all_areas,
+        ),
+        confirm_integration_writes,
+        budget_gate: aivyx_channel::budget_gate::ChannelBudgetGate::new_gate(
+            config_budget.clone(),
+            Arc::clone(&persistent_audit_for_query),
+            aivyx_cost::Pricing::with_overrides(config_pricing.clone()),
+            max_reply_tokens,
+        ),
+        rate_gate,
+        checkpointer,
+        stores: aivyx_core::OperatorStores::default(),
+        taint: taint_sink.clone().map(|sink| aivyx_core::TaintRules {
+            sink,
+            tool_prefixes: config_routing_sensitive.tool_prefixes.clone(),
+            channels: config_routing_sensitive.channels.clone(),
+        }),
+    };
+
     // Chapter J — `aivyx-pa team run "<mission>"`. We now hold the live provider,
     // the persistent HMAC audit hook, AND the daemon's full `tool_list` — so
     // assemble the team and run the lead in-process with specialists that get
@@ -10921,7 +10926,6 @@ async fn run_async(
             &model,
             max_reply_tokens,
             Arc::clone(&audit),
-            checkpointer.clone(),
             &cli_lead_scopes,
             // Task 6 — `aivyx-pa team run` runs inside this SAME `run_async`
             // invocation, after the provider-selection block above already
@@ -10934,13 +10938,8 @@ async fn run_async(
             tool_list,
             mission,
             config.as_deref(),
-            injection_scan_enabled,
-            injection_scan_exempt.clone(),
-            // Task 4 fix round 1 — same `[access] confirm_destructive`
-            // posture as every other agent construction path in this
-            // function.
-            confirm_integration_writes,
-            agent_limits,
+            team_rules,
+            Some(planner_context_window),
         )
         .await;
     }
@@ -11144,7 +11143,6 @@ async fn run_async(
     // IPC change; planner factories read it per turn.
     let secret_catalog = aivyx_channel::user_secrets::SecretCatalog::default();
     secret_catalog.refresh(user_secrets.as_ref()).await;
-    // For every chat that runs without the daemon.
     let operator_stores = aivyx_core::OperatorStores {
         secrets: Some(Arc::clone(&user_secrets)),
         secret_block: Some({
@@ -11158,29 +11156,16 @@ async fn run_async(
         }),
         playbooks: Some(Arc::clone(&playbook_host)),
     };
+    let agent_rules = aivyx_core::AgentRules { stores: operator_stores, ..team_rules };
     let child_secret_catalog = secret_catalog.clone();
     let child_notes_catalog = notes_catalog.clone();
-    let child_user_secrets = Arc::clone(&user_secrets);
-    let child_citation_log = Arc::clone(&citation_log);
-    let child_playbook_host = Arc::clone(&playbook_host);
     let provider_for_factory = Arc::clone(&provider);
     // Model routing — child turns are tagged like the parent's.
     let routed_for_factory = routed.clone();
     // Model routing Part 3b — child turns share the one taint sink.
     let taint_for_factory = taint_sink.clone();
-    let sensitive_for_factory = config_routing_sensitive.clone();
     let audit_for_factory = Arc::clone(&audit);
     let tools_for_factory = Arc::clone(&tools);
-    // aivyx-checkpoint — the closure below is `move`, so it needs its
-    // own clone of `checkpointer`; the outer binding is still needed
-    // afterward for `daemon_agent`'s own `.with_checkpointer(...)`.
-    let checkpointer_for_factory = checkpointer.clone();
-    // Chapter Picket Finding 3 follow-up — same reasoning: the closure
-    // below is `move`, so it needs its own clone (the bool is Copy,
-    // no clone needed for it; the outer `injection_scan_exempt`
-    // binding is still needed afterward for `daemon_agent`'s own
-    // `TurnSafety::interactive(...)` call).
-    let injection_scan_exempt_for_factory = injection_scan_exempt.clone();
     let roles_for_factory = roles.clone();
     let backcompat_floor_for_factory = backcompat_floor.clone();
     let model_for_factory = model.clone();
@@ -11213,10 +11198,8 @@ async fn run_async(
     // Chapter N — each prompt-assembly closure owns its own cheap Arc
     // clone of the fs root (a `move` closure can't borrow the outer one).
     let prompt_fs_root_cf = prompt_fs_root.clone();
-    let child_confirm_all_areas = confirm_all_areas.clone();
     let context_window_for_factory = planner_context_window.clone();
-    let rate_gate_for_factory = rate_gate.clone();
-    let role_agent = Arc::new(move |target: &str| -> Result<ConcreteAgent, String> {
+    let role_agent = Arc::new(move |target: &str, rules: aivyx_core::AgentRules| -> Result<ConcreteAgent, String> {
         // Resolve the target role. `roles` is the same validated
         // map the parent was built against, so a missing key is a
         // planner bug (or an operator config change mid-session,
@@ -11395,41 +11378,6 @@ async fn run_async(
             Box::new(planner) as Box<dyn aivyx_core::TurnPlanner>
         };
 
-        // The role-switch child runs inside the same interactive session as its
-        // parent, so it inherits the operator's per-turn knobs (matching the
-        // daemon/REPL agent). (Autonomous team agents differ — they force the
-        // breaker on as a floor; see SpecialistFactory::build.)
-        let child_agent = ConcreteAgent::new(
-            AgentId::new(),
-            child_capabilities,
-            Arc::clone(&tools_for_factory),
-            Arc::clone(&audit_for_factory),
-            child_planner_factory,
-        )
-        .with_secrets(Some(Arc::clone(&child_user_secrets)))
-        .with_citations(Some(Arc::clone(&child_citation_log)))
-        .with_playbooks(Some(Arc::clone(&child_playbook_host)))
-        .with_tool_allowlist(child_tool_allowlist)
-        .with_memory_topic_prefix(child_memory_topic_prefix)
-        .with_checkpointer(checkpointer_for_factory.clone())
-        .with_rate_gate(rate_gate_for_factory.clone())
-        // Task 4 fix round 1 — same `[access] confirm_destructive`
-        // posture as the tool-level gate wired above on this same
-        // child's fs.write/fs.delete/git.commit configs; without this
-        // the agent-level confirm-destructive gate in `run_tool_call`
-        // (D1) never fires for role-switch child agents.
-        .with_confirm_integration_writes(confirm_integration_writes);
-        // Model routing Part 3b — sensitive tools / channels taint the
-        // (shared) session, like the parent.
-        let child_agent = match &taint_for_factory {
-            Some(sink) => child_agent
-                .with_taint(
-                    Arc::clone(sink),
-                    sensitive_for_factory.tool_prefixes.clone(),
-                )
-                .with_sensitive_channels(sensitive_for_factory.channels.clone()),
-            None => child_agent,
-        };
         // Model routing Part 3b (A16) — deliberately NO
         // `.with_escalation_arming(..)` here. The child's turn runs nested
         // inside the parent's turn, on the parent's channel and session,
@@ -11439,20 +11387,22 @@ async fn run_async(
         // parent's active mark and change model mid-turn, and a child
         // `begin_armed_turn` would consume a mark an earlier child just
         // armed inside the very turn that failed (final review I2).
-        let child_agent = aivyx_core::TurnSafety::interactive(
-            turn_timeout_secs,
-            cycle_detection,
-            injection_scan_enabled,
-            injection_scan_exempt_for_factory.clone(),
-        )
-        .with_confirm_all_areas(child_confirm_all_areas.clone())
-        .apply(child_agent);
-
-        Ok(child_agent)
+        Ok(ConcreteAgent::governed(
+            rules,
+            aivyx_core::RoleScope {
+                tool_allowlist: child_tool_allowlist,
+                memory_topic_prefix: child_memory_topic_prefix,
+            },
+            child_capabilities,
+            Arc::clone(&tools_for_factory),
+            Arc::clone(&audit_for_factory),
+            child_planner_factory,
+        ))
     });
     let role_agent_for_child = Arc::clone(&role_agent);
+    let child_rules = agent_rules.for_role_child();
     let child_factory: Arc<ChildAgentFactory> = Arc::new(move |target: &str| {
-        role_agent_for_child(target).map(|agent| Box::new(agent) as Box<dyn Agent>)
+        role_agent_for_child(target, child_rules.clone()).map(|agent| Box::new(agent) as Box<dyn Agent>)
     });
 
     // Install the factory into the tool. `set_child_factory`
@@ -11813,25 +11763,6 @@ async fn run_async(
             };
             Box::new(planner) as Box<dyn aivyx_core::TurnPlanner>
         };
-        // Chapter K (K.4.2) — the shared pre-call dollar gate. Built once and
-        // attached to the daemon's agent so every interactive / team turn is
-        // checked against the operator's `[budget] per_day_usd` cap before any
-        // model call. `None` when no day cap is set, so an ungated daemon
-        // keeps today's behavior byte-for-byte.
-        let daemon_budget_gate: Option<Arc<dyn aivyx_core::BudgetGate>> =
-            aivyx_channel::budget_gate::ChannelBudgetGate::new_gate(
-                config_budget.clone(),
-                Arc::clone(&persistent_audit_for_query),
-                aivyx_cost::Pricing::with_overrides(config_pricing.clone()),
-                max_reply_tokens,
-            );
-
-        // Chapter Throttle (TH.3) — the shared per-tool-call rate gate, attached
-        // to the daemon's agent so every interactive / team turn's tool calls are
-        // bounded by the operator's `[rate_limit]` caps. `None` when uncapped, so
-        // an unconfigured daemon keeps today's behavior byte-for-byte.
-        let daemon_rate_gate = rate_gate.clone();
-
         // Chapter L (L.5) — the daemon's team-mission service: the registry
         // over KeyDomain::TeamMissions (reloaded on startup so paused missions
         // resume across a restart) plus the run deps (provider/model/audit/the
@@ -11937,7 +11868,6 @@ async fn run_async(
                 // notify. Same domain the schedule tools/TriggerDispatch
                 // already use (see `set_schedule_store` above).
                 schedule_store: Some(storage.domain(KeyDomain::Schedules)),
-                checkpointer: checkpointer.clone(),
                 // Task 6 — reuse the daemon's own shared kvcache pool/store
                 // (Task 5), not a second probe: every specialist sub-turn a
                 // team mission runs shares the exact same `KvSlotPool` the
@@ -11948,13 +11878,8 @@ async fn run_async(
                 // every specialist sub-turn a team mission runs also gets
                 // `with_broker_slot_hint()` called on its own planner.
                 broker_slot_hint_mode,
-                injection_scan_enabled,
-                limits: agent_limits.clone(),
-                injection_scan_exempt: injection_scan_exempt.clone(),
-                // Task 4 fix round 1 — same `[access] confirm_destructive`
-                // posture as every other agent construction path in this
-                // function.
-                confirm_integration_writes,
+                rules: agent_rules.clone(),
+                context_window: Some(planner_context_window.clone()),
                 // Supervised batching — headless missions park
                 // needs-approval calls in `supervised` areas.
                 step_parker: step_parker.clone(),
@@ -11987,44 +11912,21 @@ async fn run_async(
             Some(service)
         };
 
-        // The daemon serves the Studio + persistent chat, so it gets the same
-        // per-turn `[agent]` knobs as the REPL/voice paths: the wall-clock
-        // deadline (`turn_timeout_secs`) and the small-cycle breaker
-        // (`cycle_detection`). These were previously applied only in
-        // `build_agent_stack` (REPL/voice), so the daemon always ran the 120s
-        // default and no cycle breaker — closed here.
-        let role_budget_gate = daemon_budget_gate.clone();
-        let daemon_agent =
-            ConcreteAgent::new(AgentId::new(), capabilities, tools, audit, planner_factory)
-                .with_secrets(Some(Arc::clone(&user_secrets)))
-                .with_citations(Some(Arc::clone(&citation_log)))
-                .with_playbooks(Some(Arc::clone(&playbook_host)))
-                // Playbooks (A28) — the operator's conversation's calls,
-                // for `aivyx-pa playbook freeze`.
-                .with_call_log(Some(Arc::clone(&playbook_call_log)))
-                .with_tool_allowlist(daemon_tool_allowlist.clone())
-                .with_memory_topic_prefix(memory_topic_prefix)
-                .with_budget_gate(daemon_budget_gate)
-                .with_rate_gate(daemon_rate_gate)
-                .with_checkpointer(checkpointer.clone())
-                // Task 4 fix round 1 — same `[access] confirm_destructive`
-                // posture as the tool-level gate wired into fs.write/
-                // fs.delete/git.commit above; without this the agent-level
-                // confirm-destructive gate in `run_tool_call` (D1) never
-                // fires for the daemon-run agent (every frontend: Local,
-                // Telegram, Web, ... talks to this one agent).
-                .with_confirm_integration_writes(confirm_integration_writes);
-        // Model routing Part 3b — sensitive tools and channels taint the
-        // conversation. The one choke point every frontend's turn crosses.
-        let daemon_agent = match &taint_sink {
-            Some(sink) => daemon_agent
-                .with_taint(
-                    Arc::clone(sink),
-                    config_routing_sensitive.tool_prefixes.clone(),
-                )
-                .with_sensitive_channels(config_routing_sensitive.channels.clone()),
-            None => daemon_agent,
-        };
+        let trigger_rules = agent_rules.clone();
+        let daemon_agent = ConcreteAgent::governed(
+            agent_rules,
+            aivyx_core::RoleScope {
+                tool_allowlist: daemon_tool_allowlist.clone(),
+                memory_topic_prefix,
+            },
+            capabilities,
+            tools,
+            audit,
+            planner_factory,
+        )
+        // Playbooks (A28) — the operator's conversation's calls,
+        // for `aivyx-pa playbook freeze`.
+        .with_call_log(Some(Arc::clone(&playbook_call_log)));
         // Model routing Part 3b (A16) — arm the daemon agent over the same
         // guard `routing_access.escalation_guard` reads from (see the
         // `escalation_arming` build site above).
@@ -12032,14 +11934,6 @@ async fn run_async(
             Some(arming) => daemon_agent.with_escalation_arming(Arc::clone(arming)),
             None => daemon_agent,
         };
-        let daemon_agent = aivyx_core::TurnSafety::interactive(
-            turn_timeout_secs,
-            cycle_detection,
-            injection_scan_enabled,
-            injection_scan_exempt.clone(),
-        )
-        .with_confirm_all_areas(confirm_all_areas.clone())
-        .apply(daemon_agent);
         let agent: Arc<dyn Agent> = Arc::new(daemon_agent);
 
         // A20 — the work board. Its role runs take the trigger dispatch's
@@ -12519,9 +12413,8 @@ async fn run_async(
                 Arc::new(move |role: &str| {
                     // A run of its own, unlike a role.switch child: the
                     // budget applies to it directly.
-                    role_agent(role).map(|agent| {
-                        Arc::new(agent.with_budget_gate(role_budget_gate.clone())) as Arc<dyn Agent>
-                    })
+                    role_agent(role, trigger_rules.clone())
+                        .map(|agent| Arc::new(agent) as Arc<dyn Agent>)
                 }),
             )),
             webhook_port: config_webhook_port,
@@ -12685,6 +12578,19 @@ async fn run_async(
     // `trust_tier().default_ceiling()` on every turn. LocalChannel
     // reports `Trusted` and the intersection is a no-op; TelegramChannel
     // reports `SemiTrusted` and `shell.exec` would be stripped.
+    // For whichever chat app answers in this process.
+    let chat = aivyx_core::ChatConfig {
+        model: model.clone(),
+        system_prompt: system_prompt.clone(),
+        max_tokens: max_reply_tokens,
+        capabilities: capabilities.clone(),
+        tools: Arc::clone(&tools),
+        role: aivyx_core::RoleScope {
+            tool_allowlist: tool_allowlist.clone(),
+            memory_topic_prefix: memory_topic_prefix.clone(),
+        },
+        rules: agent_rules.clone(),
+    };
     match channel_kind {
         ChannelKind::Local => {
             // Phase 18 Task 3: try daemon-backed REPL first, fall back
@@ -12841,8 +12747,8 @@ async fn run_async(
                     verified_event_count,
                     active_role_name,
                 )),
-                tool_allowlist,
-                memory_topic_prefix,
+                role: aivyx_core::RoleScope { tool_allowlist, memory_topic_prefix },
+                rules: agent_rules,
                 role_overrides: Some(shared_role_overrides),
                 prompt_refresher: Some(prompt_refresher),
                 context_window_tokens: Some(planner_context_window.clone()),
@@ -12857,33 +12763,7 @@ async fn run_async(
                 // the same refiner slot through the combined
                 // `system_prompt_refiner` constructed above.
                 system_prompt_refiner: system_prompt_refiner.clone(),
-                // Chapter Bridle (BR.4) — operator override for the
-                // Per-turn safety knobs from `[agent]` (deadline + cycle
-                // breaker + injection-scan posture), applied uniformly in
-                // `build_agent_stack`.
-                turn_safety: aivyx_core::TurnSafety::interactive(
-                    turn_timeout_secs,
-                    cycle_detection,
-                    injection_scan_enabled,
-                    injection_scan_exempt.clone(),
-                )
-                .with_confirm_all_areas(confirm_all_areas.clone()),
-                // Task 4 fix round 1 — same `[access] confirm_destructive`
-                // posture as the tool-level fs.write/fs.delete/git.commit
-                // gate wired above from this same `confirm_destructive`
-                // local.
-                confirm_integration_writes,
                 conversation_history_turns,
-                // Chapter K / Throttle — the same [budget] day cap and [rate_limit]
-                // caps the daemon and voice apply; in-process chat used to skip them.
-                budget_gate: aivyx_channel::budget_gate::ChannelBudgetGate::new_gate(
-                    config_budget.clone(),
-                    Arc::clone(&persistent_audit_for_query),
-                    aivyx_cost::Pricing::with_overrides(config_pricing.clone()),
-                    max_reply_tokens,
-                ),
-                rate_gate: rate_gate.clone(),
-                operator: operator_stores.clone(),
             };
 
             let stdin = io::stdin();
@@ -12891,7 +12771,6 @@ async fn run_async(
             run_session(
                 provider,
                 audit,
-                checkpointer.clone(),
                 routed.clone(),
                 session_config,
                 channel,
@@ -12933,43 +12812,13 @@ async fn run_async(
                 verified_event_count,
             );
 
-            let telegram_config = TelegramSessionConfig {
-                model,
-                system_prompt,
-                max_tokens: max_reply_tokens,
-                capabilities,
-                tools,
-                storage,
-                tool_allowlist,
-                memory_topic_prefix,
-                turn_timeout_secs,
-                cycle_detection,
-                injection_scan_enabled,
-                injection_scan_exempt,
-                confirm_all_areas: confirm_all_areas.clone(),
-                // Task 4 security-audit fix round 3 — same [access]
-                // confirm_destructive posture as every other agent
-                // construction path in this function.
-                confirm_integration_writes,
-                // Chapter K / Throttle — the same [budget] day cap and [rate_limit]
-                // caps the daemon and voice apply; in-process chat used to skip them.
-                budget_gate: aivyx_channel::budget_gate::ChannelBudgetGate::new_gate(
-                    config_budget.clone(),
-                    Arc::clone(&persistent_audit_for_query),
-                    aivyx_cost::Pricing::with_overrides(config_pricing.clone()),
-                    max_reply_tokens,
-                ),
-                rate_gate: rate_gate.clone(),
-                operator: operator_stores.clone(),
-            };
             run_telegram_multi_session(
                 "aivyx-telegram",
                 token_str,
                 chat_filter,
-                telegram_config,
+                chat,
                 provider,
                 audit,
-                checkpointer.clone(),
                 shutdown,
             )
             .await
@@ -13008,43 +12857,13 @@ async fn run_async(
                 verified_event_count,
             );
 
-            let discord_config = aivyx_discord::DiscordSessionConfig {
-                model,
-                system_prompt,
-                max_tokens: max_reply_tokens,
-                capabilities,
-                tools,
-                storage,
-                tool_allowlist,
-                memory_topic_prefix,
-                turn_timeout_secs,
-                cycle_detection,
-                injection_scan_enabled,
-                injection_scan_exempt,
-                confirm_all_areas: confirm_all_areas.clone(),
-                // Task 4 security-audit fix round 3 — same [access]
-                // confirm_destructive posture as every other agent
-                // construction path in this function.
-                confirm_integration_writes,
-                // Chapter K / Throttle — the same [budget] day cap and [rate_limit]
-                // caps the daemon and voice apply; in-process chat used to skip them.
-                budget_gate: aivyx_channel::budget_gate::ChannelBudgetGate::new_gate(
-                    config_budget.clone(),
-                    Arc::clone(&persistent_audit_for_query),
-                    aivyx_cost::Pricing::with_overrides(config_pricing.clone()),
-                    max_reply_tokens,
-                ),
-                rate_gate: rate_gate.clone(),
-                operator: operator_stores.clone(),
-            };
             aivyx_discord::run_discord_session(
                 "aivyx-discord",
                 token_str,
                 channel_filter,
-                discord_config,
+                chat,
                 provider,
                 audit,
-                checkpointer.clone(),
                 shutdown,
             )
             .await
@@ -13061,32 +12880,8 @@ async fn run_async(
                 env!("CARGO_PKG_VERSION"),
                 mc.room_filter
             );
-            let matrix_config = aivyx_matrix::MatrixSessionConfig {
-                model,
-                system_prompt,
-                max_tokens: max_reply_tokens,
-                capabilities,
-                tools,
-                storage,
-                tool_allowlist,
-                memory_topic_prefix,
-                turn_timeout_secs,
-                cycle_detection,
-                injection_scan_enabled,
-                injection_scan_exempt,
-                confirm_all_areas: confirm_all_areas.clone(),
-                confirm_integration_writes,
-                budget_gate: aivyx_channel::budget_gate::ChannelBudgetGate::new_gate(
-                    config_budget.clone(),
-                    Arc::clone(&persistent_audit_for_query),
-                    aivyx_cost::Pricing::with_overrides(config_pricing.clone()),
-                    max_reply_tokens,
-                ),
-                rate_gate: rate_gate.clone(),
-                operator: operator_stores.clone(),
-            };
             aivyx_matrix::run_matrix_session_with_transport(
-                transport, policy, matrix_config, provider, audit, checkpointer.clone(), shutdown,
+                transport, policy, chat, provider, audit, shutdown,
             )
             .await
             .map(|_| ())
@@ -13109,32 +12904,8 @@ async fn run_async(
                 env!("CARGO_PKG_VERSION"),
                 sc.account
             );
-            let signal_config = aivyx_signal::SignalSessionConfig {
-                model,
-                system_prompt,
-                max_tokens: max_reply_tokens,
-                capabilities,
-                tools,
-                storage,
-                tool_allowlist,
-                memory_topic_prefix,
-                turn_timeout_secs,
-                cycle_detection,
-                injection_scan_enabled,
-                injection_scan_exempt,
-                confirm_all_areas: confirm_all_areas.clone(),
-                confirm_integration_writes,
-                budget_gate: aivyx_channel::budget_gate::ChannelBudgetGate::new_gate(
-                    config_budget.clone(),
-                    Arc::clone(&persistent_audit_for_query),
-                    aivyx_cost::Pricing::with_overrides(config_pricing.clone()),
-                    max_reply_tokens,
-                ),
-                rate_gate: rate_gate.clone(),
-                operator: operator_stores.clone(),
-            };
             aivyx_signal::run_signal_session_with_transport(
-                &transport, &policy, &state_dir, signal_config, provider, audit, checkpointer.clone(), shutdown,
+                &transport, &policy, &state_dir, chat, provider, audit, shutdown,
             )
             .await
             .map(|_| ())
@@ -13149,32 +12920,8 @@ async fn run_async(
                 "aivyx-pa {} — answering email to {channel_address} (in-process)",
                 env!("CARGO_PKG_VERSION")
             );
-            let proton_config = aivyx_proton::ProtonSessionConfig {
-                model,
-                system_prompt,
-                max_tokens: max_reply_tokens,
-                capabilities,
-                tools,
-                storage,
-                tool_allowlist,
-                memory_topic_prefix,
-                turn_timeout_secs,
-                cycle_detection,
-                injection_scan_enabled,
-                injection_scan_exempt,
-                confirm_all_areas: confirm_all_areas.clone(),
-                confirm_integration_writes,
-                budget_gate: aivyx_channel::budget_gate::ChannelBudgetGate::new_gate(
-                    config_budget.clone(),
-                    Arc::clone(&persistent_audit_for_query),
-                    aivyx_cost::Pricing::with_overrides(config_pricing.clone()),
-                    max_reply_tokens,
-                ),
-                rate_gate: rate_gate.clone(),
-                operator: operator_stores.clone(),
-            };
             aivyx_proton::run_proton_session_with_transport(
-                &transport, &policy, &state_dir, proton_config, provider, audit, checkpointer.clone(), shutdown,
+                &transport, &policy, &state_dir, chat, provider, audit, shutdown,
             )
             .await
             .map(|_| ())
@@ -13229,45 +12976,15 @@ async fn run_async(
                 verified_event_count,
             );
 
-            let slack_config = aivyx_slack::SlackSessionConfig {
-                model,
-                system_prompt,
-                max_tokens: max_reply_tokens,
-                capabilities,
-                tools,
-                storage,
-                tool_allowlist,
-                memory_topic_prefix,
-                turn_timeout_secs,
-                cycle_detection,
-                injection_scan_enabled,
-                injection_scan_exempt,
-                confirm_all_areas: confirm_all_areas.clone(),
-                // Task 4 security-audit fix round 3 — same [access]
-                // confirm_destructive posture as every other agent
-                // construction path in this function.
-                confirm_integration_writes,
-                // Chapter K / Throttle — the same [budget] day cap and [rate_limit]
-                // caps the daemon and voice apply; in-process chat used to skip them.
-                budget_gate: aivyx_channel::budget_gate::ChannelBudgetGate::new_gate(
-                    config_budget.clone(),
-                    Arc::clone(&persistent_audit_for_query),
-                    aivyx_cost::Pricing::with_overrides(config_pricing.clone()),
-                    max_reply_tokens,
-                ),
-                rate_gate: rate_gate.clone(),
-                operator: operator_stores.clone(),
-            };
             aivyx_slack::run_slack_session(
                 "aivyx-slack",
                 bot_token_str,
                 app_token_str,
                 team_filter,
                 channel_filter,
-                slack_config,
+                chat,
                 provider,
                 audit,
-                checkpointer.clone(),
                 shutdown,
             )
             .await
@@ -13347,8 +13064,8 @@ async fn run_async(
                     max_tokens: max_reply_tokens,
                     capabilities,
                     tools,
-                    tool_allowlist,
-                    memory_topic_prefix,
+                    role: aivyx_core::RoleScope { tool_allowlist, memory_topic_prefix },
+                    rules: agent_rules,
                     role_overrides: Some(shared_role_overrides.clone()),
                     prompt_refresher: Some(prompt_refresher),
                     context_window_tokens: Some(planner_context_window.clone()),
@@ -13357,36 +13074,7 @@ async fn run_async(
                     ))),
                     context_provider: turn_context.clone(),
                     system_prompt_refiner: system_prompt_refiner.clone(),
-                    // Chapter K (K.4.2) — the voice channel writes to the same
-                    // persistent HMAC chain as every other turn, so it gets the
-                    // same pre-call dollar gate over the operator's
-                    // `[budget] per_day_usd` cap. `None` when no cap is set.
-                    budget_gate: aivyx_channel::budget_gate::ChannelBudgetGate::new_gate(
-                        config_budget.clone(),
-                        Arc::clone(&persistent_audit_for_query),
-                        aivyx_cost::Pricing::with_overrides(config_pricing.clone()),
-                        max_reply_tokens,
-                    ),
-                    // Chapter Throttle (TH.3) — voice tool calls are bounded by
-                    // the same `[rate_limit]` caps as every other turn.
-                    rate_gate: rate_gate.clone(),
-                    // Same per-turn safety knobs as the Local path (deadline +
-                    // cycle breaker + injection-scan posture), applied
-                    // uniformly in `build_agent_stack`.
-                    turn_safety: aivyx_core::TurnSafety::interactive(
-                        turn_timeout_secs,
-                        cycle_detection,
-                        injection_scan_enabled,
-                        injection_scan_exempt.clone(),
-                    )
-                    .with_confirm_all_areas(confirm_all_areas.clone()),
-                    checkpointer: checkpointer.clone(),
-                    // Task 4 fix round 1 — same `[access] confirm_destructive`
-                    // posture as the Local arm and the tool-level
-                    // fs.write/fs.delete/git.commit gate.
-                    confirm_integration_writes,
                     conversation_seeder: None,
-                    operator: operator_stores.clone(),
                 };
                 let agent = aivyx_channel::build_agent_stack(
                     Arc::clone(&provider),

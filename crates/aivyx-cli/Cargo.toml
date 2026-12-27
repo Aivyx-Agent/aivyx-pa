@@ -186,6 +186,7 @@ aivyx-ipc = { path = "../aivyx-ipc" }
 libc = { workspace = true }
 
 [dev-dependencies]
+aivyx-core = { path = "../aivyx-core", features = ["test-support"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt", "net", "io-util", "time", "test-util"] }
 serde_json = { workspace = true }

@@ -298,7 +298,7 @@ mod tests {
     #[tokio::test]
     async fn writes_a_readable_workbook_with_headers() {
         let root = scratch_root();
-        let sandbox = ReaderSandbox::new(&root).unwrap();
+        let sandbox = ReaderSandbox::new(&root, aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).unwrap();
         let tool = DataXlsxWriteTool::new(sandbox.clone());
         let (agent_id, session_id, turn_id) = ctx_parts();
         let channel = NoopChannel;
@@ -341,7 +341,7 @@ mod tests {
     async fn refuses_to_overwrite_without_the_flag() {
         let root = scratch_root();
         std::fs::write(root.join("existing.xlsx"), b"not a real workbook").unwrap();
-        let sandbox = ReaderSandbox::new(&root).unwrap();
+        let sandbox = ReaderSandbox::new(&root, aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).unwrap();
         let tool = DataXlsxWriteTool::new(sandbox);
         let (agent_id, session_id, turn_id) = ctx_parts();
         let channel = NoopChannel;
@@ -365,7 +365,7 @@ mod tests {
     #[tokio::test]
     async fn refuses_to_write_under_dotgit() {
         let root = scratch_root();
-        let sandbox = ReaderSandbox::new(&root).unwrap();
+        let sandbox = ReaderSandbox::new(&root, aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).unwrap();
         let tool = DataXlsxWriteTool::new(sandbox);
         let (agent_id, session_id, turn_id) = ctx_parts();
         let channel = NoopChannel;
@@ -399,7 +399,7 @@ mod tests {
         let root = scratch_root();
         std::fs::create_dir_all(root.join(".git")).unwrap();
         symlink(root.join(".git"), root.join("link")).expect("can create alias symlink");
-        let sandbox = ReaderSandbox::new(&root).unwrap();
+        let sandbox = ReaderSandbox::new(&root, aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).unwrap();
         let tool = DataXlsxWriteTool::new(sandbox);
         let (agent_id, session_id, turn_id) = ctx_parts();
         let channel = NoopChannel;
@@ -429,7 +429,7 @@ mod tests {
     #[test]
     fn tool_metadata_is_sound() {
         let dir = std::env::temp_dir();
-        let sb = ReaderSandbox::new(&dir).unwrap();
+        let sb = ReaderSandbox::new(&dir, aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).unwrap();
         let tool = DataXlsxWriteTool::new(sb);
         assert_eq!(tool.name(), "data.xlsx.write");
         assert!(!tool.description().is_empty());
@@ -443,7 +443,7 @@ mod tests {
     #[test]
     fn data_xlsx_write_mutates_fs_root() {
         let dir = std::env::temp_dir();
-        let sb = ReaderSandbox::new(&dir).unwrap();
+        let sb = ReaderSandbox::new(&dir, aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).unwrap();
         let tool = DataXlsxWriteTool::new(sb);
         assert!(tool.mutates_fs_root());
     }

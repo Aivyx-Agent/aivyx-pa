@@ -27,14 +27,8 @@
 //!
 //! Same as the local path:
 //!
-//! - Builds the `ConcreteAgent` from [`TelegramSessionConfig`] —
-//!   the Telegram-flavored analogue of `aivyx_channel::SessionConfig`.
-//!   Why a separate type: `aivyx-telegram` cannot depend on
-//!   `aivyx-channel` without creating a package cycle (the `aivyx-pa`
-//!   binary lives in `aivyx-channel` and will import the Telegram
-//!   entry point). See [`TelegramSessionConfig`] for the exact
-//!   shape; the binary converts its `SessionConfig` fields over
-//!   field-by-field at the call site.
+//! - Builds the `ConcreteAgent` from [`ChatConfig`] —
+//!   which every chat app shares.
 //! - Rotates the channel's cancellation token per turn (Phase 3
 //!   monotonic-token fix: a cancelled turn must not poison turn N+1).
 //! - Runs `agent.turn(message, &channel).await` for each inbound
@@ -48,9 +42,6 @@
 //!   process; the analogous "per-chat session marker" would need a
 //!   different schema (one row per chat_id) and a new key convention.
 //!   Phase 8 defers that work — see PHASE_8.md Task 4 ship record.
-//!   The `storage` field on `TelegramSessionConfig` is still carried
-//!   through, so a future refinement can wire markers without
-//!   changing the call-site shape.
 //! - **No banner.** Telegram bots don't have a "session start"
 //!   affordance the way a terminal REPL does; the first user message
 //!   is the banner. A startup-ping message could be a Task 7 smoke-
@@ -93,74 +84,13 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use aivyx_capability::CapabilitySet;
 use aivyx_core::{
-    planner::ToolRegistry, Agent,
-    AuditHook, CancellationToken, ChannelContext, LlmPlannerConfig, Message,
+    Agent, AuditHook, CancellationToken, ChannelContext, ChatConfig, Message,
 };
 use aivyx_llm::LlmProvider;
-use aivyx_storage::Storage;
 
 use crate::telegram_channel::TelegramChannel;
 use crate::transport::{IncomingMessage, ReqwestTransport, TelegramTransport, TransportError};
-
-/// Per-session knobs for the Telegram loop. Analogue of
-/// [`aivyx_channel::SessionConfig`], minus the local-only `prompt`
-/// and `banner` fields. Kept as a separate type (rather than an
-/// import) to avoid a package-level cycle between `aivyx-telegram`
-/// and `aivyx-channel` — see the `Cargo.toml` comment for details.
-///
-/// Field semantics are identical to the corresponding fields on
-/// `SessionConfig`. A future refactor that extracts the shared shape
-/// into a third crate would collapse both into one type without
-/// touching any call sites.
-#[derive(Clone)]
-pub struct TelegramSessionConfig {
-    pub model: String,
-    pub system_prompt: String,
-    pub max_tokens: u32,
-    pub capabilities: CapabilitySet,
-    pub tools: Arc<ToolRegistry>,
-    pub storage: Arc<dyn Storage>,
-    /// Phase 11 Task 4 — role-derived tool allowlist. See
-    /// `aivyx_channel::SessionConfig::tool_allowlist` for semantics.
-    /// `None` preserves legacy behavior (allow every registered tool).
-    pub tool_allowlist: Option<std::collections::BTreeSet<String>>,
-    /// Phase 11 Task 4 — role-derived memory-topic prefix. See
-    /// `aivyx_channel::SessionConfig::memory_topic_prefix` for
-    /// semantics. `None` preserves legacy behavior.
-    pub memory_topic_prefix: Option<String>,
-    /// Chapter Bridle (BR.4) — `[agent] turn_timeout_secs` override.
-    /// Threaded into `TurnSafety::interactive(...)` at each construction
-    /// site below, matching `daemon_agent`/`child_agent`. `None` preserves
-    /// the turn loop's built-in default deadline.
-    pub turn_timeout_secs: Option<u64>,
-    /// `[agent] cycle_detection` — arm the small-cycle breaker. Threaded
-    /// into `TurnSafety::interactive(...)` alongside `turn_timeout_secs`.
-    pub cycle_detection: Option<bool>,
-    /// `[agent] injection_scan_enabled` — Chapter Picket's active-scan
-    /// on/off. See `aivyx_core::TurnSafety` for the full contract.
-    pub injection_scan_enabled: bool,
-    /// Task 4 security-audit fix round 3 — `[access] confirm_destructive`.
-    /// Threaded into `ConcreteAgent::with_confirm_integration_writes(...)` at each
-    /// construction site below, same pattern as `injection_scan_enabled`.
-    /// `false` preserves pre-fix behavior byte-for-byte.
-    pub confirm_integration_writes: bool,
-    /// Chapter K / Throttle — the operator's `[budget]` day cap and
-    /// `[rate_limit]` caps, as every other channel applies them. `None` =
-    /// ungated.
-    pub budget_gate: Option<std::sync::Arc<dyn aivyx_core::BudgetGate>>,
-    pub rate_gate: Option<std::sync::Arc<dyn aivyx_core::RateGate>>,
-    /// The operator's secrets, field notes and playbooks, as in the daemon.
-    pub operator: aivyx_core::OperatorStores,
-    /// `[agent] injection_scan_exempt` — per-tool-name exemption list for
-    /// the active scan. See `aivyx_core::TurnSafety` for the full contract.
-    pub injection_scan_exempt: std::collections::BTreeSet<String>,
-    /// Areas at `manual` autonomy (global or `[[autonomy.override]]`): every change in
-    /// them asks the operator first. Without this the in-process fallback ran
-    /// `manual` as `assisted` (audit P7).
-    pub confirm_all_areas: aivyx_core::ConfirmAllAreas,
-}
 
 /// How long to hold each `getUpdates` request open (seconds).
 ///
@@ -251,7 +181,7 @@ enum ScanResult {
 /// Mention forms like `/cancel@MyBotName` are a Phase 9+ refinement —
 /// they require reading the bot's `getMe` username, which this seam
 /// doesn't carry. A future task can thread the username through
-/// `TelegramSessionConfig` if the simpler form proves insufficient.
+/// `ChatConfig` if the simpler form proves insufficient.
 ///
 /// **Non-target-chat messages.** A scan batch can return messages
 /// for *any* chat this bot is in (Bot API behavior). Anything that
@@ -385,7 +315,7 @@ pub async fn run_telegram_session(
     channel_name: impl Into<String>,
     token: &str,
     chat_id: i64,
-    config: TelegramSessionConfig,
+    config: ChatConfig,
     provider: Arc<dyn LlmProvider>,
     audit: Arc<dyn AuditHook>,
     shutdown: CancellationToken,
@@ -429,7 +359,7 @@ pub async fn run_telegram_session(
 /// this function, called from within the crate's own `tests` module.
 pub(crate) async fn run_telegram_session_with_transport<T>(
     channel: Arc<TelegramChannel<T>>,
-    config: TelegramSessionConfig,
+    config: ChatConfig,
     provider: Arc<dyn LlmProvider>,
     audit: Arc<dyn AuditHook>,
     long_poll_timeout_secs: u32,
@@ -444,31 +374,7 @@ where
     // step with the local path means a planner-state bug that shows
     // up locally also shows up through Telegram (and vice versa),
     // which is the invariant we want.
-    let registry = config.tools;
-    let _storage = config.storage; // Kept alive; not used for markers this phase.
-
-    let planner_config = LlmPlannerConfig::new(config.model)
-        .with_system_prompt(config.system_prompt)
-        .with_max_tokens(config.max_tokens)
-        .with_tool_allowlist(config.tool_allowlist.clone());
-    let agent = config.operator.agent(config.capabilities, registry, audit, provider, planner_config)
-    .with_tool_allowlist(config.tool_allowlist)
-    .with_memory_topic_prefix(config.memory_topic_prefix)
-    // Task 4 security-audit fix round 3 — same [access] confirm_destructive
-    // posture as every other agent construction path.
-    .with_confirm_integration_writes(config.confirm_integration_writes)
-    .with_budget_gate(config.budget_gate)
-    .with_rate_gate(config.rate_gate);
-    // Route through the shared per-turn-safety choke point with the
-    // operator's configured values.
-    let agent = aivyx_core::TurnSafety::interactive(
-        config.turn_timeout_secs,
-        config.cycle_detection,
-        config.injection_scan_enabled,
-        config.injection_scan_exempt,
-    )
-    .with_confirm_all_areas(config.confirm_all_areas.clone())
-    .apply(agent);
+    let agent = config.agent(audit, provider);
 
     // ---- Long-poll loop ----------------------------------------------
     //
@@ -799,42 +705,16 @@ const CHAT_MAILBOX_CAPACITY: usize = 32;
 /// becomes a prompt.
 pub(crate) async fn run_telegram_session_with_mailbox<T>(
     channel: Arc<TelegramChannel<T>>,
-    config: TelegramSessionConfig,
+    config: ChatConfig,
     provider: Arc<dyn LlmProvider>,
     audit: Arc<dyn AuditHook>,
-    checkpointer: Option<Arc<aivyx_core::GitCheckpointer>>,
     mut mailbox: mpsc::Receiver<IncomingMessage>,
     shutdown: CancellationToken,
 ) -> Result<TelegramSessionReport, String>
 where
     T: TelegramTransport + 'static,
 {
-    let registry = config.tools;
-    let _storage = config.storage;
-
-    let planner_config = LlmPlannerConfig::new(config.model)
-        .with_system_prompt(config.system_prompt)
-        .with_max_tokens(config.max_tokens)
-        .with_tool_allowlist(config.tool_allowlist.clone());
-    let agent = config.operator.agent(config.capabilities, registry, audit, provider, planner_config)
-    .with_tool_allowlist(config.tool_allowlist)
-    .with_memory_topic_prefix(config.memory_topic_prefix)
-    .with_checkpointer(checkpointer)
-    // Task 4 security-audit fix round 3 — same [access] confirm_destructive
-    // posture as every other agent construction path.
-    .with_confirm_integration_writes(config.confirm_integration_writes)
-    .with_budget_gate(config.budget_gate)
-    .with_rate_gate(config.rate_gate);
-    // Route through the shared per-turn-safety choke point with the
-    // operator's configured values.
-    let agent = aivyx_core::TurnSafety::interactive(
-        config.turn_timeout_secs,
-        config.cycle_detection,
-        config.injection_scan_enabled,
-        config.injection_scan_exempt,
-    )
-    .with_confirm_all_areas(config.confirm_all_areas.clone())
-    .apply(agent);
+    let agent = config.agent(audit, provider);
 
     let mut turns_run: usize = 0;
     let mut pending: VecDeque<IncomingMessage> = VecDeque::new();
@@ -982,7 +862,7 @@ where
 ///   the outer multiplexer drop inbound messages for any chat other
 ///   than `chat_id` (matching Phase 8 single-chat semantics). `None`
 ///   accepts all chats this bot is in.
-/// - `config` — template [`TelegramSessionConfig`] cloned per inner
+/// - `config` — template [`ChatConfig`] cloned per inner
 ///   task at spawn time. All heavy fields are `Arc`'d, so each clone
 ///   is a handful of refcount bumps.
 /// - `provider` / `audit` — shared across all inner tasks. The audit
@@ -997,10 +877,9 @@ pub async fn run_telegram_multi_session(
     channel_name: impl Into<String> + Clone,
     token: &str,
     chat_filter: Option<i64>,
-    config: TelegramSessionConfig,
+    config: ChatConfig,
     provider: Arc<dyn LlmProvider>,
     audit: Arc<dyn AuditHook>,
-    checkpointer: Option<Arc<aivyx_core::GitCheckpointer>>,
     shutdown: CancellationToken,
 ) -> Result<TelegramMultiSessionReport, String> {
     let transport = Arc::new(ReqwestTransport::new(token));
@@ -1011,7 +890,6 @@ pub async fn run_telegram_multi_session(
         config,
         provider,
         audit,
-        checkpointer,
         LONG_POLL_TIMEOUT_SECS,
         shutdown,
     )
@@ -1042,10 +920,9 @@ pub(crate) async fn run_telegram_multi_session_with_transport<T>(
     channel_name: impl Into<String> + Clone,
     transport: Arc<T>,
     chat_filter: Option<i64>,
-    config: TelegramSessionConfig,
+    config: ChatConfig,
     provider: Arc<dyn LlmProvider>,
     audit: Arc<dyn AuditHook>,
-    checkpointer: Option<Arc<aivyx_core::GitCheckpointer>>,
     long_poll_timeout_secs: u32,
     shutdown: CancellationToken,
 ) -> Result<TelegramMultiSessionReport, String>
@@ -1125,7 +1002,6 @@ where
                 let config_clone = config.clone();
                 let provider_clone = Arc::clone(&provider);
                 let audit_clone = Arc::clone(&audit);
-                let checkpointer_clone = checkpointer.clone();
                 let shutdown_clone = shutdown.clone();
                 let handle = tokio::spawn(async move {
                     run_telegram_session_with_mailbox(
@@ -1133,7 +1009,6 @@ where
                         config_clone,
                         provider_clone,
                         audit_clone,
-                        checkpointer_clone,
                         rx,
                         shutdown_clone,
                     )

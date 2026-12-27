@@ -37,7 +37,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    let tool = match FsReadToolConfig::new(&sandbox_root).build() {
+    let tool = match FsReadToolConfig::new(&sandbox_root, aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).build() {
         Ok(t) => t,
         Err(e) => {
             eprintln!(

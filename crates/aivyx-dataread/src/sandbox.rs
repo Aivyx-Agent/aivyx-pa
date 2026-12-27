@@ -120,7 +120,10 @@ impl ReaderSandbox {
     /// Canonicalize `root` and return a ready sandbox. Fails if the
     /// root doesn't exist or isn't a directory — a configuration error
     /// the caller must see at startup, not at tool-call time.
-    pub fn new(root: impl Into<PathBuf>) -> Result<Self, AivyxError> {
+    pub fn new(
+        root: impl Into<PathBuf>,
+        sensitive: Arc<aivyx_core::sensitive_paths::SensitivePolicy>,
+    ) -> Result<Self, AivyxError> {
         let root = root.into();
         let canonical = std::fs::canonicalize(&root).map_err(|e| {
             AivyxError::Config(format!(
@@ -134,9 +137,7 @@ impl ReaderSandbox {
         }
         Ok(Self {
             root: Arc::from(canonical),
-            sensitive: Arc::new(
-                aivyx_core::sensitive_paths::SensitivePolicy::disabled(),
-            ),
+            sensitive,
             confirm_destructive: false,
         })
     }
@@ -145,16 +146,6 @@ impl ReaderSandbox {
     /// the operator's approval (the agent sets `confirmed` once given).
     pub fn with_confirm_destructive(mut self, on: bool) -> Self {
         self.confirm_destructive = on;
-        self
-    }
-
-    /// Chapter Ward — install the sensitive-path read guard so the data
-    /// readers refuse the same secret set `fs.read` does.
-    pub fn with_sensitive_policy(
-        mut self,
-        policy: Arc<aivyx_core::sensitive_paths::SensitivePolicy>,
-    ) -> Self {
-        self.sensitive = policy;
         self
     }
 
@@ -471,14 +462,14 @@ mod tests {
 
     #[test]
     fn new_rejects_missing_root() {
-        assert!(ReaderSandbox::new("/no/such/dir/aivyx-xyz").is_err());
+        assert!(ReaderSandbox::new("/no/such/dir/aivyx-xyz", aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).is_err());
     }
 
     #[test]
     fn scope_for_derives_fs_read() {
         let root = scratch_root();
         std::fs::write(root.join("a.csv"), b"x").unwrap();
-        let sb = ReaderSandbox::new(&root).unwrap();
+        let sb = ReaderSandbox::new(&root, aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).unwrap();
         let scope = sb.scope_for(&json!({"path": "a.csv"}));
         assert_eq!(scope.base(), "fs.read");
     }
@@ -486,7 +477,7 @@ mod tests {
     #[test]
     fn escape_is_denied_lexically() {
         let root = scratch_root();
-        let sb = ReaderSandbox::new(&root).unwrap();
+        let sb = ReaderSandbox::new(&root, aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).unwrap();
         // `../` past the root resolves to a deny scope.
         let scope = sb.scope_for(&json!({"path": "../../../etc/passwd"}));
         assert!(scope.qualifier().unwrap_or_default().contains("__deny__"));
@@ -501,7 +492,7 @@ mod tests {
         let root = scratch_root();
         let fifo = root.join("pipe.csv");
         assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
-        let sb = ReaderSandbox::new(&root).unwrap();
+        let sb = ReaderSandbox::new(&root, aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(sb.read_guarded(&json!({"path": "pipe.csv"}), ToolId::new()).is_err());
@@ -518,9 +509,8 @@ mod tests {
         let root = scratch_root();
         std::fs::write(root.join(".env"), b"API_KEY=secret").unwrap();
         std::fs::write(root.join("data.csv"), b"a,b\n1,2\n").unwrap();
-        let sb = ReaderSandbox::new(&root)
-            .unwrap()
-            .with_sensitive_policy(Arc::new(SensitivePolicy::new(vec![], vec![])));
+        let sb = ReaderSandbox::new(&root, Arc::new(SensitivePolicy::new(vec![], vec![])))
+            .unwrap();
         // A reader cannot slurp a secret even inside the sandbox…
         assert!(sb
             .read_guarded(&json!({"path": ".env"}), ToolId::new())
@@ -535,7 +525,7 @@ mod tests {
     fn read_guarded_reads_a_file() {
         let root = scratch_root();
         std::fs::write(root.join("hello.txt"), b"hello world").unwrap();
-        let sb = ReaderSandbox::new(&root).unwrap();
+        let sb = ReaderSandbox::new(&root, aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).unwrap();
         let gf = sb.read_guarded(&json!({"path": "hello.txt"}), ToolId::new()).unwrap();
         assert_eq!(gf.bytes, b"hello world");
         assert!(!gf.truncated);
@@ -547,7 +537,7 @@ mod tests {
         // block must fire here too, unconditionally (no sensitive-policy
         // opt-in needed), matching fs.write/fs.delete/workspace.*.
         let root = scratch_root();
-        let sb = ReaderSandbox::new(&root).unwrap();
+        let sb = ReaderSandbox::new(&root, aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).unwrap();
         let err = sb
             .resolve_write_target(&json!({"path": ".git/config"}), ToolId::new())
             .expect_err("must refuse a write target under .git");
@@ -567,7 +557,7 @@ mod tests {
         let root = scratch_root();
         std::fs::create_dir_all(root.join(".git")).unwrap();
         std::fs::write(root.join(".git/config"), b"[core]\n").unwrap();
-        let sb = ReaderSandbox::new(&root).unwrap();
+        let sb = ReaderSandbox::new(&root, aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).unwrap();
         let err = sb
             .resolve_write_target(
                 &json!({"path": ".git/config", "overwrite": true}),
@@ -580,7 +570,7 @@ mod tests {
     #[test]
     fn resolve_write_target_still_allows_ordinary_paths() {
         let root = scratch_root();
-        let sb = ReaderSandbox::new(&root).unwrap();
+        let sb = ReaderSandbox::new(&root, aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).unwrap();
         assert!(sb
             .resolve_write_target(&json!({"path": "report.xlsx"}), ToolId::new())
             .is_ok());
@@ -596,7 +586,7 @@ mod tests {
         let root = scratch_root();
         std::fs::create_dir_all(root.join(".git")).unwrap();
         symlink(root.join(".git"), root.join("link")).expect("can create alias symlink");
-        let sb = ReaderSandbox::new(&root).unwrap();
+        let sb = ReaderSandbox::new(&root, aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).unwrap();
 
         let err = sb
             .resolve_write_target(&json!({"path": "link/config"}), ToolId::new())

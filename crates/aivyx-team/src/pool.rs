@@ -662,7 +662,7 @@ mod tests {
             members,
             dialogue: DialogueConfig::default(),
         };
-        let factory = SpecialistFactory::new(provider, "test-model", 4096, Arc::new(NullAuditHook), base_tools);
+        let factory = SpecialistFactory::new(provider, "test-model", 4096, Arc::new(NullAuditHook), base_tools, aivyx_core::AgentRules::none());
         let lead_caps = CapabilitySet::from_scopes([Scope::parse("fs.read").unwrap()]);
         SpecialistPool::new(factory, config, lead_caps, message_origin)
     }

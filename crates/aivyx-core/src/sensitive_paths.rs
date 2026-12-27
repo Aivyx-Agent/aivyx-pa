@@ -24,8 +24,11 @@
 //!
 //! ## Honest scope
 //!
-//! This guards **read tools** (`fs.read` and everything that reuses its
-//! sandbox — the data readers and the Documents browser). It is
+//! This guards every tool that opens files for the agent: the file and data
+//! tools, `git.diff` / `git.commit`, and (by the command's text) `shell.exec`.
+//! Each takes the policy when it is built, so none can be left without one.
+//! The Studio's Documents page is the operator's own view and is not under
+//! it. It is
 //! defense-in-depth, not a sandbox: `shell.exec` (a separate high-trust tool
 //! gated by the access level) can still `cat` a secret. As the posture doc
 //! says, the capability model contains the *agent*; OS-level isolation

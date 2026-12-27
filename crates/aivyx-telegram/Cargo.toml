@@ -22,15 +22,9 @@ thiserror = { workspace = true }
 # DO NOT depend on `aivyx-channel` here: the `aivyx` binary lives in
 # that crate and will need to `use aivyx_telegram::run_telegram_session`
 # for the `--channel telegram` path, which would create a package
-# cycle (aivyx-telegram → aivyx-channel → aivyx-telegram). Instead,
-# `aivyx-telegram` defines its own `TelegramSessionConfig` with the
-# same shape as `aivyx_channel::SessionConfig` minus the local-only
-# fields (prompt, banner — neither applies to a Telegram bot). A
-# future refactor that extracts the shared shape into a leaf crate
-# can collapse the two types; until then, duplication is the
-# cycle-breaking tool.
+# cycle (aivyx-telegram → aivyx-channel → aivyx-telegram). What a
+# chat session needs is `aivyx_core::ChatConfig`.
 aivyx-llm = { path = "../aivyx-llm" }
-aivyx-storage = { path = "../aivyx-storage" }
 serde_json = { workspace = true }
 
 # Phase 8 task 1 — `frankenstein` is the thin Bot API wrapper we use
@@ -51,6 +45,7 @@ frankenstein = { version = "0.49", features = ["client-reqwest"] }
 reqwest = { workspace = true }
 
 [dev-dependencies]
+aivyx-core = { path = "../aivyx-core", features = ["test-support"] }
 # Unit tests drive the async ChannelContext surface + the scripted
 # transport. `time` is new in Task 4: the scripted `get_updates` now
 # simulates Bot API long-poll via `tokio::time::sleep` on empty
@@ -67,12 +62,8 @@ serde_json = { workspace = true }
 # end-to-end Phase 8 Task 2 story.
 aivyx-memory = { path = "../aivyx-memory" }
 
-# Phase 8 Task 4 — the scripted `run_telegram_session` test needs an
-# `Arc<dyn Storage>` to fill `SessionConfig.storage` and an
-# `Arc<dyn AuditHook>` to hand to the session function. `aivyx-audit`
-# supplies `HmacChainLog` + `AuditBridge`; `aivyx-storage` + `aivyx-crypto`
-# supply a scratch `RedbStorage`. Matches the pattern `cli_e2e.rs` uses
-# in the channel crate, modulo the long-poll shape.
+# An audit chain and a scratch store for the tests that run a whole
+# session.
 aivyx-audit = { path = "../aivyx-audit" }
 aivyx-storage = { path = "../aivyx-storage" }
 aivyx-crypto = { path = "../aivyx-crypto" }

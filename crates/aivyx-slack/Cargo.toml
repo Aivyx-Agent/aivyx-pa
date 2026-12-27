@@ -20,11 +20,9 @@ thiserror = { workspace = true }
 # Phase 108 — mirrors aivyx-discord and aivyx-telegram's pattern.
 # Do NOT depend on aivyx-channel: the aivyx binary in that crate
 # calls into aivyx_slack::run_slack_session, which would cycle
-# aivyx-slack → aivyx-channel → aivyx-slack. The session driver
-# defines its own SlackSessionConfig mirroring
-# DiscordSessionConfig minus the Discord-specific fields.
+# aivyx-slack → aivyx-channel → aivyx-slack. What a chat
+# session needs is `aivyx_core::ChatConfig`.
 aivyx-llm = { path = "../aivyx-llm" }
-aivyx-storage = { path = "../aivyx-storage" }
 serde_json = { workspace = true }
 
 # Phase 108 task 2 — slack-morphism is the maintained Rust SDK
@@ -51,9 +49,9 @@ slack-morphism = { version = "2", default-features = false, features = ["hyper",
 http = "1"
 
 [dev-dependencies]
+aivyx-core = { path = "../aivyx-core", features = ["test-support"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time", "sync"] }
 aivyx-audit = { path = "../aivyx-audit" }
-aivyx-crypto = { path = "../aivyx-crypto" }
 # Task 2 (aivyx-checkpoint remaining-sites plan) — the checkpoint e2e test
 # drives a real GitCheckpointer::detect + test_support git helpers against a
 # real fs_root repo, mirroring aivyx-discord's own Task 1 precedent.

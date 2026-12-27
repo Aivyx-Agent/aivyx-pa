@@ -107,24 +107,14 @@ pub struct FsReadToolConfig {
 }
 
 impl FsReadToolConfig {
-    pub fn new(sandbox_root: impl Into<PathBuf>) -> Self {
+    pub fn new(
+        sandbox_root: impl Into<PathBuf>,
+        sensitive: Arc<crate::sensitive_paths::SensitivePolicy>,
+    ) -> Self {
         FsReadToolConfig {
             sandbox_root: sandbox_root.into(),
-            // Default disabled ⇒ byte-identical to pre-Ward behavior until the
-            // binary wires in the operator's policy.
-            sensitive: Arc::new(crate::sensitive_paths::SensitivePolicy::disabled()),
+            sensitive,
         }
-    }
-
-    /// Chapter Ward — install the sensitive-path read guard. When enabled, a
-    /// canonical path matching the built-in secret set (minus the operator's
-    /// allow-list) is refused even if it's inside the sandbox root.
-    pub fn with_sensitive_policy(
-        mut self,
-        policy: Arc<crate::sensitive_paths::SensitivePolicy>,
-    ) -> Self {
-        self.sensitive = policy;
-        self
     }
 
     /// Canonicalize the sandbox root and return a ready-to-register
@@ -646,11 +636,14 @@ pub struct FsWriteToolConfig {
 }
 
 impl FsWriteToolConfig {
-    pub fn new(sandbox_root: impl Into<PathBuf>) -> Self {
+    pub fn new(
+        sandbox_root: impl Into<PathBuf>,
+        sensitive: Arc<crate::sensitive_paths::SensitivePolicy>,
+    ) -> Self {
         FsWriteToolConfig {
             sandbox_root: sandbox_root.into(),
             confirm_destructive: false,
-            sensitive: Arc::new(crate::sensitive_paths::SensitivePolicy::disabled()),
+            sensitive,
         }
     }
 
@@ -658,17 +651,6 @@ impl FsWriteToolConfig {
     /// (a fresh write to a new path never gates). Off by default.
     pub fn with_confirm_destructive(mut self, confirm: bool) -> Self {
         self.confirm_destructive = confirm;
-        self
-    }
-
-    /// Chapter Portcullis — install the sensitive-path guard so writes to
-    /// secret + persistence locations (shell rc, authorized_keys, systemd/
-    /// autostart/cron, git hooks) are refused. `classify_write` is used.
-    pub fn with_sensitive_policy(
-        mut self,
-        policy: Arc<crate::sensitive_paths::SensitivePolicy>,
-    ) -> Self {
-        self.sensitive = policy;
         self
     }
 
@@ -1226,33 +1208,20 @@ pub struct FsDeleteToolConfig {
 }
 
 impl FsDeleteToolConfig {
-    pub fn new(sandbox_root: impl Into<PathBuf>) -> Self {
+    pub fn new(
+        sandbox_root: impl Into<PathBuf>,
+        sensitive: Arc<crate::sensitive_paths::SensitivePolicy>,
+    ) -> Self {
         FsDeleteToolConfig {
             sandbox_root: sandbox_root.into(),
             confirm_destructive: false,
-            // Default disabled ⇒ byte-identical to pre-Portcullis behavior
-            // until the binary wires in the operator's policy.
-            sensitive: Arc::new(crate::sensitive_paths::SensitivePolicy::disabled()),
+            sensitive,
         }
     }
 
     /// Chapter N — require `confirmed: true` on every delete. Off by default.
     pub fn with_confirm_destructive(mut self, confirm: bool) -> Self {
         self.confirm_destructive = confirm;
-        self
-    }
-
-    /// Chapter Portcullis — install the sensitive-write guard. Found missing
-    /// 2026-07-07 via Chapter Almanac's guard-coverage audit: `FsReadTool`
-    /// and `FsWriteTool` both check `SensitivePolicy`, but `FsDeleteTool`
-    /// never did — a canonical secret/persistence path was one un-guarded
-    /// `fs.delete` call away from permanent destruction, `confirm_destructive`
-    /// notwithstanding (that's a self-declared flag, not a categorical block).
-    pub fn with_sensitive_policy(
-        mut self,
-        policy: Arc<crate::sensitive_paths::SensitivePolicy>,
-    ) -> Self {
-        self.sensitive = policy;
         self
     }
 
@@ -1590,26 +1559,14 @@ pub struct FsMetadataToolConfig {
 }
 
 impl FsMetadataToolConfig {
-    pub fn new(sandbox_root: impl Into<PathBuf>) -> Self {
+    pub fn new(
+        sandbox_root: impl Into<PathBuf>,
+        sensitive: Arc<crate::sensitive_paths::SensitivePolicy>,
+    ) -> Self {
         FsMetadataToolConfig {
             sandbox_root: sandbox_root.into(),
-            // Default disabled ⇒ byte-identical to pre-Ward behavior until
-            // the binary wires in the operator's policy.
-            sensitive: Arc::new(crate::sensitive_paths::SensitivePolicy::disabled()),
+            sensitive,
         }
-    }
-
-    /// Chapter Ward — install the sensitive-path read guard. Found missing
-    /// 2026-07-07 via Chapter Almanac's guard-coverage audit: `FsReadTool`
-    /// checks this, but `FsMetadataTool` never did, so stat-ing a secret
-    /// path (or listing a protected directory's filenames) was reachable
-    /// at SemiTrusted even though reading its *content* is Ward-refused.
-    pub fn with_sensitive_policy(
-        mut self,
-        policy: Arc<crate::sensitive_paths::SensitivePolicy>,
-    ) -> Self {
-        self.sensitive = policy;
-        self
     }
 
     /// Canonicalize the sandbox root and return a ready-to-register
@@ -1966,14 +1923,14 @@ mod tests {
             let sb = SandboxDir::new();
             let p = sb.write_file("x", b"old");
             fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
-            let t = FsWriteToolConfig::new(sb.root.clone()).build().unwrap();
+            let t = FsWriteToolConfig::new(sb.root.clone(), crate::sensitive_paths::SensitivePolicy::disabled().into()).build().unwrap();
             run_execute(&t, json!({"path":"x","content":"new"}));
             got.push((format!("{mode:o}"), format!("{:o}", fs::metadata(&p).unwrap().permissions().mode() & 0o777)));
         }
         assert!(got.iter().all(|(a, b)| a == b), "{got:?}");
     }
     fn build_tool(sandbox: &SandboxDir) -> FsReadTool {
-        FsReadToolConfig::new(sandbox.root.clone())
+        FsReadToolConfig::new(sandbox.root.clone(), crate::sensitive_paths::SensitivePolicy::disabled().into())
             .build()
             .expect("sandbox root must be canonicalizable for tests")
     }
@@ -2062,7 +2019,7 @@ mod tests {
 
     #[test]
     fn build_fails_if_root_does_not_exist() {
-        let err = FsReadToolConfig::new("/definitely/not/a/real/path/aivyx-test")
+        let err = FsReadToolConfig::new("/definitely/not/a/real/path/aivyx-test", crate::sensitive_paths::SensitivePolicy::disabled().into())
             .build()
             .expect_err("nonexistent root must fail to build");
         assert!(matches!(err, AivyxError::Config(_)));
@@ -2072,7 +2029,7 @@ mod tests {
     fn build_fails_if_root_is_a_file_not_directory() {
         let sandbox = SandboxDir::new();
         let file = sandbox.write_file("not-a-dir", b"x");
-        let err = FsReadToolConfig::new(file)
+        let err = FsReadToolConfig::new(file, crate::sensitive_paths::SensitivePolicy::disabled().into())
             .build()
             .expect_err("file-as-root must fail to build");
         assert!(matches!(err, AivyxError::Config(_)));
@@ -2301,8 +2258,7 @@ mod tests {
         sandbox: &SandboxDir,
         policy: crate::sensitive_paths::SensitivePolicy,
     ) -> FsReadTool {
-        FsReadToolConfig::new(sandbox.root.clone())
-            .with_sensitive_policy(Arc::new(policy))
+        FsReadToolConfig::new(sandbox.root.clone(), Arc::new(policy))
             .build()
             .expect("sandbox root canonicalizable")
     }
@@ -2499,14 +2455,14 @@ mod tests {
     // ---- FsWriteTool =================================================
 
     fn build_write_tool(sandbox: &SandboxDir) -> FsWriteTool {
-        FsWriteToolConfig::new(sandbox.root.clone())
+        FsWriteToolConfig::new(sandbox.root.clone(), crate::sensitive_paths::SensitivePolicy::disabled().into())
             .build()
             .expect("sandbox root must be canonicalizable for write tests")
     }
 
     #[test]
     fn write_refuses_dotgit_config_even_with_sensitive_guard_disabled() {
-        // No `with_sensitive_policy` — Portcullis is off by default. The
+        // The sensitive-path guard is off here. The
         // `.git` metadata block must fire anyway: it's unconditional, not
         // an `[access] allow_sensitive_paths`-style opt-out-able guard.
         let sandbox = SandboxDir::new();
@@ -2609,8 +2565,7 @@ mod tests {
     fn portcullis_refuses_writes_to_persistence_and_secret_paths() {
         use crate::sensitive_paths::SensitivePolicy;
         let sandbox = SandboxDir::new();
-        let tool = FsWriteToolConfig::new(sandbox.root.clone())
-            .with_sensitive_policy(Arc::new(SensitivePolicy::new(vec![], vec![])))
+        let tool = FsWriteToolConfig::new(sandbox.root.clone(), Arc::new(SensitivePolicy::new(vec![], vec![])))
             .build()
             .expect("build guarded write tool");
 
@@ -2658,8 +2613,7 @@ mod tests {
         ];
         let policy = SensitivePolicy::new(vec![], state)
             .with_extra_deny_exempt(vec![root.clone()]);
-        let tool = FsWriteToolConfig::new(sandbox.root.clone())
-            .with_sensitive_policy(Arc::new(policy))
+        let tool = FsWriteToolConfig::new(sandbox.root.clone(), Arc::new(policy))
             .build()
             .unwrap();
         for path in [
@@ -2689,8 +2643,7 @@ mod tests {
     fn fs_write_refuses_config_named_files_and_creates_no_directories() {
         use crate::sensitive_paths::SensitivePolicy;
         let sandbox = SandboxDir::new(); // plays $HOME
-        let tool = FsWriteToolConfig::new(sandbox.root.clone())
-            .with_sensitive_policy(Arc::new(SensitivePolicy::new(vec![], vec![])))
+        let tool = FsWriteToolConfig::new(sandbox.root.clone(), Arc::new(SensitivePolicy::new(vec![], vec![])))
             .build()
             .unwrap();
         for path in ["aivyx-pa.toml", "team.toml", "phantom/instance/aivyx-pa.toml"] {
@@ -2712,8 +2665,7 @@ mod tests {
         let denied = root.join("state");
         std::fs::create_dir_all(&denied).unwrap();
         std::os::unix::fs::symlink(&denied, root.join("link")).unwrap();
-        let tool = FsWriteToolConfig::new(sandbox.root.clone())
-            .with_sensitive_policy(Arc::new(SensitivePolicy::new(vec![], vec![denied.clone()])))
+        let tool = FsWriteToolConfig::new(sandbox.root.clone(), Arc::new(SensitivePolicy::new(vec![], vec![denied.clone()])))
             .build()
             .unwrap();
         let outcome = run_execute(&tool, json!({"path": "link/a/b/c.txt", "content": "x"}));
@@ -2731,8 +2683,7 @@ mod tests {
         let home = sandbox.root.canonicalize().unwrap();
         let policy = SensitivePolicy::new(vec![home.join(".config/allowed")], vec![])
             .with_home_dot_guard(home.clone(), vec![home.join(".aivyx-pa/workspace")]);
-        let tool = FsWriteToolConfig::new(sandbox.root.clone())
-            .with_sensitive_policy(Arc::new(policy))
+        let tool = FsWriteToolConfig::new(sandbox.root.clone(), Arc::new(policy))
             .build()
             .unwrap();
         for path in [
@@ -2757,7 +2708,7 @@ mod tests {
 
     #[test]
     fn write_build_fails_if_root_does_not_exist() {
-        let err = FsWriteToolConfig::new("/definitely/not/a/real/aivyx-write-root")
+        let err = FsWriteToolConfig::new("/definitely/not/a/real/aivyx-write-root", crate::sensitive_paths::SensitivePolicy::disabled().into())
             .build()
             .expect_err("nonexistent write root must fail to build");
         assert!(matches!(err, AivyxError::Config(_)));
@@ -2767,7 +2718,7 @@ mod tests {
     fn write_build_fails_if_root_is_a_file() {
         let sandbox = SandboxDir::new();
         let file = sandbox.write_file("not-a-dir", b"x");
-        let err = FsWriteToolConfig::new(file)
+        let err = FsWriteToolConfig::new(file, crate::sensitive_paths::SensitivePolicy::disabled().into())
             .build()
             .expect_err("file-as-root must fail");
         assert!(matches!(err, AivyxError::Config(_)));
@@ -3101,14 +3052,14 @@ mod tests {
     // ---- FsDeleteTool ================================================
 
     fn build_delete_tool(sandbox: &SandboxDir) -> FsDeleteTool {
-        FsDeleteToolConfig::new(sandbox.root.clone())
+        FsDeleteToolConfig::new(sandbox.root.clone(), crate::sensitive_paths::SensitivePolicy::disabled().into())
             .build()
             .expect("sandbox root must be canonicalizable for delete tests")
     }
 
     #[test]
     fn delete_build_fails_if_root_does_not_exist() {
-        let err = FsDeleteToolConfig::new("/definitely/not/a/real/aivyx-delete-root")
+        let err = FsDeleteToolConfig::new("/definitely/not/a/real/aivyx-delete-root", crate::sensitive_paths::SensitivePolicy::disabled().into())
             .build()
             .expect_err("nonexistent delete root must fail to build");
         assert!(matches!(err, AivyxError::Config(_)));
@@ -3118,7 +3069,7 @@ mod tests {
     fn delete_build_fails_if_root_is_a_file() {
         let sandbox = SandboxDir::new();
         let file = sandbox.write_file("not-a-dir", b"x");
-        let err = FsDeleteToolConfig::new(file)
+        let err = FsDeleteToolConfig::new(file, crate::sensitive_paths::SensitivePolicy::disabled().into())
             .build()
             .expect_err("file-as-root must fail");
         assert!(matches!(err, AivyxError::Config(_)));
@@ -3147,8 +3098,7 @@ mod tests {
         sandbox.write_file(".bashrc", b"evil() { :; }");
         sandbox.write_file(".netrc", b"machine x");
         sandbox.write_file("notes.md", b"hello");
-        let tool = FsDeleteToolConfig::new(sandbox.root.clone())
-            .with_sensitive_policy(Arc::new(SensitivePolicy::new(vec![], vec![])))
+        let tool = FsDeleteToolConfig::new(sandbox.root.clone(), Arc::new(SensitivePolicy::new(vec![], vec![])))
             .build()
             .expect("build guarded delete tool");
 
@@ -3296,7 +3246,7 @@ mod tests {
     fn delete_confirm_first_refuses_without_confirmed() {
         let sandbox = SandboxDir::new();
         sandbox.write_file("doomed.txt", b"bye");
-        let tool = FsDeleteToolConfig::new(sandbox.root.clone())
+        let tool = FsDeleteToolConfig::new(sandbox.root.clone(), crate::sensitive_paths::SensitivePolicy::disabled().into())
             .with_confirm_destructive(true)
             .build()
             .unwrap();
@@ -3319,7 +3269,7 @@ mod tests {
     fn delete_confirm_first_asks_then_runs_when_confirmed() {
         let sandbox = SandboxDir::new();
         sandbox.write_file("doomed.txt", b"bye");
-        let tool = FsDeleteToolConfig::new(sandbox.root.clone())
+        let tool = FsDeleteToolConfig::new(sandbox.root.clone(), crate::sensitive_paths::SensitivePolicy::disabled().into())
             .with_confirm_destructive(true)
             .build()
             .unwrap();
@@ -3335,7 +3285,7 @@ mod tests {
     fn overwrite_confirm_first_asks_then_runs_when_confirmed() {
         let sandbox = SandboxDir::new();
         sandbox.write_file("notes.txt", b"original");
-        let tool = FsWriteToolConfig::new(sandbox.root.clone())
+        let tool = FsWriteToolConfig::new(sandbox.root.clone(), crate::sensitive_paths::SensitivePolicy::disabled().into())
             .with_confirm_destructive(true)
             .build()
             .unwrap();
@@ -3352,7 +3302,7 @@ mod tests {
     fn write_confirm_first_refuses_overwrite_without_confirmed() {
         let sandbox = SandboxDir::new();
         sandbox.write_file("notes.txt", b"original");
-        let tool = FsWriteToolConfig::new(sandbox.root.clone())
+        let tool = FsWriteToolConfig::new(sandbox.root.clone(), crate::sensitive_paths::SensitivePolicy::disabled().into())
             .with_confirm_destructive(true)
             .build()
             .unwrap();
@@ -3375,7 +3325,7 @@ mod tests {
         // on the overwrite gate (headless rc 3). Nothing of the operator's
         // is lost by rewriting a file this turn created.
         let sandbox = SandboxDir::new();
-        let tool = FsWriteToolConfig::new(sandbox.root.clone())
+        let tool = FsWriteToolConfig::new(sandbox.root.clone(), crate::sensitive_paths::SensitivePolicy::disabled().into())
             .with_confirm_destructive(true)
             .build()
             .unwrap();
@@ -3405,7 +3355,7 @@ mod tests {
         // The exemption lasts one turn: by the next turn the operator may
         // rely on the file, so overwriting it asks again.
         let sandbox = SandboxDir::new();
-        let tool = FsWriteToolConfig::new(sandbox.root.clone())
+        let tool = FsWriteToolConfig::new(sandbox.root.clone(), crate::sensitive_paths::SensitivePolicy::disabled().into())
             .with_confirm_destructive(true)
             .build()
             .unwrap();
@@ -3439,7 +3389,7 @@ mod tests {
         // turn": a second overwrite in the same turn still asks.
         let sandbox = SandboxDir::new();
         sandbox.write_file("notes.txt", b"original");
-        let tool = FsWriteToolConfig::new(sandbox.root.clone())
+        let tool = FsWriteToolConfig::new(sandbox.root.clone(), crate::sensitive_paths::SensitivePolicy::disabled().into())
             .with_confirm_destructive(true)
             .build()
             .unwrap();
@@ -3467,7 +3417,7 @@ mod tests {
     fn write_confirm_first_allows_new_file_without_confirmed() {
         // A fresh write to a NEW path is not destructive — it never gates.
         let sandbox = SandboxDir::new();
-        let tool = FsWriteToolConfig::new(sandbox.root.clone())
+        let tool = FsWriteToolConfig::new(sandbox.root.clone(), crate::sensitive_paths::SensitivePolicy::disabled().into())
             .with_confirm_destructive(true)
             .build()
             .unwrap();
@@ -3603,14 +3553,14 @@ mod tests {
     // ---- FsMetadataTool ==============================================
 
     fn build_metadata_tool(sandbox: &SandboxDir) -> FsMetadataTool {
-        FsMetadataToolConfig::new(sandbox.root.clone())
+        FsMetadataToolConfig::new(sandbox.root.clone(), crate::sensitive_paths::SensitivePolicy::disabled().into())
             .build()
             .expect("sandbox root must be canonicalizable for metadata tests")
     }
 
     #[test]
     fn metadata_build_fails_if_root_does_not_exist() {
-        let err = FsMetadataToolConfig::new("/definitely/not/a/real/aivyx-meta-root")
+        let err = FsMetadataToolConfig::new("/definitely/not/a/real/aivyx-meta-root", crate::sensitive_paths::SensitivePolicy::disabled().into())
             .build()
             .expect_err("nonexistent metadata root must fail to build");
         assert!(matches!(err, AivyxError::Config(_)));
@@ -3620,7 +3570,7 @@ mod tests {
     fn metadata_build_fails_if_root_is_a_file() {
         let sandbox = SandboxDir::new();
         let file = sandbox.write_file("not-a-dir", b"x");
-        let err = FsMetadataToolConfig::new(file)
+        let err = FsMetadataToolConfig::new(file, crate::sensitive_paths::SensitivePolicy::disabled().into())
             .build()
             .expect_err("file-as-root must fail");
         assert!(matches!(err, AivyxError::Config(_)));
@@ -3648,8 +3598,7 @@ mod tests {
         let sandbox = SandboxDir::new();
         sandbox.write_file(".env", b"API_KEY=super-secret\n");
         sandbox.write_file("notes.md", b"hello\n");
-        let tool = FsMetadataToolConfig::new(sandbox.root.clone())
-            .with_sensitive_policy(Arc::new(SensitivePolicy::new(vec![], vec![])))
+        let tool = FsMetadataToolConfig::new(sandbox.root.clone(), Arc::new(SensitivePolicy::new(vec![], vec![])))
             .build()
             .expect("build guarded metadata tool");
 

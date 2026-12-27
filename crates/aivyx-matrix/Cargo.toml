@@ -15,7 +15,6 @@ aivyx-core = { path = "../aivyx-core" }
 aivyx-capability = { path = "../aivyx-capability" }
 aivyx-crypto = { path = "../aivyx-crypto" }
 aivyx-llm = { path = "../aivyx-llm" }
-aivyx-storage = { path = "../aivyx-storage" }
 async-trait = { workspace = true }
 futures-util = { workspace = true }
 hex = { workspace = true }
@@ -36,5 +35,6 @@ matrix-sdk-crypto = { version = "0.21.0", default-features = false }
 libc = { workspace = true }
 
 [dev-dependencies]
+aivyx-core = { path = "../aivyx-core", features = ["test-support"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time", "sync"] }
 aivyx-audit = { path = "../aivyx-audit" }

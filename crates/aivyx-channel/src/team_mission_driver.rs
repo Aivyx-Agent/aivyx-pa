@@ -159,30 +159,10 @@ pub struct TeamRunDeps {
     /// field existed (harmless on a daemon build that, for whatever
     /// reason, doesn't wire it).
     pub schedule_store: Option<aivyx_storage::DomainHandle>,
-    /// `aivyx-checkpoint` — passed through to every specialist's
-    /// `SpecialistFactory` so fs_root-mutating tool calls made during a team
-    /// mission are checkpointed, same as every other agent construction path.
-    pub checkpointer: Option<std::sync::Arc<aivyx_core::GitCheckpointer>>,
-    /// Chapter Picket team-mission follow-up — passed through to
-    /// `TeamAssembly::build` so a daemon-driven team mission's lead and
-    /// every specialist honor the operator's real `[agent]`
-    /// injection-scan posture, same as every other agent construction
-    /// path. `true` (the default) preserves Chapter Picket's original
-    /// always-on behavior.
-    pub injection_scan_enabled: bool,
-    /// The daemon's own context size and rate limits.
-    pub limits: aivyx_team::AgentLimits,
-    /// Chapter Picket team-mission follow-up — same as
-    /// `injection_scan_enabled`. Empty (the default) preserves Chapter
-    /// Picket's original behavior byte-for-byte.
-    pub injection_scan_exempt: std::collections::BTreeSet<String>,
-    /// Task 4 fix round 1 — the operator's `[access] confirm_destructive`
-    /// posture, passed through to `TeamAssembly::build` so a daemon-driven
-    /// team mission's lead and every specialist honor it, same as every
-    /// other agent construction path. `false` (the default) preserves
-    /// pre-Task-4 behavior byte-for-byte — mirrors `injection_scan_enabled`
-    /// above exactly.
-    pub confirm_integration_writes: bool,
+    /// The daemon's own rules, as they apply to a team.
+    pub rules: aivyx_core::AgentRules,
+    /// How much the daemon's model holds.
+    pub context_window: Option<aivyx_core::llm_planner::ContextWindow>,
     /// The daemon's own shared kvcache pool/store + served build hash (Task
     /// 5's binding, reused — not re-probed). Passed through to every
     /// specialist's `SpecialistFactory` so a team mission's specialist turns
@@ -267,7 +247,7 @@ impl SharedMissionState {
     /// step-state changes are pushed to connected Mission Control clients.
     /// Builder-style, matching this codebase's own established shape for an
     /// optional cross-cutting collaborator (e.g. `SpecialistFactory::
-    /// with_kv_cache`/`with_checkpointer` in `aivyx-team`). Omit for daemon
+    /// with_kv_cache` in `aivyx-team`). Omit for daemon
     /// configurations with no Web UI server — `mark_running`/`clear_running`
     /// stay silent no-ops in that case.
     pub fn with_broadcaster(mut self, broadcaster: Arc<crate::notify_webui::WebUiBroadcaster>) -> Self {
@@ -1825,14 +1805,11 @@ fn assemble_runtime(
         deps.base_tools.clone(),
         ceiling,
         member_backends,
-        deps.checkpointer.clone(),
         deps.kv_cache_handles.clone(),
         deps.broker_slot_hint_mode,
         message_origin,
-        deps.injection_scan_enabled,
-        deps.injection_scan_exempt.clone(),
-        deps.confirm_integration_writes,
-        deps.limits.clone(),
+        deps.rules.clone(),
+        deps.context_window.clone(),
     )?;
     Ok((assembly.runtime(), meter))
 }
@@ -2588,11 +2565,8 @@ pub(crate) mod tests {
             default_notify_target: None,
             audit_log: None,
             schedule_store: None,
-            checkpointer: None,
-            injection_scan_enabled: true,
-            limits: Default::default(),
-            injection_scan_exempt: std::collections::BTreeSet::new(),
-            confirm_integration_writes: false,
+            rules: aivyx_core::AgentRules::none(),
+            context_window: None,
             kv_cache_handles: None,
             broker_slot_hint_mode: false,
             step_parker: None,
@@ -2631,11 +2605,8 @@ pub(crate) mod tests {
             default_notify_target: None,
             audit_log: None,
             schedule_store: None,
-            checkpointer: None,
-            injection_scan_enabled: true,
-            limits: Default::default(),
-            injection_scan_exempt: std::collections::BTreeSet::new(),
-            confirm_integration_writes: false,
+            rules: aivyx_core::AgentRules::none(),
+            context_window: None,
             kv_cache_handles: None,
             broker_slot_hint_mode: false,
             step_parker: None,

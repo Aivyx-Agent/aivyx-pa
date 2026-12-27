@@ -489,7 +489,7 @@ mod tests {
     #[tokio::test]
     async fn writes_a_real_pdf_the_reader_can_extract() {
         let root = scratch_root();
-        let sandbox = ReaderSandbox::new(&root).unwrap();
+        let sandbox = ReaderSandbox::new(&root, aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).unwrap();
         let tool = DataPdfWriteTool::new(sandbox);
         let channel = NoopChannel;
         let audit = NoopAudit;
@@ -528,7 +528,7 @@ mod tests {
         let root = scratch_root();
         std::fs::write(root.join("report.pdf"), b"the operator's file").unwrap();
         let tool =
-            DataPdfWriteTool::new(ReaderSandbox::new(&root).unwrap().with_confirm_destructive(true));
+            DataPdfWriteTool::new(ReaderSandbox::new(&root, aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).unwrap().with_confirm_destructive(true));
         let (channel, audit) = (NoopChannel, NoopAudit);
         let cancellation = aivyx_core::CancellationToken::new();
         let ctx = ToolContext {
@@ -557,7 +557,7 @@ mod tests {
     #[test]
     fn tool_metadata_is_sound() {
         let dir = std::env::temp_dir();
-        let sb = ReaderSandbox::new(&dir).unwrap();
+        let sb = ReaderSandbox::new(&dir, aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).unwrap();
         let tool = DataPdfWriteTool::new(sb);
         assert_eq!(tool.name(), "data.pdf.write");
         assert!(!tool.description().is_empty());
@@ -571,7 +571,7 @@ mod tests {
     #[test]
     fn data_pdf_write_mutates_fs_root() {
         let dir = std::env::temp_dir();
-        let sb = ReaderSandbox::new(&dir).unwrap();
+        let sb = ReaderSandbox::new(&dir, aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).unwrap();
         let tool = DataPdfWriteTool::new(sb);
         assert!(tool.mutates_fs_root());
     }

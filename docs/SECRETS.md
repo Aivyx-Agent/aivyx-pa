@@ -73,10 +73,10 @@ generic "secret store" message.
   triggers.
 - The role-switch child.
 - The voice stack.
+- The terminal chat and chat apps that run without the daemon.
 
-Not yet (a handle there is refused as unknown): the local non-daemon
-REPL, standalone channel sessions, `aivyx-team` specialists, and the
-`team run` lead.
+Not in a team mission: a handle used by its specialists or its lead is
+refused as unknown.
 
 ## Federation peers
 

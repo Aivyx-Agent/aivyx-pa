@@ -2,21 +2,17 @@
 //! loop through a `ConcreteAgent` wired to a scripted `LlmProvider`.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use async_trait::async_trait;
 
 use aivyx_audit::{AuditBridge, HmacChainLog};
 use aivyx_capability::{CapabilitySet, Scope};
-use aivyx_core::{AuditHook, CancellationToken, ToolRegistry};
-use aivyx_crypto::MasterKey;
+use aivyx_core::{AgentRules, ChatConfig, RoleScope, AuditHook, CancellationToken, ToolRegistry};
 use aivyx_llm::{
     LlmError, LlmMessage, LlmProvider, LlmRequest, LlmStepEnd, LlmStream, LlmStreamEvent, LlmUsage,
 };
-use aivyx_storage::{RedbStorage, Storage, StorageConfig};
 
 // ---------------------------------------------------------------------------
 // Scripted LLM provider — identical shape to the Telegram precedent.
@@ -108,37 +104,8 @@ fn final_step(chunks: &[&str], text: &str) -> ScriptedStep {
         },
     }
 }
-// ---------------------------------------------------------------------------
-// Scratch storage helper — a fresh tmp dir per test so tests run in
-// parallel without stepping on each other's redb files.
-// ---------------------------------------------------------------------------
-
-async fn scratch_storage(suffix: &str) -> (Arc<dyn Storage>, PathBuf) {
-    let tmp = std::env::var("TMPDIR")
-        .or_else(|_| std::env::var("TEMP"))
-        .unwrap_or_else(|_| "/tmp".to_string());
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id();
-    // Two tests can start in the same nanosecond; the count tells them apart.
-    static COUNT: AtomicUsize = AtomicUsize::new(0);
-    let count = COUNT.fetch_add(1, Ordering::Relaxed);
-    let parent = PathBuf::from(tmp).join(format!("aivyx-matrix-{suffix}-{pid}-{nanos}-{count}"));
-    std::fs::create_dir_all(&parent).expect("scratch store parent must be creatable");
-    let store_path = parent.join("store.redb");
-    let storage: Arc<dyn Storage> = RedbStorage::open(
-        StorageConfig::new(store_path),
-        MasterKey::from_raw([7u8; 32]),
-    )
-    .await
-    .expect("scratch storage must open");
-    (storage, parent)
-}
-
 use crate::policy::{MatrixPolicy, ASK_TO_VERIFY, CANT_DECRYPT};
-use crate::session::{run_matrix_session_with_transport, MatrixSessionConfig};
+use crate::session::{run_matrix_session_with_transport};
 use crate::transport::{Inbound, IncomingMessage, ScriptedTransport, TransportError};
 
 thread_local! {
@@ -157,25 +124,18 @@ fn counting_stores() -> aivyx_core::OperatorStores {
     }
 }
 
-fn config(storage: Arc<dyn Storage>) -> MatrixSessionConfig {
-    MatrixSessionConfig {
+fn config() -> ChatConfig {
+    ChatConfig {
         model: "test-model".into(),
         system_prompt: "matrix test".into(),
         max_tokens: 128,
         capabilities: CapabilitySet::from_scopes([Scope::parse("memory.read").unwrap()]),
         tools: Arc::new(ToolRegistry::new(Vec::new())),
-        storage,
-        tool_allowlist: None,
-        memory_topic_prefix: None,
-        turn_timeout_secs: None,
-        cycle_detection: None,
-        injection_scan_enabled: true,
-        injection_scan_exempt: std::collections::BTreeSet::new(),
-        confirm_all_areas: Default::default(),
-        confirm_integration_writes: false,
-        budget_gate: None,
-        rate_gate: None,
-        operator: counting_stores(),
+        role: RoleScope::open(),
+        rules: AgentRules {
+            stores: counting_stores(),
+            ..AgentRules::none()
+        },
     }
 }
 
@@ -201,7 +161,6 @@ async fn run_until_sent(
     provider: Vec<ScriptedStep>,
     n: usize,
 ) -> Result<usize, String> {
-    let (storage, _dir) = scratch_storage("session").await;
     let provider: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider {
         queue: StdMutex::new(provider.into()),
         gate: None,
@@ -222,10 +181,9 @@ async fn run_until_sent(
         run_matrix_session_with_transport(
             transport,
             policy(),
-            config(storage),
+            config(),
             provider,
             audit,
-            None,
             shutdown,
         ),
     )
@@ -367,7 +325,6 @@ struct Running {
 }
 
 async fn start_gated(transport: Arc<ScriptedTransport>, steps: Vec<ScriptedStep>) -> Running {
-    let (storage, _dir) = scratch_storage("gated").await;
     let gate = Arc::new(Gate::default());
     let seen: Arc<StdMutex<Vec<String>>> = Arc::default();
     let provider: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider {
@@ -381,10 +338,9 @@ async fn start_gated(transport: Arc<ScriptedTransport>, steps: Vec<ScriptedStep>
     let handle = tokio::spawn(run_matrix_session_with_transport(
         transport,
         policy(),
-        config(storage),
+        config(),
         provider,
         audit,
-        None,
         shutdown.clone(),
     ));
     Running {
@@ -608,11 +564,11 @@ async fn probe_runs(areas: aivyx_core::ConfirmAllAreas) -> usize {
         schema: serde_json::json!({}),
         ran: Arc::clone(&ran),
     };
-    let (storage, _dir) = scratch_storage("manual").await;
-    let mut cfg = config(storage);
+    let mut cfg = config();
     cfg.capabilities = CapabilitySet::from_scopes([Scope::parse("memory.write").unwrap()]);
     cfg.tools = Arc::new(ToolRegistry::new(vec![Arc::new(tool)]));
-    cfg.confirm_all_areas = areas;
+    cfg.rules.safety =
+        aivyx_core::TurnSafety::interactive(None, None, true, Default::default(), areas);
     let steps = vec![
         ScriptedStep {
             events: vec![],
@@ -648,7 +604,7 @@ async fn probe_runs(areas: aivyx_core::ConfirmAllAreas) -> usize {
     });
     tokio::time::timeout(
         Duration::from_secs(5),
-        run_matrix_session_with_transport(transport, policy(), cfg, provider, audit, None, shutdown),
+        run_matrix_session_with_transport(transport, policy(), cfg, provider, audit, shutdown),
     )
     .await
     .expect("session finishes")

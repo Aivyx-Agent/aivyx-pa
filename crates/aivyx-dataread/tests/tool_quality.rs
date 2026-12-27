@@ -19,7 +19,7 @@ use aivyx_dataread::{
 
 #[test]
 fn dataread_tools_meet_quality_floor() {
-    let sandbox = ReaderSandbox::new(std::env::temp_dir()).expect("temp dir sandbox");
+    let sandbox = ReaderSandbox::new(std::env::temp_dir(), aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).expect("temp dir sandbox");
 
     let tools: Vec<Arc<dyn Tool>> = vec![
         Arc::new(DataCsvTool::new(sandbox.clone())),

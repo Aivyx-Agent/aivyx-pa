@@ -32,6 +32,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "rt"] }
 
 [dev-dependencies]
+aivyx-core = { path = "../aivyx-core", features = ["test-support"] }
 # Bridge integration tests drive a real ConcreteAgent turn loop through
 # the bridge into an HmacChainLog. aivyx-core is already a prod dep; the
 # dev-only pieces we need are tokio (for #[tokio::test]), async-trait (for

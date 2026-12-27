@@ -21,13 +21,8 @@
 //!
 //! Same as the Telegram path:
 //!
-//! - Builds the `ConcreteAgent` from [`DiscordSessionConfig`] in
-//!   each inner task. Why a separate config type: `aivyx-discord`
-//!   cannot depend on `aivyx-channel` without creating a package
-//!   cycle (the `aivyx-pa` binary lives in `aivyx-channel` and
-//!   imports `aivyx_discord::run_discord_session`). The shape
-//!   mirrors `TelegramSessionConfig` and `aivyx_channel::SessionConfig`
-//!   minus the local-only fields.
+//! - Builds the `ConcreteAgent` from [`ChatConfig`] in
+//!   each inner task, which every chat app shares.
 //! - Rotates the channel's cancellation token per turn
 //!   (Phase 3 monotonic-token fix: a cancelled turn N must not
 //!   poison turn N+1).
@@ -59,13 +54,10 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use aivyx_capability::CapabilitySet;
 use aivyx_core::{
-    planner::ToolRegistry, Agent,
-    AuditHook, CancellationToken, ChannelContext, LlmPlannerConfig, Message,
+    Agent, AuditHook, CancellationToken, ChannelContext, ChatConfig, Message,
 };
 use aivyx_llm::LlmProvider;
-use aivyx_storage::Storage;
 
 use crate::discord_channel::DiscordChannel;
 use crate::transport::{DiscordTransport, IncomingMessage, TwilightTransport};
@@ -80,64 +72,6 @@ const CHANNEL_MAILBOX_CAPACITY: usize = 32;
 // ---------------------------------------------------------------------------
 // Per-session config + reports
 // ---------------------------------------------------------------------------
-
-/// Per-session knobs for the Discord loop. Analogue of
-/// `aivyx_telegram::TelegramSessionConfig` and
-/// `aivyx_channel::SessionConfig` minus the local-only fields.
-/// Kept as a separate type (rather than an import) to avoid a
-/// package-level cycle between `aivyx-discord` and `aivyx-channel`.
-///
-/// Field semantics mirror the corresponding fields on
-/// `SessionConfig` / `TelegramSessionConfig`. A future refactor
-/// that extracts the shared shape into a leaf crate would collapse
-/// all three into one type without touching any call sites.
-#[derive(Clone)]
-pub struct DiscordSessionConfig {
-    pub model: String,
-    pub system_prompt: String,
-    pub max_tokens: u32,
-    pub capabilities: CapabilitySet,
-    pub tools: Arc<ToolRegistry>,
-    pub storage: Arc<dyn Storage>,
-    /// Phase 11 Task 4 — role-derived tool allowlist. See
-    /// `aivyx_channel::SessionConfig::tool_allowlist` for semantics.
-    /// `None` preserves legacy behavior (allow every registered tool).
-    pub tool_allowlist: Option<std::collections::BTreeSet<String>>,
-    /// Phase 11 Task 4 — role-derived memory-topic prefix. See
-    /// `aivyx_channel::SessionConfig::memory_topic_prefix` for
-    /// semantics. `None` preserves legacy behavior.
-    pub memory_topic_prefix: Option<String>,
-    /// Chapter Bridle (BR.4) — `[agent] turn_timeout_secs` override.
-    /// Threaded into `TurnSafety::interactive(...)` at each construction
-    /// site below, matching `daemon_agent`/`child_agent`. `None` preserves
-    /// the turn loop's built-in default deadline.
-    pub turn_timeout_secs: Option<u64>,
-    /// `[agent] cycle_detection` — arm the small-cycle breaker. Threaded
-    /// into `TurnSafety::interactive(...)` alongside `turn_timeout_secs`.
-    pub cycle_detection: Option<bool>,
-    /// `[agent] injection_scan_enabled` — Chapter Picket's active-scan
-    /// on/off. See `aivyx_core::TurnSafety` for the full contract.
-    pub injection_scan_enabled: bool,
-    /// Task 4 security-audit fix round 3 — `[access] confirm_destructive`.
-    /// Threaded into `ConcreteAgent::with_confirm_integration_writes(...)` at the
-    /// construction site below, same pattern as `injection_scan_enabled`.
-    /// `false` preserves pre-fix behavior byte-for-byte.
-    pub confirm_integration_writes: bool,
-    /// Chapter K / Throttle — the operator's `[budget]` day cap and
-    /// `[rate_limit]` caps, as every other channel applies them. `None` =
-    /// ungated.
-    pub budget_gate: Option<std::sync::Arc<dyn aivyx_core::BudgetGate>>,
-    pub rate_gate: Option<std::sync::Arc<dyn aivyx_core::RateGate>>,
-    /// The operator's secrets, field notes and playbooks, as in the daemon.
-    pub operator: aivyx_core::OperatorStores,
-    /// `[agent] injection_scan_exempt` — per-tool-name exemption list for
-    /// the active scan. See `aivyx_core::TurnSafety` for the full contract.
-    pub injection_scan_exempt: std::collections::BTreeSet<String>,
-    /// Areas at `manual` autonomy (global or `[[autonomy.override]]`): every change in
-    /// them asks the operator first. Without this the in-process fallback ran
-    /// `manual` as `assisted` (audit P7).
-    pub confirm_all_areas: aivyx_core::ConfirmAllAreas,
-}
 
 /// Per-channel session report. Returned by an inner mailbox task
 /// when it exits.
@@ -203,42 +137,16 @@ impl DiscordMultiSessionReport {
 /// just typed a message isn't silently dropped on ctrl-C.
 pub(crate) async fn run_discord_session_with_mailbox<T>(
     channel: Arc<DiscordChannel<T>>,
-    config: DiscordSessionConfig,
+    config: ChatConfig,
     provider: Arc<dyn LlmProvider>,
     audit: Arc<dyn AuditHook>,
-    checkpointer: Option<Arc<aivyx_core::GitCheckpointer>>,
     mut mailbox: mpsc::Receiver<IncomingMessage>,
     shutdown: CancellationToken,
 ) -> Result<DiscordSessionReport, String>
 where
     T: DiscordTransport + 'static,
 {
-    let registry = config.tools;
-    let _storage = config.storage;
-
-    let planner_config = LlmPlannerConfig::new(config.model)
-        .with_system_prompt(config.system_prompt)
-        .with_max_tokens(config.max_tokens)
-        .with_tool_allowlist(config.tool_allowlist.clone());
-    let agent = config.operator.agent(config.capabilities, registry, audit, provider, planner_config)
-    .with_tool_allowlist(config.tool_allowlist)
-    .with_memory_topic_prefix(config.memory_topic_prefix)
-    .with_checkpointer(checkpointer)
-    // Task 4 security-audit fix round 3 — same [access] confirm_destructive
-    // posture as every other agent construction path.
-    .with_confirm_integration_writes(config.confirm_integration_writes)
-    .with_budget_gate(config.budget_gate)
-    .with_rate_gate(config.rate_gate);
-    // Route through the shared per-turn-safety choke point with the
-    // operator's configured values.
-    let agent = aivyx_core::TurnSafety::interactive(
-        config.turn_timeout_secs,
-        config.cycle_detection,
-        config.injection_scan_enabled,
-        config.injection_scan_exempt,
-    )
-    .with_confirm_all_areas(config.confirm_all_areas.clone())
-    .apply(agent);
+    let agent = config.agent(audit, provider);
 
     let mut turns_run: usize = 0;
     let mut pending: VecDeque<IncomingMessage> = VecDeque::new();
@@ -396,7 +304,7 @@ struct ChannelRoute {
 /// - `token` — Bot API token. Passed straight to
 ///   `TwilightTransport::new`; nothing in this crate logs or
 ///   echoes it.
-/// - `config` — template [`DiscordSessionConfig`] cloned per
+/// - `config` — template [`ChatConfig`] cloned per
 ///   inner task at spawn time. All heavy fields are `Arc`'d.
 /// - `provider` / `audit` — shared across all inner tasks. The
 ///   audit log is the cross-channel audit chain that records
@@ -421,10 +329,9 @@ pub async fn run_discord_session(
     channel_name: impl Into<String> + Clone,
     token: &str,
     channel_filter: Option<u64>,
-    config: DiscordSessionConfig,
+    config: ChatConfig,
     provider: Arc<dyn LlmProvider>,
     audit: Arc<dyn AuditHook>,
-    checkpointer: Option<Arc<aivyx_core::GitCheckpointer>>,
     shutdown: CancellationToken,
 ) -> Result<DiscordMultiSessionReport, String> {
     let transport = Arc::new(TwilightTransport::new(token));
@@ -435,7 +342,6 @@ pub async fn run_discord_session(
         config,
         provider,
         audit,
-        checkpointer,
         shutdown,
     )
     .await
@@ -454,10 +360,9 @@ pub(crate) async fn run_discord_session_with_transport<T>(
     channel_name: impl Into<String> + Clone,
     transport: Arc<T>,
     channel_filter: Option<u64>,
-    config: DiscordSessionConfig,
+    config: ChatConfig,
     provider: Arc<dyn LlmProvider>,
     audit: Arc<dyn AuditHook>,
-    checkpointer: Option<Arc<aivyx_core::GitCheckpointer>>,
     shutdown: CancellationToken,
 ) -> Result<DiscordMultiSessionReport, String>
 where
@@ -507,7 +412,6 @@ where
             let config_clone = config.clone();
             let provider_clone = Arc::clone(&provider);
             let audit_clone = Arc::clone(&audit);
-            let checkpointer_clone = checkpointer.clone();
             let shutdown_clone = shutdown.clone();
             let handle = tokio::spawn(async move {
                 run_discord_session_with_mailbox(
@@ -515,7 +419,6 @@ where
                     config_clone,
                     provider_clone,
                     audit_clone,
-                    checkpointer_clone,
                     rx,
                     shutdown_clone,
                 )

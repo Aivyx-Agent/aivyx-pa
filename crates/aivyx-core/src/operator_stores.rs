@@ -4,11 +4,7 @@
 
 use std::sync::Arc;
 
-use aivyx_llm::LlmProvider;
-
-use crate::{
-    AgentId, AuditHook, CapabilitySet, ConcreteAgent, LlmPlanner, LlmPlannerConfig, ToolRegistry,
-};
+use crate::{ConcreteAgent, LlmPlannerConfig};
 
 /// The part of the system prompt that names what a store holds, asked for at
 /// the start of each turn. `None`: there is nothing to name.
@@ -41,29 +37,12 @@ impl OperatorStores {
     }
 
     /// Lets `agent` use the stores. Its planner needs [`Self::planner_config`]
-    /// too; [`Self::agent`] does both.
-    pub fn attach(self, agent: ConcreteAgent) -> ConcreteAgent {
+    /// too; [`crate::ChatConfig::agent`] does both.
+    pub(crate) fn attach(self, agent: ConcreteAgent) -> ConcreteAgent {
         agent
             .with_secrets(self.secrets)
             .with_citations(self.citations)
             .with_playbooks(self.playbooks)
-    }
-
-    /// An agent that plans each turn afresh with `config`.
-    pub fn agent(
-        self,
-        capabilities: CapabilitySet,
-        tools: Arc<ToolRegistry>,
-        audit: Arc<dyn AuditHook>,
-        provider: Arc<dyn LlmProvider>,
-        config: LlmPlannerConfig,
-    ) -> ConcreteAgent {
-        let (stores, registry) = (self.clone(), Arc::clone(&tools));
-        let agent = ConcreteAgent::new(AgentId::new(), capabilities, tools, audit, move || {
-            let config = stores.planner_config(config.clone());
-            Box::new(LlmPlanner::new(Arc::clone(&provider), Arc::clone(&registry), config))
-        });
-        self.attach(agent)
     }
 }
 
@@ -71,12 +50,13 @@ impl OperatorStores {
 mod tests {
     use super::*;
     use crate::{
-        CancellationToken, ChannelContext, Message, NullAuditHook, SessionId, StreamEvent, Tool,
+        AgentRules, CancellationToken, CapabilitySet, ChannelContext, ChatConfig, RoleScope,
+        ToolRegistry, Message, NullAuditHook, SessionId, StreamEvent, Tool,
         ToolContext, ToolId, ToolOutcome, Verification,
     };
     use aivyx_capability::{Scope, TrustTier};
     use aivyx_llm::{
-        LlmError, LlmRequest, LlmStepEnd, LlmStream, LlmStreamEvent, LlmUsage, NameResolution, ToolCallEnd,
+        LlmError, LlmProvider, LlmRequest, LlmStepEnd, LlmStream, LlmStreamEvent, LlmUsage, NameResolution, ToolCallEnd,
     };
     use aivyx_secrets::{Binding, MemoryStore, SecretStore, SecretValue};
     use serde_json::{Value, json};
@@ -187,13 +167,16 @@ mod tests {
         };
         let (model, got) = (Arc::new(Model::default()), Arc::new(Mutex::new(Vec::new())));
         let tool = Echo(ToolId::new(), json!({"type": "object"}), Arc::clone(&got));
-        let agent = stores.agent(
-            CapabilitySet::from_scopes([Scope::parse("memory.read").unwrap()]),
-            Arc::new(ToolRegistry::new(vec![Arc::new(tool)])),
-            Arc::new(NullAuditHook),
-            model.clone(),
-            LlmPlannerConfig::new("m").with_system_prompt("base"),
-        );
+        let agent = ChatConfig {
+            model: "m".into(),
+            system_prompt: "base".into(),
+            max_tokens: 128,
+            capabilities: CapabilitySet::from_scopes([Scope::parse("memory.read").unwrap()]),
+            tools: Arc::new(ToolRegistry::new(vec![Arc::new(tool)])),
+            role: RoleScope::open(),
+            rules: AgentRules { stores, ..AgentRules::none() },
+        }
+        .agent(Arc::new(NullAuditHook), model.clone());
         let session = SessionId::new();
         agent.turn(Message::text(session, "go"), &Quiet(CancellationToken::new(), session)).await;
 

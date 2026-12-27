@@ -23,7 +23,6 @@ aivyx-core = { path = "../aivyx-core" }
 aivyx-capability = { path = "../aivyx-capability" }
 aivyx-instance = { path = "../aivyx-instance" }
 aivyx-llm = { path = "../aivyx-llm" }
-aivyx-storage = { path = "../aivyx-storage" }
 aivyx-tool = { path = "../aivyx-tool" }
 async-trait = { workspace = true }
 base64 = { workspace = true }
@@ -54,7 +53,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc
 libc = { workspace = true }
 
 [dev-dependencies]
+aivyx-core = { path = "../aivyx-core", features = ["test-support"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time", "sync", "test-util"] }
 aivyx-audit = { path = "../aivyx-audit" }
-aivyx-crypto = { path = "../aivyx-crypto" }
 tempfile = "3"

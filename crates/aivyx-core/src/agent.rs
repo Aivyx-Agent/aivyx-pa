@@ -353,7 +353,21 @@ pub struct ConcreteAgent {
 }
 
 impl ConcreteAgent {
+    /// An agent with every rule off, for tests that are about something
+    /// else. Everything else uses [`Self::governed`].
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new(
+        id: AgentId,
+        capabilities: CapabilitySet,
+        tools: Arc<ToolRegistry>,
+        audit: Arc<dyn AuditHook>,
+        planner_factory: impl Fn() -> Box<dyn TurnPlanner> + Send + Sync + 'static,
+    ) -> Self {
+        Self::bare(id, capabilities, tools, audit, planner_factory)
+    }
+
+    /// The agent before its rules are applied.
+    pub(crate) fn bare(
         id: AgentId,
         capabilities: CapabilitySet,
         tools: Arc<ToolRegistry>,
@@ -405,7 +419,7 @@ impl ConcreteAgent {
 
     /// Operator chapter (A26) — the operator's named secrets for `{{secret:NAME}}`
     /// handles. `None` (the default): handles are refused as unknown.
-    pub fn with_secrets(mut self, store: Option<Arc<dyn aivyx_secrets::SecretStore>>) -> Self {
+    pub(crate) fn with_secrets(mut self, store: Option<Arc<dyn aivyx_secrets::SecretStore>>) -> Self {
         self.secrets = store;
         self
     }
@@ -413,7 +427,7 @@ impl ConcreteAgent {
     /// Field notes — record every successful tool output (after secret
     /// scrubbing) into `log`, per session. `None` (the default): nothing is
     /// recorded, so every proposal reads as uncited.
-    pub fn with_citations(mut self, log: Option<Arc<aivyx_fieldnotes::CitationLog>>) -> Self {
+    pub(crate) fn with_citations(mut self, log: Option<Arc<aivyx_fieldnotes::CitationLog>>) -> Self {
         self.citations = log;
         self
     }
@@ -422,7 +436,7 @@ impl ConcreteAgent {
     /// one operator approval (the plan text) per run, every step through the
     /// normal per-call path. `None` (the default): the call reaches the tool,
     /// which refuses.
-    pub fn with_playbooks(mut self, host: Option<Arc<dyn crate::PlaybookHost>>) -> Self {
+    pub(crate) fn with_playbooks(mut self, host: Option<Arc<dyn crate::PlaybookHost>>) -> Self {
         self.playbooks = host;
         self
     }
@@ -505,7 +519,8 @@ impl ConcreteAgent {
     /// breaker threshold. `0` disables it (pre-Bridle behavior; only
     /// `MAX_STEPS_PER_TURN` bounds a loop). Builder-style, mirroring
     /// the other optional knobs.
-    pub fn with_repeat_call_limit(mut self, limit: usize) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_repeat_call_limit(mut self, limit: usize) -> Self {
         self.repeat_call_limit = limit;
         self
     }
@@ -513,7 +528,7 @@ impl ConcreteAgent {
     /// Chapter Bridle (BR.4) — override the per-turn wall-clock
     /// deadline (default [`TURN_TIMEOUT`]). For slow local backends;
     /// builder-style, mirroring the other optional knobs.
-    pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
+    pub(crate) fn with_turn_timeout(mut self, timeout: Duration) -> Self {
         self.turn_timeout = timeout;
         self
     }
@@ -523,7 +538,7 @@ impl ConcreteAgent {
     /// cycle of tool calls (`A,B,A,B,…`) that the consecutive-identical breaker
     /// misses. `None` is the default and leaves the turn loop byte-identical;
     /// `Some(cfg)` arms it. Builder-style, mirroring the other optional knobs.
-    pub fn with_cycle_detection(mut self, config: Option<CycleConfig>) -> Self {
+    pub(crate) fn with_cycle_detection(mut self, config: Option<CycleConfig>) -> Self {
         self.cycle_config = config;
         self
     }
@@ -533,7 +548,7 @@ impl ConcreteAgent {
     /// when no role is in play. Task 4 of Phase 11 wires this from
     /// `cfg.roles[active_role].memory_topic_prefix` at session
     /// construction time.
-    pub fn with_memory_topic_prefix(mut self, prefix: Option<String>) -> Self {
+    pub(crate) fn with_memory_topic_prefix(mut self, prefix: Option<String>) -> Self {
         self.memory_topic_prefix = prefix;
         self
     }
@@ -554,7 +569,7 @@ impl ConcreteAgent {
     /// Phase 11 wires this from
     /// `cfg.roles[active_role].tool_allowlist` at session
     /// construction time.
-    pub fn with_tool_allowlist(
+    pub(crate) fn with_tool_allowlist(
         mut self,
         allowlist: Option<std::collections::BTreeSet<String>>,
     ) -> Self {
@@ -566,7 +581,7 @@ impl ConcreteAgent {
     /// [`Self::budget_gate`] field doc for semantics. `None` means "no
     /// gate," preserving pre-K.4.2 behavior. K.4.2 wires this from the
     /// operator's `[budget]` config at agent-stack construction time.
-    pub fn with_budget_gate(mut self, gate: Option<Arc<dyn BudgetGate>>) -> Self {
+    pub(crate) fn with_budget_gate(mut self, gate: Option<Arc<dyn BudgetGate>>) -> Self {
         self.budget_gate = gate;
         self
     }
@@ -575,7 +590,7 @@ impl ConcreteAgent {
     /// [`Self::rate_gate`] field doc for semantics. `None` means "no gate,"
     /// preserving pre-Throttle behavior. TH.3 wires this from the operator's
     /// `[rate_limit]` config at agent-stack construction time.
-    pub fn with_rate_gate(mut self, gate: Option<Arc<dyn RateGate>>) -> Self {
+    pub(crate) fn with_rate_gate(mut self, gate: Option<Arc<dyn RateGate>>) -> Self {
         self.rate_gate = gate;
         self
     }
@@ -584,7 +599,7 @@ impl ConcreteAgent {
     /// the [`Self::checkpointer`] field doc for semantics. `None` means
     /// "no checkpointer" (either checkpointing is disabled, or `fs_root`
     /// isn't a git repository), preserving pre-checkpoint behavior.
-    pub fn with_checkpointer(
+    pub(crate) fn with_checkpointer(
         mut self,
         checkpointer: Option<Arc<aivyx_checkpoint::GitCheckpointer>>,
     ) -> Self {
@@ -595,7 +610,7 @@ impl ConcreteAgent {
     /// Chapter Picket Finding 3 follow-up — global on/off for the
     /// active injection scan. `true` (the default) preserves Chapter
     /// Picket's original behavior byte-for-byte.
-    pub fn with_injection_scan_enabled(mut self, enabled: bool) -> Self {
+    pub(crate) fn with_injection_scan_enabled(mut self, enabled: bool) -> Self {
         self.injection_scan_enabled = enabled;
         self
     }
@@ -603,7 +618,7 @@ impl ConcreteAgent {
     /// Chapter Picket Finding 3 follow-up — tool names exempted from
     /// the active injection scan. Empty (the default) preserves
     /// Chapter Picket's original behavior byte-for-byte.
-    pub fn with_injection_scan_exempt(
+    pub(crate) fn with_injection_scan_exempt(
         mut self,
         exempt: std::collections::BTreeSet<String>,
     ) -> Self {
@@ -617,12 +632,13 @@ impl ConcreteAgent {
     /// [`Self::confirm_destructive`] field doc for the full contract.
     /// `false` (the default) preserves pre-Task-4 behavior byte-for-byte.
     /// The `manual` autonomy level everywhere (see the `confirm_all` field).
-    pub fn with_confirm_all(self, on: bool) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_confirm_all(self, on: bool) -> Self {
         self.with_confirm_all_areas(ConfirmAllAreas::everywhere(on))
     }
 
     /// The `manual` autonomy level per area (`[[autonomy.override]]`).
-    pub fn with_confirm_all_areas(mut self, areas: ConfirmAllAreas) -> Self {
+    pub(crate) fn with_confirm_all_areas(mut self, areas: ConfirmAllAreas) -> Self {
         self.confirm_all = areas;
         self
     }
@@ -633,7 +649,7 @@ impl ConcreteAgent {
     /// level never switches it off (outbound actions need the operator at
     /// every level, `unleashed` included). Deletes and overwrites are gated
     /// separately, inside the fs/git tools.
-    pub fn with_confirm_integration_writes(mut self, confirm: bool) -> Self {
+    pub(crate) fn with_confirm_integration_writes(mut self, confirm: bool) -> Self {
         self.confirm_destructive = confirm;
         self
     }
@@ -645,7 +661,7 @@ impl ConcreteAgent {
     /// (denied, not in role, rate-limited, escalated) don't taint. Reason:
     /// `"<tool name> output"`. Not attaching one (the default) runs no
     /// taint machinery.
-    pub fn with_taint(mut self, sink: Arc<dyn crate::TaintSink>, prefixes: Vec<String>) -> Self {
+    pub(crate) fn with_taint(mut self, sink: Arc<dyn crate::TaintSink>, prefixes: Vec<String>) -> Self {
         self.taint = Some(sink);
         self.taint_tool_prefixes = prefixes;
         self
@@ -655,7 +671,7 @@ impl ConcreteAgent {
     /// whose channel platform is listed taints its session at turn start
     /// (reason `"<platform> channel"`). Only takes effect alongside
     /// [`Self::with_taint`].
-    pub fn with_sensitive_channels(mut self, channels: Vec<String>) -> Self {
+    pub(crate) fn with_sensitive_channels(mut self, channels: Vec<String>) -> Self {
         self.taint_channels = channels;
         self
     }
@@ -1675,12 +1691,14 @@ impl TurnSafety {
     /// deadline, no cycle breaker, scan on, no exemptions) — i.e.
     /// byte-identical to a bare `ConcreteAgent`. Used by the REPL, voice,
     /// daemon, and the role-switch child (all run under a watching
-    /// operator).
+    /// operator). `confirm_all`: the areas at the `manual` autonomy level,
+    /// where every change asks the operator first.
     pub fn interactive(
         turn_timeout_secs: Option<u64>,
         cycle_detection: Option<bool>,
         injection_scan_enabled: bool,
         injection_scan_exempt: std::collections::BTreeSet<String>,
+        confirm_all: ConfirmAllAreas,
     ) -> Self {
         Self {
             turn_timeout: turn_timeout_secs.map(Duration::from_secs),
@@ -1691,46 +1709,25 @@ impl TurnSafety {
                 .then(CycleConfig::default_enabled),
             injection_scan_enabled,
             injection_scan_exempt,
-            confirm_all: ConfirmAllAreas::everywhere(false),
+            confirm_all,
         }
     }
 
-    /// The `manual` autonomy level: every tool call that can change
-    /// something asks the operator first (operator-originated turns only).
-    pub fn with_confirm_all(self, on: bool) -> Self {
-        self.with_confirm_all_areas(ConfirmAllAreas::everywhere(on))
-    }
-
-    /// Per-area `manual` (`[[autonomy.override]]`).
-    pub fn with_confirm_all_areas(mut self, areas: ConfirmAllAreas) -> Self {
-        self.confirm_all = areas;
-        self
-    }
-
-    /// Autonomous posture (team / mission agents): the small-cycle breaker is a
-    /// built-in floor (always on) because no human watches each turn to cancel a
-    /// runaway. The per-turn deadline keeps the built-in 120s default.
-    /// `injection_scan_enabled`/`injection_scan_exempt` still come from the
-    /// operator's own `[agent]` config — team missions are exactly the
-    /// unattended case Chapter Picket's tripwire exists for, so they honor
-    /// the same posture as every other agent, not a hardcoded always-on.
-    pub fn autonomous(
-        injection_scan_enabled: bool,
-        injection_scan_exempt: std::collections::BTreeSet<String>,
-    ) -> Self {
+    /// For agents nobody watches turn by turn (teams): the small-cycle
+    /// breaker is always on, because no human is there to cancel a runaway,
+    /// and the deadline is the built-in one. Everything else stays as the
+    /// operator set it.
+    pub fn unattended(self) -> Self {
         Self {
             turn_timeout: None,
             cycle_config: Some(CycleConfig::default_enabled()),
-            injection_scan_enabled,
-            injection_scan_exempt,
-            confirm_all: ConfirmAllAreas::everywhere(false),
+            ..self
         }
     }
 
-    /// Apply the knobs to a freshly constructed agent — the single choke point.
-    /// Every `ConcreteAgent::new(...)` site ends with
-    /// `TurnSafety::<posture>(...).apply(agent)`.
-    pub fn apply(&self, agent: ConcreteAgent) -> ConcreteAgent {
+    /// Apply the knobs to a freshly constructed agent
+    /// ([`ConcreteAgent::governed`] does).
+    pub(crate) fn apply(&self, agent: ConcreteAgent) -> ConcreteAgent {
         let agent = agent.with_cycle_detection(self.cycle_config.clone());
         let agent = agent.with_confirm_all_areas(self.confirm_all.clone());
         let agent = agent
@@ -5186,7 +5183,7 @@ mod tests {
         // Unset → built-in defaults: no timeout override; the small-cycle
         // breaker on (audit refinement 2026-11-30: it only trips on a true
         // repeating cycle, so it can't change a healthy turn).
-        let unset = TurnSafety::interactive(None, None, true, std::collections::BTreeSet::new());
+        let unset = TurnSafety::interactive(None, None, true, std::collections::BTreeSet::new(), ConfirmAllAreas::everywhere(false));
         assert_eq!(unset.turn_timeout, None);
         assert_eq!(unset.cycle_config, Some(CycleConfig::default_enabled()));
         // default() agrees — the no-op posture used by paths without config.
@@ -5198,12 +5195,13 @@ mod tests {
             Some(true),
             true,
             std::collections::BTreeSet::new(),
+            ConfirmAllAreas::everywhere(false),
         );
         assert_eq!(on.turn_timeout, Some(Duration::from_secs(300)));
         assert_eq!(on.cycle_config, Some(CycleConfig::default_enabled()));
         // cycle_detection = Some(false) turns it off.
         assert_eq!(
-            TurnSafety::interactive(None, Some(false), true, std::collections::BTreeSet::new())
+            TurnSafety::interactive(None, Some(false), true, std::collections::BTreeSet::new(), ConfirmAllAreas::everywhere(false))
                 .cycle_config,
             None
         );
@@ -5222,24 +5220,23 @@ mod tests {
     }
 
     #[test]
-    fn turn_safety_autonomous_forces_the_breaker_floor() {
-        let a = TurnSafety::autonomous(true, std::collections::BTreeSet::new());
+    fn unattended_turns_always_have_the_loop_breaker() {
+        let a = TurnSafety::default().unattended();
         // Cycle breaker always on (the floor); deadline keeps the 120s default.
         assert_eq!(a.cycle_config, Some(CycleConfig::default_enabled()));
         assert_eq!(a.turn_timeout, None);
     }
 
     #[test]
-    fn turn_safety_autonomous_carries_the_injection_scan_posture_through_apply() {
-        // Mirrors Phase 199's own
-        // `injection_scan_disabled_globally_skips_the_scan_but_still_fences`
-        // test, but going through TurnSafety instead of the direct builder
-        // — proves the choke point applies the knob, not just stores it.
+    fn unattended_turns_keep_what_the_operator_set() {
         let mut exempt = std::collections::BTreeSet::new();
         exempt.insert("test.exempt".to_string());
-        let safety = TurnSafety::autonomous(false, exempt.clone());
+        let areas = ConfirmAllAreas::everywhere(true);
+        let safety = TurnSafety::interactive(Some(300), Some(false), false, exempt.clone(), areas)
+            .unattended();
         assert!(!safety.injection_scan_enabled);
         assert_eq!(safety.injection_scan_exempt, exempt);
+        assert!(safety.confirm_all.any(), "the manual level was dropped");
     }
 
     // ---- Phase 10 task 2: JSON-schema validation at the turn loop ----
@@ -5899,7 +5896,7 @@ mod tests {
         let fs_root = dir.path().to_path_buf();
 
         let write_tool: Arc<dyn Tool> = Arc::new(
-            crate::tools::fs::FsWriteToolConfig::new(fs_root.clone())
+            crate::tools::fs::FsWriteToolConfig::new(fs_root.clone(), crate::sensitive_paths::SensitivePolicy::disabled().into())
                 .build()
                 .expect("fs_root must be canonicalizable"),
         );
@@ -5974,7 +5971,7 @@ mod tests {
         aivyx_checkpoint::test_support::init_repo(dir.path()).await;
         let fs_root = dir.path().to_path_buf();
         let write_tool: Arc<dyn Tool> = Arc::new(
-            crate::tools::fs::FsWriteToolConfig::new(fs_root.clone())
+            crate::tools::fs::FsWriteToolConfig::new(fs_root.clone(), crate::sensitive_paths::SensitivePolicy::disabled().into())
                 .build()
                 .expect("fs_root must be canonicalizable"),
         );
@@ -6039,7 +6036,7 @@ mod tests {
         .await;
 
         let write_tool: Arc<dyn Tool> = Arc::new(
-            crate::tools::fs::FsWriteToolConfig::new(fs_root.clone())
+            crate::tools::fs::FsWriteToolConfig::new(fs_root.clone(), crate::sensitive_paths::SensitivePolicy::disabled().into())
                 .build()
                 .expect("fs_root must be canonicalizable"),
         );
@@ -6129,7 +6126,7 @@ mod tests {
         let deny_paths = vec![env_canonical];
 
         let write_tool: Arc<dyn Tool> = Arc::new(
-            crate::tools::fs::FsWriteToolConfig::new(fs_root.clone())
+            crate::tools::fs::FsWriteToolConfig::new(fs_root.clone(), crate::sensitive_paths::SensitivePolicy::disabled().into())
                 .build()
                 .expect("fs_root must be canonicalizable"),
         );

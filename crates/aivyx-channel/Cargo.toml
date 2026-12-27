@@ -250,6 +250,7 @@ toml = "0.8"
 libc = { workspace = true }
 
 [dev-dependencies]
+aivyx-core = { path = "../aivyx-core", features = ["test-support"] }
 aivyx-card-helper = { workspace = true, features = ["test-util"] }
 tempfile = "3"
 # Builds `[[memory.retention]]` rules by hand in the proactive tests.

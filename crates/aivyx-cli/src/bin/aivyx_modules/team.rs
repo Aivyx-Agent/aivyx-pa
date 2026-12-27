@@ -16,9 +16,9 @@ use std::sync::Arc;
 
 use aivyx_capability::{CapabilitySet, Scope, TrustTier};
 use aivyx_core::{
-    Agent, AgentId, AuditHook, CancellationToken, ChannelContext, ChannelError, ChannelPlatform,
-    ConcreteAgent, LlmPlanner, LlmPlannerConfig, Message, SessionId, StreamEvent, Tool,
-    ToolRegistry, TurnOutcome, TurnSafety,
+    Agent, AuditHook, CancellationToken, ChannelContext, ChannelError, ChannelPlatform,
+    ConcreteAgent, LlmPlanner, LlmPlannerConfig, Message, RoleScope, SessionId, StreamEvent, Tool,
+    ToolRegistry, TurnOutcome,
 };
 use aivyx_llm::LlmProvider;
 use aivyx_team::{TeamAssembly, TeamConfig, default_nonagon};
@@ -278,7 +278,6 @@ pub async fn run_mission(
     model: &str,
     max_tokens: u32,
     audit: Arc<dyn AuditHook>,
-    checkpointer: Option<Arc<aivyx_core::GitCheckpointer>>,
     lead_scopes: &[String],
     kv_cache_handles: Option<(
         Arc<aivyx_llm::KvSlotPool>,
@@ -289,10 +288,8 @@ pub async fn run_mission(
     base_tools: Vec<Arc<dyn Tool>>,
     mission: &str,
     config: Option<&str>,
-    injection_scan_enabled: bool,
-    injection_scan_exempt: std::collections::BTreeSet<String>,
-    confirm_integration_writes: bool,
-    limits: aivyx_team::AgentLimits,
+    rules: aivyx_core::AgentRules,
+    context_window: Option<aivyx_core::llm_planner::ContextWindow>,
 ) -> Result<(), String> {
     let config = load_and_clamp_team(config, lead_scopes)?;
     let team_name = config.name.clone();
@@ -331,17 +328,14 @@ pub async fn run_mission(
         // Chapter Ensemble — the CLI lead-driven `team run` uses one shared
         // backend for all roles; per-role overrides are a daemon-mission path.
         std::collections::HashMap::new(),
-        checkpointer.clone(),
         kv_cache_handles.clone(),
         broker_slot_hint_mode,
         // Interactively started via the CLI -- a real operator, not an
         // unattended trigger, so the recursive-scheduling guard doesn't
         // apply here.
         aivyx_core::MessageOrigin::Operator,
-        injection_scan_enabled,
-        injection_scan_exempt.clone(),
-        confirm_integration_writes,
-        limits.clone(),
+        rules.clone(),
+        context_window.clone(),
     )
     .map_err(|e| format!("failed to assemble team: {e}"))?;
 
@@ -352,8 +346,8 @@ pub async fn run_mission(
     let soul = lead.soul.clone();
     let planner_kv_cache_handles = kv_cache_handles.clone();
     let planner_broker_slot_hint_mode = broker_slot_hint_mode;
-    let context_window = limits.context_window.clone();
-    let agent = ConcreteAgent::new(AgentId::new(), lead_caps, registry, audit, move || {
+    // The lead keeps the same rules as its specialists.
+    let agent = ConcreteAgent::governed(rules.for_team(), RoleScope::open(), lead_caps, registry, audit, move || {
         let mut cfg = LlmPlannerConfig::new(&model_owned)
             .with_system_prompt(&soul)
             .with_max_tokens(max_tokens);
@@ -383,21 +377,7 @@ pub async fn run_mission(
             planner
         };
         Box::new(planner)
-    })
-    .with_checkpointer(checkpointer)
-    .with_rate_gate(limits.rate_gate)
-    // Task 4 fix round 1 — same `[access] confirm_destructive` posture as
-    // every specialist `TeamAssembly::build` just wired above; without
-    // this the CLI `team run` lead agent's own D1 confirm-destructive gate
-    // never fires even though its specialists' does.
-    .with_confirm_integration_writes(confirm_integration_writes);
-    // The lead orchestrates the mission autonomously (delegating to specialists
-    // via team.delegate), so it takes the same autonomous safety posture as the
-    // specialists (see SpecialistFactory::build): the small-cycle breaker as a
-    // built-in floor, independent of the interactive `[agent] cycle_detection`.
-    // The injection-scan posture carries the operator's own `[agent]` config
-    // through, same as every specialist this mission builds.
-    let agent = TurnSafety::autonomous(injection_scan_enabled, injection_scan_exempt).apply(agent);
+    });
 
     let channel = MissionChannel::new();
     let msg = Message::text(channel.session_id(), mission);
