@@ -35,7 +35,6 @@ verifiable offline.
 | Studio (web GUI) | **Complete** — all 24 screens live (see below); offline, local-first, served on `:7843` |
 | Workspace crates | 44 |
 | Rust tests | 7,556 passing |
-| Python conformance tests | 24 passing |
 | Clippy warnings | 0 |
 | Capability scope bases | 103 |
 | Encrypted storage domains | 31 |
@@ -346,11 +345,10 @@ OAuth substrate.
 
 **For contributors** adding channels, tools, or capabilities:
 - [`docs/CHANNEL_SDK.md`](docs/CHANNEL_SDK.md) — v0 contract for
-  writing a channel adapter (in any language; see
-  [`examples/python-channel/`](examples/python-channel/)).
+  writing a channel adapter (in any language).
 - [`docs/TOOL_SDK.md`](docs/TOOL_SDK.md) — v0 contract for
-  writing a tool process (in any language; see
-  [`examples/python-tool/`](examples/python-tool/)); for the catalog of tools
+  writing a tool process (in any language;
+  `aivyx-pa tool init` writes a Rust starter project); for the catalog of tools
   that *already exist*, see [`docs/TOOLS.md`](docs/TOOLS.md).
 - [`docs/ADAPTER_PATTERN.md`](docs/ADAPTER_PATTERN.md) — checklist
   for in-tree adapters.
@@ -373,10 +371,6 @@ OAuth substrate.
 # Full sweep
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-
-# Python conformance suites (no daemon required)
-python3 -m unittest discover examples/python-channel/tests
-python3 -m unittest discover examples/python-tool/tests
 ```
 
 The pre-commit hook runs `cargo clippy --workspace --all-targets

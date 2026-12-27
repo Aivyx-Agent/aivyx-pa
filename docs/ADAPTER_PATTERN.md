@@ -449,8 +449,7 @@ adapters use — follow a different (smaller) checklist.
 
 The contract document for out-of-tree adapters is
 [`CHANNEL_SDK.md`](CHANNEL_SDK.md); the wire format is
-[`DAEMON_IPC.md`](DAEMON_IPC.md); a reference implementation in
-Python lives at `examples/python-channel/`.
+[`DAEMON_IPC.md`](DAEMON_IPC.md).
 
 ### What stays the same
 
@@ -534,7 +533,6 @@ Python REPL drove a turn" can extend `ChannelPlatform`.
 | `LocalChannel` | `crates/aivyx-channel/src/local.rs` | Rust | In-tree, in-process, `ChannelContext` impl. |
 | `TelegramChannel` | `crates/aivyx-telegram/` | Rust | In-tree, in-process, with daemon frontend wrapper. |
 | Web UI | `crates/aivyx-channel/src/web_ui.rs` + `web_ui_static.html` | Rust + JS | In-tree daemon frontend; the JS side is effectively an out-of-tree adapter speaking the IPC protocol over WebSocket. |
-| Python reference | `examples/python-channel/` | Python | Out-of-tree, drives the daemon IPC directly. The canonical worked example for this section. |
 
 ### Conformance — minimum bar for "this works"
 
@@ -555,8 +553,7 @@ a live daemon end-to-end under each of the following scenarios:
    handles a frame whose `type` or `kind` it doesn't recognize
    without crashing.
 
-`examples/python-channel/tests/` exercises these scenarios; use
-them as a template for your own adapter's conformance suite.
+Make these scenarios your own adapter's conformance suite.
 
 ### The integration guarantees that ride with you
 

@@ -63,10 +63,6 @@ pushing:
 # Full sweep — the workspace holds at zero warnings
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-
-# Python conformance suites (no daemon required)
-python3 -m unittest discover examples/python-channel/tests
-python3 -m unittest discover examples/python-tool/tests
 ```
 
 The pre-commit hook runs `cargo clippy --workspace --all-targets -- -D warnings`

@@ -50,10 +50,8 @@ also allowlist who may talk to it, as the built-in ones do (`chat_id`,
 
 ## Start from an example
 
-- [`examples/python-channel/`](https://github.com/Aivyx-Agent/aivyx-pa/tree/main/examples/python-channel)
-  — a minimal terminal adapter in plain Python, with a conformance suite
-  (`python3 -m unittest discover examples/python-channel/tests`) that needs
-  no daemon.
+- [`docs/CHANNEL_SDK.md`](https://github.com/Aivyx-Agent/aivyx-pa/blob/main/docs/CHANNEL_SDK.md)
+  — the smallest adapter, frame by frame, for any language.
 - `crates/aivyx-telegram/`, `crates/aivyx-discord/`, `crates/aivyx-slack/`
   — complete Rust adapters, including allowlists, approvals in chat and
   `/cancel`.

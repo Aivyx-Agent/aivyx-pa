@@ -61,10 +61,9 @@ conformance test — using the `aivyx-tool` crate for the wire types; you
 fill in `handle_invocation`. The crate isn't on crates.io yet, so the
 generated `Cargo.toml` has a `path` dependency to point at your checkout.
 
-In another language, start from
-[`examples/python-tool/`](https://github.com/Aivyx-Agent/aivyx-pa/tree/main/examples/python-tool)
-and its conformance suite
-(`python3 -m unittest discover examples/python-tool/tests`).
+In another language, follow
+[`docs/TOOL_SDK.md`](https://github.com/Aivyx-Agent/aivyx-pa/blob/main/docs/TOOL_SDK.md),
+which has every message; the generated project shows the same loop in Rust.
 
 Then add it to the config:
 

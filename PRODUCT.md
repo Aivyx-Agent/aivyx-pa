@@ -1460,9 +1460,8 @@ take effect on the next turn without daemon restart.
   categories.
 
 - **P5 — Open First-Party Channel Surface.** Phase 48.
-  `docs/CHANNEL_SDK.md` is the v0 third-party contract;
-  `examples/python-channel/` is the worked reference (Python
-  3, stdlib only, 15-test conformance suite). The substrate
+  `docs/CHANNEL_SDK.md` is the v0 third-party contract (its
+  Python example was removed on 2026-12-27). The substrate
   was always present (Phase 16 daemon IPC, Phase 19
   multi-connection, Phase 39 Web UI proves it works for
   out-of-Rust adapters) — Phase 48 *published* it.
@@ -1482,9 +1481,8 @@ take effect on the next turn without daemon restart.
   prefixed JSON protocol on the child's stdin/stdout;
   operator declares tools in `[[tool_process]]`; scope binding
   at handshake with operator-narrowing overrides;
-  `docs/TOOL_SDK.md` is the v0 contract;
-  `examples/python-tool/` ships the worked wordcount
-  reference. Phase 50 closed the "extractable without
+  `docs/TOOL_SDK.md` is the v0 contract; `aivyx-pa tool init`
+  writes a worked project. Phase 50 closed the "extractable without
   rewriting" clause: `run_tool_as_subprocess<T: Tool>`
   wraps any `aivyx_core::Tool` impl as a subprocess,
   proven equivalent to in-process execute() by the
@@ -1574,8 +1572,7 @@ take effect on the next turn without daemon restart.
     Ollama first-class support with health check.
   - **G7 (Third-party tool SDK):** Shipped (Phases 48, 49).
     `docs/CHANNEL_SDK.md` and `docs/TOOL_SDK.md` document the
-    v0 contracts; `examples/python-channel/` and
-    `examples/python-tool/` are the worked references. MCP
+    v0 contracts; `aivyx-pa tool init` writes a worked tool. MCP
     integration remains as a parallel adapter (Phases 23–24, 32).
 
 ### Forward (Not Yet Started)

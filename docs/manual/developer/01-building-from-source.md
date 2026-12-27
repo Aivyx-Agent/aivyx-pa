@@ -42,10 +42,6 @@ page, so a plain `cargo build` never needs the wasm toolchain.
 cargo clippy --workspace --all-targets -- -D warnings   # zero warnings, always
 cargo test --workspace
 cargo test -p aivyx-core some_test_name                 # one crate / one test
-
-# Conformance suites for the Python SDK examples (no daemon needed)
-python3 -m unittest discover examples/python-channel/tests
-python3 -m unittest discover examples/python-tool/tests
 ```
 
 Install the pre-commit hook once per clone; it runs the clippy sweep before

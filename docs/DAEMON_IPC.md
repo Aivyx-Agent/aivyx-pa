@@ -291,9 +291,7 @@ alongside the event-stream variants).
 New `QueryPayload` and `QueryResponsePayload` variants land
 additively. The recommended posture for frontends is the same
 as for `DaemonMessage` and `StreamEventPayload`: decode by tag,
-skip unknown variants gracefully. The Phase 48
-`examples/python-channel/` reference adapter demonstrates the
-pattern.
+skip unknown variants gracefully.
 
 ## Phase 102 addendum — `GetToolStats` tool-observability query
 

@@ -44,8 +44,6 @@ The reference implementation in this repo includes:
   slack-morphism (in-tree, Phase 108)
 - `crates/aivyx-channel/src/web_ui.rs` — Rust, WebSocket bridge
   for browsers (in-tree)
-- `examples/python-channel/` — Python, CLI REPL (out-of-tree
-  reference)
 
 An adapter is just a process that:
 
@@ -277,8 +275,7 @@ In ~80 lines of any language with sockets + JSON:
 6. write_frame({"type": "Disconnect"})
 ```
 
-The Python reference at `examples/python-channel/` is this loop
-plus a few quality-of-life affordances.
+That is the whole loop; everything else is comfort for the user.
 
 ---
 
@@ -313,8 +310,7 @@ The following are **not** stable:
 
 The pattern that survives all of these: **accept unknown
 variants by tag and ignore them** rather than failing on
-deserialization. The Python reference does this via
-`try: dispatch(); except UnknownTag: continue`.
+deserialization.
 
 ---
 
@@ -351,7 +347,6 @@ deserialization. The Python reference does this via
 
 ## 9. Where to look next
 
-- The Python reference: `examples/python-channel/`
 - The protocol wire details: [`DAEMON_IPC.md`](DAEMON_IPC.md)
 - The adapter checklist (in-tree patterns): [`ADAPTER_PATTERN.md`](ADAPTER_PATTERN.md)
 - The threat model your adapter inherits:

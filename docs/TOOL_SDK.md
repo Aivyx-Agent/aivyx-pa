@@ -26,8 +26,7 @@ It is the operator-facing sibling of the channel SDK:
 | [`THREAT_MODEL.md`](THREAT_MODEL.md) | Operators | The threat model your tool inherits. |
 
 If you're writing a tool process, read this doc first, then
-drop into the Python reference at `examples/python-tool/` for a
-worked example.
+run `aivyx-pa tool init <path>` for a worked example in Rust.
 
 ---
 
@@ -342,8 +341,7 @@ push back on that declaration:
 ```toml
 [[tool_process]]
 name = "wordcount"
-command = "python3"
-args = ["/path/to/examples/python-tool/tool.py"]
+command = "/path/to/wordcount"
 
 # Optional per-tool scope overrides.
 # Operator can only narrow, never widen — the override *becomes* the
@@ -509,8 +507,8 @@ fills in once.
 - `aivyx-pa tool init <path>` scaffolds a third-party tool
   project (Phase 103).
 
-For non-Rust tool authors, `examples/python-tool/` remains
-the canonical stdlib-Python reference.
+In another language, the generated project still shows the
+handshake and the call loop to reproduce.
 
 ## 8.5 First-party tools speak this protocol too
 
@@ -804,7 +802,7 @@ tools like Docker that may leave detached containers.
 
 ## 10. Where to look next
 
-- The Python reference: `examples/python-tool/`
+- A worked example: the project `aivyx-pa tool init` writes
 - The wire types: `crates/aivyx-tool/src/wire.rs`
 - The bridge implementation: `crates/aivyx-tool/src/bridge.rs`
 - The threat model your tool inherits:
@@ -814,6 +812,6 @@ tools like Docker that may leave detached containers.
   [`CHANNEL_SDK.md`](CHANNEL_SDK.md)
 
 If you want to verify your tool process is conforming, run the
-`examples/python-tool/tests/` suite against it as a template —
-those tests exercise the protocol-level contract without
-requiring a real daemon.
+conformance test of a project written by `aivyx-pa tool init`
+as a template: it exercises the protocol-level contract
+without requiring a real daemon.
