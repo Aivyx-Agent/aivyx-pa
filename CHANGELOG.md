@@ -5,6 +5,8 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ## [Unreleased]
 
+## [2.7.0] - 2026-12-27
+
 ### Added
 
 - `[agent] context_window`: the size of the model's context, for a server that
