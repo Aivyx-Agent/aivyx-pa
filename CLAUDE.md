@@ -30,9 +30,6 @@ cargo test --workspace
 cargo test -p aivyx-core
 cargo test -p aivyx-core some_test_name
 
-# Python conformance suites (no daemon required — exercise the Channel/Tool SDK contracts)
-python3 -m unittest discover examples/python-channel/tests
-python3 -m unittest discover examples/python-tool/tests
 
 # Install the pre-commit hook once per clone (runs the clippy sweep before every commit)
 ./scripts/install-hooks.sh
@@ -97,7 +94,7 @@ socket is the operator").
 | `aivyx-audit` | HMAC-chained audit log + offline verification |
 | `aivyx-config` | TOML + env config loader with source provenance |
 | `aivyx-instance` | Named instances: `InstanceName` + `InstancePaths`, the **only** place an aivyx-pa path or per-instance name (socket, store, config, working dirs, sandbox, keyring account, service names) is built — a guard test fails any other crate that builds one (`// instance-paths: ok — <reason>` marks a deliberate exception). The default instance resolves exactly to the historical paths |
-| `aivyx-llm` | `LlmProvider` trait + local-server implementations (Ollama, llama.cpp, Jan, Lemonade, broker, OpenAI-compatible local servers; no cloud kinds since 2.0); `RoutedProvider` (opt-in `[routing]` per-call model routing over the shared `aivyx-route` router) |
+| `aivyx-llm` | `LlmProvider` trait + local-server implementations (Ollama, llama.cpp, Jan, Lemonade, broker, OpenAI-compatible local servers; no cloud kinds since 2.0); `RoutedProvider` (opt-in `[routing]` per-call model routing over the shared `aivyx-route` router). Replies, request quirks, context probing and the slot pool come from the shared `aivyx-modelserver` crate |
 | `aivyx-memory` | `memory.{read,write,forget,gc}` + redb-backed substrate |
 | `aivyx-channel` | Daemon server/client, missions, scheduling, reflection, the autonomous loop, memory recall/graph/wiki machinery — the largest crate; most feature "chapters" land here |
 | `aivyx-ipc` | wasm-clean wire protocol shared by the daemon and the Dioxus web client |
@@ -242,7 +239,7 @@ working near file I/O, network calls, or untrusted content:
 ## Where to look next
 
 - `docs/TOOLS.md` — full tool catalog (capability scope, min trust tier, delivery mechanism).
-- `docs/CHANNEL_SDK.md` / `docs/TOOL_SDK.md` — contracts for writing a new channel adapter or tool process (any language; see `examples/python-channel/`, `examples/python-tool/`).
+- `docs/CHANNEL_SDK.md` / `docs/TOOL_SDK.md` — contracts for writing a new channel adapter or tool process (any language; `aivyx-pa tool init` writes a Rust tool project).
 - `docs/THREAT_MODEL.md` — what Aivyx PA defends against, and what it explicitly doesn't.
 - `docs/NONAGON.md` — the multi-agent team mission model.
 - `docs/DAEMON_IPC.md` — the daemon's wire protocol.

@@ -15,10 +15,12 @@
 //! 5. Usage appears in the final chunk when
 //!    `stream_options.include_usage` is set.
 
+use std::collections::VecDeque;
+
+use aivyx_modelserver::{Call, Event, FinishReason, ReplyReader, SseLines};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use secrecy::{ExposeSecret, SecretString};
-use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
@@ -27,6 +29,7 @@ use crate::{
     LlmStreamEvent, LlmUsage,
 };
 
+use crate::tool_grammar::ConstrainedOutput;
 use crate::transport::{ByteStream, HttpTransport, ReqwestTransport};
 
 /// `OpenAiProvider::new` without `base_url` (2.0: there is no built-in
@@ -218,11 +221,11 @@ impl LlmProvider for OpenAiProvider {
     /// llama.cpp's `llama-server` says in `GET /props`
     /// (`modalities.vision`, true when started with `--mmproj`); a server
     /// without that endpoint can't tell.
-    async fn sees_images(&self, _model: &str) -> Option<bool> {
-        let url = format!("{}/props", self.base_url().trim_end_matches('/'));
+    async fn sees_images(&self, model: &str) -> Option<bool> {
+        let url = aivyx_modelserver::props_url(self.base_url(), model);
         let body = self.transport.get_text(&url).await.ok()?;
         let props: serde_json::Value = serde_json::from_str(&body).ok()?;
-        props.get("modalities")?.get("vision")?.as_bool()
+        aivyx_modelserver::sees_images(&props)
     }
 
     async fn chat_stream(
@@ -277,9 +280,13 @@ impl LlmProvider for OpenAiProvider {
 
         Ok(Box::new(OpenAiStream {
             stream: byte_stream,
-            buf: Vec::with_capacity(4096),
-            exhausted: false,
-            state: StreamState::default(),
+            lines: SseLines::default(),
+            reader: ReplyReader::default(),
+            ready: VecDeque::new(),
+            text: String::new(),
+            calls: Vec::new(),
+            usage: LlmUsage::default(),
+            cut_call: None,
             terminal: None,
             known_tool_names,
             constrain,
@@ -300,23 +307,11 @@ fn effort_for<'a>(config: &'a OpenAiConfig, request_model: &str) -> Option<&'a s
     }
 }
 
-/// Put the resolved reasoning effort in the body: the top-level field
-/// (Ollama-compatible servers, vLLM) and `chat_template_kwargs` (llama.cpp,
-/// vLLM, Strata), merged with any kwargs already there. A `no_thinking`
-/// request keeps only its own switch.
+/// Put the resolved reasoning effort in the body. A `no_thinking` request
+/// keeps only its own switch.
 fn apply_reasoning_effort(body: &mut Value, effort: Option<&str>, no_thinking: bool) {
-    let Some(effort) = effort else {
-        return;
-    };
-    if no_thinking {
-        return;
-    }
-    body["reasoning_effort"] = json!(effort);
-    match body.get_mut("chat_template_kwargs").and_then(Value::as_object_mut) {
-        Some(kwargs) => {
-            kwargs.insert("reasoning_effort".into(), json!(effort));
-        }
-        None => body["chat_template_kwargs"] = json!({"reasoning_effort": effort}),
+    if let Some(effort) = effort.filter(|_| !no_thinking) {
+        aivyx_modelserver::apply_reasoning_effort(body, effort);
     }
 }
 
@@ -341,6 +336,7 @@ fn build_request_body(
     for msg in request.messages {
         messages.push(openai_message(msg)?);
     }
+    aivyx_modelserver::merge_user_messages(&mut messages);
 
     let mut body = json!({
         "model": request.model,
@@ -467,7 +463,7 @@ fn openai_message(msg: &LlmMessage) -> Result<Value, LlmError> {
                             "type": "function",
                             "function": {
                                 "name": c.tool_name,
-                                "arguments": c.input.to_string(),
+                                "arguments": aivyx_modelserver::arguments_to_send(&c.input),
                             }
                         })
                     })
@@ -492,38 +488,28 @@ fn openai_message(msg: &LlmMessage) -> Result<Value, LlmError> {
 // Stream state machine
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
-struct StreamState {
-    accumulated_text: String,
-    usage: LlmUsage,
-    pending_tools: Vec<PendingToolCall>,
-    finish_reason: Option<String>,
-}
-
-#[derive(Default)]
-struct PendingToolCall {
-    call_id: String,
-    tool_name: String,
-    arguments: String,
-}
-
 struct OpenAiStream {
     stream: ByteStream,
-    buf: Vec<u8>,
-    exhausted: bool,
-    state: StreamState,
+    lines: SseLines,
+    reader: ReplyReader,
+    /// Events read but not yet given out.
+    ready: VecDeque<LlmStreamEvent>,
+    text: String,
+    calls: Vec<Call>,
+    usage: LlmUsage,
+    /// The call the reply's length limit cut off.
+    cut_call: Option<String>,
     terminal: Option<LlmStepEnd>,
     /// Phase 120 — canonical tool-name set the planner advertised
-    /// for this request. Stream-builder validates each pending
-    /// `tool_name` against this at terminal-build time. Empty when
-    /// the request advertised no tools (turn body was a plain chat).
+    /// for this request. Each call's name is checked against it when the
+    /// reply ends. Empty when the request advertised no tools (turn body
+    /// was a plain chat).
     known_tool_names: std::collections::HashSet<String>,
     /// Chapter Emboss (EB.3) — grammar-constrained turn. When `true`,
     /// the reply is the constrained `{"name","parameters"}` JSON streamed
-    /// as `content`; content deltas are buffered silently (not emitted
-    /// as `TextChunk`, so the raw JSON never reaches the channel) and
-    /// the accumulated text is parsed at terminal into a real tool call
-    /// or an unwrapped `respond` reply.
+    /// as `content`; it is buffered silently (not emitted as `TextChunk`,
+    /// so the raw JSON never reaches the channel) and parsed when the reply
+    /// ends into a real tool call or an unwrapped `respond` reply.
     constrain: bool,
 }
 
@@ -531,22 +517,30 @@ struct OpenAiStream {
 impl LlmStream for OpenAiStream {
     async fn next_event(&mut self) -> Result<Option<LlmStreamEvent>, LlmError> {
         loop {
+            if let Some(event) = self.ready.pop_front() {
+                return Ok(Some(event));
+            }
             if self.terminal.is_some() {
                 return Ok(None);
             }
-            match self.next_data_line().await? {
-                Some(line) if line == "[DONE]" => {
-                    self.terminal = Some(self.build_terminal()?);
-                    return Ok(self.finish_event());
-                }
-                Some(line) => {
-                    if let Some(emit) = self.handle_chunk(&line)? {
-                        return Ok(Some(emit));
+            if self.reader.ended() {
+                self.terminal = Some(self.build_terminal());
+                continue;
+            }
+            match self.stream.next().await {
+                Some(Ok(bytes)) => {
+                    for line in self.lines.feed(&bytes)? {
+                        self.read(&line)?;
                     }
                 }
+                // The reply is complete; only the goodbye went wrong.
+                Some(Err(_)) if self.reader.finished() => self.reader.connection_ended()?,
+                Some(Err(e)) => return Err(e),
                 None => {
-                    self.terminal = Some(self.build_terminal()?);
-                    return Ok(self.finish_event());
+                    if let Some(line) = self.lines.end() {
+                        self.read(&line)?;
+                    }
+                    self.reader.connection_ended()?;
                 }
             }
         }
@@ -562,257 +556,97 @@ impl LlmStream for OpenAiStream {
 }
 
 impl OpenAiStream {
-    /// Once the terminal is built: log the finish reason and yield
-    /// [`LlmStreamEvent::Truncated`] for `finish_reason: "length"` — the
-    /// server's output limit cut the reply off (the terminal itself is the
-    /// usual `FinalMessage` with the partial text).
-    fn finish_event(&self) -> Option<LlmStreamEvent> {
-        let reason = self.state.finish_reason.as_deref();
-        crate::finish_event("openai", reason, reason == Some("length"))
-    }
-
-    async fn next_data_line(&mut self) -> Result<Option<String>, LlmError> {
-        loop {
-            if let Some(line) = try_extract_data_line(&mut self.buf) {
-                return Ok(Some(line));
-            }
-            if self.exhausted {
-                // The stream may end without a final newline.
-                return Ok(data_payload(&std::mem::take(&mut self.buf)));
-            }
-            match self.stream.next().await {
-                Some(Ok(chunk)) => self.buf.extend_from_slice(&chunk),
-                Some(Err(e)) => return Err(e),
-                None => self.exhausted = true,
-            }
-        }
-    }
-
-    fn handle_chunk(&mut self, data: &str) -> Result<Option<LlmStreamEvent>, LlmError> {
-        let chunk: ChatChunk = serde_json::from_str(data)
-            .map_err(|e| LlmError::Parse(format!("OpenAI chunk JSON: {e}")))?;
-
-        if let Some(usage) = chunk.usage {
-            self.state.usage.input_tokens = usage.prompt_tokens.unwrap_or(0);
-            self.state.usage.output_tokens = usage.completion_tokens.unwrap_or(0);
-        }
-
-        let Some(choice) = chunk.choices.into_iter().next() else {
-            return Ok(None);
-        };
-
-        if let Some(reason) = choice.finish_reason {
-            self.state.finish_reason = Some(reason);
-        }
-
-        if let Some(content) = choice.delta.content {
-            self.state.accumulated_text.push_str(&content);
-            // Chapter Emboss (EB.3) — under constraint the content is the
-            // tool-call JSON; buffer it silently and reclassify at
-            // terminal rather than leaking raw JSON to the channel.
-            if self.constrain {
-                return Ok(None);
-            }
-            return Ok(Some(LlmStreamEvent::TextChunk(content)));
-        }
-
-        if let Some(tool_calls) = choice.delta.tool_calls {
-            for tc in tool_calls {
-                let idx = tc.index.unwrap_or(0) as usize;
-                // Grow the Vec to accommodate this index.
-                while self.state.pending_tools.len() <= idx {
-                    self.state.pending_tools.push(PendingToolCall::default());
-                }
-                let pending = &mut self.state.pending_tools[idx];
-                if let Some(id) = tc.id {
-                    pending.call_id = id;
-                }
-                if let Some(func) = tc.function {
-                    if let Some(name) = func.name {
-                        pending.tool_name = name;
-                    }
-                    if let Some(args) = func.arguments {
-                        pending.arguments.push_str(&args);
+    fn read(&mut self, line: &str) -> Result<(), LlmError> {
+        for event in self.reader.read(line)? {
+            match event {
+                Event::Text(text) => {
+                    self.text.push_str(&text);
+                    if !self.constrain {
+                        self.ready.push_back(LlmStreamEvent::TextChunk(text));
                     }
                 }
+                // The agent has no use for the model's thinking.
+                Event::Reasoning(_) => {}
+                Event::Call(call) => self.calls.push(call),
+                Event::Usage { prompt_tokens, completion_tokens } => {
+                    self.usage.input_tokens = prompt_tokens;
+                    self.usage.output_tokens = completion_tokens;
+                }
+                Event::Done { reason, cut_call } => {
+                    self.cut_call = cut_call;
+                    let word = match &reason {
+                        FinishReason::Stop => "stop",
+                        FinishReason::ToolCalls => "tool_calls",
+                        FinishReason::Length => "length",
+                        FinishReason::Other(other) => other,
+                    };
+                    let cut_off = reason == FinishReason::Length;
+                    self.ready.extend(crate::finish_event("openai", Some(word), cut_off));
+                }
             }
         }
-
-        Ok(None)
+        Ok(())
     }
 
-    fn build_terminal(&mut self) -> Result<LlmStepEnd, LlmError> {
-        let usage = self.state.usage;
-        let reason = self.state.finish_reason.as_deref().unwrap_or("stop");
+    /// Phase 120 — whether the model wrote a name the request advertised.
+    /// No auto-correct here: the planner owns recovery.
+    fn resolve(&self, name: &str) -> crate::NameResolution {
+        if self.known_tool_names.contains(name) {
+            crate::NameResolution::Known
+        } else {
+            crate::NameResolution::Unknown { original: name.to_string() }
+        }
+    }
+
+    fn build_terminal(&mut self) -> LlmStepEnd {
+        let usage = self.usage;
+        let mut text = std::mem::take(&mut self.text);
 
         // Chapter Emboss (EB.3) — grammar-constrained turn: the reply is
-        // the constrained JSON in `accumulated_text` (we omitted the
-        // native `tools`, so `finish_reason` is never `tool_calls`).
-        // Parse it: a real name → one tool call; the `respond` sentinel
-        // → a plain-text final message. A parse miss (the grammar makes
-        // it well-formed, so this is defensive) falls through to the
-        // normal extraction below with the raw text.
+        // the constrained JSON (we omitted the native `tools`). A real name
+        // → one tool call; the `respond` sentinel → a plain-text final
+        // message. The grammar makes it well-formed, so a parse miss is
+        // only possible in a cut-off reply: that is the raw text.
         if self.constrain {
-            let text = std::mem::take(&mut self.state.accumulated_text);
-            match crate::tool_grammar::parse_constrained_output(&text) {
-                Some(crate::tool_grammar::ConstrainedOutput::ToolCall {
-                    tool_name,
-                    input,
-                }) => {
-                    let name_resolution = if self.known_tool_names.contains(&tool_name) {
-                        crate::NameResolution::Known
-                    } else {
-                        crate::NameResolution::Unknown {
-                            original: tool_name.clone(),
-                        }
-                    };
-                    return Ok(LlmStepEnd::ToolCalls {
-                        calls: vec![crate::ToolCallEnd {
-                            call_id: "llamacpp-constrained-call".to_string(),
-                            tool_name,
-                            input,
-                            name_resolution,
-                        }],
-                        text_so_far: String::new(),
-                        usage,
-                    });
-                }
-                Some(crate::tool_grammar::ConstrainedOutput::Text(t)) => {
-                    return Ok(LlmStepEnd::FinalMessage { text: t, usage });
-                }
-                None => {
-                    return Ok(LlmStepEnd::FinalMessage { text, usage });
-                }
-            }
+            return match crate::tool_grammar::parse_constrained_output(&text) {
+                Some(ConstrainedOutput::ToolCall { tool_name, input }) => LlmStepEnd::ToolCalls {
+                    calls: vec![crate::ToolCallEnd {
+                        call_id: "llamacpp-constrained-call".to_string(),
+                        name_resolution: self.resolve(&tool_name),
+                        tool_name,
+                        input,
+                    }],
+                    text_so_far: String::new(),
+                    usage,
+                },
+                Some(ConstrainedOutput::Text(text)) => LlmStepEnd::FinalMessage { text, usage },
+                None => LlmStepEnd::FinalMessage { text, usage },
+            };
         }
 
-        // Some servers send tool calls and finish with "stop". Only a reply
-        // cut off at the length limit leaves a call that can't be trusted.
-        if reason == "tool_calls" || (reason != "length" && !self.state.pending_tools.is_empty()) {
-            let mut calls = Vec::with_capacity(self.state.pending_tools.len());
-            for pending in std::mem::take(&mut self.state.pending_tools) {
-                let input: Value = if pending.arguments.is_empty() {
-                    json!({})
-                } else {
-                    serde_json::from_str(&pending.arguments).map_err(|e| {
-                        LlmError::Parse(format!("tool arguments JSON: {e}"))
-                    })?
-                };
-                // Phase 120 — validate the model's emitted name
-                // against the canonical set the request advertised.
-                // No auto-correct here: the planner owns recovery.
-                let name_resolution = if self
-                    .known_tool_names
-                    .contains(&pending.tool_name)
-                {
-                    crate::NameResolution::Known
-                } else {
-                    crate::NameResolution::Unknown {
-                        original: pending.tool_name.clone(),
-                    }
-                };
-                calls.push(crate::ToolCallEnd {
-                    call_id: pending.call_id,
-                    tool_name: pending.tool_name,
-                    input,
-                    name_resolution,
-                });
-            }
-            Ok(LlmStepEnd::ToolCalls {
-                calls,
-                text_so_far: std::mem::take(&mut self.state.accumulated_text),
-                usage,
-            })
-        } else {
-            let mut text = std::mem::take(&mut self.state.accumulated_text);
-            if let Some(cut) = self.state.pending_tools.last() {
-                if !text.is_empty() {
-                    text.push_str("\n\n");
-                }
-                text.push_str(&format!(
-                    "(The reply hit its length limit while the model was still writing a \
-                     `{}` call, so that call was not run.)",
-                    cut.tool_name
-                ));
-            }
-            Ok(LlmStepEnd::FinalMessage {
-                text,
-                usage,
-            })
+        if !self.calls.is_empty() {
+            let calls = std::mem::take(&mut self.calls)
+                .into_iter()
+                .map(|call| crate::ToolCallEnd {
+                    call_id: call.id,
+                    name_resolution: self.resolve(&call.name),
+                    tool_name: call.name,
+                    input: call.arguments,
+                })
+                .collect();
+            return LlmStepEnd::ToolCalls { calls, text_so_far: text, usage };
         }
+        if let Some(cut) = &self.cut_call {
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&format!(
+                "(The reply was cut off while the model was still writing a `{cut}` call, so \
+                 that call was not run.)"
+            ));
+        }
+        LlmStepEnd::FinalMessage { text, usage }
     }
-}
-
-/// The payload of the next complete `data:` line in `buf`, consuming it and
-/// everything before it. A line still missing its `\n` stays in the buffer:
-/// a network chunk can end anywhere, also inside a line or a character. A
-/// line that isn't valid UTF-8 is read lossily rather than stalling the
-/// stream.
-fn try_extract_data_line(buf: &mut Vec<u8>) -> Option<String> {
-    let mut start = 0;
-    let mut found = None;
-    while let Some(len) = buf[start..].iter().position(|&b| b == b'\n') {
-        let line = &buf[start..start + len];
-        start += len + 1;
-        found = data_payload(line);
-        if found.is_some() {
-            break;
-        }
-    }
-    buf.drain(..start);
-    found
-}
-
-/// What follows `data:` in one line; `None` for a comment, an `event:` line
-/// or a blank one.
-fn data_payload(line: &[u8]) -> Option<String> {
-    let line = String::from_utf8_lossy(line);
-    line.trim()
-        .strip_prefix("data:")
-        .map(|data| data.trim_start().to_string())
-}
-
-// ---------------------------------------------------------------------------
-// OpenAI wire-format structs (minimal — only the fields we read)
-// ---------------------------------------------------------------------------
-
-#[derive(Deserialize)]
-struct ChatChunk {
-    #[serde(default)]
-    choices: Vec<ChunkChoice>,
-    #[serde(default)]
-    usage: Option<ChunkUsage>,
-}
-
-#[derive(Deserialize)]
-struct ChunkChoice {
-    delta: ChunkDelta,
-    finish_reason: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct ChunkDelta {
-    content: Option<String>,
-    tool_calls: Option<Vec<ChunkToolCall>>,
-}
-
-#[derive(Deserialize)]
-struct ChunkToolCall {
-    index: Option<u32>,
-    id: Option<String>,
-    function: Option<ChunkFunction>,
-}
-
-#[derive(Deserialize)]
-struct ChunkFunction {
-    name: Option<String>,
-    arguments: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct ChunkUsage {
-    prompt_tokens: Option<u32>,
-    completion_tokens: Option<u32>,
 }
 
 // ---------------------------------------------------------------------------
@@ -922,17 +756,6 @@ mod tests {
             vec![LlmMessage::user_text("hello")],
             vec![],
         )
-    }
-
-    #[test]
-    fn a_half_received_line_waits_for_the_rest() {
-        let mut buf = b"data: {\"choices\":[{\"del".to_vec();
-        assert_eq!(try_extract_data_line(&mut buf), None);
-    }
-    #[test]
-    fn a_line_that_is_not_utf8_does_not_stall_the_stream() {
-        let mut buf = b"data: \xff\n\ndata: ok\n\n".to_vec();
-        assert!(try_extract_data_line(&mut buf).is_some());
     }
 
     /// Task 5c item 11: a stream ending in `finish_reason: "length"` (the
@@ -1602,7 +1425,7 @@ data: [DONE]\n\n";
         }
 
         async fn get_text(&self, url: &str) -> Result<String, LlmError> {
-            assert_eq!(url, "http://127.0.0.1:8090/props");
+            assert_eq!(url, "http://127.0.0.1:8090/props?model=m");
             Ok(self.0.to_string())
         }
     }

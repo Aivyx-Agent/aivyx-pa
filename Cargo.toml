@@ -374,6 +374,7 @@ aivyx-skills = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.
 # shared by `aivyx-pa` and `aivyx-coder`. Not on crates.io — pinned by
 # aivyx-blocks tag, same pattern as aivyx-checkpoint/aivyx-confine/aivyx-kvcache/
 # aivyx-injection-guard/aivyx-skills above.
+aivyx-modelserver = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.3.0" }
 aivyx-refdoc = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.3.0" }
 aivyx-route = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.3.0" }
 aivyx-models = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.3.0" }
@@ -428,4 +429,5 @@ inherits = "dev"
 serde-saphyr = { path = "vendor/serde-saphyr" }
 
 [patch."https://github.com/Aivyx-Agent/aivyx-blocks"] # LOCAL-ONLY
+aivyx-modelserver = { path = "../aivyx-blocks/crates/modelserver" }
 aivyx-refdoc = { path = "../aivyx-blocks/crates/refdoc" }

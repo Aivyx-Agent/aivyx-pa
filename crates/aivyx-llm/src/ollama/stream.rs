@@ -133,15 +133,9 @@ impl LlmStream for OllamaStream {
                         return Ok(crate::finish_event("ollama", reason, reason == Some("length")));
                     }
                 }
-                None => {
-                    // Stream EOF with no `done: true` chunk —
-                    // defensive: build the terminal from
-                    // whatever we accumulated so the caller's
-                    // finish() returns a well-shaped value
-                    // rather than erroring.
-                    self.terminal = Some(self.build_terminal()?);
-                    return Ok(None);
-                }
+                // No `done: true`: the server went away in the middle, so
+                // what came so far is not an answer.
+                None => return Err(aivyx_modelserver::ReplyError::Interrupted.into()),
             }
         }
     }
@@ -167,6 +161,10 @@ impl OllamaStream {
     ) -> Result<Option<LlmStreamEvent>, LlmError> {
         let chunk: OllamaChunk = serde_json::from_str(data)
             .map_err(|e| LlmError::Parse(format!("Ollama chunk JSON: {e}")))?;
+        // A failure after the reply began: the status is already sent.
+        if let Some(message) = chunk.error {
+            return Err(LlmError::Api { status: 500, message });
+        }
 
         // Terminal signal — Ollama sets done: true on the last
         // chunk. Usage + tool_calls arrive on this chunk too;
@@ -181,10 +179,7 @@ impl OllamaStream {
                 self.state.usage.output_tokens = eval;
             }
             if let Some(msg) = &chunk.message {
-                if let Some(tcs) = &msg.tool_calls {
-                    self.state.pending_tool_calls =
-                        Some(parse_tool_calls(tcs, &self.known_tool_names)?);
-                }
+                self.add_calls(msg.tool_calls.as_deref().unwrap_or_default())?;
                 // The terminal chunk's message.content is
                 // usually empty (text streamed in earlier
                 // chunks); but defensively append if present
@@ -206,17 +201,10 @@ impl OllamaStream {
         // chunk's `tool_calls` null. Capture them here so the call
         // isn't silently dropped — otherwise a tool-using turn ends
         // with no tool execution and no text (the model spent its
-        // whole response on a call we ignored). The terminal handler
-        // only overwrites `pending_tool_calls` when its own chunk
-        // carries a non-null array, so a later null `done` chunk
-        // can't clear what we set here.
+        // whole response on a call we ignored). Each call
+        // comes on its own chunk, so they are added up.
         if let Some(msg) = chunk.message {
-            if let Some(tcs) = &msg.tool_calls {
-                if !tcs.is_empty() {
-                    self.state.pending_tool_calls =
-                        Some(parse_tool_calls(tcs, &self.known_tool_names)?);
-                }
-            }
+            self.add_calls(msg.tool_calls.as_deref().unwrap_or_default())?;
             if let Some(content) = msg.content {
                 if !content.is_empty() {
                     self.state.accumulated_text.push_str(&content);
@@ -226,6 +214,15 @@ impl OllamaStream {
         }
 
         Ok(None)
+    }
+
+    fn add_calls(&mut self, calls: &[OllamaToolCallRecord]) -> Result<(), LlmError> {
+        if !calls.is_empty() {
+            let pending = self.state.pending_tool_calls.get_or_insert_default();
+            let more = parse_tool_calls(calls, pending.len(), &self.known_tool_names)?;
+            pending.extend(more);
+        }
+        Ok(())
     }
 
     fn build_terminal(&mut self) -> Result<LlmStepEnd, LlmError> {
@@ -264,10 +261,11 @@ impl OllamaStream {
 /// `LlmStepEnd::ToolCalls` batch.
 fn parse_tool_calls(
     raw: &[OllamaToolCallRecord],
+    before: usize,
     known: &std::collections::HashSet<String>,
 ) -> Result<Vec<ToolCallEnd>, LlmError> {
     let mut out = Vec::with_capacity(raw.len());
-    for (idx, tc) in raw.iter().enumerate() {
+    for (idx, tc) in (before..).zip(raw) {
         let function = tc.function.as_ref().ok_or_else(|| {
             LlmError::Parse(
                 "Ollama tool_call missing function field".to_string(),
@@ -312,6 +310,8 @@ fn parse_tool_calls(
 
 #[derive(Debug, Deserialize)]
 struct OllamaChunk {
+    #[serde(default)]
+    error: Option<String>,
     #[serde(default)]
     message: Option<OllamaMessage>,
     #[serde(default)]
@@ -438,27 +438,6 @@ mod tests {
                 assert_eq!(text, "Hello world");
                 assert_eq!(usage.input_tokens, 42);
                 assert_eq!(usage.output_tokens, 31);
-            }
-            other => panic!("expected FinalMessage, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn handles_stream_eof_without_done_chunk_defensively() {
-        // The JsonlReader's EOF without a `done: true` chunk is a
-        // protocol violation in practice but we synthesize a
-        // terminal rather than erroring (operator-conservative).
-        let chunks: Vec<&[u8]> = vec![
-            b"{\"message\":{\"role\":\"assistant\",\"content\":\"partial\"},\"done\":false}\n",
-        ];
-        let reader = make_reader(chunks);
-        let mut stream = OllamaStream::new(reader, empty_known());
-        let _ = stream.next_event().await.unwrap(); // TextChunk
-        assert!(stream.next_event().await.unwrap().is_none());
-        let end = Box::new(stream).finish().await.unwrap();
-        match end {
-            LlmStepEnd::FinalMessage { text, .. } => {
-                assert_eq!(text, "partial");
             }
             other => panic!("expected FinalMessage, got {other:?}"),
         }
@@ -774,5 +753,40 @@ mod tests {
             }
             other => panic!("expected FinalMessage, got {other:?}"),
         }
+    }
+
+    async fn read(lines: &str) -> Result<LlmStepEnd, LlmError> {
+        let bytes = Bytes::from(lines.to_string());
+        let stream = Box::pin(stream::once(async move { Ok::<_, LlmError>(bytes) }));
+        let mut stream = OllamaStream::new(JsonlReader::new(stream), Default::default());
+        while stream.next_event().await?.is_some() {}
+        Box::new(stream).finish().await
+    }
+
+    #[tokio::test]
+    async fn an_error_in_the_middle_of_a_reply_is_an_error() {
+        let err = read("{\"message\":{\"content\":\"The\"}}\n{\"error\":\"out of memory\"}\n")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("out of memory"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_ends_early_is_not_a_finished_reply() {
+        let err = read("{\"message\":{\"content\":\"The\"}}\n").await.unwrap_err();
+        assert!(matches!(err, LlmError::StreamEnded(_)), "{err:?}");
+    }
+
+    /// Ollama sends each call as soon as it is written.
+    #[tokio::test]
+    async fn calls_from_several_chunks_are_all_kept() {
+        let call = |name: &str| {
+            format!("{{\"message\":{{\"tool_calls\":[{{\"function\":{{\"name\":\"{name}\"}}}}]}}}}\n")
+        };
+        let end = read(&format!("{}{}{{\"done\":true}}\n", call("a"), call("b"))).await.unwrap();
+        let LlmStepEnd::ToolCalls { calls, .. } = end else { panic!("{end:?}") };
+        let names: Vec<_> = calls.iter().map(|c| c.tool_name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        assert_ne!(calls[0].call_id, calls[1].call_id);
     }
 }

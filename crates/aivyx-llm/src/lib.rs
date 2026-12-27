@@ -86,14 +86,14 @@ pub mod tool_grammar;
 /// kvcache adoption — KV-cache slot checkout/release pool. A pure
 /// numeric slot-id allocator with no I/O or knowledge of kvcache
 /// persistence.
-mod kv_slot_pool;
-pub use kv_slot_pool::KvSlotPool;
+pub use aivyx_modelserver::KvSlotPool;
 
 /// kvcache adoption — Fetches `total_slots` + `build_info` from a real
 /// llama-server `/props` response. Used at startup to size the
 /// `KvSlotPool` and detect server upgrades via `build_info`.
 mod kvcache_probe;
-pub use kvcache_probe::{KVCACHE_PROBE_TIMEOUT, LlamaSlotsInfo, parse_llama_slots_info};
+pub use kvcache_probe::KVCACHE_PROBE_TIMEOUT;
+pub use aivyx_modelserver::SlotsInfo;
 
 /// fetch_llama_slots_info requires the provider-openai feature (for reqwest).
 #[cfg(feature = "provider-openai")]
@@ -778,6 +778,17 @@ pub enum LlmError {
     /// on the escalation guard.
     #[error("{0}")]
     NeedsSharedConsent(String),
+}
+
+impl From<aivyx_modelserver::ReplyError> for LlmError {
+    fn from(error: aivyx_modelserver::ReplyError) -> Self {
+        use aivyx_modelserver::ReplyError;
+        match error {
+            ReplyError::Server { status, message } => LlmError::Api { status, message },
+            ReplyError::Interrupted => LlmError::StreamEnded(error.to_string()),
+            ReplyError::Unreadable(_) | ReplyError::TooLarge => LlmError::Parse(error.to_string()),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

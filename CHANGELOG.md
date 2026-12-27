@@ -5,6 +5,37 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- Replies from model servers are read by `aivyx-modelserver`, the crate
+  aivyx-coder uses too, so what is learned about a server helps both.
+- The context size is also found on Lemonade Server, and on a llama-server
+  router, which is now asked about the model in use.
+
+### Fixed
+
+- A reply that broke off, because the model server failed or the connection
+  ended, was taken for the whole answer. It is now an error. This goes for
+  OpenAI-compatible servers and for Ollama.
+- Tool calls were lost or mixed up when a server sent one together with text,
+  gave several calls the same number, or, with Ollama, sent them one by one:
+  only the last was run.
+- Tool calls sent without an id shared an empty one, so their results couldn't
+  be told apart.
+- Tool arguments that weren't valid JSON ended the turn. The model now gets an
+  error it can act on, and a bad call in the history no longer makes every
+  later request fail.
+- Two user messages in a row, as after a failed turn, are sent as one: strict
+  chat templates (Gemma, Mistral) refused them.
+- A tool call with a very high number could use up all memory.
+
+### Removed
+
+- The Python example projects `examples/python-channel` and
+  `examples/python-tool`. `aivyx-pa tool init` writes a working tool project in
+  Rust; `docs/CHANNEL_SDK.md` and `docs/TOOL_SDK.md` still describe the
+  protocols for any language.
+
 ## [2.7.0] - 2026-12-27
 
 ### Added

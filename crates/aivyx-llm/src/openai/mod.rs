@@ -17,3 +17,6 @@
 pub mod provider;
 
 pub use provider::{OpenAiConfig, OpenAiProvider, DEFAULT_OLLAMA_BASE_URL};
+
+#[cfg(test)]
+mod replies_tests;
