@@ -5,6 +5,8 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ## [Unreleased]
 
+## [2.8.0] - 2026-12-27
+
 ### Security
 
 - `git.diff` showed the contents of a tracked file that can hold secrets
