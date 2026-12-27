@@ -1,8 +1,9 @@
-//! End-to-end test for `ToolProxy`: spawn an inline Python tool
-//! process, register its single tool, dispatch via the proxy as
-//! the turn loop would, assert the round-trip.
+//! `ToolProxy` against real tool processes, called as the turn loop does.
+
+mod scripted;
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use aivyx_capability::TrustTier;
@@ -11,52 +12,9 @@ use aivyx_core::{
     ChannelPlatform, SessionId, StreamEvent, Tool, ToolContext, ToolOutcome, TurnId,
     TurnOutcome,
 };
-use aivyx_tool::{ToolProcessBridge, ToolProcessConfig, ToolProxy};
-
-const PYTHON_TOOL: &str = r#"
-import sys, json, struct
-
-def read_frame():
-    hdr = sys.stdin.buffer.read(4)
-    if not hdr or len(hdr) < 4:
-        return None
-    (n,) = struct.unpack(">I", hdr)
-    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
-
-def write_frame(msg):
-    body = json.dumps(msg).encode("utf-8")
-    sys.stdout.buffer.write(struct.pack(">I", len(body)) + body)
-    sys.stdout.buffer.flush()
-
-# Handshake
-hello = read_frame()
-assert hello["type"] == "ToolHello"
-write_frame({
-    "type": "ToolRegister",
-    "tool_process_name": "wordcount-tool",
-    "tools": [{
-        "name": "wordcount",
-        "description": "Count words in a string.",
-        "input_schema": {
-            "type": "object",
-            "properties": {"text": {"type": "string"}},
-            "required": ["text"],
-        },
-        "required_scope": "memory.read",
-    }]
-})
-
-# Serve one invocation, then exit.
-inv = read_frame()
-text = inv["input"]["text"]
-write_frame({
-    "type": "ToolResult",
-    "call_id": inv["call_id"],
-    "verified": "NotApplicable",
-    "output": {"words": len(text.split()), "chars": len(text)}
-})
-sys.exit(0)
-"#;
+use aivyx_tool::{SandboxConfig, ToolProcessBridge, ToolProcessConfig, ToolProxy};
+use scripted::{answer, answers, process, register};
+use serde_json::{json, Value};
 
 // ---------------------------------------------------------------------------
 // Test channel fake (mirrors aivyx-core::tools::web_fetch::CapturingChannel)
@@ -117,22 +75,46 @@ impl AuditHook for NullAudit {
 // Helpers
 // ---------------------------------------------------------------------------
 
-async fn spawn_inline_python() -> Option<Arc<ToolProcessBridge>> {
-    let config = ToolProcessConfig {
-        name: "wordcount".into(),
-        command: "python3".into(),
-        args: vec!["-c".into(), PYTHON_TOOL.into()],
-        env: vec![],
-        sandbox: None,
-        notification_sink: None,
+async fn start(config: ToolProcessConfig) -> Arc<ToolProcessBridge> {
+    Arc::new(ToolProcessBridge::spawn(config).await.expect("the tool process starts"))
+}
+
+/// The proxy of the process's only tool, needing `scope`.
+fn proxy_with_scope(bridge: &Arc<ToolProcessBridge>, scope: &str) -> Option<ToolProxy> {
+    let tool = bridge.descriptors()[0].clone();
+    ToolProxy::new(Arc::clone(bridge), tool.name, tool.description, tool.input_schema, scope)
+}
+
+fn proxy(bridge: &Arc<ToolProcessBridge>) -> ToolProxy {
+    proxy_with_scope(bridge, &bridge.descriptors()[0].required_scope).expect("the scope parses")
+}
+
+/// One call, which must end by itself.
+async fn call(proxy: &ToolProxy, channel: &FakeChannel, input: Value) -> ToolOutcome {
+    let token = channel.cancellation_token();
+    let ctx = ToolContext {
+        agent_id: AgentId::new(),
+        session_id: channel.session,
+        turn_id: TurnId::new(),
+        channel,
+        audit: &NullAudit,
+        cancellation: &token,
+        message_origin: aivyx_core::MessageOrigin::Operator,
     };
-    match ToolProcessBridge::spawn(config).await {
-        Ok(b) => Some(Arc::new(b)),
-        Err(e) => {
-            eprintln!("skipping: python3 unavailable: {e}");
-            None
-        }
-    }
+    let call = proxy.execute(input, &ctx);
+    tokio::time::timeout(Duration::from_secs(10), call).await.expect("the call hung")
+}
+
+fn cancel_soon(channel: &FakeChannel) {
+    let token = channel.cancellation_token();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        token.cancel();
+    });
+}
+
+fn is_cancelled(outcome: &ToolOutcome) -> bool {
+    matches!(outcome, ToolOutcome::Failed(aivyx_core::AivyxError::Cancelled))
 }
 
 // ---------------------------------------------------------------------------
@@ -140,400 +122,118 @@ async fn spawn_inline_python() -> Option<Arc<ToolProcessBridge>> {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn proxy_completes_round_trip_against_python_tool() {
-    let Some(bridge) = spawn_inline_python().await else {
-        return;
-    };
-
-    let descriptor = bridge.descriptors()[0].clone();
-    let proxy = ToolProxy::new(
-        Arc::clone(&bridge),
-        descriptor.name.clone(),
-        descriptor.description.clone(),
-        descriptor.input_schema.clone(),
-        &descriptor.required_scope,
-    )
-    .expect("required_scope must parse");
-
-    assert_eq!(proxy.name(), "wordcount");
-    assert_eq!(proxy.description(), "Count words in a string.");
-
-    // Build a ToolContext as the turn loop would.
-    let channel = FakeChannel::new();
-    let audit = NullAudit;
-    let session = channel.session;
-    let token = channel.cancellation_token();
-    let ctx = ToolContext {
-        agent_id: AgentId::new(),
-        session_id: session,
-        turn_id: TurnId::new(),
-        channel: &channel,
-        audit: &audit,
-        cancellation: &token,
-        message_origin: aivyx_core::MessageOrigin::Operator,
-    };
-
-    let input = serde_json::json!({"text": "hello phase 49"});
-    let outcome = proxy.execute(input, &ctx).await;
-
-    match outcome {
+async fn a_call_makes_the_round_trip() {
+    let bridge = start(answers(json!({ "echoed": "$input" }))).await;
+    let proxy = proxy(&bridge);
+    assert_eq!(proxy.name(), "echo");
+    assert_eq!(proxy.description(), "A tool for tests.");
+    match call(&proxy, &FakeChannel::new(), json!({ "text": "hello" })).await {
         ToolOutcome::Completed { output, verified } => {
-            assert_eq!(output["words"], 3);
-            assert_eq!(output["chars"], "hello phase 49".len());
-            assert!(matches!(
-                verified,
-                aivyx_core::Verification::NotApplicable
-            ));
+            assert_eq!(output["echoed"]["text"], "hello");
+            assert!(matches!(verified, aivyx_core::Verification::NotApplicable));
         }
         other => panic!("expected Completed, got {other:?}"),
     }
 }
 
 #[tokio::test]
-async fn proxy_with_unparseable_scope_returns_none() {
-    let Some(bridge) = spawn_inline_python().await else {
-        return;
+async fn a_scope_that_does_not_exist_gives_no_proxy() {
+    let bridge = start(answers(json!({}))).await;
+    assert!(proxy_with_scope(&bridge, "not.a.real.scope.base").is_none());
+}
+
+/// Task 4 (HIGH, 2026-09-16 audit): only what reads is granted by default.
+#[tokio::test]
+async fn only_a_reading_tool_is_granted_by_default() {
+    let bridge = start(answers(json!({}))).await;
+    let granted = |scope| {
+        proxy_with_scope(&bridge, scope).expect("the scope parses").auto_grantable_in_backcompat_floor()
     };
-    let descriptor = bridge.descriptors()[0].clone();
-    let result = ToolProxy::new(
-        bridge,
-        descriptor.name,
-        descriptor.description,
-        descriptor.input_schema,
-        "not.a.real.scope.base",
-    );
-    assert!(result.is_none(), "unparseable scope must yield None");
+    assert!(granted("email.read"));
+    assert!(!granted("email.send"));
 }
 
 #[tokio::test]
-async fn proxy_returns_failed_when_already_cancelled() {
-    let Some(bridge) = spawn_inline_python().await else {
-        return;
-    };
-    let descriptor = bridge.descriptors()[0].clone();
-    let proxy = ToolProxy::new(
-        Arc::clone(&bridge),
-        descriptor.name.clone(),
-        descriptor.description.clone(),
-        descriptor.input_schema.clone(),
-        &descriptor.required_scope,
-    )
-    .unwrap();
-
+async fn a_turn_that_was_stopped_starts_no_call() {
+    let bridge = start(answers(json!({}))).await;
     let channel = FakeChannel::new();
-    let audit = NullAudit;
-    let token = channel.cancellation_token();
-    // Pre-cancel.
-    token.cancel();
-
-    let ctx = ToolContext {
-        agent_id: AgentId::new(),
-        session_id: channel.session,
-        turn_id: TurnId::new(),
-        channel: &channel,
-        audit: &audit,
-        cancellation: &token,
-        message_origin: aivyx_core::MessageOrigin::Operator,
-    };
-    let outcome = proxy
-        .execute(serde_json::json!({"text": "x"}), &ctx)
-        .await;
-    assert!(
-        matches!(
-            outcome,
-            ToolOutcome::Failed(aivyx_core::AivyxError::Cancelled)
-        ),
-        "expected Failed(Cancelled), got {outcome:?}"
-    );
+    channel.token.cancel();
+    let outcome = call(&proxy(&bridge), &channel, json!({})).await;
+    assert!(is_cancelled(&outcome), "{outcome:?}");
 }
 
-
-// ---------------------------------------------------------------------------
-// Phase 50 — ToolEvent → channel relay
-// ---------------------------------------------------------------------------
-
-const PYTHON_TOOL_WITH_EVENTS: &str = r#"
-import sys, json, struct
-
-def read_frame():
-    hdr = sys.stdin.buffer.read(4)
-    if not hdr or len(hdr) < 4: return None
-    (n,) = struct.unpack(">I", hdr)
-    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
-
-def write_frame(msg):
-    body = json.dumps(msg).encode("utf-8")
-    sys.stdout.buffer.write(struct.pack(">I", len(body)) + body)
-    sys.stdout.buffer.flush()
-
-assert read_frame()["type"] == "ToolHello"
-write_frame({"type":"ToolRegister","tool_process_name":"event-tool","tools":[
-    {"name":"streamy","description":"emits chunks.","input_schema":{"type":"object"},"required_scope":"memory.read"}
-]})
-
-inv = read_frame()
-# Emit two OutputChunks plus a Status, then the terminal result.
-write_frame({"type":"ToolEvent","call_id":inv["call_id"],
-             "event":{"kind":"Status","status":"thinking..."}})
-write_frame({"type":"ToolEvent","call_id":inv["call_id"],
-             "event":{"kind":"OutputChunk","chunk":"part-1 "}})
-write_frame({"type":"ToolEvent","call_id":inv["call_id"],
-             "event":{"kind":"OutputChunk","chunk":"part-2"}})
-write_frame({"type":"ToolResult","call_id":inv["call_id"],
-             "verified":"NotApplicable","output":{"done":True}})
-sys.exit(0)
-"#;
-
+/// Phase 50: a tool's events reach the channel, in order.
 #[tokio::test]
-async fn proxy_relays_tool_events_to_channel() {
-    let config = ToolProcessConfig {
-        name: "events".into(),
-        command: "python3".into(),
-        args: vec!["-c".into(), PYTHON_TOOL_WITH_EVENTS.into()],
-        env: vec![],
-        sandbox: None,
-        notification_sink: None,
+async fn a_tools_events_reach_the_channel() {
+    let event = |event: Value| {
+        json!({ "send": { "type": "ToolEvent", "call_id": "$call", "event": event } })
     };
-    let bridge = match ToolProcessBridge::spawn(config).await {
-        Ok(b) => Arc::new(b),
-        Err(_) => return,
-    };
-    let descriptor = bridge.descriptors()[0].clone();
-    let proxy = ToolProxy::new(
-        Arc::clone(&bridge),
-        descriptor.name.clone(),
-        descriptor.description.clone(),
-        descriptor.input_schema.clone(),
-        &descriptor.required_scope,
-    )
-    .expect("scope parses");
-
+    let bridge = start(process(json!([
+        register("streamy"),
+        { "read": "InvokeTool" },
+        event(json!({ "kind": "Status", "status": "thinking..." })),
+        event(json!({ "kind": "OutputChunk", "chunk": "part-1 " })),
+        event(json!({ "kind": "OutputChunk", "chunk": "part-2" })),
+        answer(json!({ "done": true })),
+    ])))
+    .await;
     let channel = FakeChannel::new();
-    let audit = NullAudit;
-    let token = channel.cancellation_token();
-    let ctx = ToolContext {
-        agent_id: AgentId::new(),
-        session_id: channel.session,
-        turn_id: TurnId::new(),
-        channel: &channel,
-        audit: &audit,
-        cancellation: &token,
-        message_origin: aivyx_core::MessageOrigin::Operator,
-    };
+    let outcome = call(&proxy(&bridge), &channel, json!({ "x": 1 })).await;
+    assert!(matches!(outcome, ToolOutcome::Completed { .. }), "{outcome:?}");
 
-    let outcome = proxy.execute(serde_json::json!({"x": 1}), &ctx).await;
-    assert!(matches!(outcome, ToolOutcome::Completed { .. }));
-
-    let captured = channel.events.lock().unwrap().clone();
-    // Look for Status + two ToolOutput events in order.
-    let has_status = captured.iter().any(|s| s.contains("Status") && s.contains("thinking"));
-    let chunks: Vec<_> = captured
-        .iter()
-        .filter(|s| s.contains("ToolOutput"))
-        .cloned()
-        .collect();
-    assert!(has_status, "expected Status event, captured: {captured:?}");
-    assert_eq!(chunks.len(), 2, "expected 2 ToolOutput events, captured: {captured:?}");
-    assert!(chunks[0].contains("part-1"));
-    assert!(chunks[1].contains("part-2"));
+    let events = channel.events.lock().unwrap().clone();
+    assert!(events.iter().any(|e| e.contains("Status") && e.contains("thinking")), "{events:?}");
+    let chunks: Vec<_> = events.iter().filter(|e| e.contains("ToolOutput")).collect();
+    assert_eq!(chunks.len(), 2, "{events:?}");
+    assert!(chunks[0].contains("part-1") && chunks[1].contains("part-2"), "{chunks:?}");
 }
 
-// ---------------------------------------------------------------------------
-// Phase 50 — Per-call CancelInvocation
-// ---------------------------------------------------------------------------
-
-const PYTHON_TOOL_RESPECTS_CANCEL: &str = r#"
-import sys, json, struct, time
-
-def read_frame():
-    hdr = sys.stdin.buffer.read(4)
-    if not hdr or len(hdr) < 4: return None
-    (n,) = struct.unpack(">I", hdr)
-    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
-
-def write_frame(msg):
-    body = json.dumps(msg).encode("utf-8")
-    sys.stdout.buffer.write(struct.pack(">I", len(body)) + body)
-    sys.stdout.buffer.flush()
-
-assert read_frame()["type"] == "ToolHello"
-write_frame({"type":"ToolRegister","tool_process_name":"slow-tool","tools":[
-    {"name":"slow","description":"slow.","input_schema":{"type":"object"},"required_scope":"memory.read"}
-]})
-
-inv = read_frame()
-# Wait for a CancelInvocation; if it arrives, reply with ToolError.
-import select
-deadline = time.time() + 3.0
-saw_cancel = False
-while time.time() < deadline:
-    rlist, _, _ = select.select([sys.stdin.buffer], [], [], 0.1)
-    if rlist:
-        next_frame = read_frame()
-        if next_frame and next_frame["type"] == "CancelInvocation":
-            write_frame({"type":"ToolError","call_id":inv["call_id"],
-                         "code":"cancelled","message":"got CancelInvocation"})
-            saw_cancel = True
-            break
-
-if not saw_cancel:
-    # Timeout — never got cancelled. Reply normally so the test
-    # surfaces "cancellation wasn't propagated" rather than hang.
-    write_frame({"type":"ToolResult","call_id":inv["call_id"],
-                 "verified":"NotApplicable","output":{"cancel_received":False}})
-
-sys.exit(0)
-"#;
-
+/// Phase 50: the process is told, so it can stop its work.
 #[tokio::test]
-async fn proxy_sends_cancel_invocation_when_token_fires() {
-    let config = ToolProcessConfig {
-        name: "slow".into(),
-        command: "python3".into(),
-        args: vec!["-c".into(), PYTHON_TOOL_RESPECTS_CANCEL.into()],
-        env: vec![],
-        sandbox: None,
-        notification_sink: None,
-    };
-    let bridge = match ToolProcessBridge::spawn(config).await {
-        Ok(b) => Arc::new(b),
-        Err(_) => return,
-    };
-    let descriptor = bridge.descriptors()[0].clone();
-    let proxy = ToolProxy::new(
-        Arc::clone(&bridge),
-        descriptor.name.clone(),
-        descriptor.description.clone(),
-        descriptor.input_schema.clone(),
-        &descriptor.required_scope,
-    )
-    .unwrap();
-
+async fn stop_is_passed_on_to_the_tool() {
+    let bridge = start(process(json!([
+        register("slow"),
+        { "read": "InvokeTool" },
+        { "read": "CancelInvocation" },
+        { "log": { "line": "told to stop", "times": 1 } },
+        "read_to_end",
+    ])))
+    .await;
     let channel = FakeChannel::new();
-    let audit = NullAudit;
-    let token = channel.cancellation_token();
-
-    // Cancel after a short delay so the invocation is in flight.
-    let token_for_cancel = token.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        token_for_cancel.cancel();
-    });
-
-    let ctx = ToolContext {
-        agent_id: AgentId::new(),
-        session_id: channel.session,
-        turn_id: TurnId::new(),
-        channel: &channel,
-        audit: &audit,
-        cancellation: &token,
-        message_origin: aivyx_core::MessageOrigin::Operator,
-    };
-
-    let outcome = proxy.execute(serde_json::json!({}), &ctx).await;
-    assert!(
-        matches!(
-            outcome,
-            ToolOutcome::Failed(aivyx_core::AivyxError::Cancelled)
-        ),
-        "expected Failed(Cancelled), got {outcome:?}"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Phase 52 — Sandbox wrapper integration
-// ---------------------------------------------------------------------------
-
-const PYTHON_TOOL_INLINE_FOR_SANDBOX: &str = r#"
-import sys, json, struct
-
-def read_frame():
-    hdr = sys.stdin.buffer.read(4)
-    if not hdr or len(hdr) < 4: return None
-    (n,) = struct.unpack(">I", hdr)
-    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
-
-def write_frame(msg):
-    body = json.dumps(msg).encode("utf-8")
-    sys.stdout.buffer.write(struct.pack(">I", len(body)) + body)
-    sys.stdout.buffer.flush()
-
-assert read_frame()["type"] == "ToolHello"
-write_frame({"type":"ToolRegister","tool_process_name":"sandbox-test","tools":[
-    {"name":"echo","description":"Echo.","input_schema":{"type":"object"},"required_scope":"memory.read"}
-]})
-
-inv = read_frame()
-write_frame({"type":"ToolResult","call_id":inv["call_id"],
-             "verified":"NotApplicable","output":{"echoed":inv["input"]}})
-sys.exit(0)
-"#;
-
-/// Phase 52 — the wrapper layer works end-to-end. Uses POSIX
-/// `env` as a no-op wrapper so this test runs anywhere
-/// `cargo test` runs, without depending on bwrap/firejail/docker
-/// being installed.
-#[tokio::test]
-async fn sandbox_wrapper_passes_through_stdio_end_to_end() {
-    use aivyx_tool::SandboxConfig;
-
-    let config = ToolProcessConfig {
-        name: "wrapped-echo".into(),
-        command: "python3".into(),
-        args: vec!["-c".into(), PYTHON_TOOL_INLINE_FOR_SANDBOX.into()],
-        env: vec![],
-        sandbox: Some(SandboxConfig {
-            wrapper: "env".into(),
-            // env [NAME=VALUE...] COMMAND ARGS... — completely
-            // transparent: just sets an env var and execs the
-            // command. Universal POSIX shape; proves the
-            // wrapper-then-command spawn path works without
-            // depending on a real sandbox tool.
-            args: vec!["AIVYX_PA_SANDBOX_PROBE=1".into()],
-        }),
-        notification_sink: None,
-    };
-
-    let bridge = match ToolProcessBridge::spawn(config).await {
-        Ok(b) => Arc::new(b),
-        Err(e) => {
-            eprintln!("skipping: spawn failed (python3 or env missing): {e}");
-            return;
+    cancel_soon(&channel);
+    let outcome = call(&proxy(&bridge), &channel, json!({})).await;
+    assert!(is_cancelled(&outcome), "{outcome:?}");
+    for _ in 0..100 {
+        if !bridge.stderr_tail().is_empty() {
+            break;
         }
-    };
-    let descriptor = bridge.descriptors()[0].clone();
-    let proxy = ToolProxy::new(
-        Arc::clone(&bridge),
-        descriptor.name.clone(),
-        descriptor.description.clone(),
-        descriptor.input_schema.clone(),
-        &descriptor.required_scope,
-    )
-    .expect("scope parses");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(bridge.stderr_tail(), ["told to stop"]);
+}
 
+#[tokio::test]
+async fn stop_works_on_a_tool_that_ignores_it() {
+    let bridge = start(process(json!([register("deaf"), "read_to_end"]))).await;
     let channel = FakeChannel::new();
-    let audit = NullAudit;
-    let token = channel.cancellation_token();
-    let ctx = ToolContext {
-        agent_id: AgentId::new(),
-        session_id: channel.session,
-        turn_id: TurnId::new(),
-        channel: &channel,
-        audit: &audit,
-        cancellation: &token,
-        message_origin: aivyx_core::MessageOrigin::Operator,
-    };
+    cancel_soon(&channel);
+    let outcome = call(&proxy(&bridge), &channel, json!({})).await;
+    assert!(is_cancelled(&outcome), "{outcome:?}");
+}
 
-    let outcome = proxy
-        .execute(serde_json::json!({"wrapped": true}), &ctx)
-        .await;
-
-    match outcome {
+/// Phase 52: a sandbox wrapper passes stdin and stdout through. `env` does
+/// nothing else, and is on every system.
+#[tokio::test]
+async fn a_wrapped_tool_works_the_same() {
+    let mut config = answers(json!({ "echoed": "$input", "wrapped": "$env:AIVYX_PA_SANDBOX_PROBE" }));
+    config.sandbox = Some(SandboxConfig {
+        wrapper: "env".into(),
+        args: vec!["AIVYX_PA_SANDBOX_PROBE=1".into()],
+    });
+    let bridge = start(config).await;
+    match call(&proxy(&bridge), &FakeChannel::new(), json!({ "a": true })).await {
         ToolOutcome::Completed { output, .. } => {
-            assert_eq!(
-                output["echoed"]["wrapped"], true,
-                "wrapped tool must round-trip input/output identically",
-            );
+            assert_eq!(output, json!({ "echoed": { "a": true }, "wrapped": "1" }));
         }
         other => panic!("expected Completed, got {other:?}"),
     }

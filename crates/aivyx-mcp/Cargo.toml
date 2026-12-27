@@ -10,6 +10,10 @@ authors.workspace = true
 repository.workspace = true
 readme.workspace = true
 
+# `src/bin/mock_mcp_server.rs` is a test fixture, not something to ship.
+[package.metadata.dist]
+dist = false
+
 [dependencies]
 aivyx-route = { workspace = true }
 aivyx-core = { path = "../aivyx-core" }
