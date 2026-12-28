@@ -2290,6 +2290,9 @@ pub struct McpServerConfig {
     /// When `true`, the binary resolves `command` to `std::env::current_exe()`
     /// before spawning. Used for bundled MCP servers (Phase 46).
     pub bundled: bool,
+    /// Whether each call of this server's tools asks the operator first.
+    /// On unless set, except for a `bundled` server.
+    pub ask_first: bool,
     /// Phase 55 — optional sandbox wrapper for the stdio spawn.
     /// `None` for SSE transport (no local child to wrap).
     /// Reuses the same `SandboxConfig` type as
@@ -4843,6 +4846,10 @@ struct RawMcpServer {
     /// Used for bundled MCP servers that ship inside the `aivyx-pa` binary.
     #[serde(default)]
     bundled: bool,
+    /// `false`: this server's tools run without asking first. Unset: they
+    /// ask, unless the server is `bundled`.
+    #[serde(default)]
+    ask_first: Option<bool>,
     /// Phase 55 — optional `[mcp_server.sandbox]` nested block.
     /// Reuses `RawSandbox` from the `[[tool_process]]` schema.
     #[serde(default)]
@@ -8758,6 +8765,7 @@ impl AivyxConfig {
                 url: r.url,
                 enabled: true,
                 bundled: r.bundled,
+                ask_first: r.ask_first.unwrap_or(!r.bundled),
                 sandbox,
             });
         }

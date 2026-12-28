@@ -64,9 +64,9 @@ A missing tool produces a clear install hint at call time, not a crash.
 - **Trusted-tier only.** All three bases (`app.read`, `app.control`, `app.input`)
   are in `CEILING_TRUSTED` and absent from `CEILING_SEMITRUSTED`: a remote /
   SemiTrusted channel adapter can never hold them.
-- **`app.input` is confirm-first.** It is in `IRREVERSIBLE_BASES`, so with
-  `[access] confirm_destructive` on, every keystroke/click injection pauses for
-  your approval (the same gate as `fs.delete` / `git.commit`).
+- **`app.input` is confirm-first.** Every keystroke/click injection pauses for
+  your approval, at every autonomy level. Only an explicit
+  `[access] confirm_destructive = false` switches that off.
 - **Audited.** Each `app.*` call is a normal tool call on the HMAC audit chain.
 - **Access level.** Intended for an agent you run at `home`/`full` access on your
   own machine — not a remote-exposed deployment.

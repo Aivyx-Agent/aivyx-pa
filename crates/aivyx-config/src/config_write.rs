@@ -518,7 +518,7 @@ pub fn write_mcp_server_section(
     }
 
     // Fields this write schema doesn't know about — `sandbox`
-    // (`[mcp_server.sandbox]`) and `bundled` — are deliberately not exposed
+    // (`[mcp_server.sandbox]`), `bundled` and `ask_first` — are deliberately not exposed
     // to Studio (POLISH_WAVES.md sub-project 7 scope), but an upsert must
     // never destroy them on an existing entry: sandboxing is the documented
     // default posture (`docs/MCP_RECIPES.md`), and silently stripping it on
@@ -2748,6 +2748,7 @@ mod tests {
              command = \"npx\"\n\
              enabled = true\n\
              bundled = true\n\
+             ask_first = false\n\
              \n\
              [mcp_server.sandbox]\n\
              wrapper = \"bwrap\"\n\
@@ -2761,6 +2762,7 @@ mod tests {
 
         let contents = std::fs::read_to_string(&path).unwrap();
         assert!(contents.contains("enabled = false"), "the actual edit applied: {contents}");
+        assert!(contents.contains("ask_first = false"), "ask_first must survive: {contents}");
         assert!(contents.contains("bundled = true"), "bundled must survive: {contents}");
         assert!(
             contents.contains("[mcp_server.sandbox]") || contents.contains("sandbox"),

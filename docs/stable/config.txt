@@ -139,6 +139,7 @@ matrix.team_run_channel: bool (preview)
 matrix.team_trigger_rate_limit: u32? (preview)
 matrix.user_id: str? (preview)
 mcp_server[].args: [str]?
+mcp_server[].ask_first: bool?
 mcp_server[].bundled: bool
 mcp_server[].command: str?
 mcp_server[].enabled: bool

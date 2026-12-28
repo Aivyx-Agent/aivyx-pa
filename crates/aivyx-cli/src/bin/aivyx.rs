@@ -7390,6 +7390,17 @@ fn confirm_all_areas(
     })
 }
 
+/// Which areas ask before a deletion or a model download: as for file
+/// deletes, an explicit `[access] confirm_destructive` wins, else each
+/// area's autonomy level.
+fn lasting_areas(
+    configured: &aivyx_config::Sourced<bool>,
+    level: aivyx_config::AutonomyLevel,
+    overrides: &[aivyx_config::AutonomyOverride],
+) -> aivyx_core::AreaFlags {
+    area_flags(level, overrides, |p| aivyx_config::confirm_destructive_for(configured, &p))
+}
+
 /// Which areas are `supervised` — where an unattended run parks a
 /// needs-approval call for review instead of refusing it.
 fn supervised_areas(
@@ -8102,6 +8113,7 @@ async fn run_async(
             url: None,
             enabled: true,
             bundled: false,
+            ask_first: true,
             // CLI-flag MCP servers don't carry a sandbox config —
             // the `--mcp-server` flag is for quick experimentation,
             // not for hardened deployments. Operators who want a
@@ -8120,6 +8132,7 @@ async fn run_async(
             url: Some(cli.url),
             enabled: true,
             bundled: false,
+            ask_first: true,
             // SSE has no local child to wrap; sandbox is always None
             // for this transport kind.
             sandbox: None,
@@ -8975,6 +8988,8 @@ async fn run_async(
         autonomy_level.value,
         &autonomy_overrides,
     );
+    let confirm_lasting =
+        lasting_areas(&confirm_destructive, autonomy_level.value, &autonomy_overrides);
     let confirm_destructive_git = area_confirm_destructive(
         &confirm_destructive,
         autonomy_level.value,
@@ -10342,6 +10357,7 @@ async fn run_async(
         };
         match bridge_result {
             Ok(bridge) => {
+                let bridge = bridge.with_unasked(!mcp_cfg.ask_first);
                 let discovered = tokio::time::timeout(MCP_START_LIMIT, bridge.discover_tools())
                     .await
                     .unwrap_or_else(|_| Err("no answer to the request for its tools".to_string()));
@@ -10900,6 +10916,7 @@ async fn run_async(
             confirm_all_areas,
         ),
         confirm_integration_writes,
+        confirm_lasting,
         budget_gate: aivyx_channel::budget_gate::ChannelBudgetGate::new_gate(
             config_budget.clone(),
             Arc::clone(&persistent_audit_for_query),
@@ -17624,6 +17641,20 @@ mod tests {
         assert!(!t.for_base("shell.exec"));
         let t = confirm_all_areas(L::Manual, &ov);
         assert!(t.default && !t.for_base("shell.exec"));
+    }
+
+    #[test]
+    fn deletions_ask_by_area_unless_the_operator_decided() {
+        use aivyx_config::{AutonomyLevel as L, AutonomyOverride as O, FieldSource, Sourced};
+        let unset = Sourced { value: true, source: FieldSource::Default };
+        let ov = vec![O { domain: "memory".into(), level: L::Unleashed }];
+        let t = lasting_areas(&unset, L::Assisted, &ov);
+        assert!(t.for_base("schedule.delete") && !t.for_base("memory.forget"));
+        assert!(!lasting_areas(&unset, L::Unleashed, &[]).any());
+        let on = Sourced { value: true, source: FieldSource::Toml };
+        assert!(lasting_areas(&on, L::Unleashed, &[]).default);
+        let off = Sourced { value: false, source: FieldSource::Toml };
+        assert!(!lasting_areas(&off, L::Assisted, &[]).any());
     }
 
     #[test]

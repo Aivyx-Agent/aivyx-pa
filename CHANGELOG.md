@@ -5,6 +5,23 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ## [Unreleased]
 
+### Security
+
+- More actions ask you first. Until now these ran without asking, below the
+  `manual` level: typing, pressing keys and clicking in desktop apps
+  (`app.type`, `app.key`, `app.click`), `web.post`, and every tool of an MCP
+  server. They ask at every autonomy level now, as sending email does.
+- Deleting memories, schedules, file watches, webhooks, budget entries, tasks
+  and health checks, `memory.gc` and `ollama.pull` ask too. Like file deletes,
+  they stop asking at the `unleashed` level.
+
+### Changed
+
+- Unattended runs (routines, webhooks, the loop, headless) refuse these
+  actions, or park them for your review at `supervised`. If a routine needs an
+  MCP server you trust, set `ask_first = false` in its `[[mcp_server]]` entry.
+  The built-in web search runs without asking, as before.
+
 ## [2.9.0] - 2026-12-29
 
 ### Security

@@ -41,8 +41,11 @@ level = "unleashed"     # file deletes and overwrites stop asking
 ```
 
 Per area, `manual` makes every change ask, and `unleashed` stops deletes
-and overwrites asking for that area's tools (files, or git commits).
-Sending email and other outbound actions still ask at every level. The
+and overwrites asking for that area's tools (files, git commits, memories,
+schedules, model downloads). Sending email, `web.post`, typing or clicking in
+your apps, and the tools of MCP servers you added still ask at every level.
+If you trust an MCP server, set `ask_first = false` in its `[[mcp_server]]`
+entry: its tools then run without asking, also in routines. The
 `schedule` area also decides whether routines the assistant creates need
 your approval. The autonomous loop is switched on by the global level only.
 An override that gives an area *more* freedom than the global level is

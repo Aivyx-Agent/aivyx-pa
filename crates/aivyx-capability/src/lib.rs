@@ -706,6 +706,38 @@ pub fn is_withheld_integration_base(base: &str) -> bool {
     WITHHELD_INTEGRATION_BASES.contains(&base)
 }
 
+/// Bases whose calls ask first at every autonomy level, beside the
+/// integration writes above: they act outside PA, where nothing can take
+/// them back. `mcp.call` is here because PA can't know what a server's tool
+/// does, and a server's own hints aren't proof.
+const ASKING_BASES: &[&str] = &["app.input", "net.post", "mcp.call"];
+
+/// Whether a call needing `base` asks first at every autonomy level, unless
+/// the operator set `[access] confirm_destructive = false` or trusts the
+/// tool (`Tool::may_run_unasked`).
+pub fn asks_at_every_level(base: &str) -> bool {
+    is_withheld_integration_base(base) || ASKING_BASES.contains(&base)
+}
+
+/// Bases that only delete, and the one that downloads a model.
+const LASTING_BASES: &[&str] = &[
+    "file_watch.delete",
+    "memory.forget",
+    "memory.gc",
+    "ollama.pull",
+    "schedule.delete",
+    "webhook.delete",
+];
+
+/// Tools that delete under a scope they share with harmless changes.
+const LASTING_TOOLS: &[&str] = &["budget.delete", "health.check.remove", "task.delete"];
+
+/// Whether a call deletes something for good or downloads a model. It asks
+/// like `fs.delete` does: by the autonomy level of its area.
+pub fn is_lasting_change(base: &str, tool: &str) -> bool {
+    LASTING_BASES.contains(&base) || LASTING_TOOLS.contains(&tool)
+}
+
 /// Every capability *area*: the distinct first words of the known bases
 /// (`fs.delete` → `fs`, `email.send` → `email`). Per-area autonomy
 /// (`[[autonomy.override]] domain`) names one of these; deriving the list
@@ -1547,6 +1579,17 @@ mod tests {
         // Unknown bases are not classified irreversible — the allowlist's
         // deny-by-default is what stops them auto-approving.
         assert!(!is_irreversible_base("totally.unknown"));
+    }
+
+    #[test]
+    fn asking_bases_are_known_and_change_something() {
+        for base in ASKING_BASES.iter().chain(LASTING_BASES) {
+            assert!(KNOWN_BASES.contains(base), "{base} isn't a known base");
+            assert!(!is_read_only_base(base), "{base} can't be both");
+        }
+        assert!(asks_at_every_level("email.send"));
+        assert!(!asks_at_every_level("net.fetch"));
+        assert!(!is_lasting_change("budget.write", "budget.add"));
     }
 
     #[test]

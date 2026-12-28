@@ -14,7 +14,7 @@ use std::sync::Arc;
 use aivyx_llm::LlmProvider;
 
 use crate::{
-    AgentId, AuditHook, BudgetGate, CapabilitySet, ConcreteAgent, LlmPlanner, LlmPlannerConfig,
+    AgentId, AreaFlags, AuditHook, BudgetGate, CapabilitySet, ConcreteAgent, LlmPlanner, LlmPlannerConfig,
     OperatorStores, RateGate, TaintSink, ToolRegistry, TurnPlanner, TurnSafety,
 };
 
@@ -24,8 +24,11 @@ pub struct AgentRules {
     /// The deadline, the loop breaker, the injection scan and the areas at
     /// the `manual` autonomy level.
     pub safety: TurnSafety,
-    /// Whether outbound writes (email, Drive, …) ask first.
+    /// Whether what leaves PA (email, Drive, `web.post`, an MCP server's
+    /// tool) or drives the desktop asks first.
     pub confirm_integration_writes: bool,
+    /// The areas where deletions and model downloads ask first.
+    pub confirm_lasting: AreaFlags,
     pub budget_gate: Option<Arc<dyn BudgetGate>>,
     pub rate_gate: Option<Arc<dyn RateGate>>,
     /// Snapshots the file tools' folder before a call that changes it.
@@ -79,6 +82,7 @@ impl AgentRules {
         AgentRules {
             safety: TurnSafety::default(),
             confirm_integration_writes: false,
+            confirm_lasting: AreaFlags::everywhere(false),
             budget_gate: None,
             rate_gate: None,
             checkpointer: None,
@@ -143,6 +147,7 @@ impl ConcreteAgent {
         let AgentRules {
             safety,
             confirm_integration_writes,
+            confirm_lasting,
             budget_gate,
             rate_gate,
             checkpointer,
@@ -153,6 +158,7 @@ impl ConcreteAgent {
             .with_tool_allowlist(role.tool_allowlist)
             .with_memory_topic_prefix(role.memory_topic_prefix)
             .with_confirm_integration_writes(confirm_integration_writes)
+            .with_confirm_lasting(confirm_lasting)
             .with_budget_gate(budget_gate)
             .with_rate_gate(rate_gate)
             .with_checkpointer(checkpointer);

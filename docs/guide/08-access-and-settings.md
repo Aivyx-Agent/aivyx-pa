@@ -29,8 +29,9 @@ credentials, `.env` files, and Aivyx PA's own encrypted store. See
 [Security and privacy](17-security-and-privacy.md).
 
 > **The confirmation safety net.** Whatever the access level, deleting or
-> overwriting a file, sending a message, or dispatching an order **stops and
-> asks you first** — an *Approval needed* card in the Studio, `Approve? [y/N]`
+> overwriting a file, deleting memories or schedules, sending email or web
+> data, typing or clicking in your apps, using a tool of an MCP server you
+> added, or dispatching an order **stops and asks you first** — an *Approval needed* card in the Studio, `Approve? [y/N]`
 > in the terminal, and in chat apps you reply "yes". The assistant can never
 > approve on your behalf. Access sets the boundary of what's reachable; the
 > confirmation protects the consequential actions inside it.

@@ -274,10 +274,9 @@ pub struct ConcreteAgent {
     /// already read, threaded here too rather than duplicated as a new
     /// knob). `false` (the default) preserves pre-Task-4 behavior
     /// byte-for-byte. When `true`, the dispatch layer refuses to call
-    /// any tool whose `required_scope(&input).base()` is a withheld
-    /// third-party-integration base (`aivyx_capability::
-    /// is_withheld_integration_base`) — e.g. `email.send`,
-    /// `drive.write` — even once a role has explicitly granted it,
+    /// any tool whose `required_scope(&input).base()` acts outside PA
+    /// (`aivyx_capability::asks_at_every_level`) — e.g. `email.send`,
+    /// `drive.write`, `app.input`, `mcp.call` — even once a role has explicitly granted it,
     /// returning `ToolOutcome::RequiresEscalation` instead of
     /// executing. Unlike `fs.rs`/`git.rs`'s in-turn `confirmed: true`
     /// retry (those tools declare `confirmed` in their own schema),
@@ -317,6 +316,9 @@ pub struct ConcreteAgent {
     /// asks the operator first, in operator-originated turns, when its area
     /// confirms every change. Off everywhere by default.
     confirm_all: ConfirmAllAreas,
+    /// The areas where deleting something or downloading a model
+    /// (`aivyx_capability::is_lasting_change`) asks first. Off by default.
+    confirm_lasting: AreaFlags,
     /// Model routing Part 3b — where this agent marks a conversation
     /// routing-tainted (so it never escalates to a shared endpoint). `None`
     /// (the default) runs no taint machinery at all: the daemon attaches
@@ -394,6 +396,7 @@ impl ConcreteAgent {
             confirm_destructive: false,
             confirms: Default::default(),
             confirm_all: ConfirmAllAreas::everywhere(false),
+            confirm_lasting: AreaFlags::everywhere(false),
             taint: None,
             taint_tool_prefixes: Vec::new(),
             taint_channels: Vec::new(),
@@ -643,14 +646,21 @@ impl ConcreteAgent {
         self
     }
 
-    /// Whether third-party integration writes (`email.send`, `drive.write`,
-    /// … — `is_withheld_integration_base`) ask first. On unless the operator
+    /// Whether calls that act outside PA (`email.send`, `drive.write`,
+    /// `web.post`, … — `asks_at_every_level`) ask first. On unless the operator
     /// explicitly set `[access] confirm_destructive = false`; the autonomy
     /// level never switches it off (outbound actions need the operator at
     /// every level, `unleashed` included). Deletes and overwrites are gated
     /// separately, inside the fs/git tools.
     pub(crate) fn with_confirm_integration_writes(mut self, confirm: bool) -> Self {
         self.confirm_destructive = confirm;
+        self
+    }
+
+    /// Where deletions and model downloads ask first (see the
+    /// `confirm_lasting` field).
+    pub(crate) fn with_confirm_lasting(mut self, areas: AreaFlags) -> Self {
+        self.confirm_lasting = areas;
         self
     }
 
@@ -2417,19 +2427,28 @@ impl ConcreteAgent {
             crate::confirm::call_digest(tool.name(), &shown, &recorded_scope.to_string())
         };
 
-        // Why this call must ask first, if it must: a withheld integration
-        // write (confirm-first), or — at the `manual` autonomy level — any
+        // Why this call must ask first, if it must: it acts outside PA (an
+        // integration write, `web.post`, desktop input, an MCP server's
+        // tool), it deletes for good or downloads a model, or — at the `manual` autonomy level — any
         // change in an operator's (or a federation peer's) turn. A channel
         // can force the `manual` posture for its own turns (A19,
         // `confirm_every_action`), with the same read-only exemption.
         let changes_something = !aivyx_capability::is_read_only_base(needed.base());
         let ask_reason = if self.confirm_destructive
-            && aivyx_capability::is_withheld_integration_base(needed.base())
+            && aivyx_capability::asks_at_every_level(needed.base())
+            && !tool.may_run_unasked()
         {
             Some(format!(
-                "{tool_name_str} needs approval before it runs (`{}` is an outbound \
-                 action Aivyx PA never takes unasked).",
+                "{tool_name_str} needs approval before it runs (`{}` acts outside Aivyx PA, \
+                 which it never does unasked).",
                 needed.base()
+            ))
+        } else if self.confirm_lasting.for_base(needed.base())
+            && aivyx_capability::is_lasting_change(needed.base(), &tool_name_str)
+        {
+            Some(format!(
+                "{tool_name_str} needs approval before it runs: it deletes something for \
+                 good or downloads a model."
             ))
         } else if changes_something
             && self.confirm_all.for_base(needed.base())
@@ -3294,10 +3313,15 @@ mod tests {
         /// the tool after any dispatch-layer rewrite (role_prefix
         /// injection, the new memory_topic_override rewrite, etc.) —
         /// not just what the planner originally emitted.
+        trusted: bool,
         captured: Option<std::sync::Arc<std::sync::Mutex<Vec<Value>>>>,
     }
 
     impl FakeTool {
+        fn trusted(mut self) -> Self {
+            self.trusted = true;
+            self
+        }
         fn new_bare(name: &'static str, scope: &str) -> Self {
             let s = Scope::parse(scope).unwrap();
             FakeTool {
@@ -3305,6 +3329,7 @@ mod tests {
                 name,
                 schema: json!({}),
                 scope_fn: Box::new(move |_| s.clone()),
+                trusted: false,
                 captured: None,
             }
         }
@@ -3314,6 +3339,7 @@ mod tests {
                 name,
                 schema: json!({}),
                 scope_fn: Box::new(f),
+                trusted: false,
                 captured: None,
             }
         }
@@ -3333,6 +3359,7 @@ mod tests {
                 name,
                 schema,
                 scope_fn: Box::new(f),
+                trusted: false,
                 captured: None,
             }
         }
@@ -3350,6 +3377,7 @@ mod tests {
                 name,
                 schema,
                 scope_fn: Box::new(|_| Scope::parse("memory.write").unwrap()),
+                trusted: false,
                 captured: Some(captured),
             }
         }
@@ -3357,6 +3385,9 @@ mod tests {
 
     #[async_trait]
     impl Tool for FakeTool {
+        fn may_run_unasked(&self) -> bool {
+            self.trusted
+        }
         fn id(&self) -> ToolId {
             self.id
         }
@@ -7562,6 +7593,95 @@ mod tests {
             }
             other => panic!("a federation send must ask first; got {other:?}"),
         }
+    }
+
+    // ---- Toolset audit, 2026-12-29 — risky calls ask first ----
+
+    /// Whether a call of `tool` asks, with outbound writes asking (`outbound`)
+    /// and deletions asking in the areas of `lasting`.
+    async fn call_asks(tool: FakeTool, scope: &str, outbound: bool, lasting: AreaFlags) -> bool {
+        let tool = Arc::new(tool);
+        let tool_id = tool.id();
+        let plan = vec![
+            NextStep::ToolCall {
+                tool_id,
+                input: json!({}),
+                auto_corrected_from: None,
+                extracted_from_text: None,
+            },
+            NextStep::FinalMessage("done".to_string()),
+        ];
+        let caps = CapabilitySet::from_scopes([Scope::parse(scope).unwrap()]);
+        let agent = make_agent(caps, vec![tool], RecordingAudit::new(), plan)
+            .with_confirm_integration_writes(outbound)
+            .with_confirm_lasting(lasting);
+        let channel = FakeChannel::new(ChannelPlatform::Local, TrustTier::Trusted);
+        match agent.turn(Message::text(channel.session, "go"), &channel).await {
+            TurnOutcome::Escalated { .. } => true,
+            TurnOutcome::Completed { .. } => false,
+            other => panic!("{scope}: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn desktop_input_web_post_and_mcp_calls_ask_first() {
+        for (name, scope) in [
+            ("app.type", "app.input"),
+            ("app.click", "app.input"),
+            ("web.post", "net.post"),
+            ("send", "mcp.call:mail:send"),
+        ] {
+            // At every autonomy level: `unleashed` only frees deletions.
+            let off = AreaFlags::everywhere(false);
+            assert!(call_asks(FakeTool::new_bare(name, scope), scope, true, off.clone()).await, "{name}");
+            // `[access] confirm_destructive = false` is the operator's own say.
+            assert!(!call_asks(FakeTool::new_bare(name, scope), scope, false, off).await, "{name}");
+        }
+    }
+
+    /// PA's own web search, and a server with `ask_first = false`.
+    #[tokio::test]
+    async fn a_tool_the_operator_trusts_runs_unasked_but_not_at_the_manual_level() {
+        let scope = "mcp.call:web:search";
+        let trusted = || FakeTool::new_bare("search", scope).trusted();
+        assert!(!call_asks(trusted(), scope, true, AreaFlags::everywhere(true)).await);
+
+        let tool = Arc::new(trusted());
+        let plan = vec![NextStep::ToolCall {
+            tool_id: tool.id(),
+            input: json!({}),
+            auto_corrected_from: None,
+            extracted_from_text: None,
+        }];
+        let caps = CapabilitySet::from_scopes([Scope::parse(scope).unwrap()]);
+        let agent = make_agent(caps, vec![tool], RecordingAudit::new(), plan).with_confirm_all(true);
+        let channel = FakeChannel::new(ChannelPlatform::Local, TrustTier::Trusted);
+        let outcome = agent.turn(Message::text(channel.session, "go"), &channel).await;
+        assert!(matches!(outcome, TurnOutcome::Escalated { .. }), "{outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn deletions_and_model_downloads_ask_by_their_areas_level() {
+        for (name, scope) in [
+            ("memory.forget", "memory.forget"),
+            ("memory.gc", "memory.gc"),
+            ("schedule.delete", "schedule.delete"),
+            ("file_watch.delete", "file_watch.delete"),
+            ("webhook.delete", "webhook.delete"),
+            ("budget.delete", "budget.write"),
+            ("health.check.remove", "health.write"),
+            ("ollama.pull", "ollama.pull"),
+        ] {
+            let ask = AreaFlags::everywhere(true);
+            assert!(call_asks(FakeTool::new_bare(name, scope), scope, true, ask).await, "{name}");
+            let mut freed = AreaFlags::everywhere(true);
+            freed.areas.insert(name.split('.').next().unwrap().to_string(), false);
+            assert!(!call_asks(FakeTool::new_bare(name, scope), scope, true, freed).await, "{name}");
+        }
+        // The harmless half of a shared scope runs.
+        let ask = AreaFlags::everywhere(true);
+        let add = FakeTool::new_bare("budget.add", "budget.write");
+        assert!(!call_asks(add, "budget.write", true, ask).await);
     }
 
     // ---- Task 4 (HIGH, 2026-09-16 audit) — confirm_destructive gate ----

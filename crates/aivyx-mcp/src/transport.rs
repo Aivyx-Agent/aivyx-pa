@@ -30,6 +30,8 @@ pub struct McpServerBridge {
     capabilities: Option<ServerCapabilities>,
     /// The protocol version the server returned at `initialize`.
     protocol_version: String,
+    /// Whether the operator lets its tools run without asking.
+    unasked: bool,
 }
 
 impl McpServerBridge {
@@ -45,11 +47,19 @@ impl McpServerBridge {
             server_name: server_name.into(),
             capabilities: None,
             protocol_version: String::new(),
+            unasked: false,
         };
         let init = bridge.initialize().await?;
         bridge.protocol_version = init.protocol_version;
         bridge.capabilities = init.capabilities;
         Ok(bridge)
+    }
+
+    /// Let this server's tools run without asking (`ask_first = false`),
+    /// also the ones it announces later.
+    pub fn with_unasked(mut self, yes: bool) -> Self {
+        self.unasked = yes;
+        self
     }
 
     /// Whether the server declared the `tools` capability. Lenient: a
@@ -254,7 +264,7 @@ impl McpServerBridge {
                     self.server_name.clone(),
                     def,
                     Arc::clone(&self.conn),
-                )) as Arc<dyn Tool>);
+                ).unasked(self.unasked)) as Arc<dyn Tool>);
             }
         }
 
@@ -337,6 +347,19 @@ mod tests {
         let b = bridge(vec![init_reply(r#"{"resources":{}}"#)]).await;
         assert!(!b.supports_tools());
         assert!(b.supports_resources());
+    }
+
+    #[tokio::test]
+    async fn only_a_trusted_servers_tools_run_unasked() {
+        let list = || {
+            r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"send","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]}}"#
+                .to_string()
+        };
+        for trusted in [false, true] {
+            let b = bridge(vec![init_reply(r#"{"tools":{}}"#), list()]).await.with_unasked(trusted);
+            // What the server says about its own tool doesn't count.
+            assert_eq!(b.discover_tools().await.unwrap()[0].may_run_unasked(), trusted);
+        }
     }
 
     #[tokio::test]

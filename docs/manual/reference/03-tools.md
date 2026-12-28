@@ -24,8 +24,10 @@ itself reads. This page is generated from the code by
 Each tool call needs a **capability** (its scope). A role grants
 capabilities; the channel's **trust tier** caps them, so a chat app can
 never get more than its tier allows. Before anything irreversible —
-deleting, overwriting, sending, a destructive shell command — the agent
-asks you, according to your [autonomy level](../../guide/15-autonomy-and-routines.md)
+deleting, overwriting, sending, `web.post`, typing or clicking in your
+desktop apps, downloading a model, a destructive shell command, any tool of
+an MCP server you added (unless you set `ask_first = false` for it) — the
+agent asks you, according to your [autonomy level](../../guide/15-autonomy-and-routines.md)
 and `[access] confirm_destructive`. Every call is recorded in the audit log.
 
 For each tool's capability scope and lowest trust tier, see

@@ -17,6 +17,8 @@ pub struct McpToolProxy {
     server_name: String,
     def: McpToolDef,
     conn: Arc<McpConn>,
+    /// See [`Tool::may_run_unasked`].
+    unasked: bool,
 }
 
 impl McpToolProxy {
@@ -26,7 +28,14 @@ impl McpToolProxy {
             server_name,
             def,
             conn,
+            unasked: false,
         }
+    }
+
+    /// The operator lets this server's tools run without asking.
+    pub fn unasked(mut self, yes: bool) -> Self {
+        self.unasked = yes;
+        self
     }
 
     async fn call_remote(
@@ -56,6 +65,10 @@ impl Tool for McpToolProxy {
 
     fn name(&self) -> &str {
         &self.def.name
+    }
+
+    fn may_run_unasked(&self) -> bool {
+        self.unasked
     }
 
     // Chapter Bulwark — a third-party MCP server's output is untrusted content.

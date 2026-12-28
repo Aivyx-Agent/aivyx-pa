@@ -783,6 +783,7 @@ MCP servers whose tools the agent can use. One block per server.
 | `headers` | table of string |  | HTTP headers for sse/http transports. |
 | `enabled` | bool |  | Turn this on or off. |
 | `bundled` | bool |  | When `true`, resolve `command` to the current binary path at runtime. Used for bundled MCP servers that ship inside the `aivyx-pa` binary. |
+| `ask_first` | bool |  | `false`: this server's tools run without asking first. Unset: they ask, unless the server is `bundled`. |
 
 #### `[mcp_server.sandbox]`
 

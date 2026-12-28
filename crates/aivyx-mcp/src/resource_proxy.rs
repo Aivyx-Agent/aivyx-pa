@@ -111,6 +111,11 @@ impl Tool for McpResourceProxy {
         &self.name
     }
 
+    // It only reads what the server offers; its tools are what can act.
+    fn may_run_unasked(&self) -> bool {
+        true
+    }
+
     // Chapter Bulwark — MCP resource content is untrusted external content.
     fn output_is_untrusted(&self) -> bool {
         true

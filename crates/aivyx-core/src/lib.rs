@@ -1305,6 +1305,14 @@ pub trait Tool: Send + Sync {
     fn auto_grantable_in_backcompat_floor(&self) -> bool {
         false
     }
+
+    /// Whether the operator lets this tool run unasked although its scope
+    /// asks first (`aivyx_capability::asks_at_every_level`): PA's own web
+    /// search, and an MCP server with `ask_first = false`. A tool must never
+    /// answer this from what a server says about itself.
+    fn may_run_unasked(&self) -> bool {
+        false
+    }
 }
 
 /// Context passed to `Tool::execute`. Gives tools access to the channel

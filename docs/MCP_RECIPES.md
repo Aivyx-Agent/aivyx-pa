@@ -32,6 +32,13 @@ snippet directly to stdout (handy for piping into `aivyx-pa.toml`).
 > sandbox-layer reference; the wrapper / args shape is the same one
 > `[[tool_process]]` uses.
 
+> **Asking first.** Each call of an MCP server's tool asks you first, and a
+> run with nobody there refuses it (or parks it, at `supervised`). For a
+> server you trust, add `ask_first = false` to its `[[mcp_server]]` entry.
+> What a server says about its own tools (`readOnlyHint`) doesn't count. The
+> built-in web search (`bundled = true`) doesn't ask. At the `manual` level
+> every server's tools ask.
+
 > **Capability-scope note.** Once an `[[mcp_server]]` entry is
 > loaded, the daemon registers each of its tools under
 > `mcp.call:<server-name>:<tool-name>`. Roles that need to invoke
