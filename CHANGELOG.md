@@ -10,7 +10,8 @@ All notable changes to Aivyx are recorded here. This project adheres to
 - The agent can't read or change Aivyx Wardcorn's settings and its list of
   decoys any more. The file, data and Git tools and `shell.exec` refuse
   `~/.config/aivyx-wardcorn` and `~/.local/state/aivyx-wardcorn`, also where
-  `XDG_CONFIG_HOME` and `XDG_STATE_HOME` move them.
+  `XDG_CONFIG_HOME` and `XDG_STATE_HOME` move them. Confined commands can't
+  reach them either (aivyx-blocks 1.5.0).
 
 ### Added
 
