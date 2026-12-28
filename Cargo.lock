@@ -432,6 +432,7 @@ dependencies = [
  "base64 0.22.1",
  "dom_smoothie",
  "futures-util",
+ "globset",
  "jsonschema",
  "libc",
  "reqwest 0.12.28",

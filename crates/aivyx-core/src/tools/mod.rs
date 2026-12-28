@@ -26,6 +26,8 @@
 //! or propose an amendment with real evidence behind it.
 
 pub mod fs;
+mod fs_change;
+mod fs_search;
 pub mod git;
 pub mod net_dns;
 pub(crate) mod process_group;
@@ -42,6 +44,8 @@ pub use fs::{
     FsDeleteTool, FsDeleteToolConfig, FsMetadataTool, FsMetadataToolConfig, FsReadTool,
     FsReadToolConfig, FsWriteTool, FsWriteToolConfig,
 };
+pub use fs_change::{FsEditTool, FsMoveTool};
+pub use fs_search::FsSearchTool;
 pub use git::{
     GitCommitTool, GitDiffTool, GitReadToolConfig, GitStatusTool, GitWriteToolConfig, gitfile_repos,
 };
@@ -160,6 +164,12 @@ mod quality_tests {
             ),
             Arc::new(RoleSwitchTool::default()),
         ];
+        let disabled = || Arc::new(crate::sensitive_paths::SensitivePolicy::disabled());
+        let write = Arc::new(FsWriteToolConfig::new(dir.clone(), disabled()).build().unwrap());
+        let read = FsReadToolConfig::new(dir.clone(), disabled()).build().unwrap();
+        tools.push(Arc::new(FsSearchTool::beside(&read)));
+        tools.push(Arc::new(FsEditTool::beside(&write)));
+        tools.push(Arc::new(FsMoveTool::beside(&write)));
         if let Ok((ws_tools, _)) = workspace::build_workspace_tools(&dir, None) {
             tools.extend(ws_tools);
         }

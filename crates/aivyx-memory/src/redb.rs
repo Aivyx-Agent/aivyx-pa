@@ -326,7 +326,12 @@ impl RedbMemory {
 
 #[async_trait]
 impl Memory for RedbMemory {
-    async fn put(&self, topic: &str, body: &str) -> Result<u64, MemoryError> {
+    async fn put_from(
+        &self,
+        topic: &str,
+        body: &str,
+        from_outside: bool,
+    ) -> Result<u64, MemoryError> {
         if topic.is_empty() {
             return Err(MemoryError::EmptyTopic);
         }
@@ -348,6 +353,7 @@ impl Memory for RedbMemory {
             seq,
             created_at_secs: now_secs(),
             last_read_at_secs: 0,
+            from_outside,
         };
         let entry_bytes = InMemoryMemory::encode_entry(&entry)?;
 
@@ -1397,7 +1403,7 @@ mod tests {
             let mem = open_mem(&scratch, 11).await;
             mem.put("notes", "first").await.unwrap();
             mem.put("notes", "second").await.unwrap();
-            mem.put("todos", "buy milk").await.unwrap();
+            mem.put_from("todos", "buy milk", true).await.unwrap();
             // Drop happens at end of scope. Because `open_mem`
             // returns `Arc<RedbMemory>` the drop chain has to
             // unwind through the Arc's last handle and then
@@ -1410,6 +1416,7 @@ mod tests {
         let todos = mem.get_recent("todos", 10).await.unwrap();
         assert_eq!(notes.len(), 2);
         assert_eq!(todos.len(), 1);
+        assert!(todos[0].from_outside && !notes[0].from_outside);
         assert_eq!(notes[0].body, "second");
         assert_eq!(notes[1].body, "first");
         assert_eq!(todos[0].body, "buy milk");

@@ -59,6 +59,12 @@ impl WeeklyDigestBuilder {
     /// not persist. `now_secs` stamps the heading with a REAL date (never a
     /// model-hallucinated one).
     pub async fn render(&self, since_secs: u64, now_secs: u64) -> String {
+        self.gather(since_secs, now_secs).await.0
+    }
+
+    /// The text, and whether any of it may come from outside.
+    async fn gather(&self, since_secs: u64, now_secs: u64) -> (String, bool) {
+        let mut from_outside = false;
         let topics = self.memory.list_topics().await.unwrap_or_default();
         let mut sections: Vec<(String, Vec<String>)> = Vec::new();
         for topic in topics {
@@ -71,6 +77,7 @@ impl WeeklyDigestBuilder {
                 .iter()
                 .filter(|e| e.created_at_secs >= since_secs)
                 .take(MAX_PER_TOPIC)
+                .inspect(|e| from_outside |= e.from_outside)
                 .map(|e| snippet(&e.body))
                 .collect();
             if !recent.is_empty() {
@@ -84,14 +91,15 @@ impl WeeklyDigestBuilder {
             None => 0,
         };
 
-        render_markdown(&sections, pending, since_secs, now_secs)
+        (render_markdown(&sections, pending, since_secs, now_secs), from_outside)
     }
 
     /// Render the digest and persist it to [`DIGEST_TOPIC`], returning the text
     /// (for notification). The whole content path is deterministic.
     pub async fn run(&self, since_secs: u64, now_secs: u64) -> String {
-        let text = self.render(since_secs, now_secs).await;
-        if let Err(e) = self.memory.put(DIGEST_TOPIC, &text).await {
+        let (text, from_outside) = self.gather(since_secs, now_secs).await;
+        let put = self.memory.put_from(DIGEST_TOPIC, &text, from_outside);
+        if let Err(e) = put.await {
             eprintln!("aivyx-pa digest: failed to persist weekly-digest: {e}");
         }
         text
@@ -201,6 +209,19 @@ mod tests {
         // Excluded topics never appear.
         assert!(!text.contains("context:pruned"));
         assert!(!text.contains("a prior digest"));
+    }
+
+    #[tokio::test]
+    async fn a_digest_of_outside_text_is_from_outside() {
+        let mem: Arc<dyn Memory> = Arc::new(InMemoryMemory::new());
+        let b = WeeklyDigestBuilder::new(mem.clone());
+        let mut marks = Vec::new();
+        for outside in [false, true] {
+            mem.put_from("coffee", "a page about coffee", outside).await.unwrap();
+            b.run(0, now()).await;
+            marks.push(mem.peek_recent(DIGEST_TOPIC, 1).await.unwrap()[0].from_outside);
+        }
+        assert_eq!(marks, [false, true]);
     }
 
     #[tokio::test]

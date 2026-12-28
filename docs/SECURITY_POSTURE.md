@@ -42,7 +42,7 @@ narrowed further by the access level — so the raw list is the
   "build its own infrastructure" enabler — package installs, `docker` /
   `terraform` / `ansible` / `kubectl` / cloud CLIs, compiling and running
   code, managing services.
-- **`fs.read` / `fs.write` / `fs.delete` / `fs.metadata`** — scoped to
+- **`fs.read` / `fs.search` / `fs.write` / `fs.edit` / `fs.move` / `fs.delete` / `fs.metadata`** — scoped to
   `fs_root/**`. At `full`, `fs_root = /`.
 - **`net.fetch` / `net.post` / `web.search` / `web.extract` / `net.dns`**
   — outbound HTTP (GET/POST), search, readable-article extraction, DNS.
@@ -317,6 +317,16 @@ security failure:
   still sway a weak model. It composes with the other layers: even a
   fully-injected agent still cannot read secrets (Ward), reach cloud metadata
   (Rampart), self-escalate, or take an irreversible/outbound action unattended.
+- **Outside text that is stored keeps its label.** What the agent saves with
+  `memory.write`, `workspace.write`, `workspace.note` or `loop.note` in a turn
+  that has read outside text is stored as `from_outside`, and so is a later copy
+  of text the conversation read (six words in a row are enough). Reading it back,
+  automatic recall, the loop's progress notes and the weekly digest say so. In
+  the workspace the marked files are listed in `.aivyx-outside.json`, which the
+  `workspace.*` tools don't show or change. **Residual:** retold in the agent's
+  own words in a later turn, it isn't recognised; nor is what a team member
+  read and reports; the record of what a conversation read ends when the daemon
+  restarts; and memories from before 2.10 carry no label.
 - **The exposed control plane — now gated (Chapter Postern).** The Studio's
   `/ws` WebSocket *is* the control plane: agent turns, config writes, and
   memory reads all flow over it. It binds `127.0.0.1` by default; exposing it

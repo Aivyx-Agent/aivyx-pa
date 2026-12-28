@@ -137,28 +137,28 @@ fn parse_drafted(text: &str) -> Option<DraftedTeam> {
 fn profile_grant(tool_profile: &str) -> (&'static [&'static str], &'static [&'static str]) {
     match tool_profile {
         "researcher" => (
-            &["web.fetch", "web.search", "fs.read", "memory.write", "mcp.call"],
+            &["web.fetch", "web.search", "fs.read", "fs.search", "memory.write", "mcp.call"],
             &["web.search", "net.fetch", "fs.read", "memory.write", "mcp.call"],
         ),
         "analyst" => (
-            &["web.fetch", "web.search", "fs.read", "mcp.call"],
+            &["web.fetch", "web.search", "fs.read", "fs.search", "mcp.call"],
             &["net.fetch", "web.search", "fs.read", "mcp.call"],
         ),
         "coder" => (
-            &["fs.read", "fs.write", "shell.exec", "workspace.read", "workspace.write"],
+            &["fs.read", "fs.search", "fs.write", "fs.edit", "fs.move", "shell.exec", "workspace.read", "workspace.write"],
             &["fs.read", "fs.write", "shell.exec"],
         ),
         "writer" => (
-            &["fs.read", "fs.write", "workspace.read", "workspace.write"],
+            &["fs.read", "fs.search", "fs.write", "fs.edit", "fs.move", "workspace.read", "workspace.write"],
             &["fs.read", "fs.write"],
         ),
-        "reviewer" => (&["fs.read"], &["fs.read"]),
+        "reviewer" => (&["fs.read", "fs.search"], &["fs.read"]),
         "planner" => (
             &["memory.read", "memory.write"],
             &["memory.read", "memory.write"],
         ),
         "verifier" => (
-            &["shell.exec", "fs.read", "web.fetch", "mcp.call"],
+            &["shell.exec", "fs.read", "fs.search", "web.fetch", "mcp.call"],
             &["shell.exec", "fs.read", "net.fetch", "mcp.call"],
         ),
         // Unrecognized tag (a hallucinated tool_profile) degrades to the

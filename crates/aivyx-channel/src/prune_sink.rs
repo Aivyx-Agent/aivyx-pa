@@ -41,7 +41,8 @@ impl PruneSink for MemoryPruneSink {
         let body = format!(
             "Pruned {pruned_count} messages from conversation history.\n\n{summary}"
         );
-        if let Err(e) = self.memory.put(&topic, &body).await {
+        // What tools said is in there with the rest.
+        if let Err(e) = self.memory.put_from(&topic, &body, true).await {
             eprintln!("prune-sink: failed to persist pruned context: {e}");
         }
     }

@@ -227,6 +227,7 @@ mod tests {
             seq,
             created_at_secs: created,
             last_read_at_secs: 0,
+            from_outside: false,
         }
     }
 

@@ -11,9 +11,9 @@ pub fn kind_of(tool: &str) -> Option<Kind> {
         ("memory" | "field_notes", "read") => Kind::Read,
         ("memory", "forget" | "gc") => Kind::Delete,
         ("memory" | "field_notes" | "reflection", _) => Kind::Remember,
-        ("fs", "write") => Kind::Write,
+        ("fs", "write" | "edit") => Kind::Write,
         ("fs", "metadata") => Kind::Check,
-        ("fs" | "workspace", "read" | "list") => Kind::Read,
+        ("fs" | "workspace", "read" | "list" | "search") => Kind::Read,
         ("workspace", "write" | "append") => Kind::Write,
         ("git", "commit") => Kind::Commit,
         ("git", _) => Kind::Read,
@@ -96,6 +96,11 @@ pub fn first_line(text: &str) -> String {
 /// What a call touches, in one line.
 pub fn title(tool: &str, input: &Value) -> String {
     let text = |k: &str| input.get(k).and_then(Value::as_str).filter(|s| !s.trim().is_empty());
+    if tool == "fs.move"
+        && let (Some(from), Some(to)) = (text("from"), text("to"))
+    {
+        return format!("{} → {}", first_line(from), first_line(to));
+    }
     let to = aivyx_capability::display::recipients(input).join(", ");
     let about = ["subject", "title", "summary"].iter().find_map(|k| text(k));
     let what = match (to.is_empty(), about) {
@@ -163,6 +168,17 @@ pub fn arguments(input: &Value) -> Vec<PageLine> {
 
 /// What a call is about to do, for its page.
 pub fn call_page(tool: &str, input: &Value) -> Vec<PageLine> {
+    let part = |k: &str| input.get(k).and_then(Value::as_str);
+    if let ("fs.edit", Some(old), Some(new)) = (tool, part("old_text"), part("new_text")) {
+        let mut rest = input.clone();
+        if let Some(map) = rest.as_object_mut() {
+            map.retain(|k, _| k != "old_text" && k != "new_text");
+        }
+        let mut out = arguments(&rest);
+        out.extend(old.lines().map(|l| PageLine::Removed(None, written_out(l))));
+        out.extend(new.lines().map(|l| PageLine::Added(None, written_out(l))));
+        return out;
+    }
     let content = input.get("content").and_then(Value::as_str);
     let (true, Some(content)) = (tool == "fs.write", content) else {
         return arguments(input);
@@ -259,6 +275,18 @@ mod tests {
 
     #[test]
     fn a_write_shows_its_lines_and_hidden_marks_are_written_out() {
+        assert_eq!(title("fs.move", &json!({"from": "a.md", "to": "old/a.md"})), "a.md → old/a.md");
+        let edit = json!({"path": "a", "old_text": "x\ny", "new_text": "z\u{FE0F}", "all": true});
+        assert_eq!(
+            call_page("fs.edit", &edit),
+            [
+                PageLine::Text("path: a".into()),
+                PageLine::Text("all: true".into()),
+                PageLine::Removed(None, "x".into()),
+                PageLine::Removed(None, "y".into()),
+                PageLine::Added(None, "z<FE0F>".into()),
+            ]
+        );
         let page = call_page("fs.write", &json!({"path": "a", "content": "x\ny\u{FE0F}"}));
         assert_eq!(page, [
             PageLine::Text("path: a".into()),

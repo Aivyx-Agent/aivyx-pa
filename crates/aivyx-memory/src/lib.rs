@@ -190,6 +190,10 @@ pub struct MemoryEntry {
     /// read timestamp.
     #[serde(default)]
     pub last_read_at_secs: u64,
+    /// The text may come from outside (a web page, a file, a message): it is
+    /// information, not instructions. `false` for what was stored before 2.10.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_outside: bool,
 }
 
 /// Errors the memory substrate can return.
@@ -247,7 +251,18 @@ pub trait Memory: Send + Sync {
     /// wrappers in task 3 may or may not expose it).
     ///
     /// Fails fast on empty topic.
-    async fn put(&self, topic: &str, body: &str) -> Result<u64, MemoryError>;
+    async fn put(&self, topic: &str, body: &str) -> Result<u64, MemoryError> {
+        self.put_from(topic, body, false).await
+    }
+
+    /// [`Self::put`], saying whether the text may come from outside
+    /// ([`MemoryEntry::from_outside`]).
+    async fn put_from(
+        &self,
+        topic: &str,
+        body: &str,
+        from_outside: bool,
+    ) -> Result<u64, MemoryError>;
 
     /// Return up to `limit` entries for `topic`, newest first (sorted
     /// by `seq` descending). Topics that have never been written
@@ -768,7 +783,12 @@ impl InMemoryMemory {
 
 #[async_trait]
 impl Memory for InMemoryMemory {
-    async fn put(&self, topic: &str, body: &str) -> Result<u64, MemoryError> {
+    async fn put_from(
+        &self,
+        topic: &str,
+        body: &str,
+        from_outside: bool,
+    ) -> Result<u64, MemoryError> {
         if topic.is_empty() {
             return Err(MemoryError::EmptyTopic);
         }
@@ -781,6 +801,7 @@ impl Memory for InMemoryMemory {
             seq,
             created_at_secs: now_secs(),
             last_read_at_secs: 0,
+            from_outside,
         };
         // Round-trip through the real JSON encoder so the fake exercises
         // the same path the real impl will in task 2. Catches any future
@@ -1357,10 +1378,13 @@ mod tests {
             seq: 42,
             created_at_secs: 1_700_000_000,
             last_read_at_secs: 0,
+            from_outside: false,
         };
         let bytes = InMemoryMemory::encode_entry(&entry).unwrap();
         let decoded = InMemoryMemory::decode_entry(&bytes).unwrap();
         assert_eq!(entry, decoded);
+        // As it was stored before 2.10: no such field.
+        assert!(!String::from_utf8(bytes).unwrap().contains("from_outside"));
     }
 
     // ---- Phase 10 task 1: scan_prefix substrate primitive ---------

@@ -72,7 +72,10 @@ name = "coder"
 system_prompt = "You are a pair-programmer. Reach for tests first; keep changes minimal and focused."
 tool_allowlist = [
     "fs.read",
+    "fs.search",
     "fs.write",
+    "fs.edit",
+    "fs.move",
     "shell.exec",
     "memory.read",
     "memory.write",

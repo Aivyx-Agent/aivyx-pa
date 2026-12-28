@@ -62,13 +62,14 @@ impl CanonicalizingMemory {
 
 #[async_trait]
 impl Memory for CanonicalizingMemory {
-    async fn put(
+    async fn put_from(
         &self,
         topic: &str,
         body: &str,
+        from_outside: bool,
     ) -> Result<u64, MemoryError> {
         let canonical = canonicalize_topic(topic);
-        self.inner.put(&canonical, body).await
+        self.inner.put_from(&canonical, body, from_outside).await
     }
 
     async fn get_recent(

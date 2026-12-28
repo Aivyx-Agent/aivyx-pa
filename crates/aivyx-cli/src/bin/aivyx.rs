@@ -9015,6 +9015,10 @@ async fn run_async(
         .with_confirm_destructive(confirm_destructive)
         .build()
         .map_err(|e| format!("failed to build fs.write tool: {e}"))?;
+    let fs_write = std::sync::Arc::new(fs_write);
+    let fs_search = aivyx_core::FsSearchTool::beside(&fs_read);
+    let fs_edit = aivyx_core::FsEditTool::beside(&fs_write);
+    let fs_move = aivyx_core::FsMoveTool::beside(&fs_write);
     // Phase 100 — fs.metadata is read-only; like fs.read / fs.write
     // it is registered for every channel. Destructive fs.delete is
     // built behind a Local-only trust gate further down
@@ -9699,7 +9703,10 @@ async fn run_async(
 
     let mut tool_list: Vec<Arc<dyn Tool>> = vec![
         Arc::new(fs_read) as Arc<dyn Tool>,
-        Arc::new(fs_write) as Arc<dyn Tool>,
+        fs_write as Arc<dyn Tool>,
+        Arc::new(fs_search) as Arc<dyn Tool>,
+        Arc::new(fs_edit) as Arc<dyn Tool>,
+        Arc::new(fs_move) as Arc<dyn Tool>,
         Arc::new(fs_metadata) as Arc<dyn Tool>,
         Arc::new(data_csv) as Arc<dyn Tool>,
         Arc::new(data_xlsx) as Arc<dyn Tool>,

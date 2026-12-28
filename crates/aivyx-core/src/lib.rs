@@ -41,6 +41,7 @@ pub mod agent_rules;
 #[cfg(any(test, feature = "test-support"))]
 pub mod rules_probe;
 pub mod operator_stores;
+pub mod outside;
 pub mod planner;
 pub mod relevance;
 pub mod schema;
@@ -80,7 +81,7 @@ pub use planner::{
     NextStep, StepObservation, ToolCallRequest, ToolRegistry, TurnPlanner, VecPlanner,
 };
 pub use tools::{
-    FsDeleteTool, FsDeleteToolConfig, FsMetadataTool, FsMetadataToolConfig, FsReadTool,
+    FsDeleteTool, FsDeleteToolConfig, FsEditTool, FsMoveTool, FsSearchTool, FsMetadataTool, FsMetadataToolConfig, FsReadTool,
     FsReadToolConfig, FsWriteTool, FsWriteToolConfig, GitCommitTool, GitDiffTool,
     GitReadToolConfig, GitStatusTool, GitWriteToolConfig, NetDnsTool, RoutingExplainTool,
     RoutingStatusTool, ShellExecTool, ShellExecToolConfig, SkillDefaultsListTool,
@@ -1280,6 +1281,14 @@ pub trait Tool: Send + Sync {
     /// handle itself (`field_notes.propose`) says so; it must never send its
     /// input anywhere a value would be needed.
     fn keeps_secret_handles(&self) -> bool {
+        false
+    }
+
+    /// Whether this tool keeps text that a later turn reads back as the
+    /// agent's own (memory, the notebook). The turn loop then says in the
+    /// input, under [`outside::FROM_OUTSIDE`], whether the call may carry
+    /// text from outside.
+    fn stores_text(&self) -> bool {
         false
     }
 

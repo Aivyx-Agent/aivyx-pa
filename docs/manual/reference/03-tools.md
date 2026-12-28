@@ -43,8 +43,11 @@ Always available, subject to your access level and the role's capabilities.
 | Tool | What it does |
 |---|---|
 | `fs.delete` | Delete one of the operator's files, a symlink, or an empty directory under the agent's sandbox root. |
+| `fs.edit` | Change part of a text file — the operator's files, under your fs root — by replacing `old_text` with `new_text`. The rest of the file stays as it is, so prefer this to `fs.write` for a small change. |
 | `fs.metadata` | Inspect a file or directory under the agent's sandbox root: size, kind, last-modified time, and permissions. |
+| `fs.move` | Move or rename a file or folder — the operator's files, under your fs root. `to` is the full new path including the name. |
 | `fs.read` | Read a UTF-8 (or binary) file from under the agent's sandbox root. |
+| `fs.search` | Find files under the agent's sandbox root by name, by the text in them, or both. |
 | `fs.write` | Write a UTF-8 file — the operator's files, under your fs root — atomically. |
 | `git.commit` | Stage the given paths and create a commit in a configured repo. |
 | `git.diff` | Run `git diff` against a configured repo path. |

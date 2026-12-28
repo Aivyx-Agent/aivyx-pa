@@ -75,7 +75,10 @@ name = "assistant"
 system_prompt = "You are a personal assistant. Surface what matters; respect continuity with prior notes."
 tool_allowlist = [
     "fs.read",
+    "fs.search",
     "fs.write",
+    "fs.edit",
+    "fs.move",
     "memory.read",
     "memory.write",
     "memory.forget",

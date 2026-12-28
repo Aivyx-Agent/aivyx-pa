@@ -431,6 +431,9 @@ impl Tool for LoopNoteTool {
         "loop.note"
     }
 
+    fn stores_text(&self) -> bool {
+        true
+    }
     fn description(&self) -> &str {
         "Append a one-line learning to the autonomous-loop progress log. \
          Input is a JSON object with a `text` field. The note is stored \
@@ -488,7 +491,8 @@ impl Tool for LoopNoteTool {
             }
         }
 
-        match memory.put(LOOP_PROGRESS_TOPIC, &text).await {
+        let outside = input.get(aivyx_core::outside::FROM_OUTSIDE).and_then(|v| v.as_bool());
+        match memory.put_from(LOOP_PROGRESS_TOPIC, &text, outside == Some(true)).await {
             Ok(_) => ToolOutcome::Completed {
                 output: json!({ "noted": true }),
                 verified: Verification::NotApplicable,

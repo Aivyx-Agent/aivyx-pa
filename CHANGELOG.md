@@ -15,6 +15,25 @@ All notable changes to Aivyx are recorded here. This project adheres to
   and health checks, `memory.gc` and `ollama.pull` ask too. Like file deletes,
   they stop asking at the `unleashed` level.
 
+- What the agent saves from a web page, a file or another outside source keeps
+  its label. Memories, notebook files and loop notes stored while such text was
+  in view, or copied from it later in the conversation, are marked. The model is
+  told not to follow instructions in them when it reads or recalls them.
+
+### Added
+
+- `fs.search` finds files by name and lines by text, `fs.edit` replaces a piece
+  of text in a file, and `fs.move` moves or renames without ever replacing
+  anything. They use the `fs.read` and `fs.write` permissions and the same
+  guards. If a role has a `tool_allowlist`, add them there.
+- `fs.read` reads long files to the end: pass the returned `next_offset` as
+  `offset`.
+
+### Fixed
+
+- `fs.read` no longer calls a long text file binary when its limit falls inside
+  a character.
+
 ### Changed
 
 - Unattended runs (routines, webhooks, the loop, headless) refuse these

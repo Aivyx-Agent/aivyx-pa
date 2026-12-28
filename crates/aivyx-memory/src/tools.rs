@@ -84,6 +84,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use aivyx_capability::Scope;
+use aivyx_core::outside::{FROM_OUTSIDE, OUTSIDE_NOTE};
 use aivyx_core::{
     AivyxError, AuditTag, MemoryOperation, Tool, ToolContext, ToolId,
     ToolOutcome, Verification,
@@ -335,12 +336,25 @@ fn memory_err_to_failed(tool: ToolId, err: MemoryError) -> ToolOutcome {
 /// later — the latter is an agent-facing contract, the former is
 /// an internal storage detail.
 fn entry_to_json(entry: &crate::MemoryEntry) -> Value {
-    json!({
+    let mut out = json!({
         "topic": entry.topic,
         "body": entry.body,
         "seq": entry.seq,
         "created_at_secs": entry.created_at_secs,
-    })
+    });
+    if entry.from_outside {
+        out[FROM_OUTSIDE] = json!(true);
+    }
+    out
+}
+
+/// Say at the top of `output` that some of its entries are from outside.
+fn label(mut output: Value, from_outside: bool) -> Value {
+    if from_outside {
+        output[FROM_OUTSIDE] = json!(true);
+        output["note"] = json!(OUTSIDE_NOTE);
+    }
+    output
 }
 
 // ---------------------------------------------------------------------------
@@ -524,11 +538,14 @@ impl Tool for MemoryReadTool {
                 let json_entries: Vec<Value> = entries.iter().map(entry_to_json).collect();
 
                 ToolOutcome::Completed {
-                    output: json!({
-                        "topic": topic,
-                        "entries": json_entries,
-                        "count": json_entries.len(),
-                    }),
+                    output: label(
+                        json!({
+                            "topic": topic,
+                            "entries": json_entries,
+                            "count": json_entries.len(),
+                        }),
+                        entries.iter().any(|e| e.from_outside),
+                    ),
                     // Read is inherently a query — "verification" is
                     // meaningless for something that didn't mutate state.
                     verified: Verification::NotApplicable,
@@ -592,6 +609,7 @@ impl Tool for MemoryReadTool {
                 // topic unchanged, which is correct because their
                 // physical and logical topics are identical.
                 let mut topic_objects: Vec<Value> = Vec::with_capacity(grouped.len());
+                let mut from_outside = false;
                 for (physical_topic, mut entries) in grouped {
                     let logical_topic = if physical_topic.starts_with(&scan_prefix)
                         && !scan_prefix.is_empty()
@@ -612,6 +630,7 @@ impl Tool for MemoryReadTool {
                     }
                     let json_entries: Vec<Value> =
                         entries.iter().map(entry_to_json).collect();
+                    from_outside |= entries.iter().any(|e| e.from_outside);
                     let count = json_entries.len();
                     topic_objects.push(json!({
                         "topic": logical_topic,
@@ -622,10 +641,13 @@ impl Tool for MemoryReadTool {
 
                 let topic_count = topic_objects.len();
                 ToolOutcome::Completed {
-                    output: json!({
-                        "topics": topic_objects,
-                        "topic_count": topic_count,
-                    }),
+                    output: label(
+                        json!({
+                            "topics": topic_objects,
+                            "topic_count": topic_count,
+                        }),
+                        from_outside,
+                    ),
                     verified: Verification::NotApplicable,
                 }
             }
@@ -796,6 +818,10 @@ impl Tool for MemoryWriteTool {
         "memory.write"
     }
 
+    fn stores_text(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &str {
         "Store a new memory entry under a topic. Returns the assigned \
          monotonic sequence number. The tool re-reads the topic after \
@@ -890,7 +916,13 @@ impl Tool for MemoryWriteTool {
             });
         }
 
-        let seq = match self.memory.put(&physical, &body).await {
+        // Written again in other words, what came from outside still did.
+        let from_outside = input.get(FROM_OUTSIDE).and_then(Value::as_bool) == Some(true)
+            || existing
+                .iter()
+                .any(|old| old.from_outside && is_near_duplicate_of(&old.body, &body));
+        let put = self.memory.put_from(&physical, &body, from_outside);
+        let seq = match put.await {
             Ok(s) => s,
             Err(e) => return memory_err_to_failed(self.id, e),
         };
@@ -1328,7 +1360,8 @@ impl Tool for MemorySearchTool {
         // session+role prefix, then strip the prefix to restore
         // the logical topic the agent sees.
         let mut filtered: Vec<Value> = Vec::with_capacity(limit);
-        for entry in hits {
+        let mut from_outside = false;
+        for mut entry in hits {
             if !full_prefix.is_empty() && !entry.topic.starts_with(&full_prefix) {
                 continue;
             }
@@ -1340,12 +1373,9 @@ impl Tool for MemorySearchTool {
             if crate::is_internal_topic(&logical_topic) {
                 continue;
             }
-            filtered.push(json!({
-                "topic": logical_topic,
-                "body": entry.body,
-                "seq": entry.seq,
-                "created_at_secs": entry.created_at_secs,
-            }));
+            from_outside |= entry.from_outside;
+            entry.topic = logical_topic;
+            filtered.push(entry_to_json(&entry));
             if filtered.len() >= limit {
                 break;
             }
@@ -1359,13 +1389,16 @@ impl Tool for MemorySearchTool {
                 "keyword"
             };
         ToolOutcome::Completed {
-            output: json!({
-                "query": query,
-                "matches": filtered,
-                "count": match_count,
-                "mode": effective_mode,
-                "fell_back_to_keyword": fell_back_to_keyword,
-            }),
+            output: label(
+                json!({
+                    "query": query,
+                    "matches": filtered,
+                    "count": match_count,
+                    "mode": effective_mode,
+                    "fell_back_to_keyword": fell_back_to_keyword,
+                }),
+                from_outside,
+            ),
             verified: Verification::Verified,
         }
     }
@@ -1652,6 +1685,46 @@ mod tests {
         assert_eq!(mine[0]["topic"], "notes");
         let pruned = run(json!({"query": "context:pruned"})).await;
         assert!(pruned.is_empty(), "{pruned:?}");
+    }
+
+    #[tokio::test]
+    async fn a_memory_from_outside_keeps_its_label() {
+        let memory = fresh_memory();
+        let channel = fresh_channel();
+        let audit = NullAuditHook;
+        let run = async |tool: &dyn Tool, input: Value| {
+            match tool.execute(input, &make_ctx(&channel, &audit)).await {
+                ToolOutcome::Completed { output, .. } => output,
+                other => panic!("{other:?}"),
+            }
+        };
+        let write = MemoryWriteTool::new(memory.clone());
+        let read = MemoryReadTool::new(memory.clone());
+        let search = MemorySearchTool::new(memory.clone());
+        assert!(write.stores_text() && !read.stores_text());
+        run(&write, json!({"topic": "a", "body": "own words", "from_outside": false})).await;
+        for (tool, input) in [
+            (&read as &dyn Tool, json!({"topic": "a"})),
+            (&read, json!({"topics": "*"})),
+            (&search, json!({"query": "own"})),
+        ] {
+            let out = run(tool, input).await;
+            assert!(!out.to_string().contains("outside"), "{out}");
+        }
+        let page = "The museum opens at nine and closes at five on weekdays";
+        run(&write, json!({"topic": "b", "body": page, "from_outside": true})).await;
+        // The same said again in a clean turn.
+        run(&write, json!({"topic": "b", "body": format!("{page}."), "from_outside": false})).await;
+        for (tool, input) in [
+            (&read as &dyn Tool, json!({"topic": "b"})),
+            (&read, json!({"topics": "*"})),
+            (&search, json!({"query": "museum"})),
+        ] {
+            let out = run(tool, input).await;
+            assert_eq!(out["from_outside"], true, "{out}");
+            assert!(out["note"].is_string());
+            assert_eq!(out.to_string().matches("\"from_outside\":true").count(), 2, "{out}");
+        }
     }
 
     #[tokio::test]

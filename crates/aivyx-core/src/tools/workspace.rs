@@ -138,6 +138,55 @@ fn scope_for(abs: &Path) -> Scope {
     Scope::parse(&format!("{WORKSPACE_SCOPE_BASE}:{}", abs.display())).unwrap_or_else(deny_scope)
 }
 
+/// In the workspace root: the paths (a JSON list, relative to it) of the
+/// files that may hold text from outside. The tools neither show nor change
+/// it.
+const OUTSIDE_LIST: &str = ".aivyx-outside.json";
+const OUTSIDE_LIST_BLOCKED: &str =
+    "that file is where Aivyx PA keeps which notes hold outside text; it can't be changed";
+
+fn outside_list(root: &Path) -> Vec<String> {
+    match std::fs::read(root.join(OUTSIDE_LIST)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| vec!["**".into()]),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => vec!["**".into()],
+    }
+}
+
+/// Whether the file may hold text from outside. A list that can't be read
+/// means yes.
+fn is_from_outside(root: &Path, file: &Path) -> bool {
+    let name = file.strip_prefix(root).unwrap_or(file).to_string_lossy();
+    outside_list(root).iter().any(|p| *p == name || p == "**")
+}
+
+/// Note that `file` holds text from outside, or no longer does.
+fn set_from_outside(root: &Path, file: &Path, outside: bool) -> std::io::Result<()> {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock();
+    let name = file.strip_prefix(root).unwrap_or(file).to_string_lossy();
+    let mut list = outside_list(root);
+    if list.iter().any(|p| *p == name) == outside {
+        return Ok(());
+    }
+    list.retain(|p| *p != name && (p == "**" || root.join(p).exists()));
+    if outside {
+        list.push(name.into_owned());
+    }
+    let new = root.join(format!("{OUTSIDE_LIST}.new"));
+    std::fs::write(&new, serde_json::to_vec(&list)?)?;
+    std::fs::rename(&new, root.join(OUTSIDE_LIST))
+}
+
+/// Whether `path` is that list.
+fn is_outside_list(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().starts_with(OUTSIDE_LIST))
+}
+
+fn came_from_outside(input: &Value) -> bool {
+    input.get(crate::outside::FROM_OUTSIDE).and_then(Value::as_bool) == Some(true)
+}
+
 fn tool_fail(id: ToolId, detail: impl Into<String>) -> ToolOutcome {
     ToolOutcome::Failed(AivyxError::Tool {
         tool: id,
@@ -375,8 +424,13 @@ impl Tool for WorkspaceReadTool {
                 let truncated = bytes.len() > MAX_WORKSPACE_BYTES;
                 let slice = &bytes[..bytes.len().min(MAX_WORKSPACE_BYTES)];
                 let content = String::from_utf8_lossy(slice).to_string();
+                let mut output = json!({ "content": content, "truncated": truncated });
+                if is_from_outside(&self.root, &abs) {
+                    output[crate::outside::FROM_OUTSIDE] = json!(true);
+                    output["note"] = json!(crate::outside::OUTSIDE_NOTE);
+                }
                 ToolOutcome::Completed {
-                    output: json!({ "content": content, "truncated": truncated }),
+                    output,
                     verified: Verification::NotApplicable,
                 }
             }
@@ -392,6 +446,9 @@ impl Tool for WorkspaceWriteTool {
     }
     fn name(&self) -> &str {
         "workspace.write"
+    }
+    fn stores_text(&self) -> bool {
+        true
     }
     fn description(&self) -> &str {
         "Write (create or overwrite) a file in YOUR private notebook workspace — \
@@ -449,6 +506,9 @@ impl Tool for WorkspaceWriteTool {
         // lexically resolve with no `.git` component at all, while still
         // landing inside `.git` once the parent is canonicalized through
         // the symlink a few lines up. See `tools::fs::touches_git_metadata`.
+        if is_outside_list(&abs) {
+            return tool_fail(self.id, OUTSIDE_LIST_BLOCKED);
+        }
         if touches_git_metadata(&abs) {
             crate::sensitive_paths::refused_write(&abs, self.name());
             return tool_fail(self.id, GIT_METADATA_WRITE_BLOCKED);
@@ -478,7 +538,17 @@ impl Tool for WorkspaceWriteTool {
         if let Some(checkpointer) = &self.checkpointer {
             checkpointer.checkpoint(self.name(), ctx.cancellation).await;
         }
-        match std::fs::write(&abs, content.as_bytes()) {
+        // Marked before the text is there, unmarked after it is replaced: if
+        // one of the two fails, the label is there and not missing.
+        let outside = came_from_outside(&input);
+        if outside && let Err(e) = set_from_outside(&self.root, &abs, true) {
+            return tool_fail(self.id, format!("cannot label {path:?} as from outside: {e}"));
+        }
+        let written = std::fs::write(&abs, content.as_bytes());
+        if !outside && written.is_ok() {
+            let _ = set_from_outside(&self.root, &abs, false);
+        }
+        match written {
             Ok(()) => ToolOutcome::Completed {
                 output: json!({ "written": true, "bytes": content.len() }),
                 verified: Verification::NotApplicable,
@@ -523,6 +593,9 @@ impl Tool for WorkspaceListTool {
             Ok(rd) => {
                 let mut entries: Vec<Value> = Vec::new();
                 for e in rd.flatten() {
+                    if is_outside_list(&e.path()) {
+                        continue;
+                    }
                     let kind = match e.file_type() {
                         Ok(ft) if ft.is_dir() => "directory",
                         Ok(ft) if ft.is_symlink() => "symlink",
@@ -588,6 +661,9 @@ impl Tool for WorkspaceDeleteTool {
         };
         // git-metadata block, re-checked on the CANONICAL target — same
         // symlink-alias gap as `WorkspaceWriteTool::execute`.
+        if is_outside_list(&abs) {
+            return tool_fail(self.id, OUTSIDE_LIST_BLOCKED);
+        }
         if touches_git_metadata(&abs) {
             crate::sensitive_paths::refused_write(&abs, self.name());
             return tool_fail(self.id, GIT_METADATA_WRITE_BLOCKED);
@@ -605,10 +681,13 @@ impl Tool for WorkspaceDeleteTool {
             std::fs::remove_file(&abs)
         };
         match res {
-            Ok(()) => ToolOutcome::Completed {
-                output: json!({ "deleted": true }),
-                verified: Verification::NotApplicable,
-            },
+            Ok(()) => {
+                let _ = set_from_outside(&self.root, &abs, false);
+                ToolOutcome::Completed {
+                    output: json!({ "deleted": true }),
+                    verified: Verification::NotApplicable,
+                }
+            }
             Err(e) => tool_fail(self.id, format!("cannot delete {path:?}: {e}")),
         }
     }
@@ -621,6 +700,9 @@ impl Tool for WorkspaceNoteTool {
     }
     fn name(&self) -> &str {
         "workspace.note"
+    }
+    fn stores_text(&self) -> bool {
+        true
     }
     fn description(&self) -> &str {
         "Append a timestamped entry to your journal (or another bucket) — the \
@@ -699,6 +781,11 @@ impl Tool for WorkspaceNoteTool {
         use std::io::Write as _;
         if let Some(checkpointer) = &self.checkpointer {
             checkpointer.checkpoint(self.name(), ctx.cancellation).await;
+        }
+        if came_from_outside(&input)
+            && let Err(e) = set_from_outside(&self.root, &abs, true)
+        {
+            return tool_fail(self.id, format!("cannot label the note as from outside: {e}"));
         }
         let res = std::fs::OpenOptions::new()
             .create(true)
@@ -1467,5 +1554,59 @@ mod tests {
         let (root, tools) = tools_at("note-mutates-fs-root");
         assert!(!named(&tools, "workspace.note").mutates_fs_root());
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_note_from_outside_keeps_its_label() {
+        let (root, tools) = tools_at("outside");
+        let run = |name: &str, input: Value| match run_execute(named(&tools, name), input) {
+            ToolOutcome::Completed { output, .. } => output,
+            other => panic!("{name}: {other:?}"),
+        };
+        let marked = |path: &str| run("workspace.read", json!({"path": path}))["from_outside"] == true;
+        let write = |outside: bool| {
+            json!({"path": "ideas/a.md", "content": "text", "from_outside": outside})
+        };
+        run("workspace.write", write(false));
+        assert!(!marked("ideas/a.md"));
+        run("workspace.write", write(true));
+        assert!(marked("ideas/a.md") && !marked("README.md"));
+        let read = run("workspace.read", json!({"path": "ideas/a.md"}));
+        assert_eq!((&read["content"], read["note"].is_string()), (&json!("text"), true));
+        // Replaced by the agent's own words.
+        run("workspace.write", write(false));
+        assert!(!marked("ideas/a.md"));
+        // A journal keeps it when something is added.
+        let note = |outside: bool| json!({"content": "x", "from_outside": outside});
+        let journal = run("workspace.note", note(true))["appended_to"].as_str().unwrap().to_string();
+        run("workspace.note", note(false));
+        assert!(marked(&journal));
+        run("workspace.delete", json!({"path": &journal}));
+        run("workspace.note", note(false));
+        assert!(!marked(&journal));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_list_of_labels_is_out_of_reach_and_missing_means_none() {
+        let (root, tools) = tools_at("outside-list");
+        let input = json!({"path": "a.md", "content": "x", "from_outside": true});
+        run_execute(named(&tools, "workspace.write"), input);
+        for path in [OUTSIDE_LIST, "ideas/../.AIVYX-outside.json"] {
+            let write = json!({"path": path, "content": "[]"});
+            for (tool, input) in [("workspace.write", write), ("workspace.delete", json!({"path": path}))] {
+                let outcome = run_execute(named(&tools, tool), input);
+                assert!(matches!(outcome, ToolOutcome::Failed(_)), "{tool} {path}: {outcome:?}");
+            }
+        }
+        let ToolOutcome::Completed { output, .. } = run_execute(named(&tools, "workspace.list"), json!({})) else {
+            panic!()
+        };
+        assert!(!output.to_string().contains("outside"), "{output}");
+        // Damaged: everything counts as from outside.
+        std::fs::write(root.join(OUTSIDE_LIST), "{").unwrap();
+        let read = run_execute(named(&tools, "workspace.read"), json!({"path": "README.md"}));
+        assert!(matches!(&read, ToolOutcome::Completed { output, .. } if output["from_outside"] == true));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

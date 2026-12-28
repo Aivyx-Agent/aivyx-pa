@@ -62,6 +62,7 @@ base64 = { workspace = true }
 # Phase 42 — process-group signaling for shell.exec. Already
 # transitive via cc/aws-lc-sys; promoting to direct dep so
 # shell.rs can call killpg(). Zero new Cargo.lock entries.
+globset = { workspace = true }
 libc = { workspace = true }
 
 # Phase 101 — JSON Schema validation of tool-call inputs in the

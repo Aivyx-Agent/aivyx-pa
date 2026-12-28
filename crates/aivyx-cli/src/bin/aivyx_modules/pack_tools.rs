@@ -43,6 +43,7 @@ pub const PACK_TOOLS: &[(&str, &str)] = &[
     ("drive.recent_changes", "drive.read"),
     ("fs.metadata", "fs.metadata"),
     ("fs.read", "fs.read"),
+    ("fs.search", "fs.read"),
     ("gmail.search", "email.read"),
     ("gmail.read", "email.read"),
     ("gmail.draft", "email.write"),

@@ -152,10 +152,10 @@ pub struct FsReadTool {
     /// is registered in an `Arc<ToolRegistry>` and cloned across
     /// concurrent turns; shared ownership of an immutable path is
     /// cheaper than cloning a `PathBuf` per call.
-    sandbox_root: Arc<Path>,
+    pub(super) sandbox_root: Arc<Path>,
     schema: Value,
     /// Chapter Ward — the sensitive-path read guard (disabled by default).
-    sensitive: Arc<crate::sensitive_paths::SensitivePolicy>,
+    pub(super) sensitive: Arc<crate::sensitive_paths::SensitivePolicy>,
 }
 
 impl FsReadTool {
@@ -171,7 +171,7 @@ impl FsReadTool {
 /// the tool's canonical root (absolute inputs replace it, as in
 /// [`lexical_resolve`]), deliberately **not** normalised and not touching
 /// the filesystem — the binding check refuses non-canonical paths.
-fn secret_path_target(root: &Path, input: &Value) -> Option<aivyx_secrets::SecretTarget> {
+pub(super) fn secret_path_target(root: &Path, input: &Value) -> Option<aivyx_secrets::SecretTarget> {
     let p = input.get("path")?.as_str()?;
     Some(aivyx_secrets::SecretTarget::Path(root.join(p)))
 }
@@ -306,8 +306,9 @@ impl Tool for FsReadTool {
         "Read a UTF-8 (or binary) file from under the agent's sandbox root. \
          Input is a JSON object with a `path` field (relative paths are \
          resolved against the sandbox root; absolute paths must already be \
-         under the sandbox root or the call is denied). Files larger than \
-         256 KiB are truncated."
+         under the sandbox root or the call is denied). One call returns up to \
+         256 KiB; if `truncated` is true, call again with `offset` set to \
+         the returned `next_offset` to read on."
     }
 
     fn input_schema(&self) -> &Value {
@@ -413,7 +414,19 @@ impl Tool for FsReadTool {
         //
         // Read up to MAX_READ_BYTES + 1 so we can tell "exactly at cap"
         // apart from "over cap" in one syscall.
-        use std::io::Read;
+        use std::io::{Read, Seek, SeekFrom};
+        let offset = match input.get("offset") {
+            None | Some(Value::Null) => 0,
+            Some(v) => match v.as_u64() {
+                Some(n) => n,
+                None => {
+                    return ToolOutcome::Failed(AivyxError::Tool {
+                        tool: self.id,
+                        detail: "`offset` must be a whole number of bytes, 0 or more".to_string(),
+                    });
+                }
+            },
+        };
         let mut file = match open_regular_file(&canonical) {
             Ok(f) => f,
             Err(e) => {
@@ -423,46 +436,33 @@ impl Tool for FsReadTool {
                 });
             }
         };
-
+        let size = file.metadata().map(|m| m.len()).unwrap_or(0);
         let mut buf = Vec::with_capacity(8 * 1024);
-        let mut probe = [0u8; 8 * 1024];
-        let mut total_read = 0usize;
-        loop {
-            match file.read(&mut probe) {
-                Ok(0) => break,
-                Ok(n) => {
-                    total_read += n;
-                    if buf.len() + n > MAX_READ_BYTES {
-                        let room = MAX_READ_BYTES.saturating_sub(buf.len());
-                        buf.extend_from_slice(&probe[..room]);
-                        break;
-                    }
-                    buf.extend_from_slice(&probe[..n]);
-                    if total_read >= MAX_READ_BYTES {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    return ToolOutcome::Failed(AivyxError::Tool {
-                        tool: self.id,
-                        detail: format!("read error on {canonical:?}: {e}"),
-                    });
-                }
-            }
+        let read = (if offset > 0 {
+            file.seek(SeekFrom::Start(offset)).map(|_| ())
+        } else {
+            Ok(())
+        })
+        .and_then(|()| {
+            (&mut file)
+                .take(MAX_READ_BYTES as u64 + 1)
+                .read_to_end(&mut buf)
+        });
+        if let Err(e) = read {
+            return ToolOutcome::Failed(AivyxError::Tool {
+                tool: self.id,
+                detail: format!("read error on {canonical:?}: {e}"),
+            });
         }
-
-        // Drain any trailing bytes past the cap so we can set the
-        // `truncated` flag honestly even when the file is bigger
-        // than what we read.
-        let mut truncated = buf.len() >= MAX_READ_BYTES;
-        if !truncated {
-            // Try one more read — if there's more data, it's truncated.
-            let mut extra = [0u8; 1];
-            if let Ok(n) = file.read(&mut extra) {
-                if n > 0 {
-                    truncated = true;
-                }
-            }
+        let truncated = buf.len() > MAX_READ_BYTES;
+        buf.truncate(MAX_READ_BYTES);
+        // The cap can fall inside a character: leave that one for the next
+        // call, or the text would look damaged.
+        if truncated
+            && let Err(e) = std::str::from_utf8(&buf)
+            && e.error_len().is_none()
+        {
+            buf.truncate(e.valid_up_to());
         }
 
         // ---- Decode ------------------------------------------------
@@ -475,15 +475,20 @@ impl Tool for FsReadTool {
             Ok(s) => (s.to_string(), false),
             Err(_) => (String::from_utf8_lossy(&buf).into_owned(), true),
         };
+        let mut output = json!({
+            "path": canonical.display().to_string(),
+            "bytes": buf.len(),
+            "size": size,
+            "truncated": truncated,
+            "binary": is_binary,
+            "text": text,
+        });
+        if truncated {
+            output["next_offset"] = json!(offset + buf.len() as u64);
+        }
 
         ToolOutcome::Completed {
-            output: json!({
-                "path": canonical.display().to_string(),
-                "bytes": buf.len(),
-                "truncated": truncated,
-                "binary": is_binary,
-                "text": text,
-            }),
+            output,
             // A file read has no effect to verify — it's a pure query.
             verified: Verification::NotApplicable,
         }
@@ -501,11 +506,11 @@ impl Tool for FsReadTool {
 /// deny scopes — the audit entry for a denied call carries the base,
 /// and distinguishing "which tool tried to escape" is useful grep
 /// context when an LLM is probing.
-fn deny_scope_for(base: &str) -> Scope {
+pub(super) fn deny_scope_for(base: &str) -> Scope {
     Scope::parse(&format!("{base}:/aivyx/__deny__/invalid-input")).expect("deny scope must parse")
 }
 
-fn read_deny_scope() -> Scope {
+pub(super) fn read_deny_scope() -> Scope {
     deny_scope_for("fs.read")
 }
 
@@ -518,13 +523,20 @@ fn read_input_schema_value() -> Value {
                 "description": "Path to read. Relative paths resolve against \
                                the agent's sandbox root. Absolute paths must \
                                already be under the sandbox root."
+            },
+            "offset": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Byte to start at (default 0): the `next_offset` \
+                               of an earlier call, or the `offset` of a \
+                               `fs.search` hit."
             }
         },
         "required": ["path"]
     })
 }
 
-fn write_deny_scope() -> Scope {
+pub(super) fn write_deny_scope() -> Scope {
     deny_scope_for("fs.write")
 }
 
@@ -556,14 +568,14 @@ pub fn resolve_through_existing_ancestor(path: &Path) -> PathBuf {
     }
 }
 
-fn is_confirmed(input: &Value) -> bool {
+pub(super) fn is_confirmed(input: &Value) -> bool {
     input.get("confirmed").and_then(|v| v.as_bool()) == Some(true)
 }
 
 const DESTRUCTIVE_CONFIRM_HINT: &str = "It needs approval first.";
 
 /// The `confirmed` schema property shared by the confirm-first tools.
-fn confirmed_schema_property() -> Value {
+pub(super) fn confirmed_schema_property() -> Value {
     json!({
         "type": "boolean",
         "description": "Set to `true` ONLY after the operator has approved this \
@@ -677,7 +689,7 @@ impl FsWriteToolConfig {
             schema: write_input_schema_value(),
             confirm_destructive: self.confirm_destructive,
             sensitive: self.sensitive,
-            created_this_turn: std::sync::Mutex::new(CreatedFiles::default()),
+            created_this_turn: Arc::default(),
         })
     }
 }
@@ -693,7 +705,7 @@ const CREATED_FILES_TURNS: usize = 16;
 /// already existed never enters this list, even after a confirmed
 /// overwrite.
 #[derive(Debug, Default)]
-struct CreatedFiles {
+pub(super) struct CreatedFiles {
     turns: std::collections::VecDeque<(crate::TurnId, std::collections::HashSet<PathBuf>)>,
 }
 
@@ -715,6 +727,28 @@ impl CreatedFiles {
         self.turns
             .push_back((turn, std::collections::HashSet::from([path])));
     }
+
+    /// `from` is at `to` now. What is there is the agent's own only if it
+    /// was before: otherwise a move onto the path of a file made this turn
+    /// would let the next write replace the operator's file unasked.
+    pub(super) fn moved(&mut self, from: &Path, to: &Path) {
+        for (_, paths) in &mut self.turns {
+            let own = paths.contains(from);
+            paths.retain(|p| !p.starts_with(from) && !p.starts_with(to));
+            if own {
+                paths.insert(to.to_path_buf());
+            }
+        }
+    }
+}
+
+/// Where the entry `path` is, with links in its folders followed and the
+/// entry itself not.
+pub(super) fn place(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => resolve_through_existing_ancestor(parent).join(name),
+        _ => path.to_path_buf(),
+    }
 }
 
 /// Reference filesystem write tool. Agents holding
@@ -725,15 +759,15 @@ impl CreatedFiles {
 #[derive(Debug)]
 pub struct FsWriteTool {
     id: ToolId,
-    sandbox_root: Arc<Path>,
+    pub(super) sandbox_root: Arc<Path>,
     schema: Value,
     /// Chapter N — when true, overwriting an existing file needs
     /// `confirmed: true`, from a turn after the refusal.
     confirm_destructive: bool,
     /// Chapter Portcullis — write guard for secret + persistence paths.
-    sensitive: Arc<crate::sensitive_paths::SensitivePolicy>,
+    pub(super) sensitive: Arc<crate::sensitive_paths::SensitivePolicy>,
     /// 2.3.3 — files this tool created fresh, per recent turn.
-    created_this_turn: std::sync::Mutex<CreatedFiles>,
+    pub(super) created_this_turn: Arc<std::sync::Mutex<CreatedFiles>>,
 }
 
 impl FsWriteTool {
@@ -824,12 +858,29 @@ impl Tool for FsWriteTool {
             });
         }
 
+        self.put(self.id, self.name(), path_str, content_bytes, is_confirmed(&input), ctx.turn_id)
+    }
+}
+
+impl FsWriteTool {
+    /// Write `content_bytes` to `path_str` for the tool `id`/`name`: every
+    /// guard, the confirm-first question and the atomic replace. `fs.edit`
+    /// writes through here too.
+    pub(super) fn put(
+        &self,
+        id: ToolId,
+        name: &str,
+        path_str: &str,
+        content_bytes: &[u8],
+        confirmed: bool,
+        turn: crate::TurnId,
+    ) -> ToolOutcome {
         // ---- Lexical resolve (mirrors FsReadTool::execute) -------
         let lexical_abs = match lexical_resolve(&self.sandbox_root, Path::new(path_str)) {
             Some(p) => p,
             None => {
                 return ToolOutcome::Failed(AivyxError::Internal(format!(
-                    "fs.write: lexical resolve escaped sandbox after scope gate \
+                    "{name}: lexical resolve escaped sandbox after scope gate \
                      admitted the call (path={path_str:?})"
                 )));
             }
@@ -840,9 +891,9 @@ impl Tool for FsWriteTool {
         // gated by `[access] allow_sensitive_paths` — see
         // `touches_git_metadata`'s doc comment for why.
         if touches_git_metadata(&lexical_abs) {
-            crate::sensitive_paths::refused_write(&lexical_abs, self.name());
+            crate::sensitive_paths::refused_write(&lexical_abs, name);
             return ToolOutcome::Failed(AivyxError::Tool {
-                tool: self.id,
+                tool: id,
                 detail: GIT_METADATA_WRITE_BLOCKED.to_string(),
             });
         }
@@ -856,11 +907,11 @@ impl Tool for FsWriteTool {
         let created_this_turn = || {
             self.created_this_turn
                 .lock()
-                .is_ok_and(|c| c.contains(ctx.turn_id, &lexical_abs))
+                .is_ok_and(|c| c.contains(turn, &place(&lexical_abs)))
         };
         if self.confirm_destructive
             && existed_before
-            && !is_confirmed(&input)
+            && !confirmed
             && !created_this_turn()
         {
             return ToolOutcome::RequiresEscalation {
@@ -878,7 +929,7 @@ impl Tool for FsWriteTool {
             Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
             _ => {
                 return ToolOutcome::Failed(AivyxError::Tool {
-                    tool: self.id,
+                    tool: id,
                     detail: format!(
                         "path {lexical_abs:?} has no parent directory — cannot \
                          write the sandbox root itself"
@@ -890,7 +941,7 @@ impl Tool for FsWriteTool {
             Some(n) => n.to_owned(),
             None => {
                 return ToolOutcome::Failed(AivyxError::Tool {
-                    tool: self.id,
+                    tool: id,
                     detail: format!(
                         "path {lexical_abs:?} has no final component (trailing \
                          slash?)"
@@ -918,7 +969,7 @@ impl Tool for FsWriteTool {
         let early_parent = resolve_through_existing_ancestor(&lexical_parent);
         if !early_parent.starts_with(&*self.sandbox_root) {
             return ToolOutcome::Failed(AivyxError::Tool {
-                tool: self.id,
+                tool: id,
                 detail: format!(
                     "parent {early_parent:?} escapes sandbox root {:?} \
                      after symlink resolution",
@@ -928,9 +979,9 @@ impl Tool for FsWriteTool {
         }
         let early_target = early_parent.join(&file_name);
         if let Some(reason) = self.sensitive.classify_file_write(&early_target) {
-            crate::sensitive_paths::refused_write(&early_target, self.name());
+            crate::sensitive_paths::refused_write(&early_target, name);
             return ToolOutcome::Failed(AivyxError::Tool {
-                tool: self.id,
+                tool: id,
                 detail: format!(
                     "refusing to write {} — {reason}. Add it to `[access] \
                      allow_sensitive_paths` if you intend the agent to write it.",
@@ -940,7 +991,7 @@ impl Tool for FsWriteTool {
         }
         if let Err(e) = std::fs::create_dir_all(&lexical_parent) {
             return ToolOutcome::Failed(AivyxError::Tool {
-                tool: self.id,
+                tool: id,
                 detail: format!("cannot create parent {lexical_parent:?}: {e}"),
             });
         }
@@ -950,14 +1001,14 @@ impl Tool for FsWriteTool {
             Ok(p) => p,
             Err(e) => {
                 return ToolOutcome::Failed(AivyxError::Tool {
-                    tool: self.id,
+                    tool: id,
                     detail: format!("cannot canonicalize parent {lexical_parent:?}: {e}"),
                 });
             }
         };
         if !canonical_parent.starts_with(&*self.sandbox_root) {
             return ToolOutcome::Failed(AivyxError::Tool {
-                tool: self.id,
+                tool: id,
                 detail: format!(
                     "parent {canonical_parent:?} escapes sandbox root {:?} \
                      after symlink resolution",
@@ -978,9 +1029,9 @@ impl Tool for FsWriteTool {
         // resolution, pre-mutation) closes that gap; the lexical check above
         // stays as a cheap early refusal for the common (non-symlink) case.
         if touches_git_metadata(&canonical_target) {
-            crate::sensitive_paths::refused_write(&canonical_target, self.name());
+            crate::sensitive_paths::refused_write(&canonical_target, name);
             return ToolOutcome::Failed(AivyxError::Tool {
-                tool: self.id,
+                tool: id,
                 detail: GIT_METADATA_WRITE_BLOCKED.to_string(),
             });
         }
@@ -993,9 +1044,9 @@ impl Tool for FsWriteTool {
         // backdoor vector `confirm_destructive` only soft-gates. Checked on
         // the resolved parent + name (the file itself may not exist yet).
         if let Some(reason) = self.sensitive.classify_file_write(&canonical_target) {
-            crate::sensitive_paths::refused_write(&canonical_target, self.name());
+            crate::sensitive_paths::refused_write(&canonical_target, name);
             return ToolOutcome::Failed(AivyxError::Tool {
-                tool: self.id,
+                tool: id,
                 detail: format!(
                     "refusing to write {} — {reason}. Add it to `[access] \
                      allow_sensitive_paths` if you intend the agent to write it.",
@@ -1023,7 +1074,7 @@ impl Tool for FsWriteTool {
                 Ok(p) => p,
                 Err(e) => {
                     return ToolOutcome::Failed(AivyxError::Tool {
-                        tool: self.id,
+                        tool: id,
                         detail: format!(
                             "cannot canonicalize existing target {canonical_target:?}: {e}"
                         ),
@@ -1032,7 +1083,7 @@ impl Tool for FsWriteTool {
             };
             if !target_canonical.starts_with(&*self.sandbox_root) {
                 return ToolOutcome::Failed(AivyxError::Tool {
-                    tool: self.id,
+                    tool: id,
                     detail: format!(
                         "existing target {target_canonical:?} escapes sandbox \
                          root {:?} after symlink resolution",
@@ -1048,7 +1099,7 @@ impl Tool for FsWriteTool {
             if canonical_target.is_symlink() {
                 if let Err(e) = std::fs::remove_file(&canonical_target) {
                     return ToolOutcome::Failed(AivyxError::Tool {
-                        tool: self.id,
+                        tool: id,
                         detail: format!("cannot unlink existing symlink {canonical_target:?}: {e}"),
                     });
                 }
@@ -1091,7 +1142,7 @@ impl Tool for FsWriteTool {
             Ok(f) => f,
             Err(e) => {
                 return ToolOutcome::Failed(AivyxError::Tool {
-                    tool: self.id,
+                    tool: id,
                     detail: format!("cannot create temp file {tmp_path:?}: {e}"),
                 });
             }
@@ -1100,7 +1151,7 @@ impl Tool for FsWriteTool {
             // Clean up the temp file before bailing.
             let _ = std::fs::remove_file(&tmp_path);
             return ToolOutcome::Failed(AivyxError::Tool {
-                tool: self.id,
+                tool: id,
                 detail: format!("write error on temp file {tmp_path:?}: {e}"),
             });
         }
@@ -1109,7 +1160,7 @@ impl Tool for FsWriteTool {
         {
             let _ = std::fs::remove_file(&tmp_path);
             return ToolOutcome::Failed(AivyxError::Tool {
-                tool: self.id,
+                tool: id,
                 detail: format!("cannot keep the permissions of {canonical_target:?}: {e}"),
             });
         }
@@ -1124,7 +1175,7 @@ impl Tool for FsWriteTool {
             // clean it up; ignore failure there.
             let _ = std::fs::remove_file(&tmp_path);
             return ToolOutcome::Failed(AivyxError::Tool {
-                tool: self.id,
+                tool: id,
                 detail: format!("rename {tmp_path:?} → {canonical_target:?} failed: {e}"),
             });
         }
@@ -1143,7 +1194,7 @@ impl Tool for FsWriteTool {
         };
         if !existed_before {
             if let Ok(mut created) = self.created_this_turn.lock() {
-                created.record(ctx.turn_id, lexical_abs.clone());
+                created.record(turn, place(&lexical_abs));
             }
         }
 
@@ -3816,5 +3867,282 @@ mod tests {
             matches!(outcome, ToolOutcome::Failed(AivyxError::Tool { .. })),
             "stat through a sandbox-escaping symlink must fail, got {outcome:?}"
         );
+    }
+
+    // ---- 2.10.0: reading on, search, edit, move ----------------------
+
+    use crate::tools::{FsEditTool, FsMoveTool, FsSearchTool};
+
+    fn guarded() -> Arc<crate::sensitive_paths::SensitivePolicy> {
+        Arc::new(crate::sensitive_paths::SensitivePolicy::new(vec![], vec![]))
+    }
+
+    fn changers(sandbox: &SandboxDir, ask: bool) -> (Arc<FsWriteTool>, FsEditTool, FsMoveTool) {
+        let write = FsWriteToolConfig::new(sandbox.root.clone(), guarded())
+            .with_confirm_destructive(ask)
+            .build()
+            .unwrap();
+        let write = Arc::new(write);
+        let (edit, mv) = (FsEditTool::beside(&write), FsMoveTool::beside(&write));
+        (write, edit, mv)
+    }
+
+    fn searcher(sandbox: &SandboxDir) -> FsSearchTool {
+        let read = FsReadToolConfig::new(sandbox.root.clone(), guarded());
+        FsSearchTool::beside(&read.build().unwrap())
+    }
+
+    #[track_caller]
+    fn done(outcome: ToolOutcome) -> Value {
+        match outcome {
+            ToolOutcome::Completed { output, .. } => output,
+            other => panic!("expected it to work, got {other:?}"),
+        }
+    }
+
+    #[track_caller]
+    fn refused(outcome: ToolOutcome) -> String {
+        match outcome {
+            ToolOutcome::Failed(AivyxError::Tool { detail, .. }) => detail,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_long_file_is_read_to_its_end_without_damage() {
+        let sandbox = SandboxDir::new();
+        // A character of three bytes lies across the first cap.
+        let text = "x".to_string() + &"€".repeat(200_000);
+        sandbox.write_file("long.txt", text.as_bytes());
+        let tool = build_tool(&sandbox);
+        let (mut offset, mut all, mut calls) = (0, String::new(), 0);
+        loop {
+            let out = done(run_execute(&tool, json!({"path": "long.txt", "offset": offset})));
+            assert_eq!(out["binary"], false);
+            assert_eq!(out["size"], text.len());
+            all.push_str(out["text"].as_str().unwrap());
+            calls += 1;
+            if out["truncated"] == false {
+                assert!(out.get("next_offset").is_none());
+                break;
+            }
+            offset = out["next_offset"].as_u64().unwrap();
+        }
+        assert!(all == text && calls == 3, "{calls}");
+        let past = done(run_execute(&tool, json!({"path": "long.txt", "offset": 9_000_000})));
+        assert_eq!((&past["bytes"], &past["truncated"]), (&json!(0), &json!(false)));
+        refused(run_execute(&tool, json!({"path": "long.txt", "offset": -1})));
+    }
+
+    #[test]
+    fn search_finds_text_and_names() {
+        let sandbox = SandboxDir::new();
+        sandbox.write_file("notes/a.md", "first\nThe Flügel is blue\n".as_bytes());
+        sandbox.write_file("notes/deep/b.md", b"nothing");
+        sandbox.write_file("c.txt", "flügel".as_bytes());
+        sandbox.write_file("bin.dat", b"\0fl\xc3\xbcgel");
+        sandbox.write_file(".hidden/d.md", "flügel".as_bytes());
+        let tool = searcher(&sandbox);
+        let paths = |input: Value| -> Vec<String> {
+            let out = done(run_execute(&tool, input));
+            let hits = out["hits"].as_array().unwrap();
+            hits.iter().map(|h| h["path"].as_str().unwrap().to_string()).collect()
+        };
+        assert_eq!(paths(json!({"text": "FLÜGEL"})), ["c.txt", "notes/a.md"]);
+        assert_eq!(paths(json!({"text": "flügel", "name": "*.MD"})), ["notes/a.md"]);
+        assert_eq!(paths(json!({"text": "flügel", "path": "c.txt"})), ["c.txt"]);
+        assert_eq!(paths(json!({"name": "*.md"})), ["notes/a.md", "notes/deep/b.md"]);
+        assert_eq!(paths(json!({"name": "notes/*.md"})), ["notes/a.md"]);
+        assert_eq!(paths(json!({"name": "*.md", "hidden": true})).len(), 3);
+        // The offset is where `fs.read` finds the line.
+        let out = done(run_execute(&tool, json!({"text": "blue"})));
+        let hit = &out["hits"][0];
+        assert_eq!((&hit["line"], &hit["text"]), (&json!(2), &json!("The Flügel is blue")));
+        let read = json!({"path": hit["path"], "offset": hit["offset"]});
+        let text = done(run_execute(&build_tool(&sandbox), read));
+        assert_eq!(text["text"], "The Flügel is blue\n");
+        refused(run_execute(&tool, json!({})));
+        refused(run_execute(&tool, json!({"name": "[", })));
+        assert!(tool.output_is_untrusted());
+    }
+
+    #[test]
+    fn search_stops_at_its_limit_and_says_so() {
+        let sandbox = SandboxDir::new();
+        sandbox.write_file("many.txt", "same\n".repeat(150).as_bytes());
+        let long = format!("{}needle{}", "a".repeat(5000), "b".repeat(5000));
+        sandbox.write_file("long.txt", long.as_bytes());
+        let tool = searcher(&sandbox);
+        let out = done(run_execute(&tool, json!({"text": "same"})));
+        assert_eq!(out["hits"].as_array().unwrap().len(), 100);
+        assert_eq!(out["more"], true);
+        let out = done(run_execute(&tool, json!({"text": "needle"})));
+        let text = out["hits"][0]["text"].as_str().unwrap();
+        assert!(text.contains("needle") && text.chars().count() < 320);
+        assert_eq!(out["more"], false);
+    }
+
+    #[test]
+    fn search_shows_nothing_protected_or_outside() {
+        let (sandbox, outside) = (SandboxDir::new(), SandboxDir::new());
+        sandbox.write_file(".ssh/id_rsa", b"needle");
+        sandbox.write_file(".env", b"needle");
+        outside.write_file("o.txt", b"needle");
+        std::os::unix::fs::symlink(&outside.root, sandbox.root.join("link")).unwrap();
+        let tool = searcher(&sandbox);
+        let out = done(run_execute(&tool, json!({"text": "needle", "hidden": true})));
+        assert_eq!(out["hits"], json!([]));
+        assert!(out["skipped_protected"].as_u64().unwrap() >= 2, "{out}");
+        refused(run_execute(&tool, json!({"text": "needle", "path": "link"})));
+        refused(run_execute(&tool, json!({"text": "needle", "path": ".ssh"})));
+    }
+
+    #[test]
+    fn search_and_move_need_the_whole_folder() {
+        let sandbox = SandboxDir::new();
+        let root = build_tool(&sandbox).sandbox_root().display().to_string();
+        let holds = |base: &str, dir: &str| Scope::parse(&format!("{base}:{root}{dir}/**")).unwrap();
+        let search = searcher(&sandbox);
+        let needed = search.required_scope(&json!({"text": "x"}));
+        assert!(needed.is_granted_by(&holds("fs.read", "")));
+        assert!(!needed.is_granted_by(&holds("fs.read", "/docs")));
+        let needed = search.required_scope(&json!({"text": "x", "path": "docs"}));
+        assert!(needed.is_granted_by(&holds("fs.read", "/docs")));
+        let needed = search.required_scope(&json!({"text": "x", "path": "../x"}));
+        assert!(!needed.is_granted_by(&holds("fs.read", "")));
+
+        let (_, _, mv) = changers(&sandbox, false);
+        let needed = mv.required_scope(&json!({"from": "docs/a", "to": "docs/b/a"}));
+        assert!(needed.is_granted_by(&holds("fs.write", "/docs")));
+        for (from, to) in [("docs/a", "b"), ("b", "docs/a"), ("docs", "docs2")] {
+            let needed = mv.required_scope(&json!({"from": from, "to": to}));
+            assert!(!needed.is_granted_by(&holds("fs.write", "/docs")), "{from} {to}");
+            assert!(needed.is_granted_by(&holds("fs.write", "")), "{from} {to}");
+        }
+        for bad in [json!({"from": "a"}), json!({"from": "a", "to": "../b"})] {
+            assert!(!mv.required_scope(&bad).is_granted_by(&holds("fs.write", "")));
+        }
+    }
+
+    #[test]
+    fn edit_changes_one_place_and_keeps_the_rest() {
+        let sandbox = SandboxDir::new();
+        let (_, edit, _) = changers(&sandbox, false);
+        let f = sandbox.write_file("a.txt", b"one two\r\nthree\r\ntwo\r\n");
+        let call = |old: &str, new: &str| {
+            run_execute(&edit, json!({"path": "a.txt", "old_text": old, "new_text": new}))
+        };
+        assert!(refused(call("two", "2")).contains("2 times"));
+        assert!(refused(call("four", "4")).contains("isn't in"));
+        refused(call("", "x"));
+        refused(call("one", "one"));
+        assert_eq!(done(call("three\ntwo", "3\n2"))["replaced"], 1);
+        assert_eq!(fs::read(&f).unwrap(), b"one two\r\n3\r\n2\r\n");
+        sandbox.write_file("b.txt", b"x x x");
+        let all = json!({"path": "b.txt", "old_text": "x", "new_text": "y", "all": true});
+        assert_eq!(done(run_execute(&edit, all))["replaced"], 3);
+        assert_eq!(fs::read_to_string(sandbox.root.join("b.txt")).unwrap(), "y y y");
+        sandbox.write_file("bin", b"a\xff");
+        refused(run_execute(&edit, json!({"path": "bin", "old_text": "a", "new_text": "b"})));
+        assert!(edit.mutates_fs_root());
+    }
+
+    #[test]
+    fn edit_and_move_keep_away_from_protected_places() {
+        let (sandbox, outside) = (SandboxDir::new(), SandboxDir::new());
+        let (_, edit, mv) = changers(&sandbox, false);
+        for f in [".bashrc", ".git/config", "real.txt", "pack/.env", "plain"] {
+            sandbox.write_file(f, b"text");
+        }
+        outside.write_file("o.txt", b"text");
+        std::os::unix::fs::symlink(&outside.root, sandbox.root.join("out")).unwrap();
+        std::os::unix::fs::symlink(".git", sandbox.root.join("alias")).unwrap();
+        std::os::unix::fs::symlink("real.txt", sandbox.root.join("l.txt")).unwrap();
+        for path in [".bashrc", ".git/config", "alias/config", "out/o.txt", "l.txt"] {
+            let input = json!({"path": path, "old_text": "text", "new_text": "evil"});
+            refused(run_execute(&edit, input));
+        }
+        for (from, to) in [
+            ("plain", ".bashrc2/../.zshrc"),
+            ("plain", ".git/hooks/pre-commit"),
+            ("plain", "alias/x"),
+            ("plain", "out/x"),
+            ("out/o.txt", "x"),
+            (".git", "git"),
+            (".bashrc", "x"),
+            ("pack", "pack2"),
+            ("plain", "real.txt"),
+            ("pack", "pack/in/it"),
+            (".", "x"),
+            ("missing", "x"),
+        ] {
+            refused(run_execute(&mv, json!({"from": from, "to": to})));
+        }
+        for f in [".bashrc", ".git/config", "real.txt", "pack/.env", "plain"] {
+            assert_eq!(fs::read(sandbox.root.join(f)).unwrap(), b"text", "{f}");
+        }
+        assert_eq!(fs::read(outside.root.join("o.txt")).unwrap(), b"text");
+    }
+
+    #[test]
+    fn move_renames_files_folders_and_links() {
+        let sandbox = SandboxDir::new();
+        let (_, _, mv) = changers(&sandbox, true);
+        sandbox.write_file("a/b.txt", b"b");
+        std::os::unix::fs::symlink("nowhere", sandbox.root.join("link")).unwrap();
+        for (from, to) in [("a/b.txt", "new/dir/c.txt"), ("new", "old"), ("link", "link2")] {
+            let outcome = run_execute(&mv, json!({"from": from, "to": to}));
+            assert!(
+                matches!(outcome, ToolOutcome::Completed { verified: Verification::Verified, .. }),
+                "{outcome:?}"
+            );
+        }
+        assert_eq!(fs::read(sandbox.root.join("old/dir/c.txt")).unwrap(), b"b");
+        assert!(sandbox.root.join("link2").is_symlink());
+        // A link that points nowhere is still something.
+        refused(run_execute(&mv, json!({"from": "old", "to": "link2"})));
+    }
+
+    #[test]
+    fn edit_asks_as_an_overwrite_does_but_not_for_a_mistake() {
+        let sandbox = SandboxDir::new();
+        let (_, edit, _) = changers(&sandbox, true);
+        let f = sandbox.write_file("a.txt", b"old");
+        let call = |old: &str, confirmed: bool| {
+            let input = json!({"path": "a.txt", "old_text": old, "new_text": "new", "confirmed": confirmed});
+            run_execute(&edit, input)
+        };
+        refused(call("missing", false));
+        assert!(matches!(call("old", false), ToolOutcome::RequiresEscalation { .. }));
+        assert_eq!(fs::read(&f).unwrap(), b"old");
+        done(call("old", true));
+        assert_eq!(fs::read(&f).unwrap(), b"new");
+    }
+
+    /// Write a file, move it away, move the operator's onto its path: writing
+    /// there again would replace the operator's file.
+    #[test]
+    fn a_move_does_not_make_the_operators_file_the_agents() {
+        let sandbox = SandboxDir::new();
+        let (write, edit, mv) = changers(&sandbox, true);
+        sandbox.write_file("theirs.txt", b"theirs");
+        let (session, turn) = (crate::SessionId::new(), crate::TurnId::new());
+        let put = |path: &str| {
+            let input = json!({"path": path, "content": "mine"});
+            run_execute_in(&*write, input, session, turn)
+        };
+        let go = |from: &str, to: &str| {
+            done(run_execute_in(&mv, json!({"from": from, "to": to}), session, turn));
+        };
+        done(put("mine.txt"));
+        // Its own new file it may change and move freely.
+        let input = json!({"path": "mine.txt", "old_text": "mine", "new_text": "m"});
+        done(run_execute_in(&edit, input, session, turn));
+        go("mine.txt", "aside.txt");
+        done(put("aside.txt"));
+        go("theirs.txt", "mine.txt");
+        assert!(matches!(put("mine.txt"), ToolOutcome::RequiresEscalation { .. }));
+        go("mine.txt", "again.txt");
+        assert!(matches!(put("again.txt"), ToolOutcome::RequiresEscalation { .. }));
     }
 }

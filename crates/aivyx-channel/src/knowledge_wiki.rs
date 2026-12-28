@@ -830,6 +830,7 @@ mod tests {
             seq: 1,
             created_at_secs: 0,
             last_read_at_secs: 0,
+            from_outside: false,
         }];
         let p = s.user_prompt("deploy", &entries);
         assert!(p.contains("Topic: deploy"));

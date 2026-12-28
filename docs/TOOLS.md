@@ -21,7 +21,7 @@ computes the capability the call needs, which the daemon enforces **before**
 
 | Delivery | What | Where |
 |---|---|---|
-| **Substrate** | the irreducible in-process core, **capped at 13** (amendment-gated) | `aivyx-core` |
+| **Substrate** | the irreducible in-process core, **capped at 18** (amendment-gated) | `aivyx-core` |
 | **Infrastructure** | in-process agent machinery (missions, schedules, reflection, …), uncapped | `aivyx-channel`, `aivyx-core` |
 | **Tool process** | out-of-process binaries over the Tool SDK; connected via `aivyx-pa connect <x>` | `aivyx-gmail`, `aivyx-calendar`, … |
 | **MCP** | external Model Context Protocol servers; their tools appear under their own names, each call needing `mcp.call:<server>:<tool>` | operator-configured |
@@ -49,8 +49,11 @@ computes the capability the call needs, which the daemon enforces **before**
 
 | Tool | Scope | Min tier | Notes |
 |---|---|---|---|
-| `fs.read` | `fs.read` | Trusted | read a file within the access-scoped `fs_root` |
+| `fs.read` | `fs.read` | Trusted | read a file within the access-scoped `fs_root`, 256 KiB at a time; `offset` reads on |
+| `fs.search` | `fs.read` | Trusted | find files by name and lines by text; needs `fs.read` for the whole folder it searches |
 | `fs.write` | `fs.write` | Trusted | write a file within `fs_root` |
+| `fs.edit` | `fs.write` | Trusted | replace a piece of text in a file; asks first where an overwrite does |
+| `fs.move` | `fs.write` | Trusted | move or rename; never replaces anything; needs `fs.write` for the folder that holds both ends |
 | `fs.delete` | `fs.delete` | Trusted | delete; Local-channel + confirm-first gated |
 | `fs.metadata` | `fs.metadata` | SemiTrusted | stat a path (size/kind/mtime) |
 | `workspace.read` / `.write` / `.list` / `.delete` / `.note` | `workspace` | Trusted | the agent's own private notebook dir (Chapter O), independent of `fs_root` |
@@ -84,7 +87,8 @@ Any tool input may carry `{{secret:name}}`; the value is put in at the
 last moment and scrubbed from what comes back. See
 [SECRETS.md](SECRETS.md). A secret can be bound to a target, so these
 tools report one: `web.fetch`, `web.extract`, `web.post` (the URL) and
-`fs.read`, `fs.write`, `fs.delete`, `fs.metadata` (the path). Other tools
+`fs.read`, `fs.search`, `fs.write`, `fs.edit`, `fs.delete`, `fs.metadata`
+(the path). Other tools
 report no target. A secret bound by tool only works with them. A secret
 bound with a host, URL prefix or path is refused on them.
 
