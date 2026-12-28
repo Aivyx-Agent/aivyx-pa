@@ -5,6 +5,8 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ## [Unreleased]
 
+## [2.9.0] - 2026-12-29
+
 ### Security
 
 - The agent can't read or change Aivyx Wardcorn's settings and its list of
