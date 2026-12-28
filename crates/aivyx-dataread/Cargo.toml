@@ -70,6 +70,7 @@ rust_xlsxwriter = "0.101"
 # Drives the in-process readers' async `execute()` in the live-verify.
 tokio = { workspace = true, features = ["rt", "macros"] }
 aivyx-tool = { path = "../aivyx-tool", features = ["test-support"] }
+aivyx-report = { workspace = true }
 
 [package.metadata.dist]
 dist = false

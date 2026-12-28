@@ -109,6 +109,11 @@ assistant:
 | **Confinement** | On Linux, commands the assistant runs are confined by the kernel (Landlock and seccomp) to the folders they're allowed. Integrations run as separate processes, sandboxed with bubblewrap or firejail when one is installed (setup turns this on). |
 | **Gatehouse** | Exposing the Studio beyond your own machine without a sign-in token. |
 
+If you also run Aivyx Wardcorn on a Linux computer, the assistant tells it when
+Ward or Portcullis refuses something: the path and the tool, never what is in
+the file. Wardcorn writes it down, and warns you if other signs come together
+with it. Nothing leaves your computer.
+
 The Studio itself only listens on your own machine by default and needs a
 sign-in token, so other user accounts on the same computer can't use it.
 

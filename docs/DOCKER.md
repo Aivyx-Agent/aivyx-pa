@@ -248,6 +248,22 @@ browser-cold-start daemon mode (§4) would change the calculus — at that point
 configurable callback bind-host on `auth init` (mirroring §4.1) becomes the
 cross-platform fix, and the host-networking dance retires. Tracked, not built.
 
+## 7a. Reports to Aivyx Wardcorn
+
+If Aivyx Wardcorn runs on the host (Linux), the daemon can tell it what the
+guards refused the agent. Wardcorn must have run once, so that its folder
+exists; then mount that folder:
+
+```yaml
+    volumes:
+      - ${HOME}/.local/state/aivyx-wardcorn/report:/root/.local/state/aivyx-wardcorn/report
+```
+
+With `aivyx-stack`, the same line goes into `[pa] extra_volumes`. Only the
+socket is in that folder, not Wardcorn's settings or its list of decoys. The
+container must run as your user (rootless Podman's default); Wardcorn ignores
+others.
+
 ## 8. What's deliberately *not* here
 
 - **Not a Kubernetes chart / Helm.** One box, one compose file. K8s is a later

@@ -98,7 +98,7 @@ impl Tool for DataXlsxTool {
             Err(e) => return fail(self.id, format!("data.xlsx: {e}")),
         };
 
-        let file = match self.sandbox.read_guarded(&input, self.id) {
+        let file = match self.sandbox.read_guarded(&input, self.id, self.name()) {
             Ok(f) => f,
             Err(outcome) => return outcome,
         };

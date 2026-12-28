@@ -143,7 +143,7 @@ impl Tool for DataXlsxWriteTool {
             Err(e) => return fail(self.id, format!("data.xlsx.write: {e}")),
         };
 
-        let (tmp_path, final_path) = match self.sandbox.resolve_write_target(&input, self.id) {
+        let (tmp_path, final_path) = match self.sandbox.resolve_write_target(&input, self.id, self.name()) {
             Ok(paths) => paths,
             Err(outcome) => return outcome,
         };

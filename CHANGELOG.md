@@ -17,6 +17,12 @@ All notable changes to Aivyx are recorded here. This project adheres to
 - Every process that Aivyx PA starts for the model has `AIVYX_AGENT_COMMAND=1`
   in its environment. A program that is only for you can refuse to run then,
   as Aivyx Wardcorn's `wardcorn` does.
+- If Aivyx Wardcorn runs on the same Linux computer, Aivyx PA tells it when a
+  tool refuses the agent a file with secrets, or a change to something that
+  runs later. The report holds the path and the tool's name, never contents,
+  prompts or commands, and stays on the computer. Without Wardcorn nothing is
+  sent. For Aivyx PA in a container, mount Wardcorn's report folder (see
+  `docs/DOCKER.md`).
 
 ## [2.8.1] - 2026-12-28
 

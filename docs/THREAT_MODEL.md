@@ -1078,6 +1078,15 @@ clears the environment (such as `bwrap --clearenv`) drops it.
 tells any program that an agent started it, and Aivyx Wardcorn's `wardcorn` then
 refuses to run.
 
+**Reports to Aivyx Wardcorn (Linux).** When the file, data, workspace or Git
+tools or the text check of `shell.exec` refuse a path, pa sends one message
+to `~/.local/state/aivyx-wardcorn/report/socket` (`aivyx-report`): the kind
+(read or write), the path and the tool's name. It goes one way and never
+waits; the refusal doesn't depend on it. Listings, searches, a path outside
+the tool's folder and what Landlock refuses inside a command aren't reported.
+Commands can't send reports themselves: `shell.exec`'s sandbox refuses Unix
+sockets.
+
 **Planned hardening:** an operator token (like Studio's) required for
 operator-only IPC operations, so reaching the socket is no longer enough
 to approve or change them.

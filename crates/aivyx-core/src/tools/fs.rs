@@ -397,6 +397,7 @@ impl Tool for FsReadTool {
         // root: even at `full` reach, credential stores stay off-limits
         // unless the operator allow-lists them.
         if let Some(reason) = self.sensitive.classify(&canonical) {
+            crate::sensitive_paths::refused_read(&canonical, self.name());
             return ToolOutcome::Failed(AivyxError::Tool {
                 tool: self.id,
                 detail: format!(
@@ -839,6 +840,7 @@ impl Tool for FsWriteTool {
         // gated by `[access] allow_sensitive_paths` — see
         // `touches_git_metadata`'s doc comment for why.
         if touches_git_metadata(&lexical_abs) {
+            crate::sensitive_paths::refused_write(&lexical_abs, self.name());
             return ToolOutcome::Failed(AivyxError::Tool {
                 tool: self.id,
                 detail: GIT_METADATA_WRITE_BLOCKED.to_string(),
@@ -926,6 +928,7 @@ impl Tool for FsWriteTool {
         }
         let early_target = early_parent.join(&file_name);
         if let Some(reason) = self.sensitive.classify_file_write(&early_target) {
+            crate::sensitive_paths::refused_write(&early_target, self.name());
             return ToolOutcome::Failed(AivyxError::Tool {
                 tool: self.id,
                 detail: format!(
@@ -975,6 +978,7 @@ impl Tool for FsWriteTool {
         // resolution, pre-mutation) closes that gap; the lexical check above
         // stays as a cheap early refusal for the common (non-symlink) case.
         if touches_git_metadata(&canonical_target) {
+            crate::sensitive_paths::refused_write(&canonical_target, self.name());
             return ToolOutcome::Failed(AivyxError::Tool {
                 tool: self.id,
                 detail: GIT_METADATA_WRITE_BLOCKED.to_string(),
@@ -989,6 +993,7 @@ impl Tool for FsWriteTool {
         // backdoor vector `confirm_destructive` only soft-gates. Checked on
         // the resolved parent + name (the file itself may not exist yet).
         if let Some(reason) = self.sensitive.classify_file_write(&canonical_target) {
+            crate::sensitive_paths::refused_write(&canonical_target, self.name());
             return ToolOutcome::Failed(AivyxError::Tool {
                 tool: self.id,
                 detail: format!(
@@ -1346,6 +1351,7 @@ impl Tool for FsDeleteTool {
         // Same shared check as `FsWriteTool::execute` — see
         // `touches_git_metadata`'s doc comment.
         if touches_git_metadata(&lexical_abs) {
+            crate::sensitive_paths::refused_write(&lexical_abs, self.name());
             return ToolOutcome::Failed(AivyxError::Tool {
                 tool: self.id,
                 detail: GIT_METADATA_WRITE_BLOCKED.to_string(),
@@ -1427,6 +1433,7 @@ impl Tool for FsDeleteTool {
         // Same symlink-alias gap as `FsWriteTool::execute` — see that
         // call site's comment for the exploit shape.
         if touches_git_metadata(&target) {
+            crate::sensitive_paths::refused_write(&target, self.name());
             return ToolOutcome::Failed(AivyxError::Tool {
                 tool: self.id,
                 detail: GIT_METADATA_WRITE_BLOCKED.to_string(),
@@ -1443,6 +1450,7 @@ impl Tool for FsDeleteTool {
         // `confirm_destructive` alone doesn't cover this — it's a
         // self-declared `confirmed: true` flag, not a categorical block.
         if let Some(reason) = self.sensitive.classify_file_write(&target) {
+            crate::sensitive_paths::refused_write(&target, self.name());
             return ToolOutcome::Failed(AivyxError::Tool {
                 tool: self.id,
                 detail: format!(
@@ -1708,6 +1716,7 @@ impl Tool for FsMetadataTool {
         // file, or the filenames inside a protected directory, leaked at
         // SemiTrusted even though the read-only guard is Trusted+.
         if let Some(reason) = self.sensitive.classify(&canonical) {
+            crate::sensitive_paths::refused_read(&canonical, self.name());
             return ToolOutcome::Failed(AivyxError::Tool {
                 tool: self.id,
                 detail: format!(

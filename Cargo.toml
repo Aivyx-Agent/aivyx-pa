@@ -371,6 +371,7 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 # default-features/target-gating split is needed.
 # MUST stay a public repo (aivyx-blocks) — see the aivyx-confine entry above for why.
 aivyx-injection-guard = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.4.0" }
+aivyx-report = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.4.0" }
 aivyx-skills = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.4.0" }
 
 # Task-aware model routing (capability matching, tiering, discovery),

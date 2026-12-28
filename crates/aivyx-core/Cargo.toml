@@ -111,6 +111,9 @@ workspace = true
 [dependencies.aivyx-injection-guard]
 workspace = true
 
+[dependencies.aivyx-report]
+workspace = true
+
 [dependencies.aivyx-skills]
 workspace = true
 

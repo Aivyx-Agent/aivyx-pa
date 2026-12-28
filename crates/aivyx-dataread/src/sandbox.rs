@@ -202,6 +202,7 @@ impl ReaderSandbox {
         &self,
         input: &Value,
         tool: ToolId,
+        name: &str,
     ) -> Result<(PathBuf, PathBuf), ToolOutcome> {
         let path_str = match input.get("path").and_then(|v| v.as_str()) {
             Some(s) => s,
@@ -222,6 +223,7 @@ impl ReaderSandbox {
         // `[access] allow_sensitive_paths`. See `touches_git_metadata`'s
         // doc comment in `aivyx_core::tools::fs`.
         if touches_git_metadata(&lexical) {
+            aivyx_core::sensitive_paths::refused_write(&lexical, name);
             return Err(fail(tool, GIT_METADATA_WRITE_BLOCKED.to_string()));
         }
 
@@ -273,9 +275,11 @@ impl ReaderSandbox {
         }
         let real_target = real_parent.join(&file_name);
         if touches_git_metadata(&real_target) {
+            aivyx_core::sensitive_paths::refused_write(&real_target, name);
             return Err(fail(tool, GIT_METADATA_WRITE_BLOCKED.to_string()));
         }
         if let Some(reason) = self.sensitive.classify_file_write(&real_target) {
+            aivyx_core::sensitive_paths::refused_write(&real_target, name);
             return Err(fail(tool, self.sensitive_write_refusal(&real_target, &reason)));
         }
 
@@ -305,12 +309,14 @@ impl ReaderSandbox {
         // landing inside `.git` once the parent is canonicalized above.
         // See `touches_git_metadata`'s doc comment in `aivyx_core::tools::fs`.
         if touches_git_metadata(&canonical_target) {
+            aivyx_core::sensitive_paths::refused_write(&canonical_target, name);
             return Err(fail(tool, GIT_METADATA_WRITE_BLOCKED.to_string()));
         }
 
         // Chapter Portcullis — refuse a sensitive write location even
         // inside the sandbox, matching fs.write's guard.
         if let Some(reason) = self.sensitive.classify_file_write(&canonical_target) {
+            aivyx_core::sensitive_paths::refused_write(&canonical_target, name);
             return Err(fail(tool, self.sensitive_write_refusal(&canonical_target, &reason)));
         }
 
@@ -355,7 +361,12 @@ impl ReaderSandbox {
     /// Run both fences and read the file (capped). On any failure
     /// returns a `Failed` [`ToolOutcome`] ready to hand back from
     /// `execute`.
-    pub fn read_guarded(&self, input: &Value, tool: ToolId) -> Result<GuardedFile, ToolOutcome> {
+    pub fn read_guarded(
+        &self,
+        input: &Value,
+        tool: ToolId,
+        name: &str,
+    ) -> Result<GuardedFile, ToolOutcome> {
         let path_str = match input.get("path").and_then(|v| v.as_str()) {
             Some(s) => s,
             None => return Err(fail(tool, "input must have a string `path` field".to_string())),
@@ -390,6 +401,7 @@ impl ReaderSandbox {
         // Chapter Ward — refuse a secret location even inside the sandbox,
         // matching the `fs.read` guard so readers aren't an exfil bypass.
         if let Some(reason) = self.sensitive.classify(&canonical) {
+            aivyx_core::sensitive_paths::refused_read(&canonical, name);
             return Err(fail(
                 tool,
                 format!(
@@ -482,7 +494,7 @@ mod tests {
         let scope = sb.scope_for(&json!({"path": "../../../etc/passwd"}));
         assert!(scope.qualifier().unwrap_or_default().contains("__deny__"));
         // And read_guarded refuses it too.
-        let err = sb.read_guarded(&json!({"path": "../../../etc/passwd"}), ToolId::new());
+        let err = sb.read_guarded(&json!({"path": "../../../etc/passwd"}), ToolId::new(), "test");
         assert!(err.is_err());
     }
 
@@ -495,7 +507,7 @@ mod tests {
         let sb = ReaderSandbox::new(&root, aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(sb.read_guarded(&json!({"path": "pipe.csv"}), ToolId::new()).is_err());
+            let _ = tx.send(sb.read_guarded(&json!({"path": "pipe.csv"}), ToolId::new(), "test").is_err());
         });
         let refused = rx
             .recv_timeout(std::time::Duration::from_secs(10))
@@ -513,11 +525,11 @@ mod tests {
             .unwrap();
         // A reader cannot slurp a secret even inside the sandbox…
         assert!(sb
-            .read_guarded(&json!({"path": ".env"}), ToolId::new())
+            .read_guarded(&json!({"path": ".env"}), ToolId::new(), "test")
             .is_err());
         // …ordinary data still reads.
         assert!(sb
-            .read_guarded(&json!({"path": "data.csv"}), ToolId::new())
+            .read_guarded(&json!({"path": "data.csv"}), ToolId::new(), "test")
             .is_ok());
     }
 
@@ -526,7 +538,7 @@ mod tests {
         let root = scratch_root();
         std::fs::write(root.join("hello.txt"), b"hello world").unwrap();
         let sb = ReaderSandbox::new(&root, aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).unwrap();
-        let gf = sb.read_guarded(&json!({"path": "hello.txt"}), ToolId::new()).unwrap();
+        let gf = sb.read_guarded(&json!({"path": "hello.txt"}), ToolId::new(), "test").unwrap();
         assert_eq!(gf.bytes, b"hello world");
         assert!(!gf.truncated);
     }
@@ -539,7 +551,7 @@ mod tests {
         let root = scratch_root();
         let sb = ReaderSandbox::new(&root, aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).unwrap();
         let err = sb
-            .resolve_write_target(&json!({"path": ".git/config"}), ToolId::new())
+            .resolve_write_target(&json!({"path": ".git/config"}), ToolId::new(), "test")
             .expect_err("must refuse a write target under .git");
         match err {
             ToolOutcome::Failed(AivyxError::Tool { detail, .. }) => {
@@ -561,7 +573,7 @@ mod tests {
         let err = sb
             .resolve_write_target(
                 &json!({"path": ".git/config", "overwrite": true}),
-                ToolId::new(),
+                ToolId::new(), "test",
             )
             .expect_err("must refuse even with overwrite: true");
         assert!(matches!(err, ToolOutcome::Failed(AivyxError::Tool { .. })));
@@ -572,7 +584,7 @@ mod tests {
         let root = scratch_root();
         let sb = ReaderSandbox::new(&root, aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).unwrap();
         assert!(sb
-            .resolve_write_target(&json!({"path": "report.xlsx"}), ToolId::new())
+            .resolve_write_target(&json!({"path": "report.xlsx"}), ToolId::new(), "test")
             .is_ok());
     }
 
@@ -589,7 +601,7 @@ mod tests {
         let sb = ReaderSandbox::new(&root, aivyx_core::sensitive_paths::SensitivePolicy::disabled().into()).unwrap();
 
         let err = sb
-            .resolve_write_target(&json!({"path": "link/config"}), ToolId::new())
+            .resolve_write_target(&json!({"path": "link/config"}), ToolId::new(), "test")
             .expect_err("must refuse a write target reached via a symlink alias to .git");
         match err {
             ToolOutcome::Failed(AivyxError::Tool { detail, .. }) => {

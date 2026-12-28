@@ -728,7 +728,8 @@ mod tests {
         let link = tmp.join("link");
         let _ = std::fs::remove_file(&link);
         std::os::unix::fs::symlink(tmp.join("real"), &link).unwrap();
-        let found = wardcorn_dirs_in([Some(link.clone()), Some("/nowhere/state".into()), None, None]);
+        let state = Some("/nowhere/state".into());
+        let found = wardcorn_dirs_in([Some(link.clone()), state, None, None]);
         assert_eq!(
             found,
             [

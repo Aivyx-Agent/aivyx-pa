@@ -40,6 +40,7 @@ use std::path::{Path, PathBuf};
 /// Where a write plants code that runs later. In `aivyx-capability`, so the
 /// interfaces can warn by the same list without this crate.
 use aivyx_capability::persistence::persistence_reason;
+pub use aivyx_report::{Reporter, report_to};
 pub use aivyx_capability::persistence::persistence_target_in;
 
 /// Directory names that make any path passing through them secret by default
@@ -125,6 +126,18 @@ const SENSITIVE_BASENAMES: &[&str] = &[
 /// Extensions that are secret by default: private keys / key stores, and the
 /// `.redb` extension of Aivyx's own encrypted substrate.
 const SENSITIVE_EXTENSIONS: &[&str] = &["pem", "key", "p12", "pfx", "redb"];
+
+/// Tells Aivyx Wardcorn, if it runs, that the agent asked for a file with
+/// secrets and didn't get it. Sends nothing before [`report_to`], which only
+/// `aivyx-pa`'s `main` calls.
+pub fn refused_read(path: &Path, tool: &str) {
+    aivyx_report::refused(aivyx_report::Kind::RefusedRead, path, tool);
+}
+
+/// The same for a change to a secret, or to something that runs later.
+pub fn refused_write(path: &Path, tool: &str) {
+    aivyx_report::refused(aivyx_report::Kind::RefusedWrite, path, tool);
+}
 
 /// The read-guard policy: the built-in secret set above, minus operator
 /// allow-listed prefixes, plus any operator-added deny prefixes. Cheap to

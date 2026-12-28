@@ -273,6 +273,20 @@ impl ShellExecTool {
         &self.cwd_root
     }
 
+    /// The text doesn't say whether the command reads or writes; what only
+    /// matters when it is changed counts as a write.
+    fn report_refusal(&self, path: &Path) {
+        // An address can hold a password, and it is no file.
+        if path.to_string_lossy().contains("://") {
+            return;
+        }
+        if self.sensitive.classify(path).is_some() {
+            crate::sensitive_paths::refused_read(path, self.name());
+        } else {
+            crate::sensitive_paths::refused_write(path, self.name());
+        }
+    }
+
     /// Replace the confiner `build()` created. The binary sets its
     /// `[sandbox]` policy through `ShellExecToolConfig::with_confine_options`
     /// instead; this is for callers that build their own confiner. The
@@ -285,7 +299,8 @@ impl ShellExecTool {
 }
 
 /// Best-effort scan of a shell command string for a reference to a
-/// protected location. Returns `Some((token, reason))` for the first hit.
+/// protected location. Returns `Some((token, path, reason))` for the first hit;
+/// `path` is the token with the home folder filled in.
 ///
 /// This is deliberately conservative-but-simple: it splits the command on
 /// shell word/redirect/pipe separators, unquotes each token, expands a
@@ -300,7 +315,7 @@ impl ShellExecTool {
 fn sensitive_command_hit(
     cmd: &str,
     policy: &crate::sensitive_paths::SensitivePolicy,
-) -> Option<(String, String)> {
+) -> Option<(String, PathBuf, String)> {
     let home = std::env::var("HOME").ok();
     for raw in cmd.split(|c: char| {
         c.is_whitespace()
@@ -324,7 +339,7 @@ fn sensitive_command_hit(
             tok = tok.replace("${HOME}", h).replace("$HOME", h);
         }
         if let Some(reason) = policy.classify_write(Path::new(&tok)) {
-            return Some((raw.to_string(), reason));
+            return Some((raw.to_string(), PathBuf::from(tok), reason));
         }
     }
     None
@@ -565,7 +580,9 @@ impl Tool for ShellExecTool {
         // the command text (best-effort) and refuse before spawning `sh`.
         // Disabled-by-default policy ⇒ this is a no-op until the binary
         // installs a real one, keeping pre-guard behavior byte-identical.
-        if let Some((token, reason)) = sensitive_command_hit(&cmd, &self.sensitive) {
+        if let Some((token, path, reason)) = sensitive_command_hit(&cmd, &self.sensitive) {
+            let from = input_cwd(&input).unwrap_or_default();
+            self.report_refusal(&self.cwd_root.join(from).join(path));
             return ToolOutcome::Failed(AivyxError::Tool {
                 tool: self.id,
                 detail: format!(

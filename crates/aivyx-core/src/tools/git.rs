@@ -715,6 +715,8 @@ impl Tool for GitCommitTool {
             Some((name, self.sensitive.classify(&repo.join(name))?))
         });
         if let Some((name, reason)) = secret {
+            // It would be read into the history.
+            crate::sensitive_paths::refused_read(&repo.join(name), self.name());
             return ToolOutcome::Failed(AivyxError::Tool {
                 tool: self.id,
                 detail: format!(

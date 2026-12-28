@@ -586,6 +586,9 @@ fn main() -> ExitCode {
         }
     }
 
+    // What the agent is refused goes to Aivyx Wardcorn, if it runs.
+    aivyx_core::sensitive_paths::report_to(Default::default());
+
     // The daemon has nobody to stop for: a reader that goes away is no
     // reason to end it.
     if stripped_args.first().is_none_or(|a| a != "daemon") {

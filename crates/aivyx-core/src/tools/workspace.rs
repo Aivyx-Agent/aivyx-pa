@@ -432,6 +432,7 @@ impl Tool for WorkspaceWriteTool {
         // git-metadata block (unconditional) — see `touches_git_metadata`'s
         // doc comment in `tools::fs`.
         if touches_git_metadata(&lexical_abs) {
+            crate::sensitive_paths::refused_write(&lexical_abs, self.name());
             return tool_fail(self.id, GIT_METADATA_WRITE_BLOCKED);
         }
         if let Some(parent) = lexical_abs.parent() {
@@ -449,6 +450,7 @@ impl Tool for WorkspaceWriteTool {
         // landing inside `.git` once the parent is canonicalized through
         // the symlink a few lines up. See `tools::fs::touches_git_metadata`.
         if touches_git_metadata(&abs) {
+            crate::sensitive_paths::refused_write(&abs, self.name());
             return tool_fail(self.id, GIT_METADATA_WRITE_BLOCKED);
         }
         // A pre-existing symlink at the write target is refused outright —
@@ -577,6 +579,7 @@ impl Tool for WorkspaceDeleteTool {
         // git-metadata block (unconditional) — see `touches_git_metadata`'s
         // doc comment in `tools::fs`.
         if touches_git_metadata(&lexical_abs) {
+            crate::sensitive_paths::refused_write(&lexical_abs, self.name());
             return tool_fail(self.id, GIT_METADATA_WRITE_BLOCKED);
         }
         let abs = match canonical_fence_parent(&self.root, &lexical_abs) {
@@ -586,6 +589,7 @@ impl Tool for WorkspaceDeleteTool {
         // git-metadata block, re-checked on the CANONICAL target — same
         // symlink-alias gap as `WorkspaceWriteTool::execute`.
         if touches_git_metadata(&abs) {
+            crate::sensitive_paths::refused_write(&abs, self.name());
             return tool_fail(self.id, GIT_METADATA_WRITE_BLOCKED);
         }
         let md = match std::fs::symlink_metadata(&abs) {
@@ -658,6 +662,7 @@ impl Tool for WorkspaceNoteTool {
         // through the model-influenced `category` field, not just `path`.
         // See `touches_git_metadata`'s doc comment in `tools::fs`.
         if touches_git_metadata(&lexical_abs) {
+            crate::sensitive_paths::refused_write(&lexical_abs, self.name());
             return tool_fail(self.id, GIT_METADATA_WRITE_BLOCKED);
         }
         if let Some(parent) = lexical_abs.parent() {
@@ -672,6 +677,7 @@ impl Tool for WorkspaceNoteTool {
         // (e.g. `<root>/link -> .git`, `category: "link"`), which the
         // lexical check above cannot see.
         if touches_git_metadata(&abs) {
+            crate::sensitive_paths::refused_write(&abs, self.name());
             return tool_fail(self.id, GIT_METADATA_WRITE_BLOCKED);
         }
         // A pre-existing symlink at the journal path is refused outright —
