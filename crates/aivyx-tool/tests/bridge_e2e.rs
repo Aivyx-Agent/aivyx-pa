@@ -209,12 +209,17 @@ async fn a_tool_process_gets_a_chosen_environment() {
         "proxy": "$env:HTTP_PROXY",
         "instance": format!("$env:{}", aivyx_instance::ENV_INSTANCE),
         "no_field_notes": "$env:AIVYX_CODER_NO_FIELD_NOTES",
+        "agent": "$env:AIVYX_AGENT_COMMAND",
     }));
-    config.env = vec![("AIVYX_CODER_NO_FIELD_NOTES".into(), "0".into())];
+    config.env = vec![
+        ("AIVYX_CODER_NO_FIELD_NOTES".into(), "0".into()),
+        ("AIVYX_AGENT_COMMAND".into(), "0".into()),
+    ];
     let output = output_of(config).await;
     assert_eq!(output["secret"], Value::Null, "the daemon's own variables stay with it");
     assert!(output["path"].is_string());
     assert_eq!(output["proxy"], "http://proxy.example:3128");
     assert_eq!(output["instance"], "research");
     assert_eq!(output["no_field_notes"], "1");
+    assert_eq!(output["agent"], "1");
 }

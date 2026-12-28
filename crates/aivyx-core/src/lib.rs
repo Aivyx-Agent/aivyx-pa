@@ -66,6 +66,13 @@ pub use gate_policy::GatePolicy;
 /// unset it, and an operator sandbox wrapper that clears the environment
 /// (`bwrap --clearenv`) drops it (`docs/THREAT_MODEL.md` §5.11).
 pub const NO_FIELD_NOTES_ENV: &str = "AIVYX_CODER_NO_FIELD_NOTES";
+/// Set together with [`NO_FIELD_NOTES_ENV`], so that a program which is only
+/// for the operator can tell. Aivyx Wardcorn's `wardcorn` command refuses to run
+/// with it. The same kind of guard, not a boundary.
+pub const AGENT_COMMAND_ENV: &str = "AIVYX_AGENT_COMMAND";
+/// What every process pa starts for the model gets, set last:
+/// `command.envs(AGENT_MARKS)`.
+pub const AGENT_MARKS: [(&str, &str); 2] = [(NO_FIELD_NOTES_ENV, "1"), (AGENT_COMMAND_ENV, "1")];
 pub use llm_planner::{LlmPlanner, LlmPlannerConfig, PruneSink};
 pub use agent_rules::{AgentRules, ChatConfig, RoleScope, TaintRules};
 pub use operator_stores::{OperatorStores, PromptBlock};

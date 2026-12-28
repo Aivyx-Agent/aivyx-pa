@@ -674,7 +674,7 @@ impl Tool for ShellExecTool {
         }
         // Field notes (A27): set last, so the model's declared env can't
         // clear it. A guard against a naive `aivyx-coder notes approve`.
-        command.env(crate::NO_FIELD_NOTES_ENV, "1");
+        command.envs(crate::AGENT_MARKS);
         // Phase 42 — put the child and all its descendants into
         // their own process group (PGID = child PID). Without
         // this, `sh -c "cmd1 | cmd2"` forks cmd1 and cmd2 as
@@ -1423,6 +1423,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_child_always_gets_the_agent_marker() {
+        let scratch = Scratch::new();
+        let tool = build_tool(&scratch.dir);
+        let channel = fresh_channel();
+        let audit = NullAuditHook;
+        let ctx = make_ctx(&channel, &audit);
+        let input = json!({
+            "cmd": "printenv AIVYX_AGENT_COMMAND",
+            "args": { "env": { "AIVYX_AGENT_COMMAND": "0" } }
+        });
+        match tool.execute(input, &ctx).await {
+            ToolOutcome::Completed { output, .. } => {
+                assert_eq!(output["stdout"].as_str().unwrap().trim(), "1");
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn execute_declared_env_vars_are_passed() {
         // Phase 42 — explicitly declared env vars in the `env`
         // input field must be available to the child.
@@ -1501,6 +1520,8 @@ mod tests {
             "cat /home/someone/.aws/credentials",
             "cp ~/.gnupg/secring.gpg /tmp/x",
             "cat app.env",
+            "cat ~/.local/state/aivyx-wardcorn/decoys.json",
+            "echo x >> $HOME/.config/aivyx-wardcorn/config.toml",
         ] {
             let out = tool.execute(json!({ "cmd": cmd }), &ctx).await;
             match out {

@@ -126,7 +126,10 @@ impl ShellGateRunner {
         // as `shell.exec`'s confiner denies them.
         let deny_paths = aivyx_instance::InstancePaths::current()
             .map(|i| i.all_instances_state_dirs())
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .chain(aivyx_instance::wardcorn_dirs())
+            .collect();
         ShellGateRunner {
             command,
             working_dir,
@@ -215,7 +218,7 @@ impl GateRunner for ShellGateRunner {
         }
         // Field notes (A27): after the passthrough, so `gate_env` can't
         // clear it. A guard against a naive `aivyx-coder notes approve`.
-        cmd.env(aivyx_core::NO_FIELD_NOTES_ENV, "1");
+        cmd.envs(aivyx_core::AGENT_MARKS);
         let cmd = confiner.confine(cmd);
 
         match aivyx_core::run_command_in_group(cmd, self.timeout).await {
@@ -419,7 +422,32 @@ mod tests {
         );
         // The field-notes marker wins over a passed-through value.
         assert!(env.lines().any(|l| l == "AIVYX_CODER_NO_FIELD_NOTES=1"), "{env}");
+        assert!(env.lines().any(|l| l == "AIVYX_AGENT_COMMAND=1"), "{env}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The variables are read here, so in a process of its own.
+    #[test]
+    fn a_moved_aivyx_wardcorn_is_denied_to_the_gate() {
+        let exe = std::env::current_exe().unwrap();
+        let test = "loop_gate::tests::a_gate_with_a_moved_wardcorn";
+        let out = std::process::Command::new(exe)
+            .args(["--exact", test, "--ignored"])
+            .env("XDG_CONFIG_HOME", "/xdg/config")
+            .env("XDG_STATE_HOME", "/xdg/state")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+    }
+
+    #[test]
+    #[ignore = "run by a_moved_aivyx_wardcorn_is_denied_to_the_gate"]
+    fn a_gate_with_a_moved_wardcorn() {
+        let deny = ShellGateRunner::new("true".into(), None, Duration::from_secs(1)).deny_paths;
+        for dir in ["/xdg/config/aivyx-wardcorn", "/xdg/state/aivyx-wardcorn"] {
+            assert!(deny.contains(&PathBuf::from(dir)), "{deny:?}");
+        }
     }
 
     /// Audit 2026-10-28 (P2): the confiner refuses a gate that writes outside

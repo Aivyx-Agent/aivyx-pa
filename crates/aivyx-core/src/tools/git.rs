@@ -877,7 +877,7 @@ async fn run_confined(
         }
     }
     // Field notes (A27): hooks run here too.
-    command.env(crate::NO_FIELD_NOTES_ENV, "1");
+    command.envs(crate::AGENT_MARKS);
     confined_output(confiner.confine(command), GIT_TIMEOUT, cancellation).await
 }
 
@@ -1721,7 +1721,7 @@ mod git_tests {
         crate::tools::shell::SAFE_ENV_DEFAULTS.contains(&name)
             || matches!(name, "TMPDIR" | "PWD" | "OLDPWD" | "SHLVL" | "_")
             || name.starts_with("GIT_")
-            || name == crate::NO_FIELD_NOTES_ENV
+            || crate::AGENT_MARKS.iter().any(|(mark, _)| *mark == name)
     }
 
     /// Run by `git_hooks_do_not_inherit_the_daemons_secrets` in a child

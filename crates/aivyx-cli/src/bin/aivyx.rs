@@ -7520,6 +7520,7 @@ fn shell_confine_deny_paths(
              confiner denies only the store, kvcache store and Studio token"
         ),
     }
+    deny.extend(aivyx_instance::wardcorn_dirs());
     deny
 }
 
@@ -7603,12 +7604,14 @@ fn ward_extra_deny(
              guard denies only the kvcache store and Studio token"
         );
     }
-    ward_extra_deny_for(
+    let mut deny = ward_extra_deny_for(
         kvcache_store_path,
         studio_token_path,
         instance.ok().as_ref(),
         config_files,
-    )
+    );
+    deny.extend(aivyx_instance::wardcorn_dirs());
+    deny
 }
 
 fn ward_extra_deny_for(
@@ -17813,6 +17816,33 @@ mod tests {
             assert!(guard.classify_write(&home.join("project/src/main.rs")).is_none());
         }
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The variables are read where the lists are made, so in a process of
+    /// its own.
+    #[test]
+    fn a_moved_aivyx_wardcorn_is_denied_to_the_file_tools_and_the_shell() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["lists_with_a_moved_wardcorn", "--ignored"])
+            .env("XDG_CONFIG_HOME", "/xdg/config")
+            .env("XDG_STATE_HOME", "/xdg/state")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+    }
+
+    #[test]
+    #[ignore = "run by a_moved_aivyx_wardcorn_is_denied_to_the_file_tools_and_the_shell"]
+    fn lists_with_a_moved_wardcorn() {
+        let any = std::path::Path::new("/x");
+        let lists =
+            [ward_extra_deny(any, any, &[]), shell_confine_deny_paths(any, any, any, &[])];
+        for list in lists {
+            for dir in ["/xdg/config/aivyx-wardcorn", "/xdg/state/aivyx-wardcorn"] {
+                assert!(list.contains(&std::path::PathBuf::from(dir)), "{list:?}");
+            }
+        }
     }
 
     #[test]

@@ -21,6 +21,35 @@ pub const LAYOUT_VERSION: u32 = 1;
 /// The layout version file's name, in the instance's data directory.
 pub const LAYOUT_VERSION_FILE: &str = "layout-version";
 
+/// Aivyx Wardcorn's folders, by the name given and by the real one: its
+/// settings and the list of its decoys, which no agent may see. The guards
+/// know the usual names themselves; these cover a link and a place moved by
+/// `XDG_CONFIG_HOME` or `XDG_STATE_HOME`.
+pub fn wardcorn_dirs() -> Vec<PathBuf> {
+    let var = |name| std::env::var_os(name).map(PathBuf::from);
+    let home = |below| var("HOME").map(|h| h.join(below));
+    wardcorn_dirs_in([
+        var("XDG_CONFIG_HOME"),
+        var("XDG_STATE_HOME"),
+        home(".config"),
+        home(".local/state"),
+    ])
+}
+
+fn wardcorn_dirs_in(bases: [Option<PathBuf>; 4]) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    // Wardcorn ignores a relative one as well.
+    for base in bases.into_iter().flatten().filter(|b| b.is_absolute()) {
+        let dir = base.join("aivyx-wardcorn");
+        // Also where it isn't there yet and the folder above is a link.
+        let real = std::fs::canonicalize(&dir)
+            .or_else(|_| std::fs::canonicalize(&base).map(|b| b.join("aivyx-wardcorn")));
+        dirs.extend(real.ok().filter(|r| *r != dir));
+        dirs.push(dir);
+    }
+    dirs
+}
+
 /// Instance name — validated alphanumeric + hyphens, max 32 chars.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstanceName(String);
@@ -687,6 +716,28 @@ mod tests {
         assert_eq!(d.home_data_dir().unwrap(), PathBuf::from("/h/.local/share/aivyx-pa"));
         let r = p("research", dirs(Some("/h"), None, Some("/d"), None));
         assert_eq!(r.home_data_dir().unwrap(), PathBuf::from("/h/.local/share/aivyx-pa/instances/research"));
+    }
+
+    #[test]
+    fn a_moved_wardcorn_is_found_by_both_its_names() {
+        assert!(wardcorn_dirs_in([None, None, None, None]).is_empty());
+        assert!(wardcorn_dirs_in([Some("rel".into()), Some("".into()), None, None]).is_empty());
+        let tmp = std::env::temp_dir().join(format!("aivyx-moved-wardcorn-{}", std::process::id()));
+        std::fs::create_dir_all(tmp.join("real")).unwrap();
+        let tmp = tmp.canonicalize().unwrap();
+        let link = tmp.join("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(tmp.join("real"), &link).unwrap();
+        let found = wardcorn_dirs_in([Some(link.clone()), Some("/nowhere/state".into()), None, None]);
+        assert_eq!(
+            found,
+            [
+                tmp.join("real/aivyx-wardcorn"),
+                link.join("aivyx-wardcorn"),
+                PathBuf::from("/nowhere/state/aivyx-wardcorn"),
+            ]
+        );
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]

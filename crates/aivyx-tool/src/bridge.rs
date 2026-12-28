@@ -333,7 +333,7 @@ impl ToolProcessBridge {
         }
         cmd.envs(config.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             // Field notes (A27): after the operator's env, so it always holds.
-            .env(aivyx_core::NO_FIELD_NOTES_ENV, "1")
+            .envs(aivyx_core::AGENT_MARKS)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

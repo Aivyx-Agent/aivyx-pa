@@ -5,6 +5,19 @@ All notable changes to Aivyx are recorded here. This project adheres to
 
 ## [Unreleased]
 
+### Security
+
+- The agent can't read or change Aivyx Wardcorn's settings and its list of
+  decoys any more. The file, data and Git tools and `shell.exec` refuse
+  `~/.config/aivyx-wardcorn` and `~/.local/state/aivyx-wardcorn`, also where
+  `XDG_CONFIG_HOME` and `XDG_STATE_HOME` move them.
+
+### Added
+
+- Every process that Aivyx PA starts for the model has `AIVYX_AGENT_COMMAND=1`
+  in its environment. A program that is only for you can refuse to run then,
+  as Aivyx Wardcorn's `wardcorn` does.
+
 ## [2.8.1] - 2026-12-28
 
 ### Security

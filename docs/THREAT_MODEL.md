@@ -1074,6 +1074,9 @@ servers, spawned aivyx-coder workers), which aivyx-coder honours: a guard
 against the model naively running `aivyx-coder notes approve`, not a
 boundary. A command can unset it, and an operator sandbox wrapper that
 clears the environment (such as `bwrap --clearenv`) drops it.
+`AIVYX_AGENT_COMMAND=1` is set in the same places and has the same limits: it
+tells any program that an agent started it, and Aivyx Wardcorn's `wardcorn` then
+refuses to run.
 
 **Planned hardening:** an operator token (like Studio's) required for
 operator-only IPC operations, so reaching the socket is no longer enough

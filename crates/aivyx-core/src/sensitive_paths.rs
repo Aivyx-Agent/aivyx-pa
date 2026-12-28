@@ -80,6 +80,10 @@ const SENSITIVE_SEQUENCES: &[&[&str]] = &[
     &["Application Support", "Firefox"],
     &[".cargo", "credentials.toml"],
     &[".terraform.d", "credentials.tfrc.json"],
+    // Aivyx Wardcorn: its settings, and the list of its decoys. Whoever knows
+    // the decoys steps around them.
+    &[".config", "aivyx-wardcorn"],
+    &[".local", "state", "aivyx-wardcorn"],
 ];
 
 /// Exact basenames that are secret by default (dotfiles holding tokens/keys,
@@ -376,6 +380,25 @@ mod tests {
             "/home/alice/.aivyx-pa/studio-token",
         ] {
             assert!(g.classify(Path::new(p)).is_some(), "should block {p}");
+        }
+    }
+
+    #[test]
+    fn aivyx_wardcorns_folders_are_secret_and_its_source_is_not() {
+        let g = guard();
+        for p in [
+            "/home/alice/.config/aivyx-wardcorn/config.toml",
+            "/home/alice/.config/aivyx-wardcorn",
+            "/home/alice/.local/state/aivyx-wardcorn/decoys.json",
+        ] {
+            assert!(g.classify(Path::new(p)).is_some(), "read {p}");
+            assert!(g.classify_write(Path::new(p)).is_some(), "write {p}");
+        }
+        for p in [
+            "/home/alice/Projects/aivyx-wardcorn/src/main.rs",
+            "/home/alice/.local/state/other/x",
+        ] {
+            assert!(g.classify_write(Path::new(p)).is_none(), "refused: {p}");
         }
     }
 

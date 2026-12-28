@@ -130,7 +130,7 @@ impl StdioTransport {
         // wrapper inherits and passes them to the wrapped child.
         cmd.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         // Field notes (A27): after the operator's env, so it always holds.
-        cmd.env(aivyx_core::NO_FIELD_NOTES_ENV, "1");
+        cmd.envs(aivyx_core::AGENT_MARKS);
         // Chapter Conduit (CD.3) — capture stderr into a bounded ring
         // buffer when the caller wants diagnostics; otherwise discard
         // it as before.
@@ -283,17 +283,17 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn the_server_always_gets_the_no_field_notes_marker() {
-        let env = vec![("AIVYX_CODER_NO_FIELD_NOTES".to_string(), "0".to_string())];
+        let env = aivyx_core::AGENT_MARKS.map(|(k, _)| (k.to_string(), "0".to_string()));
         let t = StdioTransport::start(
             "sh",
-            &["-c", "echo \"marker=$AIVYX_CODER_NO_FIELD_NOTES\""],
+            &["-c", "echo \"marks=$AIVYX_CODER_NO_FIELD_NOTES $AIVYX_AGENT_COMMAND\""],
             &env,
             None,
             None,
         )
         .await
         .expect("sh spawns");
-        assert_eq!(t.receive().await.unwrap(), "marker=1");
+        assert_eq!(t.receive().await.unwrap(), "marks=1 1");
         t.kill().await;
     }
 

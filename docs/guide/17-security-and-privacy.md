@@ -101,7 +101,7 @@ assistant:
 
 | Guard | What it stops |
 |---|---|
-| **Ward** | Reading your secrets — SSH keys, cloud credentials, `.env` files, password files — and Aivyx PA's own store and tokens, at any access level. You can allow specific files (`allow_sensitive_paths` under `[access]`). |
+| **Ward** | Reading your secrets — SSH keys, cloud credentials, `.env` files, password files — Aivyx Wardcorn's settings and decoys, and Aivyx PA's own store and tokens, at any access level. You can allow specific files (`allow_sensitive_paths` under `[access]`). |
 | **Portcullis** | Writing to places that would let something run later without you: `authorized_keys`, shell start-up files, cron and systemd jobs, git hooks. |
 | **Rampart** | Network tools reaching your local network, your router, or cloud metadata services — the classic way a web page tricks a server into attacking its own network. |
 | **Bulwark** | Web pages, emails and documents being taken as instructions. Their content is handed to the model clearly marked as *data*. |
